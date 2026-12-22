@@ -2383,7 +2383,7 @@ fn glass_button(p: &mut Painter, z: Rect, rad: f32) {
     } else {
         p.fill_rounded(z, rad, wa(0.24));
     }
-    p.glass_rim(z, rad, 0.6, (-0.55, -0.84));
+    p.glass_rim(z, rad, 0.6, (0.0, -1.0));
 }
 
 fn siri(p: &mut Painter, size: u8, r: Rect) {

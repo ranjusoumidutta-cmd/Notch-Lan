@@ -1696,7 +1696,8 @@ impl Win {
                             let (tw, _) = p.measure(&t.q, &bub_one);
                             let bw = (tw + 30.0).min(bmax);
                             let bh = p.measure_wrapped(&t.q, &bub_st, bw - 30.0) + 20.0;
-                            let ah = if a.is_empty() { 28.0 } else { p.measure_wrapped(a, &ans_st, area.w) + 4.0 };
+                            // (p574: room for the bigger thinking dots and their glow)
+                            let ah = if a.is_empty() { 48.0 } else { p.measure_wrapped(a, &ans_st, area.w) + 4.0 };
                             sizes.push((bw, bh, ah));
                             total += bh
                                 + 16.0
@@ -1740,12 +1741,13 @@ impl Win {
                                     // the dots and the grey words of what Siri is doing (as in macOS 27)
                                     super::think_line(
                                         &mut p,
-                                        area.x + 3.0,
-                                        y + 13.0,
-                                        8.0,
+                                        // p574: bigger dots and words, with room for the glow (the animation is the same)
+                                        area.x,
+                                        y + 24.0,
+                                        12.0,
                                         wait_t,
                                         t_spin(self.born),
-                                        &TextStyle::new(15.0, Color::white(0.50)),
+                                        &TextStyle::new(17.0, Color::white(0.50)),
                                     );
                                 }
                             } else {

@@ -473,8 +473,9 @@ fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
 fn cc_light_dir(r: Rect) -> (f32, f32) {
     match crate::gfx::pointer().filter(|_| crate::glasscap::light_follow()) {
         Some((lx, ly)) if (lx - r.cx()).abs() + (ly - r.cy()).abs() > 1.0 => (lx - r.cx(), ly - r.cy()),
-        // (p561: from the top left, as in Apple's screenshots)
-        _ => (-0.55, -0.84),
+        // (p574: from straight above: looked at closely, Apple's rims are lit along the top and bottom edges, and
+        // the light ends as the corners turn down; from the top left it sat on two corners instead)
+        _ => (0.0, -1.0),
     }
 }
 
@@ -1421,7 +1422,7 @@ const PANEL_TOP: f32 = 41.0;
 const PANEL_R: f32 = 18.0;
 /// The menus: one panel of dark frosted glass with these corners (the macOS 27 look, in dark).
 const MAC_MENUS: bool = true;
-const MENU_R: f32 = 26.0;
+const MENU_R: f32 = 34.0;
 const MENU_W: f32 = 280.0;
 /// The window is this tall, so a panel has room to open.
 const WIN_H: f32 = 840.0;
@@ -6259,7 +6260,7 @@ fn dropdown(
         }
         let r = Rect::new(x + 6.0, y, w - 12.0, item_h(m));
         y += r.h;
-        menu_row(p, &st, x, r, m, k, hot == Some(Hit::Row(k)), armed, Color::rgba(0.03, 0.39, 0.85, 1.0), 10.0);
+        menu_row(p, &st, x, r, m, k, hot == Some(Hit::Row(k)), armed, Color::rgba(0.03, 0.39, 0.85, 1.0), 16.0);
         if !m.dim {
             rows.push((r, k));
         }
@@ -6427,7 +6428,7 @@ fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Ico
         }
     }
     if !on && clear_glass() {
-        p.glass_rim(Rect::centered(c.0, c.1, d, d), d * 0.5, RIM_DARK, (-0.55, -0.84));
+        p.glass_rim(Rect::centered(c.0, c.1, d, d), d * 0.5, RIM_DARK, (0.0, -1.0));
     }
 }
 
@@ -6629,7 +6630,7 @@ fn draw_ctl(
                     let out = Rect::centered(r.right() - 29.0, r.y + 52.0, 35.0, 35.0);
                     if clear_glass() {
                         p.fill_circle(out.cx(), out.cy(), 17.5, Color::white(0.24));
-                        p.glass_rim(out, 17.5, RIM_DARK, (-0.55, -0.84));
+                        p.glass_rim(out, 17.5, RIM_DARK, (0.0, -1.0));
                     }
                     p.icon(Icon::Headphones, out.center_square(20.0), white);
                 }
@@ -7696,11 +7697,13 @@ fn focus_or_launch(path: &str) {
     }
 }
 
-/// How bright the screen is under each half of the bar (0 dark .. 1 light), from a row of points just inside the
-/// top edge. The middle is left out: that is the notch.
+/// How bright the screen is under each half of the bar, 0 to 1, or None when it could not be read.
 unsafe fn sample_luma(px: (i32, i32, i32, i32), scale: f32, win_w: f32, notch_half: f32) -> (Option<f32>, Option<f32>) {
-    // p566: one read of the screen: the 16 points (8 each side of the notch) lie on one line, so that line is copied
-    // once and the same points are looked at (16 single-pixel reads each made Windows hand the picture back again)
+    // p574: three lines through the bar (a quarter, half and three quarters of the way down) instead of one just
+    // under the top edge, and the middle value of the 24 points on each side instead of their average: a thin light
+    // strip along the top of a dark app, or a few bright bits (words, icons) no longer flip the bar's words to dark.
+    // Each line is still one small copy of the screen, so the cost stays tiny (three one-pixel-high copies every
+    // half second).
     let mid = win_w * 0.5;
     let sides = [(win_w * 0.03, mid - notch_half), (mid + notch_half, win_w * 0.97)];
     let mut xs = [[None::<i32>; 8]; 2];
@@ -7720,6 +7723,8 @@ unsafe fn sample_luma(px: (i32, i32, i32, i32), scale: f32, win_w: f32, notch_ha
         return (None, None);
     }
     let w = hi - lo + 1;
+    let bar = (BAR_H * scale) as i32;
+    let rows = [bar / 4, bar / 2, bar * 3 / 4];
     let screen = GetDC(None);
     if screen.is_invalid() {
         return (None, None);
@@ -7729,7 +7734,7 @@ unsafe fn sample_luma(px: (i32, i32, i32, i32), scale: f32, win_w: f32, notch_ha
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
-            biHeight: -1,
+            biHeight: -(rows.len() as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: 0,
@@ -7742,21 +7747,31 @@ unsafe fn sample_luma(px: (i32, i32, i32, i32), scale: f32, win_w: f32, notch_ha
     if let Ok(bmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
         if !bits.is_null() {
             let old = SelectObject(hdc, HGDIOBJ(bmp.0));
-            // (a plain copy, as a single-pixel read sees the screen)
-            if BitBlt(hdc, 0, 0, w, 1, Some(screen), lo, px.1 + 1, SRCCOPY).is_ok() {
-                let line = std::slice::from_raw_parts(bits as *const u32, w as usize);
-                for (side, slot) in out.iter_mut().enumerate() {
-                    let (mut sum, mut n) = (0.0f32, 0u32);
+            // (plain copies, as a single-pixel read sees the screen; a line that fails is left out)
+            let mut got = [false; 3];
+            for (k, &dy) in rows.iter().enumerate() {
+                got[k] = BitBlt(hdc, 0, k as i32, w, 1, Some(screen), lo, px.1 + dy, SRCCOPY).is_ok();
+            }
+            let all = std::slice::from_raw_parts(bits as *const u32, w as usize * rows.len());
+            for (side, slot) in out.iter_mut().enumerate() {
+                let mut v = [0.0f32; 24];
+                let mut n = 0usize;
+                for (k, ok) in got.iter().enumerate() {
+                    if !ok {
+                        continue;
+                    }
                     for x in xs[side].iter().flatten() {
                         // (blue, green, red from the low byte up)
-                        let c = line[(x - lo) as usize];
+                        let c = all[k * w as usize + (x - lo) as usize];
                         let (bl, g, r) = ((c & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, ((c >> 16) & 0xFF) as f32);
-                        sum += (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255.0;
+                        v[n] = (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255.0;
                         n += 1;
                     }
-                    if n > 0 {
-                        *slot = Some(sum / n as f32);
-                    }
+                }
+                if n > 0 {
+                    let v = &mut v[..n];
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    *slot = Some(if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) });
                 }
             }
             SelectObject(hdc, old);

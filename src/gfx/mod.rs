@@ -4014,7 +4014,8 @@ pub(crate) fn bevel_pixels(
             let bs = (-f).max(0.0).powi(16);
             let din = sd.max(0.0);
             let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
-            let gk = if full { 0.015 + 0.05 * fs + 0.07 * bs } else { 0.01 + 0.035 * fs + 0.05 * bs };
+            // (p574: a little more soft glow just inside the lit top and bottom on the smaller glass, as Apple's widgets)
+            let gk = if full { 0.015 + 0.05 * fs + 0.07 * bs } else { 0.012 + 0.05 * fs + 0.065 * bs };
             let lit = line * (if full { 0.18 } else { 0.15 } + 0.75 * fs + 0.55 * bs) + glow * gk;
             // colour: a touch cool where it faces the light, a touch warm on the far side
             let wsum = fs + bs + 1e-4;

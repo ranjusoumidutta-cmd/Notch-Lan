@@ -152,7 +152,7 @@ const REVEAL_EDGE: f32 = 96.0;
 const CHIP_H: f32 = 38.0;
 const PANEL_R: f32 = 24.0;
 /// The small capsule shown while the answer is on its way.
-const WORK_H: f32 = 41.0;
+const WORK_H: f32 = 46.0;
 /// The assistant card: where its top edge is, and how short and how tall it gets.
 const CARD_TOP: f32 = 22.0;
 // (p561: Siri's card is as tall as what it shows, down to this)
@@ -4694,7 +4694,7 @@ fn rim(p: &mut Painter, r: Rect, rad: f32, k: f32) {
 
 /// Where the light on the launcher's glass comes from (the top right, as its lit edges have it).
 // (p561: from the top left, as everywhere else)
-const GLASS_LIGHT: (f32, f32) = (-0.55, -0.84);
+const GLASS_LIGHT: (f32, f32) = (0.0, -1.0);
 
 /// The edge of the launcher's glass the way the control center's tiles have it: light at the top left and the
 /// bottom right corners, fading out toward the middle of each side.
@@ -4897,7 +4897,8 @@ fn glass_lip(p: &mut Painter, r: Rect, rad: f32, k: f32) {
 /// What Siri is doing while it waits (the macOS 27 videos): the ring of dots, and grey words beside it that change
 /// as it goes on: "Searching", then "Looking into it", "Going over results", and round again. A new phrase comes in
 /// a word at a time out of a blur while the old one melts upward, and a soft light runs over the words. The dots sit
-/// at (`x` + `ring`, `cy`); `ts` is seconds since the question went out; `st` the words' look (grey).
+/// at (`x` + 1.8 `ring`, `cy`), so their glow starts at `x`; `ts` is seconds since the question went out; `st` the
+/// words' look (grey).
 pub(super) fn think_line(p: &mut Painter, x: f32, cy: f32, ring: f32, ts: f32, spin: f32, st: &TextStyle) {
     const WORDS: [&str; 3] = ["Searching", "Looking into it", "Going over results"];
     let ease = |v: f32| {
@@ -4906,14 +4907,19 @@ pub(super) fn think_line(p: &mut Painter, x: f32, cy: f32, ring: f32, ts: f32, s
     };
     let base = p.alpha;
     let _ = spin;
-    dots(p, x + ring, cy, ring, ts, 1.0);
+    // p574: the dots sit a full glow's width in from `x` (their soft light reaches about 1.8 rings out; at `x` +
+    // `ring` it was cut off by the card's edge)
+    dots(p, x + ring * 1.8, cy, ring, ts, 1.0);
     // which phrase (the first stays 1.8 s, then each 2.4 s), the one before it, and how far the change has gone
     let i = if ts < 1.8 { 0 } else { 1 + ((ts - 1.8) / 2.4) as usize };
     let since = if i == 0 { ts } else { ts - 1.8 - (i - 1) as f32 * 2.4 };
     let (now, old) = (WORDS[i % 3], WORDS[(i + 2) % 3]);
     let ch = if i == 0 { 1.0 } else { (since / 0.9).min(1.0) };
-    let lx = x + ring * 2.0 + 12.0;
+    let lx = x + ring * 3.6 + 8.0;
     let h = st.size * 1.7;
+    let (full, _) = p.measure(now, st);
+    let mut lit_st = *st;
+    lit_st.color = Color::white(0.96);
     let y = cy - h * 0.5;
     if i > 0 && ch < 1.0 {
         // the old words melt into a blur and drift up
@@ -4937,18 +4943,41 @@ pub(super) fn think_line(p: &mut Painter, x: f32, cy: f32, ring: f32, ts: f32, s
         }
         let (end, _) = p.measure(&pre, st);
         let (ww, _) = p.measure(wd, st);
-        // (the soft light running over the words, left to right)
-        let shine = 0.70 + 0.30 * (0.5 + 0.5 * (ts * 2.6 - (end - ww * 0.5) / 30.0).cos());
-        p.alpha = base * r * shine;
+        p.alpha = base * r;
         let wr = Rect::new(lx + end - ww, y + 3.0 * (1.0 - r), ww + 8.0, h);
         let blur = 4.0 * (1.0 - r);
         if blur > 0.3 {
             p.text_blurred(wd, wr, st, blur);
         } else {
             p.text(wd, wr, st);
+            // p574: as in the macOS 27 video, a white light runs over the grey words a word at a time, left to
+            // right, and round again
+            let lit = word_light(ts, end - ww * 0.5, full);
+            if lit > 0.01 {
+                p.alpha = base * r * lit;
+                p.text(wd, wr, &lit_st);
+            }
         }
     }
     p.alpha = base;
+}
+
+/// p574: how lit a word is (0 grey .. 1 white) by the light that runs over a line of thinking words, as in the
+/// macOS 27 video: it crosses the line from left to right in about 1.2 s, rests 0.5 s, and goes again. `mid` is the
+/// word's middle from the line's start, `full` the line's width.
+pub(super) fn word_light(ts: f32, mid: f32, full: f32) -> f32 {
+    const RUN: f32 = 1.2;
+    const REST: f32 = 0.5;
+    let s = ts.max(0.0) % (RUN + REST);
+    let reach = (full * 0.3).max(36.0);
+    let at = -reach + (s / RUN) * (full + 2.0 * reach);
+    let d = ((mid - at) / reach).abs();
+    if d >= 1.0 {
+        0.0
+    } else {
+        let v = 1.0 - d;
+        v * v * (3.0 - 2.0 * v)
+    }
 }
 
 /// A question's bubble (the macOS 27 videos): a rounded box with the little tail of a message at its lower right.
@@ -5007,7 +5036,7 @@ fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, t: f32, k: f32) {
 /// How far the dots' picture reaches round them (in rings: the glow fades out before its edge).
 const DOTS_EXT: f32 = 2.2;
 /// The dots' picture is at most this many pixels across.
-const DOTS_MAX: usize = 112;
+const DOTS_MAX: usize = 128;
 
 thread_local! {
     /// The dots' picture, kept from frame to frame so it is not made again each time.
@@ -5265,25 +5294,62 @@ const ORB_MAX: usize = 176;
 /// The picture reaches this far past the ball (1 = its edge), for the soft shadow under it.
 const ORB_EXT: f32 = 1.24;
 
+/// p582: the Siri wave's own numbers, from the Siri27SiriAnimation shader by Will Suo (MIT License,
+/// Copyright (c) 2026 Will Suo; https://github.com/WillSuo-Github/Siri27SiriAnimation), a Metal port of the Siri GLSL
+/// demo. The ones marked "ours" are this app's own tuning on top of it.
+const W_AMPLITUDE: f32 = 0.32;
+const W_FREQ: f32 = 1.1;
+const W_ABER_FREQ: f32 = 1.0;
+const W_SPEED: f32 = 2.4;
+const W_WAVE_SCALE: f32 = 0.6;
+const W_ABERRATION: f32 = 2.2; // the repo has 2.6; ours, so the red and cyan lines part
+const W_THICKNESS: f32 = 3.0;
+const W_INTENSITY: f32 = 2.0;
+const W_FALLOFF: f32 = 1.7;
+const W_EDGE_MASK: f32 = 0.4;
+const W_EDGE_INSET: f32 = 0.0;
+const W_BAND_FILL: f32 = 30000.0;
+const W_BAND_THICK: f32 = 0.08;
+const W_SOFTNESS: f32 = 2.5;
+const W_LOW_AMP: f32 = 6.0;
+const W_LOW_INT: f32 = 1.5;
+const W_MID_ABER: f32 = 0.8;
+const W_MID_ABAMP: f32 = 0.05;
+const W_MID_SOFT: f32 = 0.4;
+const W_HIGH_ABER: f32 = 0.5;
+const W_HIGH_ABAMP: f32 = 0.06;
+const W_CANVAS: f32 = 0.6; // ours
+const W_CANVAS_Y: f32 = 0.45; // ours
+const W_FALL_K: f32 = 0.9; // ours
+const W_G0: f32 = 0.55; // ours
+const W_CLOCK: f32 = 1.8; // ours
+const W_SAT_K: f32 = 1.8; // ours
+const W_CON_K: f32 = 1.6; // ours
+const W_FLOOR: f32 = 0.05; // ours
+const W_GAIN_K: f32 = 2.0; // ours
+const W_RED_K: f32 = 1.3; // ours
+const W_GREEN_K: f32 = 1.4; // ours
+const W_BLUE_K: f32 = 0.6; // ours
+const W_GW0: f32 = 0.6; // ours
+const W_KNEE_K: f32 = 1.25; // ours
+const W_SPILL_K: f32 = 0.6; // ours
+
 /// Paints the orb into `px` (premultiplied BGRA, `n` x `n`, the ball in the middle `1 / ORB_EXT` of it).
 /// p571: the ball is dark glass with a soft edge, as in Apple's pictures. Its light is the iOS 27 Siri wave, worked
 /// out as Will Suo's Siri27SiriAnimation does it (MIT; a Metal port of a Siri GLSL demo): one white line rolling as a
-/// wave, and beside it the same wave in colours, each a little ahead of or behind it.
-/// p572: light adds up, as real light does. Quiet, the waves lie almost on top of each other: a lazy S streak, white
-/// with a blue top and an orange underside, and its light runs on to the ball's edges as a faint line (the horizon),
-/// lights the glass under it warm and a little above it cool, and shows in the ball's edges at that height, as in
-/// Apple's picture. Talking, as in Apple's video: three lights, red, green and blue, each a solid lens across the
-/// ball that grows out of the streak; where two overlap they make a new colour (yellow, cyan or magenta) and where
-/// all three do, white, the colours melting softly into each other inside a clean outline. Blue mostly stays
-/// inside the other two, so the core burns white with yellow, a thin red rim and now and then cyan or violet round
-/// it, and the ends taper into a thin, cool streak. They move quickly, as
-/// Apple's do, but held in: none ever reaches far past the others. The voice changes how much and where they swell
-/// and slide, never how many there are.
-/// p573: as in Apple's video, the white core is never pinned to the middle: blue (the core) wanders along the lens
-/// inside where red and green overlap, so the white drifts with the colours round it and the yellow, red and cyan
-/// edges keep trading places, while the band as a whole stays centred on its line (it opens and closes about the
-/// middle and never swings up and down). The ball is never quite still either, but only just: quiet it breathes
-/// and the streak drifts a hair; talking it swells evenly with the voice and sways and wobbles faintly sideways.
+/// wave, and beside it the same wave in five colours (orange, yellow, pink, cyan and blue), each a little ahead of or
+/// behind it, with the space between each colour and the white line filled with that colour's light. Where the
+/// lines cross the ribbon pinches as if it twisted, where they part a coloured sheet opens, and where they all meet
+/// the light burns white. Quiet, the waves lie almost on top of each other: a thin tilted streak, white with a blue
+/// top and an orange underside. Talking, they roll higher and part further; loud, the ribbon reaches the ball's
+/// edges. The light also lights the ball: its colour shows at the ball's left and right edges at the ribbon's
+/// height (blue above, orange below), and the lower half glows warm under it.
+/// p582: talking, the light is the Siri wave itself, number for number from Will Suo's shader above: four spectral
+/// lines and a white main line sliding across the ball, the bands between them filled, then graded so the light all
+/// four share reads as pure white and each colour's own excess as its colour (yellow, red, cyan, green caps over a
+/// white core, as in Apple's video). It opens taller, glows brighter and runs faster as the voice gets louder.
+/// p583: quiet, as Apple's listening orb: a glass marble with a bright thin rim all round, smoky above the horizon,
+/// neutral grey below with a soft light under a small rainbow hump that drifts and breathes, calmer than Apple's.
 /// `level`: 0 silence, 1 soft talking, 1.6 normal talking, up to 2.2 loud; `ph` the waves' phase; `exc` how lively
 /// the voice is; `s` how far the light has come in (it grows out from the middle); `voice` what the voice sounds
 /// like: its bass, treble and pitch (each 0 - 1) and how sure of them the orb is (0 - 1).
@@ -5292,7 +5358,9 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
     const HUES: usize = 5;
     // talking, as in Apple's video: three lights, red, green and blue, each a filled lens across the ball; where two
     // overlap they make a new colour (yellow, cyan or magenta) and where all three do, white
-    const LIGHT: [[f32; 3]; 3] = [[1.0, 0.16, 0.20], [0.30, 1.0, 0.22], [0.16, 0.42, 1.0]];
+    // (the three lights as Apple's video shows them, so that two make its yellow, cyan and magenta)
+    const RGBL: [[f32; 3]; 3] = [[1.0, 0.2, 0.25], [0.36, 1.0, 0.14], [0.32, 0.42, 0.98]];
+    const LIGHT: [[f32; 3]; 3] = [[1.0, 0.24, 0.14], [0.30, 1.0, 0.22], [0.16, 0.42, 1.0]];
     // the wave's own units: the ball's radius is this many (as the shader's screen is about 1.7 high each way)
     const K: f32 = 1.7;
     let n = n.min(ORB_MAX);
@@ -5329,52 +5397,54 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
         ((high + known * (0.25 * high + 0.95 * treb - high)).clamp(0.0, 1.0) + 0.3 * exc).min(1.0) * (0.3 + 0.7 * open);
     let drift = 0.62 * ph;
     // (quiet, the streak still bends a little, as a lazy S)
-    let size = 0.30 + 0.30 * open + 0.2 * ss(0.85, 1.375, lv);
-    let a1 = (0.27 + 0.16 * low) * size;
+    let size = 0.46 + 0.30 * open + 0.2 * ss(0.85, 1.375, lv);
+    let a1 = (0.36 + 0.16 * low) * size;
     let a2 = a1 + (0.05 * mid + 0.18 * high) * size;
     let ab = (0.30 + 0.9 * open) + 0.3 * mid + 0.5 * high;
     let th = 0.022;
-    let inten = 0.01 * (2.0 + 1.5 * low) * (0.35 + 0.65 * s);
+    let inten = 0.01 * (2.0 + 1.5 * low) * (0.35 + 0.65 * s) * (1.0 + 0.0 * (1.0 - open));
     let soft = 0.01 * (1.4 + 0.4 * mid);
     let band_amt = 5.0 * inten;
     // quiet, the prism parts the colours up and down a little (blue on top, red underneath)
-    let disp = 0.32 * (1.0 - 0.7 * open);
+    let disp = 0.38 * (1.0 - 0.7 * open);
     // talking, how big the lights' lens is (in the ball's radius): loudness and bass make it taller, treble parts
     // the three lights further
     // (it grows out of the quiet streak: thin as the streak at first, its full size once talking)
-    let lsz = 2.3 * size * ss(0.0, 0.85, open) * (0.2 + (1.0 - 0.2) * ss(0.3, 1.0, lv));
+    let lsz = 0.8 * size * ss(0.0, 0.85, open) * (0.25 + (1.0 - 0.25) * ss(0.3, 1.0, lv));
     let ldrift = 2.2 * drift;
     // (and a fine, quick tremble on top, as Apple's lights never quite hold still)
     let lsz = lsz * (1.0 + 0.065 * open * (0.6 * (7.3 * ph).sin() + 0.4 * (11.1 * ph + 1.0).sin()));
     // (the top and the bottom of the lights each swell on their own timing, so they don't mirror each other)
     let up_k = 1.0 + 0.1 * (0.83 * ldrift + 1.0).sin() * (0.37 * ldrift).sin().abs().sqrt();
     let dn_k = 1.0 + 0.1 * (0.61 * ldrift + 4.0).sin() * (0.29 * ldrift + 2.0).sin().abs().sqrt();
-    let cap = 0.8 * (0.85 + (1.0 - 0.85) * ss(0.3, 1.0, lv)) * (1.0 + 0.3 * ss(0.85, 1.375, lv)) + 1e-4;
-    let (lh0, lh1, lsl) = (0.3 * (1.0 - 0.12 + 2.0 * 0.12 * low), 0.4, 0.38 * (1.0 - 0.1 + 2.0 * 0.1 * high));
+    let cap = 0.6 * (0.85 + (1.0 - 0.85) * ss(0.3, 1.0, lv)) * (1.0 + 0.3 * ss(0.85, 1.375, lv)) + 1e-4;
     // (quiet, the lights sit closer together, so a thin lens is mostly white with only a hint of colour)
     let qlo = 0.2 * (1.0 - ss(0.2, 0.8, lv));
-    let lsl = lsl * (1.0 - qlo);
     // how far the ribbon reaches either side: half the ball quiet, to its edges loud, growing out from the middle
     // (p573: quiet, it is never quite still either: the streak drifts a little side to side, bobs a little up and down
     // and grows and shrinks a touch, as Apple's does, all of it fading out once the voice comes)
     let idle = 1.0 - open;
-    let len = (0.50 + (1.02 - 0.50) * open) * (0.35 + 0.65 * s) * (1.0 + 0.05 * idle * (0.9 * ph + 2.0).sin());
-    let idx = 0.08 * idle * (0.7 * (0.55 * ph + 1.0).sin() + 0.3 * (1.3 * ph).sin());
+    let len = (0.44 + (1.02 - 0.44) * open) * (0.35 + 0.65 * s) * (1.0 + 0.08 * idle * (0.9 * ph + 2.0).sin());
+    let idx = 0.12 * idle * (0.7 * (0.55 * ph + 1.0).sin() + 0.3 * (1.3 * ph).sin());
     // the whole ribbon: a touch under the middle, tilted (lower on the left), with a slow bob and sway
-    let c0 = (-0.02) + 0.012 * (0.41 * ph).sin() + 0.015 * idle * (0.8 * ph + 0.3).sin()
-        - 0.06 * known * open * (pitch - 0.5);
+    let c0 =
+        -0.02 + 0.012 * (0.41 * ph).sin() + 0.015 * idle * (0.8 * ph + 0.3).sin() - 0.06 * known * open * (pitch - 0.5);
     let tilt = -0.13 * (1.0 - 0.9 * open) + 0.04 * (1.0 - 0.9 * open) * (0.29 * ph + 1.3).sin();
     // p573: the ball itself is never quite still, as Apple's: quiet it breathes, slowly and barely; talking it swells a
-    // touch with the voice, evenly (never up or down), and sways a little sideways after the light inside
+    // touch with the voice (upward, as if the light pushed on it) and sways a little after the light inside
     let breath = 0.012 * (0.6 * (0.8 * ph).sin() + 0.4 * (0.47 * ph + 1.1).sin()) * (1.0 - open);
     let swell = 0.06 * open * (0.55 * low + 0.45 * ss(0.3, 1.2, lv) - 0.5);
     let bk = 1.0 + breath + swell;
     let bx = 0.01 * (0.35 + 0.65 * open) * (0.6 * (0.45 * ldrift + 0.7).sin() + 0.4 * (0.23 * ph + 2.0).sin());
+    let by = 0.0 * (swell + 0.5 * breath) + 0.0 * (0.6 * ph + 0.3).sin();
     // (and, talking, a faint jelly wobble: a little wider as it gets a little shorter, and back)
     let wig = 0.005 * open * (0.6 * (1.9 * ldrift + 0.4).sin() + 0.4 * (3.1 * ph + 2.2).sin());
     let (kx, ky) = (bk * (1.0 + wig), bk * (1.0 - wig));
-    let (sx, sy, step) =
-        ((ORB_EXT * (1.0 / n as f32 - 1.0) - bx) / kx, ORB_EXT * (1.0 / n as f32 - 1.0) / ky, 2.0 * ORB_EXT / n as f32);
+    let (sx, sy, step) = (
+        (ORB_EXT * (1.0 / n as f32 - 1.0) - bx) / kx,
+        (ORB_EXT * (1.0 / n as f32 - 1.0) - by) / ky,
+        2.0 * ORB_EXT / n as f32,
+    );
     let (stx, sty) = (step / kx, step / ky);
     let un = |i: usize| sx + stx * i as f32;
     let unv = |i: usize| sy + sty * i as f32;
@@ -5404,88 +5474,112 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
         let env = 0.45 * open + (1.0 - 0.45 * open) * e * e;
         // (talking, the white line fades toward the ends, which stay coloured)
         wends[x] = 1.0 - open + open * e * e;
-        if ss(0.0, 0.3, open) > 0.002 {
+        if ss(0.0, 0.3, open) * 1.0 > 0.002 {
             // (the lens: pinched to a point at both ends, near the ball's edges; each light slides up and down and
             // swells and thins along it, at its own pace, so they cross and part)
             let xl = (u / 0.96).clamp(-1.0, 1.0);
-            let shape = (1.0 - xl * xl).powf(1.75);
+            let shape = (1.0 - xl * xl).powf(1.25);
             // (no light ever flies far out: its top and bottom ease into a ceiling and a floor that follow the lens,
             // and none may lead the next one by more than a little, so a swell can't fling one past the rest)
             let sc = |x: f32, l: f32| x / (1.0 + (x / l).powi(8)).powf(0.125);
-            let wnd = 0.85
-                * (1.0 - 0.35 * ss(1.0, 1.375, lv))
-                * (0.7 * (u + 1.8 * ldrift).sin() + 0.3 * (0.6 * u - 2.466 * ldrift + 2.0).sin());
+            // p574: as in Apple's video, the classic Siri wave: each light (red, green, blue) is a sheet of light
+            // that grows up and down from the middle line, its top and its bottom each swelling in soft bumps
+            // that roll along the lens at their own pace. All three always meet on the middle line, so a white band
+            // runs through the middle; above and below it the light that reaches furthest shows its colour (and
+            // where two reach as far, their mix: yellow, cyan or magenta)
             let mut tops = [0f32; 3];
             let mut bots = [0f32; 3];
-            let mut ch = [[0f32; 2]; 3];
+            let bump = |v: f32| {
+                let v = (0.5 + 0.5 * v).max(0.0);
+                v * v * (3.0 - 2.0 * v)
+            };
             for i in 0..3 {
                 let fi = i as f32;
-                let a = 1.5 * ldrift * (1.0 + 0.27 * fi) + 2.1 * fi;
-                let b = ldrift * (0.8 - 0.21 * fi) + 1.3 + 2.6 * fi;
-                // (as in Apple's video: blue mostly stays inside the other two, so the core burns white, while red
-                // and green swing out around it, red the furthest, making yellow, red and a little green)
-                let (hf, sf) = [(0.9, 0.6), (0.85, 0.4), (1.0, 0.55)][i];
+                let (hf, wi) = [(1.0, 0.86), (0.95, 0.86), (0.6, 0.88)][i];
                 let hf = hf + (1.0 - hf) * qlo;
                 // (each light reaches its own way along the lens, so the tips take on its colour, as Apple's do)
-                let wi = [0.86 + 0.07 * (0.31 * ldrift + 0.4).sin(), 0.86 + 0.07 * (0.27 * ldrift + 2.9).sin(), 1.0][i];
-                let xi = (u / (0.96 * wi)).clamp(-1.0, 1.0);
-                let lens = (1.0 - xi * xi).powf(1.75) * lsz;
-                let lim = cap * (1.0 - xi * xi).powf(1.75) + 1e-4;
-                let mut c = lens * lsl * sf * (1.4 * u + a).sin();
-                let mut h = hf * lens * (lh0 + lh1 * (0.5 + 0.5 * (0.8 * 1.4 * u - b).sin()));
-                if i == 1 {
-                    c += 0.3 * wnd * lens;
-                }
-                if i == 2 {
-                    // (blue sits where red and green overlap, a little smaller than that overlap: the white core)
-                    let (top, bot) = (
-                        (ch[0][0] + ch[0][1]).min(ch[1][0] + ch[1][1]),
-                        (ch[0][0] - ch[0][1]).max(ch[1][0] - ch[1][1]),
-                    );
-                    let ov = (0.5 * (top - bot)).max(0.0);
-                    c += 0.4 * (0.5 * (top + bot) - c);
-                    h += 0.4 * (((0.8 + (1.0 - 0.8) * qlo) * ov).max(0.2 * h) - h);
-                    c += 0.8 * (ch[1][0] - c);
-                    c -= (1.0 - qlo) * h * (0.3 + 0.7 * (0.5 * 1.4 * u + 1.5 * ldrift).sin());
-                }
-                if i == 2 {
-                    c += wnd * lens;
-                    // (it wanders inside where red and green overlap, so the white core moves within the yellow and
-                    // blue never shows on its own)
-                    let (top, bot) = (
-                        (ch[0][0] + ch[0][1]).min(ch[1][0] + ch[1][1]),
-                        (ch[0][0] - ch[0][1]).max(ch[1][0] - ch[1][1]),
-                    );
-                    let (bt, bb) = ((c + h).min(top), (c - h).max(bot));
-                    let (ct, hb) = (0.5 * (bt + bb), (0.5 * (bt - bb)).max(0.0));
-                    c += 0.8 * (ct - c);
-                    h += 0.8 * (hb - h);
-                }
-                ch[i] = [c, h];
-                tops[i] = sc((c + h) * up_k, lim);
-                bots[i] = sc((c - h) * dn_k, lim);
+                let wi = wi + 0.02 * (0.31 * ldrift + 0.4 + 2.5 * fi).sin();
+                // (p574: as it closes, its tips draw in from the ball's edges, as Apple's: a nearly closed band is short)
+                let wi = wi * (0.6 + (1.0 - 0.6) * ss(0.05, 0.6, lsz / (0.8 * size + 1e-4)));
+                // p574: each light's swell leans to one side and back on its own timing (Apple's lens is never quite
+                // mirror-even: its peak sits off the middle and one colour shows out from behind another); the ends stay put
+                let sk = 0.2 * (0.6 * (0.41 * ldrift + 0.3).sin() + 0.4 * (0.67 * ldrift + 2.1 * fi).sin());
+                let ul = u + sk * (1.0 - u * u).max(0.0);
+                let xi = (ul / (0.96 * wi)).clamp(-1.0, 1.0);
+                let lens = (1.0 - xi * xi).powf(1.25) * lsz * hf;
+                let lim = cap * (1.0 - xi * xi).powf(1.25) + 1e-4;
+                // (the bumps: one long, slow swell and a shorter one, each rolling its own way)
+                let pa = 2.0 * ldrift * (1.0 + 0.12 * fi) + [0.0, 0.9, 1.9][i];
+                let pb = 2.0 * ldrift * (0.83 - 0.74 * 0.12 * fi) + 1.3 + [0.0, 1.2 * 0.9, 1.1 * 1.9][i];
+                // p574: as in Apple's video each colour is its own wave: a hump of its own above the middle line and one
+                // below, each sliding left and right and rising and falling on its own time, so the lens is one
+                // overall bell made of several humps. Red and green keep near each other (their overlap is the
+                // yellow and orange that most of Apple's light is); blue wanders on its own.
+                let tph = 1.0 * ldrift;
+                let hump = |c: f32, a: f32| {
+                    let h = (1.0 - ((ul - c) / 0.85) * ((ul - c) / 0.85)).max(0.0);
+                    a * h.powf(1.0)
+                };
+                let (ct, cb) = if i < 2 {
+                    let rt = 0.7 * (0.9 * tph + 0.4).sin() + 0.3 * (1.9 * tph + 1.1).sin();
+                    let rb = 0.7 * (0.77 * tph + 2.3).sin() + 0.3 * (1.6 * tph + 4.0).sin();
+                    let g = fi * 0.04;
+                    (0.45 * rt + g * (1.3 * tph + 2.0).sin(), 0.45 * rb + g * (1.1 * tph + 0.7).sin())
+                } else {
+                    (
+                        0.45 * (0.7 * (0.83 * tph + 2.6).sin() + 0.3 * (2.1 * tph + 0.3).sin()),
+                        0.45 * (0.7 * (0.71 * tph + 5.1).sin() + 0.3 * (1.7 * tph + 1.9).sin()),
+                    )
+                };
+                let at = 0.35 + (1.0 - 0.35) * bump((tph * (1.1 + 0.27 * fi) + 1.7 * fi).sin());
+                let ab = 0.35 + (1.0 - 0.35) * bump((tph * (0.93 + 0.31 * fi) + 2.9 * fi + 1.0).sin());
+                let up = 0.22 + 0.9 * hump(ct, at) + 0.0 * bump((1.5 * u + pa).sin());
+                let dn = 0.22 + 0.9 * hump(cb, ab) + 0.0 * bump((0.9 * 1.5 * u - pb).sin());
+                tops[i] = sc(lens * up * up_k, lim);
+                bots[i] = -sc(lens * dn * dn_k, lim);
             }
-            let lead = 0.2 * shape * (0.9 + (1.0 - 0.9) * ss(0.15, 0.6, lv)) + 1e-4;
+            let lead = 0.22 * shape * (0.9 + (1.0 - 0.9) * ss(0.15, 0.6, lv)) + 1e-4;
             let (ts, bs) = (tops[0] + tops[1] + tops[2], bots[0] + bots[1] + bots[2]);
             for (i, lt) in lights[x].iter_mut().enumerate() {
-                // (measured from the other two lights' average, which changes smoothly along the lens)
+                // (none leads the other two by more than a little, measured from their average)
                 let (t2, b2) = (0.5 * (ts - tops[i]), 0.5 * (bs - bots[i]));
                 let top = if tops[i] > t2 { t2 + sc(tops[i] - t2, lead) } else { tops[i] };
                 let bot = if bots[i] < b2 { b2 - sc(b2 - bots[i], lead) } else { bots[i] };
                 lt[0] = 0.5 * (top + bot);
                 lt[1] = 0.5 * (top - bot);
             }
-            // (p573: as Apple's, the band itself stays centred on its line: it opens and closes about the middle, and
-            // only the colours and the white move inside it)
+            // p574: the three lights are not stacked exactly on one line, as Apple's aren't: red sits a little high
+            // and blue a little low, green between. So from the top down it reads red, yellow, white, cyan, blue,
+            // the colour cuts into the white along the middle instead of a white stripe running edge to edge, and
+            // even a thin, nearly closed band keeps a warm edge above and a blue one below. The parting breathes
+            // a little along the lens and over time
+            let ah = (ts - bs) / 6.0;
+            // (which way they part changes as it goes, and from one end of the lens to the other: red over blue
+            // here, blue over red there, so no one order sets in; green stays between, as Apple's never parts the
+            // other two into pink)
+            let ord = (0.45 * ldrift + 1.2 * u + 0.3).sin();
+            // (held a while at each side, but turning over smoothly, so the lights never jump from one column to the next)
+            let ord = ord * (2.0 - ord.abs());
+            let part = (0.04 * ah + 0.045 * open * (1.0 - u * u).max(0.0)) * ord;
+            // (and the lens tips a few degrees one way and the other about its middle; its ends stay on the line)
+            let tilt = 0.2
+                * open
+                * u
+                * (1.0 - u * u).max(0.0).sqrt()
+                * (0.6 * (0.29 * ldrift + 1.1).sin() + 0.4 * (0.71 * ldrift).sin());
+            for (lt, k) in lights[x].iter_mut().zip([1.0, 0.15, -1.0]) {
+                lt[0] += k * part + tilt;
+            }
+            // (the band stays about its line: it bulges up or down a little, never swings as a whole)
             let (top, bot) =
                 lights[x].iter().fold((f32::MIN, f32::MAX), |(t, b), l| (t.max(l[0] + l[1]), b.min(l[0] - l[1])));
-            let oc = 0.375 * (top + bot);
+            let oc = 0.75 * 0.5 * (top + bot);
             for lt in lights[x].iter_mut() {
                 lt[0] -= oc;
             }
             let smax = |a: f32, b: f32| {
-                let h = (0.1 - (a - b).abs()).max(0.0) / 0.1;
-                a.max(b) + h * h * 0.1 * 0.25
+                let h = (0.12 - (a - b).abs()).max(0.0) / 0.12;
+                a.max(b) + h * h * 0.12 * 0.25
             };
             let l3 = &lights[x];
             let tp = |i: usize| l3[i][0] + l3[i][1];
@@ -5512,6 +5606,36 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
         let gk = 1.15 - 0.4 * open;
         gains[x] = (-(xg * gk) * (xg * gk)).exp() * ss(1.25, 0.85, xg.abs());
     }
+    // p574: the outline of the lights is one smooth lens, as Apple's: where one light's swell ends and the next one's
+    // begins, the dip between them is filled up to a smooth curve (every light lifted alike, so the colours keep their
+    // order and the dip fills with the middle's white)
+    if ss(0.0, 0.3, open) > 0.002 {
+        let kw = (0.0 / stx).max(1.0);
+        let mut lift = [[0f32; 2]; ORB_MAX];
+        for (x, lf) in lift.iter_mut().enumerate().take(n) {
+            let (mut ht, mut hb) = (outl[x][0], outl[x][1]);
+            let r = kw as usize;
+            for j in x.saturating_sub(r)..(x + r + 1).min(n) {
+                let d = (j as f32 - x as f32) / kw;
+                let k = 1.0 - d * d;
+                ht = ht.max(outl[j][0] * k);
+                hb = hb.min(outl[j][1] * k);
+            }
+            // (less toward the tips, so they still taper to a point)
+            let xl = (un(x) / 0.96).clamp(-1.0, 1.0);
+            let tk = (1.0 - xl * xl) * (1.0 - xl * xl);
+            *lf = [(ht - outl[x][0]) * tk, (hb - outl[x][1]) * tk];
+        }
+        for x in 0..n {
+            let [dt, db] = lift[x];
+            for lt in lights[x].iter_mut() {
+                lt[0] += 0.5 * (dt + db);
+                lt[1] += 0.5 * (dt - db);
+            }
+            outl[x][0] += dt;
+            outl[x][1] += db;
+        }
+    }
     let edge_px = n as f32 * 0.5 / ORB_EXT * bk;
     // (where along the ball the quiet streak lights the glass warm below and cool above: the same down each column)
     let mut cus = [[0f32; 2]; ORB_MAX];
@@ -5524,6 +5648,133 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
     let cs = 0.15 + 0.20 * open;
     let pink = (0.5 + 0.5 * (0.23 * ph + 0.8).sin()) * open;
     let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    // p575: talking, Apple's lens is three lights, red, green and blue, each covering its own area above and below the
+    // middle line, ADDED together: where one light reaches you see it alone, where two meet yellow, cyan or magenta,
+    // where all three meet white. Each light's outline is the lens envelope times a long wave sliding right to left, so
+    // a cap switches colour almost at once and holds; and now and then all three reach the top together, a white flash.
+    // p579: and it is LIGHT, not paint: the lens is a bell (round in the middle, thinning into long tails toward the
+    // rim, not a pointed lemon), every light's edge is a soft ramp, and the light glows: it is drawn once into a
+    // buffer, blurred at a quarter of the size, and that blur both softens the light a little and spreads a halo
+    // round it into the glass (strongest round white, since white is all three lights). That glow is what makes
+    // Apple's read as luminous rather than as cut-out colour.
+    // (`yl[x]`: the three lights' heights above and below the line)
+    // p582: talking, the Siri wave itself, number for number from the Siri27SiriAnimation shader (MIT, Will Suo, a
+    // Metal port of the Siri GLSL demo): four spectral lines (red, yellow, green, cyan) and a white main line, each
+    // sliding across the ball, the glowing bands between them filled, normalised by the colours' sum, then a 1.5 power,
+    // an edge mask and a gaussian falloff. Its own canvas is the ball's square; its clock follows `ph`.
+    let mut lb: Vec<[f32; 3]> = Vec::new();
+    if open > 0.002 {
+        let t = ph / W_CLOCK;
+        let low = (0.45 + 0.45 * (t * 0.8).sin() * (t * 0.37 + 1.0).sin()).clamp(0.0, 1.0);
+        let mid = (0.40 + 0.40 * (t * 1.7 + 2.0).sin() * (t * 0.53).sin()).clamp(0.0, 1.0);
+        let high = (0.30 + 0.30 * (t * 2.9 + 4.0).sin() * (t * 0.71 + 2.0).sin()).clamp(0.0, 1.0);
+        let drift = (t % (20.0 * PI)) * W_SPEED;
+        // (it opens out of the quiet streak as Siri starts to talk, and a little more when loud)
+        let loud = ss(0.3, 1.2, lv);
+        let grow = ss(0.0, 1.0, open) * (W_G0 + (1.0 - W_G0) * loud);
+        // (ours: softer, the lens is thinner and its colours burn white less)
+        let gain = W_GAIN_K * (W_GW0 + (1.0 - W_GW0) * loud);
+        let a1 = (W_AMPLITUDE + 0.01 * low * W_LOW_AMP) * grow;
+        let a2 = a1 + (mid * W_MID_ABAMP + high * W_HIGH_ABAMP) * grow;
+        let ab = W_ABERRATION + mid * W_MID_ABER + high * W_HIGH_ABER;
+        let th = 0.01 * W_THICKNESS;
+        let inten = 0.01 * (W_INTENSITY + low * W_LOW_INT);
+        let soft = 0.01 * (W_SOFTNESS + mid * W_MID_SOFT).max(0.0);
+        let band_amt = 1e-4 * W_BAND_FILL * inten;
+        // (the four colours, and their sum the light is divided by)
+        let hue = |s: usize| {
+            let x = s as f32;
+            [
+                ((x - 3.0).abs() - 1.0).clamp(0.0, 1.0),
+                (2.0 - (x - 2.0).abs()).clamp(0.0, 1.0),
+                (2.0 - (x - 4.0).abs()).clamp(0.0, 1.0),
+            ]
+        };
+        let mut den = [0f32; 3];
+        for s in 0..4 {
+            let h = hue(s);
+            for c in 0..3 {
+                den[c] += h[c];
+            }
+        }
+        // (per column: the main line, the four lines, and the falloff toward the sides)
+        let mut wc = [[0f32; 7]; ORB_MAX];
+        for (x, w) in wc.iter_mut().enumerate().take(n) {
+            let px_ = un(x) * W_CANVAS / W_WAVE_SCALE;
+            let fx = px_ * W_FALLOFF * W_FALL_K;
+            let env = (PI * 0.5 * (0.9 * px_).abs().min(1.0)).cos();
+            let env = env * env;
+            w[0] = a1 * env * (px_ * W_FREQ + drift).sin();
+            for s in 0..4 {
+                let chroma = -ab + 2.0 * ab * s as f32 / 3.0;
+                w[1 + s] = a2 * env * (px_ * W_ABER_FREQ + drift + chroma).sin();
+            }
+            w[5] = (-fx * fx).exp();
+            // (and how far from the middle any light is left once the haze is cut: past that, nothing to draw)
+            w[6] = w[..5].iter().fold(0f32, |a, &b| a.max(b.abs())) + 0.3;
+        }
+        lb = vec![[0f32; 3]; n * n];
+        for y in 0..n {
+            let v = unv(y);
+            for x in 0..n {
+                let u = un(x);
+                if u * u + v * v >= 0.98 || wc[x][5] < 1e-3 {
+                    continue;
+                }
+                let y_screen = (mids[x] - v) * W_CANVAS_Y;
+                let py = y_screen / W_WAVE_SCALE;
+                let w = &wc[x];
+                if py.abs() > w[6] {
+                    continue;
+                }
+                let ym = w[0];
+                let mut e = [0f32; 4];
+                for (s, es) in e.iter_mut().enumerate() {
+                    let yl = w[1 + s];
+                    let d = (py - yl).abs();
+                    let line = inten / ((d * d + soft * soft).sqrt() + th);
+                    let (lo, hi) = if ym < yl { (ym, yl) } else { (yl, ym) };
+                    let db = (py - hi).max(lo - py).max(0.0);
+                    // (ours: the filled band fades past its line as the square of the shader's, so the caps are
+                    // solid and the haze round the lens short)
+                    let r = W_BAND_THICK / (db + W_BAND_THICK);
+                    let band = band_amt / W_BAND_THICK * r * r;
+                    *es = (line + band) * if s == 0 { W_RED_K } else { 1.0 };
+                }
+                // (ours: the light all four colours share is white, as the shader makes it; only what each has past
+                // that is coloured, with each colour's own weight, so the colours can be true without tinting the white)
+                let emin = e[0].min(e[1]).min(e[2]).min(e[3]);
+                let mut num = [0f32; 3];
+                for (s, es) in e.iter().enumerate() {
+                    let h = hue(s);
+                    for c in 0..3 {
+                        num[c] += h[c] * (es - emin);
+                    }
+                }
+                let dm = (py - ym).abs();
+                let main = 0.5 * inten / ((dm * dm + soft * soft).sqrt() + th);
+                let em_t = ((y_screen.abs() - 1.0 + W_EDGE_INSET) / -W_EDGE_MASK).clamp(0.0, 1.0);
+                let mask = em_t * em_t * (3.0 - 2.0 * em_t) * w[5];
+                let tint = [1.0, W_GREEN_K, W_BLUE_K];
+                let col: [f32; 3] =
+                    std::array::from_fn(|c| (num[c] / den[c] * tint[c] + emin + main).max(0.0).powf(1.5) * mask);
+                // (ours, as Apple's: the faint haze round the lens goes dark, the colours are pushed apart from their
+                // grey so single lights read as strong caps, the whole is brighter, and light past full spills into
+                // the other channels, so where the colours pile up it burns pure white)
+                let g = (col[0] + col[1] + col[2]) * (1.0 / 3.0);
+                let mut q: [f32; 3] = std::array::from_fn(|c| (g + (col[c] - g) * W_SAT_K).max(0.0));
+                let m = q[0].max(q[1]).max(q[2]);
+                let k = if m > 1e-4 { (m.powf(W_CON_K) - W_FLOOR).max(0.0) * gain / m } else { 0.0 };
+                q = q.map(|c| c * k);
+                let m = m * k;
+                if m > W_KNEE_K {
+                    let sp = (m - W_KNEE_K) * W_SPILL_K;
+                    q = q.map(|c| c + sp);
+                }
+                lb[y * n + x] = q;
+            }
+        }
+    }
     for y in 0..n {
         let v = unv(y);
         let line = &mut px[y * n..(y + 1) * n];
@@ -5542,6 +5793,8 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
             }
             // the glass: dark, a little more toward the top (the launcher's glass lies under it)
             let mut a = 0.34 + 0.30 * ss(0.25, -0.85, v);
+            // (p583: quiet, as Apple's listening orb: the glass above the horizon is nearly black)
+            a += 0.12 * s * (1.0 - open) * ss(0.0, -0.5, v);
             let mut l = [0f32; 3];
             let mid = mids[x];
             let dv = v - mid;
@@ -5550,7 +5803,7 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                 // (only inside the ball)
                 let g = g * ss(0.0, 0.05, 0.99 - d);
                 // (quiet, the wave; talking it is wholly covered by the three lights, so it is not worked out at all)
-                let so = ss(0.0, 0.3, open);
+                let so = ss(0.0, 0.3, open) * 1.0;
                 let mut q = [0f32; 3];
                 if so < 1.0 {
                     // the wave: each colour's glowing line, and the sheet of its light between it and the white line
@@ -5593,61 +5846,17 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                         q[2] += sp * 0.93;
                     }
                 }
-                // talking, the three lights: each solid, adding up as light does (red and green make yellow, green
-                // and blue cyan, blue and red magenta, all three white), melting into the glass toward its edge
-                let gs = g * ss(0.0, 0.12, 0.99 - d);
+                // talking, the three lights (drawn above into `lb`, with their glow), melting into the glass toward
+                // its edge
                 let mut qs = [0f32; 3];
-                if so > 0.002 {
-                    // (each light's colour fades softly both sides of its edge, so where lights meet the colours melt
-                    // into each other, as in Apple's video; the outline of them all stays clean)
-                    let mut soft = 0f32;
-                    // (near the ball's edge the lens narrows to a thin line, dimmer and tinted a cool violet, as Apple's tips)
-                    let tip = 1.0 - ss(0.0, 0.3, 0.99 - d);
-                    let sq = 1.0 - 0.65 * tip;
-                    let hard = ss(0.10 * sq, 0.0, (-dv - outl[x][0] * sq).max(outl[x][1] * sq + dv));
-                    for (lt, c) in lights[x].iter().zip(LIGHT.iter()) {
-                        let e = (-dv - lt[0]).abs() - lt[1];
-                        let w = (0.5 * lt[1]).min(0.25) + 1e-3;
-                        let k = ss(0.10, -w, e);
-                        soft = soft.max(k);
-                        qs[0] += c[0] * k;
-                        qs[1] += c[1] * k;
-                        qs[2] += c[2] * k;
-                    }
-                    // (toward the tips, where the lens is thin, it dims, so they end in a faint streak, not a bright dot)
-                    let thick = outl[x][0] - outl[x][1];
-                    let f = hard / soft.max(0.05) * gs * ss(0.0, 0.15, thick);
-                    let tv = tip;
-                    let lm = (0.3 * qs[0] + 0.5 * qs[1] + 0.2 * qs[2]) * (1.0 - 0.45 * tip);
-                    for (v, t) in qs.iter_mut().zip([0.62f32, 0.5, 1.0]) {
-                        *v = (*v + (lm * t - *v) * tv) * f;
-                    }
-                    // (a thin lens is mostly white: its thin colour edges melt into the white, as Apple's quiet lens)
-                    // (white through the middle, the colour kept for its two ends)
-                    let mid_w = 1.0 - ss(0.25, 0.25 + 0.35, u.abs());
-                    let fw = (0.75 + (1.0 - 0.75) * mid_w) * (1.0 - ss(0.35, 0.6, thick));
-                    // (and there a lone red edge turns a soft violet, as the ends of Apple's thin lens)
-                    let rx = (qs[0] - qs[1].max(qs[2])).max(0.0) * 0.6 * (1.0 - ss(0.35, 0.85, thick));
-                    qs[1] += 0.45 * rx;
-                    qs[2] += 1.2 * rx;
-                    let mw = qs[0].max(qs[1]).max(qs[2]);
-                    for (v, t) in qs.iter_mut().zip([0.93f32, 0.88, 1.0]) {
-                        *v += (mw * t - *v) * fw;
-                    }
-                    // (and a faint glow round the lights, on the dark glass)
-                    let out_d = (-dv - outl[x][0]).max(outl[x][1] + dv).max(0.0);
-                    let halo = 0.1 * gs * (-out_d / 0.08).exp() * (1.0 - hard) * ss(0.0, 2.0 * 0.15, thick);
-                    qs[0] += halo;
-                    qs[1] += halo * 0.97;
-                    qs[2] += halo * 0.94;
-                }
-                for c in 0..3 {
-                    q[c] += (qs[c] - q[c]) * so;
+                if so > 0.002 && !lb.is_empty() {
+                    let gt = ss(0.0, 0.05, 0.99 - d);
+                    qs = lb[y * n + x].map(|c| c.min(1.0) * gt);
                 }
                 for c in 0..3 {
                     let v = q[c];
                     let v = if v < 0.85 { v } else { 0.85 + 0.15 * (1.0 - (-(v - 0.85) / 0.15).exp()) };
-                    l[c] += v;
+                    l[c] += v + (qs[c] - v) * so;
                 }
             }
             if lit > 0.002 {
@@ -5657,16 +5866,24 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                 let qq = s * (1.0 - open);
                 if qq > 0.002 {
                     let zh = dv / 0.075;
-                    let hz = qq * 0.22 * (-zh * zh).exp();
+                    let hz = qq * 0.1 * (-zh * zh).exp();
                     let w = ss(-0.06, 0.06, dv);
                     let [cu, cu2] = cus[x];
                     let below = ss(-0.03, 0.06, dv);
-                    let warm = qq * below * (0.48 * cu * (-(dv - 0.06).max(0.0) / 0.15).exp() + 0.045);
+                    let warm = qq * below * (0.3 * cu * (-(dv - 0.06).max(0.0) / 0.15).exp() + 0.045);
                     let above = 1.0 - below;
                     let cool = qq * above * 0.75 * cu2 * (-(-dv).max(0.0) / 0.13).exp();
-                    l[0] += hz * (0.92 + 0.08 * w) + warm + cool * 0.55;
-                    l[1] += hz * (0.94 - 0.02 * w) + warm * (0.80 + 0.12 * (1.0 - cu)) + cool * 0.72;
-                    l[2] += hz * (1.0 - 0.10 * w) + warm * (0.64 + 0.30 * (1.0 - cu)) + cool;
+                    // (p583: below the horizon the glass is a neutral grey, as Apple's listening orb, with a soft light
+                    // falling under the streak; and the light it catches is hardly warm)
+                    let gl = qq
+                        * below
+                        * (0.05 * (1.0 - 0.5 * ss(0.3, 0.95, d))
+                            + 0.1 * (-(u / 0.3) * (u / 0.3)).exp() * (-(dv - 0.06).max(0.0) / 0.45).exp());
+                    let (wg, wb) = (0.80 + 0.12 * (1.0 - cu), 0.64 + 0.30 * (1.0 - cu));
+                    let (wg, wb) = (wg + 0.9 * (0.95 - wg), wb + 0.9 * (0.93 - wb));
+                    l[0] += hz * (0.92 + 0.08 * w) + warm + cool * 0.55 + gl * 0.92;
+                    l[1] += hz * (0.94 - 0.02 * w) + warm * wg + cool * 0.72 + gl * 0.93;
+                    l[2] += hz * (1.0 - 0.10 * w) + warm * wb + cool + gl * 0.96;
                 }
                 // the colour caught at the ball's left and right edges at the ribbon's height: blue above, orange below
                 let side = ss(0.35, 0.9, u.abs() / d.max(1e-3));
@@ -5678,7 +5895,7 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                     * ring
                     * (-z * z).exp()
                     * (1.0 - 0.45 * open * ss(0.0, 0.1, dv))
-                    * (1.0 - 0.5 * open);
+                    * (1.0 - 1.0 * open);
                 if ck > 0.002 {
                     let w = ss(-0.08, 0.08, dv);
                     let mut c = [0.25 + 0.75 * w, 0.58 - 0.04 * w, 1.0 - 0.85 * w];
@@ -5702,7 +5919,16 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
             }
             // the ball's own soft edge, as a glass marble's: a little brighter toward the top left
             let face = (-(0.5 * u + 0.85 * v) / d.max(1e-3)).max(0.0);
-            let edge = (0.04 + 0.22 * face + 0.06 * open) * ss(0.86, 0.99, d) * (1.0 - ss(0.994, 1.0, d));
+            let edge = (0.0 + 0.04 * face) * (1.0 - open) * ss(0.86, 0.99, d) * (1.0 - ss(0.994, 1.0, d));
+            // (p583: quiet, the bright thin rim of a glass marble, as Apple's listening orb: all round, strongest along
+            // the bottom and the sides)
+            let edge = edge
+                + 0.6
+                    * s
+                    * (1.0 - open)
+                    * ss(0.92, 0.985, d)
+                    * (1.0 - ss(0.995, 1.0, d))
+                    * (0.3 + 0.7 * ss(-0.5, 0.5, v));
             // (and, quiet, warm at the lower left, where the light inside it reaches the glass)
             let rw = 0.12
                 * s
@@ -5728,7 +5954,6 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
         }
     }
 }
-
 /// The Siri sounds (from macOS 27): they play on their own, one at a time (a new one stops the one before).
 #[derive(Clone, Copy)]
 enum SiriSound {
@@ -6700,8 +6925,9 @@ impl Launcher {
         }
         // (p555: 47 dips to the words, the words as drawn, then 17)
         let tw = WORK_TW.with(|c| c.get());
-        let tw = if tw.0 == s.label && tw.1 > 1.0 { tw.1 } else { 7.6 * label_len as f32 };
-        s.label_w = 64.0 + tw;
+        // (p574: the bigger dots and words need a little more room)
+        let tw = if tw.0 == s.label && tw.1 > 1.0 { tw.1 } else { 8.4 * label_len as f32 };
+        s.label_w = 74.0 + tw;
         if snap {
             (s.top, s.w, s.h) = (t, w, h);
             (s.a_find, s.a_work, s.a_siri, s.a_look) = (af, aw, asi, alk);
@@ -9965,9 +10191,10 @@ impl Launcher {
                 let m = if working { ((PH - shape.h) / (PH - WORK_H)).clamp(0.0, 1.0) } else { 1.0 };
                 let sx = shape.cx() - lw_goal * 0.5 + WORK_H * 0.5 - 12.0 * (1.0 - m);
                 let sy = shape.y + if working { shape.h.min(PH) * 0.5 } else { WORK_H * 0.5 };
-                dots(&mut p, sx, sy, 10.2, tw, 1.0);
-                let st = TextStyle::new(15.0, Color::white(1.0)).semibold();
-                let lx = sx + 26.5;
+                // p574: bigger dots (the same animation) and bigger words
+                dots(&mut p, sx, sy, 12.5, tw, 1.0);
+                let st = TextStyle::new(16.5, Color::white(1.0)).semibold();
+                let lx = sx + 31.0;
                 let (nw, _) = p.measure(&lt_new, &st);
                 WORK_TW.with(|c| c.set((label, nw)));
                 let since = LABEL_AT.with(|c| {
@@ -9980,26 +10207,9 @@ impl Launcher {
                         }
                     }
                 });
-                // the words' breath: bright for 0.57 s, dimming to 42 % over 0.66 s, dim for 0.27 s, back over 0.6 s
-                let breath = |s: f32| -> f32 {
-                    if s <= 0.0 {
-                        return 1.0;
-                    }
-                    let s = s % 2.1;
-                    let e = |v: f32| {
-                        let v = v.clamp(0.0, 1.0);
-                        v * v * (3.0 - 2.0 * v)
-                    };
-                    if s < 0.57 {
-                        1.0
-                    } else if s < 1.23 {
-                        1.0 - 0.58 * e((s - 0.57) / 0.66)
-                    } else if s < 1.5 {
-                        0.42
-                    } else {
-                        0.42 + 0.58 * e((s - 1.5) / 0.6)
-                    }
-                };
+                // p574: the words rest a little dim, and a white light runs over them a word at a time, left to right
+                // (as in the macOS 27 video), in place of the whole line dimming and brightening
+                const DIM: f32 = 0.55;
                 let line = |dx: f32, w: f32| Rect::new(lx + dx, sy - WORK_H * 0.5, w + 12.0, WORK_H);
                 p.push_clip(shape);
                 // the first words come out of a blur where they stand; later ones come in from 8 dips to the right as
@@ -10034,7 +10244,7 @@ impl Launcher {
                         }
                         let (ww, _) = p.measure(wd, &st);
                         let (pw_, _) = p.measure(&pre, &st);
-                        p.alpha = base * a_work * (1.0 - (1.0 - ri) * (1.0 - ri)) * breath(lit);
+                        p.alpha = base * a_work * (1.0 - (1.0 - ri) * (1.0 - ri)) * DIM;
                         let blur = 6.0 * (1.0 - ri).powf(1.5);
                         if blur > 0.3 {
                             p.text_blurred(wd, line(pw_ - ww, ww), &st, blur);
@@ -10043,12 +10253,31 @@ impl Launcher {
                         }
                     }
                 } else if r > 0.001 {
-                    p.alpha = base * a_work * (1.0 - (1.0 - r) * (1.0 - r)) * breath(lit);
+                    let shown = base * a_work * (1.0 - (1.0 - r) * (1.0 - r));
+                    p.alpha = shown * DIM;
                     let blur = 6.0 * (1.0 - r).powf(1.5);
                     if blur > 0.3 {
                         p.text_blurred(&lt_new, line(dx, nw), &st, blur);
                     } else {
                         p.text(&lt_new, line(dx, nw), &st);
+                        // (the light running over the words)
+                        let mut pre = String::new();
+                        for (i, wd) in lt_new.split(' ').enumerate() {
+                            if i > 0 {
+                                pre.push(' ');
+                            }
+                            pre.push_str(wd);
+                            if wd.is_empty() {
+                                continue;
+                            }
+                            let (end, _) = p.measure(&pre, &st);
+                            let (ww, _) = p.measure(wd, &st);
+                            let glow = word_light(lit, end - ww * 0.5, nw);
+                            if glow > 0.01 {
+                                p.alpha = shown * (1.0 - DIM) * glow;
+                                p.text(wd, line(dx + end - ww, ww), &st);
+                            }
+                        }
                     }
                 }
                 p.pop_clip();
@@ -10353,7 +10582,8 @@ impl Launcher {
                         let bw = (tw + 26.0).min(bmax);
                         (bw, p.measure_wrapped(q, &bub_st, bw - 26.0) + 18.0)
                     };
-                    let ah = if a.is_empty() { 24.0 } else { p.measure_wrapped(a, &ans_st, area.w) + 4.0 };
+                    // (p574: room for the bigger thinking dots and their glow)
+                    let ah = if a.is_empty() { 44.0 } else { p.measure_wrapped(a, &ans_st, area.w) + 4.0 };
                     sizes.push((bw, bh, ah));
                     total += bh
                         + if bh > 0.0 { 14.0 } else { 0.0 }
@@ -10402,7 +10632,16 @@ impl Launcher {
                                     c.set(Some(at));
                                     at.elapsed().as_secs_f32()
                                 });
-                                think_line(&mut p, area.x + 2.5, y + 11.0, 7.5, ts, spin, &dim_st);
+                                // p574: bigger dots and words (the dots' animation is the same)
+                                think_line(
+                                    &mut p,
+                                    area.x,
+                                    y + 22.0,
+                                    11.0,
+                                    ts,
+                                    spin,
+                                    &TextStyle::new(16.0, Color::white(0.5)),
+                                );
                             } else {
                                 p.text(
                                     "Looking into it\u{2026}",

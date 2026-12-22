@@ -25,13 +25,56 @@ pub enum Msg {
     Failed(String),
 }
 
+/// p575: every check also asks these, besides the configured repo: the main repo and the alt one. The newest
+/// release among them wins, and one that can't be reached (or has no release yet) is simply skipped.
+const ALSO: [&str; 2] = ["TonyB1119-arch/Notch-Land", "ranjusoumidutta-cmd/Notch-Lan"];
+
 /// Ask GitHub whether a newer release exists. The answer arrives as a `Msg`.
 pub fn check(repo: &str, bus: &Bus) {
-    let repo = canonical(repo);
+    let mut repos = vec![canonical(repo)];
+    for r in ALSO {
+        if !repos.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+            repos.push(r.to_string());
+        }
+    }
     let bus = bus.clone();
     let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
-        bus.to_module("settings", run_check(&repo));
+        bus.to_module("settings", run_check_all(&repos));
     });
+}
+
+/// p575: asks each repo in turn (a few small requests, only when the button is pressed) and keeps the newest
+/// release; on a tie, the one with a program to download. Up to date only if no repo has anything newer; failed
+/// only if none could be read at all.
+fn run_check_all(repos: &[String]) -> Msg {
+    let mut best: Option<Msg> = None;
+    let mut up_to_date = false;
+    let mut first_err: Option<String> = None;
+    for r in repos {
+        match run_check(r) {
+            Msg::Available { tag, installer, page, notes } => {
+                let take = match &best {
+                    Some(Msg::Available { tag: bt, installer: bi, .. }) => {
+                        is_newer(&tag, bt) || (!is_newer(bt, &tag) && bi.is_none() && installer.is_some())
+                    }
+                    _ => true,
+                };
+                if take {
+                    best = Some(Msg::Available { tag, installer, page, notes });
+                }
+            }
+            Msg::UpToDate => up_to_date = true,
+            Msg::Failed(e) => {
+                first_err.get_or_insert(e);
+            }
+            Msg::Installing => {}
+        }
+    }
+    match best {
+        Some(m) => m,
+        None if up_to_date => Msg::UpToDate,
+        None => Msg::Failed(first_err.unwrap_or_else(|| "No release found".into())),
+    }
 }
 
 /// Download the setup program and start it quietly.

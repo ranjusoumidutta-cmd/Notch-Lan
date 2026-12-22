@@ -932,14 +932,14 @@ impl Dock {
                     crate::menubar::glass_skin(&p, mr, MENU_R);
                 } else {
                     p.fill_rounded(mr, MENU_R, Color::rgba(0.08, 0.08, 0.10, if self.cfg.glass { 0.62 } else { 0.96 }));
-                    p.glass_rim(mr, MENU_R, 0.8, (-0.55, -0.84));
+                    p.glass_rim(mr, MENU_R, 0.8, (0.0, -1.0));
                 }
                 let mut y = mr.y + MENU_PAD;
                 for g in &m.groups {
                     let gh = g.len() as f32 * MENU_ROW + 2.0 * MENU_IN;
                     let gr = Rect::new(mr.x + MENU_PAD, y, mr.w - 2.0 * MENU_PAD, gh);
                     p.fill_rounded(gr, MENU_R - MENU_PAD, Color::white(0.07));
-                    p.glass_rim(gr, MENU_R - MENU_PAD, 0.55, (-0.55, -0.84));
+                    p.glass_rim(gr, MENU_R - MENU_PAD, 0.55, (0.0, -1.0));
                     for (k, (cmd, ic, words, red)) in g.iter().enumerate() {
                         let row = Rect::new(gr.x + 4.0, gr.y + MENU_IN + k as f32 * MENU_ROW, gr.w - 8.0, MENU_ROW);
                         let col = if *red { Color::rgba(1.0, 0.36, 0.36, 0.96) } else { Color::white(0.94) };
