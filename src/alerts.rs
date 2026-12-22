@@ -13,6 +13,11 @@
 //! again as it was.
 //!
 //! Cost: one Windows notification each time a dialog opens or closes anywhere; nothing at all while no box is open.
+//!
+//! p577: Explorer's own boxes (the Run box's "Windows cannot find", the rename warning) slipped past: Windows does
+//! not always say "a dialog opened" for them, or says it before the box is on screen. So a box is also caught as it
+//! appears (a quick look at its kind, nothing more, for any other window). Each box left as Windows draws it is
+//! noted once in notch.log with the reason, so a box that still slips past can be put right.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +48,8 @@ const CLASS: PCWSTR = w!("DynamicNotch.Alert");
 /// A dialog box opened, or closed (Windows' own numbers).
 const DLG_START: u32 = 0x0010;
 const DLG_END: u32 = 0x0011;
+/// p577: a window appeared (Windows' own number)
+const SHOWN: u32 = 0x8002;
 const T_ANIM: usize = 1;
 const T_WATCH: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -62,6 +69,8 @@ const OUT_S: f32 = 0.14;
 /// Settings -> `[general] mac_alerts`: on unless turned off.
 static ON: AtomicBool = AtomicBool::new(false);
 static HOOK: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
+/// p577: the second watch (a window appeared)
+static HOOK2: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
 
 struct Btn {
     id: i32,
@@ -102,6 +111,8 @@ thread_local! {
     static ALERTS: RefCell<Vec<Alert>> = const { RefCell::new(Vec::new()) };
     /// boxes seen while the app was busy (looked at again a moment later)
     static WAITING: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    /// p577: boxes already noted in the log as left alone (each is noted once)
+    static NOTED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Turn the macOS alerts on or off (at start and when the settings change).
@@ -126,6 +137,25 @@ pub fn set_on(on: bool) {
             let _ = UnhookWinEvent(HWINEVENTHOOK(*h as _));
             *h = 0;
         }
+        // p577: and as a box appears (Explorer's boxes do not always say they opened)
+        let mut h2 = HOOK2.lock().unwrap_or_else(|p| p.into_inner());
+        if on && *h2 == 0 {
+            let hook = SetWinEventHook(
+                SHOWN,
+                SHOWN,
+                None,
+                Some(dlg_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if !hook.is_invalid() {
+                *h2 = hook.0 as isize;
+            }
+        } else if !on && *h2 != 0 {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(*h2 as _));
+            *h2 = 0;
+        }
     }
 }
 
@@ -147,6 +177,10 @@ unsafe extern "system" fn dlg_event(
         return;
     }
     if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    // p577: any window appearing comes here: only a dialog box's own top window is looked at further
+    if event == SHOWN && (class_of(hwnd) != "#32770" || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd) {
         return;
     }
     if crate::window::with_app(|a| a.alert_open(h)).is_none() {
@@ -241,9 +275,10 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
 }
 
 /// What a Windows box says, if it is a plain message box: its title, its message, and its buttons.
-fn read_box(h: HWND) -> Option<(String, String, Vec<Btn>)> {
+/// p577: why a box is left alone comes back as the error (empty: not a box, or not on screen yet; nothing to note).
+fn read_box(h: HWND) -> Result<(String, String, Vec<Btn>), String> {
     if class_of(h) != "#32770" || !unsafe { IsWindowVisible(h) }.as_bool() {
-        return None;
+        return Err(String::new());
     }
     let mut kids: Vec<HWND> = Vec::new();
     unsafe {
@@ -263,11 +298,11 @@ fn read_box(h: HWND) -> Option<(String, String, Vec<Btn>)> {
                 // push buttons only (a tick box or a choice means it is more than a message: left alone)
                 let kind = style & 0x0F;
                 if kind > 1 {
-                    return None;
+                    return Err(format!("it has a tick box or a choice in it (button kind {kind})"));
                 }
                 let label = plain(&text_of(k));
                 if label.is_empty() {
-                    return None;
+                    return Err(format!("a button with no words (id {id}), or its app did not answer"));
                 }
                 btns.push(Btn { id, hwnd: k.0 as isize, label, primary: kind == 1, cancel: false });
             }
@@ -281,11 +316,21 @@ fn read_box(h: HWND) -> Option<(String, String, Vec<Btn>)> {
                     texts.push((id, t));
                 }
             }
-            _ => return None,
+            _ => {
+                // p577: a piece with no size on screen is passed over; anything else is more than a message
+                let mut kr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(k, &mut kr);
+                }
+                if kr.right - kr.left <= 2 || kr.bottom - kr.top <= 2 {
+                    continue;
+                }
+                return Err(format!("it has a '{}' in it, not only words and buttons", class_of(k)));
+            }
         }
     }
     if btns.is_empty() || btns.len() > 4 || texts.is_empty() {
-        return None;
+        return Err(format!("{} buttons and {} lines of words", btns.len(), texts.len()));
     }
     // the message: Windows' message boxes keep it in the control numbered 0xFFFF, else the longest text
     let msg = texts
@@ -324,27 +369,54 @@ fn read_box(h: HWND) -> Option<(String, String, Vec<Btn>)> {
         None => (msg.trim().to_string(), String::new()),
     };
     let title = if title.is_empty() { caption } else { title };
-    Some((title, body, btns))
+    Ok((title, body, btns))
 }
 
-/// The picture of the app that owns window `h` (its program's icon).
-fn app_icon(h: HWND) -> Option<ImageData> {
+/// p577: the program that owns window `h` (its full path).
+fn exe_path(h: HWND) -> Option<String> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     if pid == 0 {
         return None;
     }
-    let path = unsafe {
+    unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = windows::Win32::Foundation::CloseHandle(p);
-        if !ok {
-            return None;
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// p577: the program's file name, for the log.
+fn exe_name(h: HWND) -> String {
+    exe_path(h)
+        .and_then(|p| std::path::Path::new(&p).file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "an app".into())
+}
+
+/// p577: note once in notch.log that a box was left as Windows draws it, and why.
+fn note_skip(orig: isize, why: &str) {
+    let first = NOTED.with(|n| {
+        let mut n = n.borrow_mut();
+        if n.contains(&orig) {
+            return false;
         }
-        String::from_utf16_lossy(&buf[..len as usize])
-    };
+        if n.len() >= 32 {
+            n.remove(0);
+        }
+        n.push(orig);
+        true
+    });
+    if first {
+        crate::log!("alerts: left a Windows box from {} as it is: {}", exe_name(HWND(orig as _)), why);
+    }
+}
+
+/// The picture of the app that owns window `h` (its program's icon).
+fn app_icon(h: HWND) -> Option<ImageData> {
+    let path = exe_path(h)?;
     let name = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     crate::dock::icon_for_path(&path, &name)
 }
@@ -408,7 +480,15 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
     if ALERTS.with(|a| a.borrow().iter().any(|al| al.orig == orig)) {
         return;
     }
-    let Some((title, body, btns)) = read_box(oh) else { return };
+    let (title, body, btns) = match read_box(oh) {
+        Ok(b) => b,
+        Err(why) => {
+            if !why.is_empty() {
+                note_skip(orig, &why);
+            }
+            return;
+        }
+    };
     let mut wr = RECT::default();
     unsafe {
         let _ = GetWindowRect(oh, &mut wr);
@@ -419,7 +499,10 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         (dx as f32 / 96.0).max(0.5)
     };
-    let Some(orig_ex) = hide_box(oh) else { return };
+    let Some(orig_ex) = hide_box(oh) else {
+        note_skip(orig, "Windows would not let it be hidden (an app running as administrator?)");
+        return;
+    };
     let (w, h) = (CARD_W + 2.0 * MARGIN, 220.0 + 2.0 * MARGIN);
     let made = create_window().and_then(|hwnd| {
         let host = Host::new_shared(hwnd, gfx, (w * scale).ceil() as i32, (h * scale).ceil() as i32, comp)?;
@@ -428,8 +511,10 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
     });
     let Ok((hwnd, host, res)) = made else {
         unhide_box(oh, orig_ex);
+        note_skip(orig, "the alert's own window could not be made");
         return;
     };
+    crate::log!("alerts: a macOS alert stands in for a box from {}", exe_name(oh));
     let mut al = Alert {
         hwnd,
         host,
@@ -511,6 +596,7 @@ impl Alert {
         let body_st = TextStyle::new(11.5, grey).center().wrap().top();
         let inner = CARD_W - 2.0 * PAD;
         let mut need_h;
+        let card_hh;
         let mut hits = Vec::new();
         {
             let scale = self.scale;
@@ -526,6 +612,7 @@ impl Alert {
             let icon_h = if icon.is_some() { ICON + 12.0 } else { 0.0 };
             let card_h = 20.0 + icon_h + th + if bh > 0.0 { 6.0 + bh } else { 0.0 } + 18.0 + bt_h + PAD;
             need_h = card_h + 2.0 * MARGIN;
+            card_hh = card_h;
             let card = Rect::new(MARGIN, MARGIN, CARD_W, card_h);
             let (cx, cy) = (*w * 0.5, MARGIN + card_h * 0.5);
             // macOS's alert: in from a touch bigger, fading in
@@ -535,7 +622,8 @@ impl Alert {
             p.fill_rounded(
                 card,
                 CARD_R,
-                if dark { Color::rgba(0.15, 0.15, 0.16, 0.82) } else { Color::rgba(0.97, 0.97, 0.98, 0.80) },
+                // (see-through enough that the live blur behind it shows, as macOS's frosted alerts; the words still read)
+                if dark { Color::rgba(0.12, 0.12, 0.13, 0.56) } else { Color::rgba(0.98, 0.98, 0.99, 0.58) },
             );
             // a breath of light at the top of the glass, and a fine edge
             if let Some(g) = p.path(|b| b.smooth_rounded_rect(card, CARD_R)) {
@@ -633,10 +721,14 @@ impl Alert {
         let _ = self.host.end_draw();
         need_h = need_h.ceil();
         self.hits = hits;
-        // (the live blur behind the card, as the menus have)
+        // the live blur behind the card (Windows' own, as the menus have), grown and shrunk with the card as it comes and goes
         let sc = self.scale;
-        let card_px = Rect::new(MARGIN * sc, MARGIN * sc, CARD_W * sc, (need_h - 2.0 * MARGIN) * sc);
-        self.host.set_backdrop_rounded(card_px, CARD_R * sc, k);
+        let s = 1.0 + 0.06 * (1.0 - k);
+        // (exactly the card drawn above, not the window rounded up to a whole dip)
+        let (cw, ch) = (CARD_W * s, card_hh * s);
+        let (cx, cy) = (self.w * 0.5, MARGIN + card_hh * 0.5);
+        let card_px = Rect::new((cx - cw * 0.5) * sc, (cy - ch * 0.5) * sc, cw * sc, ch * sc);
+        self.host.set_backdrop_rounded(card_px, CARD_R * s * sc, k);
         if (need_h - self.h).abs() > 0.5 {
             self.h = need_h;
         }
