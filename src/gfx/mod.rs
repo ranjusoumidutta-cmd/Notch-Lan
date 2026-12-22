@@ -1986,6 +1986,9 @@ impl<'a> Painter<'a> {
         let sm =
             if self.smooth && rad > 0.01 { ((budget / rad - 1.0).clamp(0.0, 1.0) * 8.0).round() / 8.0 } else { 0.0 };
         let reach_px = ((1.0 + sm) * rad_px).min((budget * sc).ceil());
+        // p581: round buttons keep their rims exactly as they were (a circle has no straight edge): on any other shape,
+        // capsules and buttons included, the light lies along the straight edges and fades before the corners
+        let round = (r.w - r.h).abs() * sc < 1.0 && reach_px >= budget * sc - 1.0;
         // (p564: a narrower glow inside the rim; p568: the Control Center's as it was before)
         let full = full_rims();
         let band_px = if full {
@@ -2001,7 +2004,10 @@ impl<'a> Painter<'a> {
             q(reach_px),
             (sm * 8.0) as u32,
             q(band_px),
-            step.rem_euclid(32) as u32 + 32 * (sc * 8.0).round() as u32 + if full { 1 << 20 } else { 0 },
+            step.rem_euclid(32) as u32
+                + 32 * (sc * 8.0).round() as u32
+                + if full { 1 << 20 } else { 0 }
+                + if round { 1 << 21 } else { 0 },
         );
         let frame = self.res.frame;
         let mut cache = self.res.bevels.borrow_mut();
@@ -2014,6 +2020,7 @@ impl<'a> Painter<'a> {
                 sc,
                 ang.cos(),
                 ang.sin(),
+                round,
             );
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -3830,6 +3837,61 @@ impl<'a> Painter<'a> {
             let Ok(real) = (unsafe { dc1.CreateFilledGeometryRealization(&g, tol) }) else { return };
             e.insert((real, frame));
         }
+        // p581: the light lies along the straight edges and fades before the corners, as on Apple's glass: the outline
+        // is drawn faint all the way round, and over it each straight edge's own line, narrowing to nothing over a
+        // short stretch before the corner's curve begins (round buttons keep their rims exactly as they were)
+        let (lw, lh, lrd, lh2) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
+        let budget = lw.min(lh) * 0.5;
+        let reach = if key.0 == 19 && lrd > 0.01 {
+            ((1.0 + (budget / lrd - 1.0).clamp(0.0, 1.0)) * lrd).min(budget)
+        } else {
+            lrd
+        };
+        let fade = (0.9 * lrd).clamp(6.0, 36.0);
+        let round = (lw - lh).abs() < 1.0 && reach >= budget - 1.0;
+        let skey: RKey = (if key.0 == 19 { 41 } else { 40 }, key.1, key.2, key.3, key.4);
+        if !round {
+            if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(skey) {
+                let Some(g) = self.path(|b| {
+                    // one edge's line: from `a` to `z` (each where the corner's curve ends) along the edge, `out` the
+                    // way out of the shape; full width once `fade` in from each end
+                    let strip = |a: (f32, f32), z: (f32, f32), out: (f32, f32)| {
+                        let len = ((z.0 - a.0).powi(2) + (z.1 - a.1).powi(2)).sqrt();
+                        if len < 0.5 {
+                            return;
+                        }
+                        let (ux, uy) = ((z.0 - a.0) / len, (z.1 - a.1) / len);
+                        let f = fade.min(len * 0.5);
+                        let hm = lh2 * (len * 0.5 / fade).min(1.0);
+                        let at = |t: f32, o: f32| (a.0 + ux * t + out.0 * o, a.1 + uy * t + out.1 * o);
+                        let pts =
+                            [at(0.0, 0.0), at(f, hm), at(len - f, hm), at(len, 0.0), at(len - f, -hm), at(f, -hm)];
+                        b.move_to(pts[0].0, pts[0].1);
+                        for q in &pts[1..] {
+                            b.line_to(q.0, q.1);
+                        }
+                        b.close();
+                    };
+                    strip((reach, 0.0), (lw - reach, 0.0), (0.0, -1.0));
+                    strip((reach, lh), (lw - reach, lh), (0.0, 1.0));
+                    strip((0.0, reach), (0.0, lh - reach), (-1.0, 0.0));
+                    strip((lw, reach), (lw, lh - reach), (1.0, 0.0));
+                }) else {
+                    return;
+                };
+                let tol = D2D1_DEFAULT_FLATTENING_TOLERANCE / self.scale.max(1.0);
+                let Ok(real) = (unsafe { dc1.CreateFilledGeometryRealization(&g, tol) }) else { return };
+                e.insert((real, frame));
+            }
+        }
+        let straight = if round {
+            None
+        } else {
+            cache.get_mut(&skey).map(|e| {
+                e.1 = frame;
+                e.0.clone()
+            })
+        };
         let entry = cache.get_mut(&key).unwrap();
         entry.1 = frame;
         let at = Matrix3x2::translation(r.x, r.y) * self.local * self.base;
@@ -3845,7 +3907,15 @@ impl<'a> Painter<'a> {
             };
             let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
             self.dc.SetTransform(&at);
-            dc1.DrawGeometryRealization(&entry.0, &brush);
+            if let Some(st) = &straight {
+                // (p581: faint all the way round, then the straight edges' light over it)
+                brush.SetOpacity(0.3);
+                dc1.DrawGeometryRealization(&entry.0, &brush);
+                brush.SetOpacity(1.0);
+                dc1.DrawGeometryRealization(st, &brush);
+            } else {
+                dc1.DrawGeometryRealization(&entry.0, &brush);
+            }
             self.dc.SetTransform(&restore);
         }
     }
@@ -3872,6 +3942,7 @@ pub(crate) fn bevel_pixels(
     px1: f32,
     lx: f32,
     ly: f32,
+    round: bool,
 ) -> (usize, usize, usize, Vec<u32>) {
     // (p568: the Control Center's rim as it was before 564)
     let full = full_rims();
@@ -3888,7 +3959,10 @@ pub(crate) fn bevel_pixels(
     let b = ((p - arc_len - c - d) / 3.0).max(0.0);
     let a = 2.0 * b;
     let mut pts: Vec<(f32, f32)> = Vec::with_capacity(80);
-    let far = p + band + 4.0 * px1 + 8.0;
+    // p581: how far along each straight edge its light takes to come in after the corner's curve ends (none on a
+    // round shape, which has no straight edge: there the light follows the edge as before)
+    let fade = if round { 0.0 } else { (0.9 * rad).clamp(6.0 * px1, 36.0 * px1) };
+    let far = p + fade + band + 4.0 * px1 + 8.0;
     pts.push((far, 0.0));
     let cubic = |pts: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
         // (p579: finely, so the outline's direction turns smoothly)
@@ -3927,7 +4001,7 @@ pub(crate) fn bevel_pixels(
     // (the picture reaches `o` px outside the shape too, so the edge's line is smooth there)
     let o = (1.6 * px1).ceil() as usize;
     let of = o as f32;
-    let cpx = (p.max(band + 3.0 * px1).ceil() as usize) + 2 + o;
+    let cpx = ((p + fade).max(band + 3.0 * px1).ceil() as usize) + 2 + o;
     let n = 2 * cpx + 1;
     let ln = (lx * lx + ly * ly).sqrt().max(1e-4);
     let (lx, ly) = (lx / ln, ly / ln);
@@ -4011,6 +4085,18 @@ pub(crate) fn bevel_pixels(
             if sd < -of || sd > reach_out {
                 continue;
             }
+            // p581: the bright light lies along the straight edges only: it fades in after the corner's curve has ended,
+            // so it never runs round a corner (each pixel takes the top edge's share and the side's by which way it faces)
+            let along = if round {
+                1.0
+            } else {
+                let ease = |t: f32| {
+                    let t = t.clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let (ux, uy) = (qx as f32 + 0.5 - of, qy as f32 + 0.5 - of);
+                ease((ux - p) / fade) * ny * ny + ease((uy - p) / fade) * nx * nx
+            };
             let cov = (sd + 0.5).clamp(0.0, 1.0);
             // (turned back for a mirrored corner)
             let (nx, ny) = (nx * fx, ny * fy);
@@ -4042,8 +4128,8 @@ pub(crate) fn bevel_pixels(
             // p571: the light fades out sooner along the sides (Apple's): it hugs the corners that face the light
             // p573: the light on the rims ends sooner, as on Apple's glass: it stays on the corners (as bright as
             // before) and the long sides keep only a faint line
-            let fs = f.max(0.0).powi(16);
-            let bs = (-f).max(0.0).powi(16);
+            let fs = f.max(0.0).powi(16) * along;
+            let bs = (-f).max(0.0).powi(16) * along;
             let din = sd.max(0.0);
             let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
             // (p574: a little more soft glow just inside the lit top and bottom on the smaller glass, as Apple's widgets)
