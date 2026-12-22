@@ -18,6 +18,14 @@
 //! not always say "a dialog opened" for them, or says it before the box is on screen. So a box is also caught as it
 //! appears (a quick look at its kind, nothing more, for any other window). Each box left as Windows draws it is
 //! noted once in notch.log with the reason, so a box that still slips past can be put right.
+//!
+//! p578: Windows' newer boxes. On Windows 11 Explorer's boxes (and many others) are "task dialogs": their words are
+//! drawn inside one panel that cannot be asked for its text the old way, while their buttons are still ordinary
+//! buttons. Their words are read with Windows' accessibility reader (as a screen reader does), on a thread of its
+//! own so nothing waits on it, and only when such a box opens. A box with a link, a tick box, a "See details" part
+//! or anything else that is more than words and buttons is still left as Windows draws it. A click presses the
+//! button through the task dialog's own "press this button" message; if the box has not closed a moment later, the
+//! button itself is pressed, and if even that does not close it, the Windows box simply shows again.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +80,24 @@ static HOOK: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
 /// p577: the second watch (a window appeared)
 static HOOK2: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
 
+/// p578: a task dialog's own "press this button" message (TDM_CLICK_BUTTON)
+const TDM_CLICK_BUTTON: u32 = 0x0400 + 102;
+
+/// p578: what Windows' accessibility reader found in a task dialog: its lines of words and its buttons' names
+type TaskRead = Result<(Vec<String>, Vec<String>), String>;
+
+/// p578: task dialogs read (the reader works on its own thread; its answers wait here for the app)
+static TASK_READS: std::sync::Mutex<Vec<(isize, TaskRead)>> = std::sync::Mutex::new(Vec::new());
+
+/// p578: what `read_box` found
+struct Read {
+    title: String,
+    body: String,
+    btns: Vec<Btn>,
+    /// the box is a task dialog: its words are still to be read (its drawn panel), and it is pressed its own way
+    task: Option<isize>,
+}
+
 struct Btn {
     id: i32,
     hwnd: isize,
@@ -105,6 +131,11 @@ struct Alert {
     dark: bool,
     /// where the buttons are (dips, in the window)
     hits: Vec<Rect>,
+    /// p578: a task dialog (pressed with its own message)
+    task: bool,
+    /// p578: when a button of a task dialog was pressed (the alert waits to see the box close), and whether the
+    /// button itself was pressed too
+    pressed: Option<(Instant, usize, bool)>,
 }
 
 thread_local! {
@@ -113,6 +144,8 @@ thread_local! {
     static WAITING: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     /// p577: boxes already noted in the log as left alone (each is noted once)
     static NOTED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    /// p578: task dialogs being read, and since when
+    static READING: RefCell<Vec<(isize, Instant)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Turn the macOS alerts on or off (at start and when the settings change).
@@ -276,7 +309,7 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
 
 /// What a Windows box says, if it is a plain message box: its title, its message, and its buttons.
 /// p577: why a box is left alone comes back as the error (empty: not a box, or not on screen yet; nothing to note).
-fn read_box(h: HWND) -> Result<(String, String, Vec<Btn>), String> {
+fn read_box(h: HWND) -> Result<Read, String> {
     if class_of(h) != "#32770" || !unsafe { IsWindowVisible(h) }.as_bool() {
         return Err(String::new());
     }
@@ -286,6 +319,8 @@ fn read_box(h: HWND) -> Result<(String, String, Vec<Btn>), String> {
     }
     let mut btns = Vec::new();
     let mut texts: Vec<(i32, String)> = Vec::new();
+    // p578: a task dialog's drawn panel (its words are read another way)
+    let mut task: Option<isize> = None;
     for k in kids {
         if !unsafe { IsWindowVisible(k) }.as_bool() {
             continue;
@@ -316,6 +351,13 @@ fn read_box(h: HWND) -> Result<(String, String, Vec<Btn>), String> {
                     texts.push((id, t));
                 }
             }
+            // p578: a task dialog's drawn panel, and the holders of its buttons
+            "directuihwnd" => {
+                if task.is_none() {
+                    task = Some(k.0 as isize);
+                }
+            }
+            "ctrlnotifysink" => {}
             _ => {
                 // p577: a piece with no size on screen is passed over; anything else is more than a message
                 let mut kr = RECT::default();
@@ -329,7 +371,7 @@ fn read_box(h: HWND) -> Result<(String, String, Vec<Btn>), String> {
             }
         }
     }
-    if btns.is_empty() || btns.len() > 4 || texts.is_empty() {
+    if btns.is_empty() || btns.len() > 4 || (texts.is_empty() && task.is_none()) {
         return Err(format!("{} buttons and {} lines of words", btns.len(), texts.len()));
     }
     // the message: Windows' message boxes keep it in the control numbered 0xFFFF, else the longest text
@@ -369,7 +411,138 @@ fn read_box(h: HWND) -> Result<(String, String, Vec<Btn>), String> {
         None => (msg.trim().to_string(), String::new()),
     };
     let title = if title.is_empty() { caption } else { title };
-    Ok((title, body, btns))
+    Ok(Read { title, body, btns, task })
+}
+
+/// p578: read a task dialog's drawn panel with Windows' accessibility reader (on a thread of its own: it asks the
+/// box's app, which can take a moment). Its lines of words and its buttons' names, or why it is more than a message.
+fn read_task(panel: isize) -> TaskRead {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants};
+    let e = |what: &str, err: windows::core::Error| format!("Windows' reader could not {what} ({:#x})", err.code().0);
+    unsafe {
+        let inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let out = (|| {
+            let ua: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|x| e("start", x))?;
+            let root = ua.ElementFromHandle(HWND(panel as _)).map_err(|x| e("find the box", x))?;
+            let all = root
+                .FindAll(TreeScope_Descendants, &ua.CreateTrueCondition().map_err(|x| e("start", x))?)
+                .map_err(|x| e("look inside the box", x))?;
+            let n = all.Length().unwrap_or(0);
+            if n > 120 {
+                return Err(format!("it has {n} parts in it, more than a message has"));
+            }
+            let (mut lines, mut btns) = (Vec::new(), Vec::new());
+            for i in 0..n {
+                let Ok(el) = all.GetElement(i) else { continue };
+                let kind = el.CurrentControlType().map(|k| k.0).unwrap_or(50025);
+                let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default().trim().to_string();
+                // (Windows' numbers for each kind of part: 50020 words, 50000 a button, ...)
+                let what = match kind {
+                    50020 /* text */ => {
+                        let off = el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                        if !off && !name.is_empty() {
+                            lines.push(name);
+                        }
+                        continue;
+                    }
+                    50000 /* button */ => {
+                        btns.push(name);
+                        continue;
+                    }
+                    50033 /* pane */
+                    | 50026 /* group */
+                    | 50006 /* image */
+                    | 50038 /* separator */
+                    | 50025 /* custom */ => continue,
+                    50005 /* hyperlink */ => "a link",
+                    50002 /* checkbox */ => "a tick box",
+                    50013 /* radiobutton */ => "a choice",
+                    50004 /* edit */ => "a text field",
+                    50003 /* combobox */ => "a drop-down list",
+                    50008 /* list */ | 50007 /* listitem */ | 50028 /* datagrid */ => "a list",
+                    50012 /* progressbar */ => "a progress bar",
+                    50031 /* splitbutton */ => "a button with a menu",
+                    50014 /* scrollbar */ => "a scroll bar (more words than fit)",
+                    _ => "a part that is more than words and buttons",
+                };
+                return Err(format!("it has {what} in it"));
+            }
+            Ok((lines, btns))
+        })();
+        if inited {
+            CoUninitialize();
+        }
+        out
+    }
+}
+
+/// p578: answers from the reader come in: each box read is looked at again (now with its words).
+unsafe extern "system" fn task_poll(_h: HWND, _m: u32, id: usize, _t: u32) {
+    unsafe {
+        let _ = KillTimer(None, id);
+    }
+    let done: Vec<isize> = {
+        let r = TASK_READS.lock().unwrap_or_else(|p| p.into_inner());
+        r.iter().map(|(h, _)| *h).collect()
+    };
+    let list: Vec<(isize, Instant)> = READING.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let mut left = Vec::new();
+    for (h, t) in list {
+        if done.contains(&h) {
+            if crate::window::with_app(|a| a.alert_open(h)).is_none() {
+                WAITING.with(|w| w.borrow_mut().push(h));
+                unsafe {
+                    SetTimer(None, 0, 60, Some(retry));
+                }
+            } else {
+                // (a box that closed before its words came: what was read of it is let go)
+                TASK_READS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(x, _)| *x != h);
+            }
+        } else if t.elapsed().as_millis() > 3000 {
+            note_skip(h, "Windows' reader took too long to say what it says");
+        } else {
+            left.push((h, t));
+        }
+    }
+    if !left.is_empty() {
+        READING.with(|r| r.borrow_mut().extend(left));
+        unsafe {
+            SetTimer(None, 0, 40, Some(task_poll));
+        }
+    }
+}
+
+/// p578: put a task dialog's words (as the reader found them) with its buttons: (title, body), or why not.
+fn task_words(lines: Vec<String>, names: Vec<String>, btns: &[Btn]) -> Result<(String, String), String> {
+    let same = |a: &str, b: &str| plain(a).eq_ignore_ascii_case(&plain(b));
+    // every button the reader sees must be one of the box's own buttons (a "See details" is more than a message)
+    for n in names.iter().filter(|n| !n.is_empty()) {
+        if !btns.iter().any(|b| same(&b.label, n)) {
+            return Err(format!("it has a '{n}' part that is more than a plain button"));
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for l in lines {
+        if btns.iter().any(|b| same(&b.label, &l)) || out.last() == Some(&l) {
+            continue;
+        }
+        out.push(l);
+    }
+    if out.is_empty() {
+        return Err("no words could be read from it".into());
+    }
+    let mut it = out.into_iter();
+    let title = it.next().unwrap_or_default();
+    let body: Vec<String> = it.collect();
+    let mut body = body.join("\n");
+    if body.chars().count() > 1200 {
+        body = body.chars().take(1200).collect::<String>() + "…";
+    }
+    Ok((title, body))
 }
 
 /// p577: the program that owns window `h` (its full path).
@@ -480,7 +653,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
     if ALERTS.with(|a| a.borrow().iter().any(|al| al.orig == orig)) {
         return;
     }
-    let (title, body, btns) = match read_box(oh) {
+    let Read { mut title, mut body, btns, task } = match read_box(oh) {
         Ok(b) => b,
         Err(why) => {
             if !why.is_empty() {
@@ -489,6 +662,66 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
             return;
         }
     };
+    // p578: a task dialog: its words come from Windows' reader (asked once, on its own thread)
+    if let Some(panel) = task {
+        let got = {
+            let mut r = TASK_READS.lock().unwrap_or_else(|p| p.into_inner());
+            r.iter().position(|(h, _)| *h == orig).map(|i| r.remove(i).1)
+        };
+        if got.is_some() {
+            // (read: no longer waited for)
+            READING.with(|r| r.borrow_mut().retain(|(h, _)| *h != orig));
+        }
+        match got {
+            None => {
+                if READING.with(|r| r.borrow().iter().any(|(h, _)| *h == orig)) {
+                    return;
+                }
+                let first = READING.with(|r| {
+                    let mut r = r.borrow_mut();
+                    r.push((orig, Instant::now()));
+                    r.len() == 1
+                });
+                let started = std::thread::Builder::new().name("alert reader".into()).spawn(move || {
+                    let out = read_task(panel);
+                    let mut r = TASK_READS.lock().unwrap_or_else(|p| p.into_inner());
+                    if r.len() >= 16 {
+                        let _ = r.remove(0);
+                    }
+                    r.push((orig, out));
+                });
+                if started.is_err() {
+                    READING.with(|r| r.borrow_mut().retain(|(h, _)| *h != orig));
+                    note_skip(orig, "Windows' reader could not be started");
+                    return;
+                }
+                if first {
+                    unsafe {
+                        SetTimer(None, 0, 40, Some(task_poll));
+                    }
+                }
+                return;
+            }
+            Some(Err(why)) => {
+                note_skip(orig, &why);
+                return;
+            }
+            Some(Ok((lines, names))) => match task_words(lines, names, &btns) {
+                Ok((t, b)) => {
+                    title = t;
+                    body = b;
+                }
+                Err(why) => {
+                    note_skip(orig, &why);
+                    return;
+                }
+            },
+        }
+        // (it may have closed, or been answered by the keyboard, while it was being read)
+        if !unsafe { IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool() } {
+            return;
+        }
+    }
     let mut wr = RECT::default();
     unsafe {
         let _ = GetWindowRect(oh, &mut wr);
@@ -514,7 +747,11 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         note_skip(orig, "the alert's own window could not be made");
         return;
     };
-    crate::log!("alerts: a macOS alert stands in for a box from {}", exe_name(oh));
+    crate::log!(
+        "alerts: a macOS alert stands in for a {} from {}",
+        if task.is_some() { "newer-style box" } else { "box" },
+        exe_name(oh)
+    );
     let mut al = Alert {
         hwnd,
         host,
@@ -536,6 +773,8 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         shown: false,
         dark: !light_mode(),
         hits: Vec::new(),
+        task: task.is_some(),
+        pressed: None,
     };
     // where the Windows box was (its middle), kept on its screen
     let centre = ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
@@ -748,7 +987,15 @@ impl Alert {
     fn press(&mut self, i: usize) {
         let Some(b) = self.btns.get(i) else { return };
         unsafe {
-            let _ = PostMessageW(Some(HWND(self.orig as _)), WM_COMMAND, WPARAM(b.id as u16 as usize), LPARAM(b.hwnd));
+            if self.task {
+                // p578: a task dialog is pressed with its own message (the alert waits to see it close)
+                let _ =
+                    PostMessageW(Some(HWND(self.orig as _)), TDM_CLICK_BUTTON, WPARAM(b.id as u16 as usize), LPARAM(0));
+                self.pressed = Some((Instant::now(), i, false));
+            } else {
+                let _ =
+                    PostMessageW(Some(HWND(self.orig as _)), WM_COMMAND, WPARAM(b.id as u16 as usize), LPARAM(b.hwnd));
+            }
             SetTimer(Some(self.hwnd), T_ANIM, 15, None);
         }
         self.leaving = Some(Instant::now());
@@ -771,6 +1018,29 @@ impl Alert {
                 // the Windows box went away by itself (the app closed it, or the keyboard answered it)
                 let oh = HWND(self.orig as _);
                 let alive = unsafe { IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool() };
+                // p578: a task dialog was pressed: done once it closes; if it has not, its button itself is
+                // pressed; if even that does not close it, the Windows box shows again (nobody is left stuck)
+                if let Some((t, i, again)) = self.pressed {
+                    if !alive {
+                        return (Some(LRESULT(0)), !self.k().1);
+                    }
+                    let ms = t.elapsed().as_millis();
+                    if ms > 350 && !again {
+                        if let Some(b) = self.btns.get(i) {
+                            unsafe {
+                                let _ = PostMessageW(Some(HWND(b.hwnd as _)), BM_CLICK, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                        self.pressed = Some((t, i, true));
+                    } else if ms > 1200 {
+                        crate::log!(
+                            "alerts: a press did not reach the box from {}: it shows again as Windows draws it",
+                            exe_name(oh)
+                        );
+                        return (Some(LRESULT(0)), true);
+                    }
+                    return (Some(LRESULT(0)), false);
+                }
                 if !alive && self.leaving.is_none() {
                     self.leaving = Some(Instant::now());
                     unsafe {
@@ -786,7 +1056,8 @@ impl Alert {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_ANIM);
                     }
-                    if self.leaving.is_some() {
+                    // p578: (a pressed task dialog: the watch says when it is done)
+                    if self.leaving.is_some() && self.pressed.is_none() {
                         return (Some(LRESULT(0)), true);
                     }
                 }
