@@ -26,6 +26,13 @@
 //! or anything else that is more than words and buttons is still left as Windows draws it. A click presses the
 //! button through the task dialog's own "press this button" message; if the box has not closed a moment later, the
 //! button itself is pressed, and if even that does not close it, the Windows box simply shows again.
+//!
+//! p579: no flash. A box this can stand in for is made invisible the moment Windows says it appeared, before
+//! anything else is done with it, so the Windows box is not seen while its words are read; the reader asks for all
+//! the words in one go. If the box is then left as Windows draws it after all, it is shown again at once.
+//!
+//! p579: Explorer's "Open with" box gets an Apple-style picker in its place (see openwith.rs); it is caught here,
+//! with the other boxes, and only while the macOS alerts are on.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,6 +153,34 @@ thread_local! {
     static NOTED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     /// p578: task dialogs being read, and since when
     static READING: RefCell<Vec<(isize, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// p579: boxes made invisible as they appeared, before their alert is ready (and their old style)
+    static EARLY: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// p579: show again every Windows box this app made invisible that is still open (at start, after a crash, and
+/// from the crash handler): a box made fully see-through and click-through by `hide_box` is found by those marks.
+pub fn show_hidden_boxes() {
+    unsafe extern "system" fn each(h: HWND, _lp: LPARAM) -> BOOL {
+        unsafe {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let marks = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+            if ex & marks == marks && IsWindowVisible(h).as_bool() && class_of(h) == "#32770" {
+                let (mut key, mut alpha, mut flags) = (COLORREF(0), 255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+                if GetLayeredWindowAttributes(h, Some(&mut key), Some(&mut alpha), Some(&mut flags)).is_ok()
+                    && alpha == 0
+                    && flags.0 & LWA_ALPHA.0 != 0
+                {
+                    unhide_box(h, ex & !marks);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(0));
+    }
+    // (and the "Open with" boxes hidden behind a picker)
+    crate::openwith::show_hidden();
 }
 
 /// Turn the macOS alerts on or off (at start and when the settings change).
@@ -154,6 +189,13 @@ pub fn set_on(on: bool) {
     let mut h = HOOK.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         if on && *h == 0 {
+            // p579: a box left invisible by an earlier run that ended suddenly shows again (only while none of
+            // this run's alerts stands in for a box)
+            if ALERTS.with(|a| a.try_borrow().map(|a| a.is_empty()).unwrap_or(false))
+                && EARLY.with(|e| e.borrow().is_empty())
+            {
+                show_hidden_boxes();
+            }
             let hook = SetWinEventHook(
                 DLG_START,
                 DLG_END,
@@ -207,15 +249,23 @@ unsafe extern "system" fn dlg_event(
     let h = hwnd.0 as isize;
     if event == DLG_END {
         gone(h);
+        release(h);
         return;
     }
     if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    // p579: Explorer's "Open with" box: an Apple-style picker stands in for it
+    if event == SHOWN && class_of(hwnd) != "#32770" && crate::openwith::is_open_with(hwnd) {
+        crate::openwith::seen(hwnd);
         return;
     }
     // p577: any window appearing comes here: only a dialog box's own top window is looked at further
     if event == SHOWN && (class_of(hwnd) != "#32770" || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd) {
         return;
     }
+    // p579: a box an alert can stand in for goes invisible now, before it is on screen long enough to be seen
+    hide_early(hwnd);
     if crate::window::with_app(|a| a.alert_open(h)).is_none() {
         // (the app was busy: a moment later)
         WAITING.with(|w| w.borrow_mut().push(h));
@@ -239,6 +289,36 @@ unsafe extern "system" fn retry(_h: HWND, _m: u32, id: usize, _t: u32) {
         unsafe {
             SetTimer(None, 0, 120, Some(retry));
         }
+    }
+}
+
+/// p579: make box `h` invisible straight away if an alert can stand in for it (its words may still need reading).
+fn hide_early(h: HWND) {
+    let k = h.0 as isize;
+    if EARLY.with(|e| e.borrow().iter().any(|(x, _)| *x == k))
+        || NOTED.with(|n| n.borrow().contains(&k))
+        || ALERTS.with(|a| a.try_borrow().map(|a| a.iter().any(|al| al.orig == k)).unwrap_or(true))
+        || read_box(h).is_err()
+    {
+        return;
+    }
+    if let Some(ex) = hide_box(h) {
+        EARLY.with(|e| {
+            let mut e = e.borrow_mut();
+            e.retain(|(x, _)| unsafe { IsWindow(Some(HWND(*x as _))) }.as_bool());
+            e.push((k, ex));
+        });
+    }
+}
+
+/// p579: box `orig` is not stood in for after all (or closed): if it was made invisible early, it shows again.
+fn release(orig: isize) {
+    let was = EARLY.with(|e| {
+        let mut e = e.borrow_mut();
+        e.iter().position(|(x, _)| *x == orig).map(|i| e.remove(i).1)
+    });
+    if let Some(ex) = was {
+        unhide_box(HWND(orig as _), ex);
     }
 }
 
@@ -420,7 +500,10 @@ fn read_task(panel: isize) -> TaskRead {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants};
+    use windows::Win32::UI::Accessibility::{
+        AutomationElementMode_None, CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ControlTypePropertyId,
+        UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
+    };
     let e = |what: &str, err: windows::core::Error| format!("Windows' reader could not {what} ({:#x})", err.code().0);
     unsafe {
         let inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -428,8 +511,14 @@ fn read_task(panel: isize) -> TaskRead {
             let ua: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|x| e("start", x))?;
             let root = ua.ElementFromHandle(HWND(panel as _)).map_err(|x| e("find the box", x))?;
+            // p579: every part's kind, words and whether it shows, asked for in one go (not part by part)
+            let req = ua.CreateCacheRequest().map_err(|x| e("start", x))?;
+            for p in [UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_IsOffscreenPropertyId] {
+                req.AddProperty(p).map_err(|x| e("start", x))?;
+            }
+            let _ = req.SetAutomationElementMode(AutomationElementMode_None);
             let all = root
-                .FindAll(TreeScope_Descendants, &ua.CreateTrueCondition().map_err(|x| e("start", x))?)
+                .FindAllBuildCache(TreeScope_Descendants, &ua.CreateTrueCondition().map_err(|x| e("start", x))?, &req)
                 .map_err(|x| e("look inside the box", x))?;
             let n = all.Length().unwrap_or(0);
             if n > 120 {
@@ -438,12 +527,12 @@ fn read_task(panel: isize) -> TaskRead {
             let (mut lines, mut btns) = (Vec::new(), Vec::new());
             for i in 0..n {
                 let Ok(el) = all.GetElement(i) else { continue };
-                let kind = el.CurrentControlType().map(|k| k.0).unwrap_or(50025);
-                let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default().trim().to_string();
+                let kind = el.CachedControlType().map(|k| k.0).unwrap_or(50025);
+                let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default().trim().to_string();
                 // (Windows' numbers for each kind of part: 50020 words, 50000 a button, ...)
                 let what = match kind {
                     50020 /* text */ => {
-                        let off = el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                        let off = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
                         if !off && !name.is_empty() {
                             lines.push(name);
                         }
@@ -502,7 +591,7 @@ unsafe extern "system" fn task_poll(_h: HWND, _m: u32, id: usize, _t: u32) {
                 // (a box that closed before its words came: what was read of it is let go)
                 TASK_READS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(x, _)| *x != h);
             }
-        } else if t.elapsed().as_millis() > 3000 {
+        } else if t.elapsed().as_millis() > 2000 {
             note_skip(h, "Windows' reader took too long to say what it says");
         } else {
             left.push((h, t));
@@ -511,7 +600,7 @@ unsafe extern "system" fn task_poll(_h: HWND, _m: u32, id: usize, _t: u32) {
     if !left.is_empty() {
         READING.with(|r| r.borrow_mut().extend(left));
         unsafe {
-            SetTimer(None, 0, 40, Some(task_poll));
+            SetTimer(None, 0, 15, Some(task_poll));
         }
     }
 }
@@ -563,7 +652,7 @@ fn exe_path(h: HWND) -> Option<String> {
 }
 
 /// p577: the program's file name, for the log.
-fn exe_name(h: HWND) -> String {
+pub(crate) fn exe_name(h: HWND) -> String {
     exe_path(h)
         .and_then(|p| std::path::Path::new(&p).file_name().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "an app".into())
@@ -571,6 +660,8 @@ fn exe_name(h: HWND) -> String {
 
 /// p577: note once in notch.log that a box was left as Windows draws it, and why.
 fn note_skip(orig: isize, why: &str) {
+    // p579: (a box made invisible early shows again)
+    release(orig);
     let first = NOTED.with(|n| {
         let mut n = n.borrow_mut();
         if n.contains(&orig) {
@@ -594,7 +685,7 @@ fn app_icon(h: HWND) -> Option<ImageData> {
     crate::dock::icon_for_path(&path, &name)
 }
 
-fn light_mode() -> bool {
+pub(crate) fn light_mode() -> bool {
     let (mut d, mut sz) = (1u32, 4u32);
     let ok = unsafe {
         windows::Win32::System::Registry::RegGetValueW(
@@ -646,6 +737,11 @@ fn unhide_box(h: HWND, ex: isize) {
 
 /// A Windows box opened: replaced by a macOS alert if it is a plain message box (called by the app).
 pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
+    // p579: an "Open with" box whose file and apps were found: its picker opens
+    if crate::openwith::wants(orig) {
+        crate::openwith::open(gfx, comp, orig);
+        return;
+    }
     if !ON.load(Ordering::Relaxed) {
         return;
     }
@@ -659,6 +755,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
             if !why.is_empty() {
                 note_skip(orig, &why);
             }
+            release(orig);
             return;
         }
     };
@@ -697,7 +794,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
                 }
                 if first {
                     unsafe {
-                        SetTimer(None, 0, 40, Some(task_poll));
+                        SetTimer(None, 0, 15, Some(task_poll));
                     }
                 }
                 return;
@@ -719,6 +816,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         }
         // (it may have closed, or been answered by the keyboard, while it was being read)
         if !unsafe { IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool() } {
+            release(orig);
             return;
         }
     }
@@ -732,7 +830,12 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         (dx as f32 / 96.0).max(0.5)
     };
-    let Some(orig_ex) = hide_box(oh) else {
+    // (p579: most boxes were already made invisible as they appeared)
+    let early = EARLY.with(|e| {
+        let mut e = e.borrow_mut();
+        e.iter().position(|(x, _)| *x == orig).map(|i| e.remove(i).1)
+    });
+    let Some(orig_ex) = early.or_else(|| hide_box(oh)) else {
         note_skip(orig, "Windows would not let it be hidden (an app running as administrator?)");
         return;
     };
@@ -1128,6 +1231,10 @@ impl Drop for Alert {
 
 /// A message for an alert's window (None: not one of ours, or nothing to do).
 pub fn handle(gfx: &Gfx, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    // p579: (an "Open with" picker's window)
+    if let Some(out) = crate::openwith::handle(gfx, hwnd, msg, wp, lp) {
+        return out;
+    }
     ALERTS.with(|a| {
         let mut list = a.try_borrow_mut().ok()?;
         let i = list.iter().position(|al| al.hwnd == hwnd)?;
@@ -1145,10 +1252,17 @@ pub fn handle(gfx: &Gfx, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option
 pub fn close_all() {
     let all: Vec<Alert> = ALERTS.with(|a| a.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
     drop(all);
+    crate::openwith::close_all();
+    // p579: and any box made invisible early shows again
+    let early: Vec<isize> = EARLY.with(|e| e.borrow().iter().map(|(x, _)| *x).collect());
+    for h in early {
+        release(h);
+    }
 }
 
 /// After Windows lost the graphics device: each alert draws with the new one.
 pub fn recover(gfx: &Gfx) {
+    crate::openwith::recover(gfx);
     ALERTS.with(|a| {
         if let Ok(mut list) = a.try_borrow_mut() {
             for al in list.iter_mut() {
@@ -1162,7 +1276,7 @@ pub fn recover(gfx: &Gfx) {
     });
 }
 
-fn create_window() -> windows::core::Result<HWND> {
+pub(crate) fn create_window() -> windows::core::Result<HWND> {
     unsafe {
         let hinst = GetModuleHandleW(None)?;
         let wc = WNDCLASSEXW {

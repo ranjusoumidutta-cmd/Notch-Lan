@@ -3851,18 +3851,6 @@ impl<'a> Painter<'a> {
     }
 }
 
-/// p561: the error function (Abramowitz and Stegun 7.1.26, good to about 1e-7), for the rim's hairline.
-fn rim_erf(x: f32) -> f32 {
-    let s = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let y = 1.0
-        - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_8) * t - 0.284_496_72) * t + 0.254_829_6)
-            * t
-            * (-x * x).exp();
-    s * y
-}
-
 /// The glass rims kept (see `Painter::glass_rim`): by corner, the picture, its size, its middle, how far it reaches
 /// outside the shape and when last used.
 type BevelCache = HashMap<(u32, u32, u32, u32, u32), (ID2D1Bitmap1, usize, usize, usize, u64)>;
@@ -3903,8 +3891,9 @@ pub(crate) fn bevel_pixels(
     let far = p + band + 4.0 * px1 + 8.0;
     pts.push((far, 0.0));
     let cubic = |pts: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
-        for i in 1..=20 {
-            let t = i as f32 / 20.0;
+        // (p579: finely, so the outline's direction turns smoothly)
+        for i in 1..=48 {
+            let t = i as f32 / 48.0;
             let u = 1.0 - t;
             let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
             pts.push((w0 * p0.0 + w1 * p1.0 + w2 * p2.0 + w3 * p3.0, w0 * p0.1 + w1 * p1.1 + w2 * p2.1 + w3 * p3.1));
@@ -3927,8 +3916,8 @@ pub(crate) fn bevel_pixels(
             da += std::f32::consts::TAU;
         }
         let a1 = a0 + da;
-        for i in 1..=16 {
-            let t = a0 + (a1 - a0) * i as f32 / 16.0;
+        for i in 1..=48 {
+            let t = a0 + (a1 - a0) * i as f32 / 48.0;
             pts.push((rad + rad * t.cos(), rad + rad * t.sin()));
         }
     }
@@ -3947,6 +3936,24 @@ pub(crate) fn bevel_pixels(
     let dark_w = 2.4 * px1;
     // the distance to the outline and its outward direction are worked out for one corner only (the others are
     // its mirror images): (signed distance, x, y of the direction)
+    // p579: the outline's outward direction at each of its points (the mean of the two pieces either side), so the
+    // light along a curve is worked out from a direction that turns smoothly, not piece by piece (it changed in steps
+    // round the corners, and the line looked uneven there)
+    let seg_n = |i: usize| {
+        let (dx, dy) = (pts[i + 1].0 - pts[i].0, pts[i + 1].1 - pts[i].1);
+        let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+        // (the glass is on the side (dy, -dx): outward is the other way)
+        (-dy / l, dx / l)
+    };
+    let vn: Vec<(f32, f32)> = (0..pts.len())
+        .map(|i| {
+            let a = if i > 0 { seg_n(i - 1) } else { seg_n(0) };
+            let b = if i + 1 < pts.len() { seg_n(i) } else { seg_n(pts.len() - 2) };
+            let (x, y) = (a.0 + b.0, a.1 + b.1);
+            let l = (x * x + y * y).sqrt().max(1e-6);
+            (x / l, y / l)
+        })
+        .collect();
     let qn = cpx + 1;
     let mut quad = vec![(f32::MIN, 0.0f32, 0.0f32); qn * qn];
     let reach_out = dark_at + 3.0 * dark_w;
@@ -3958,8 +3965,9 @@ pub(crate) fn bevel_pixels(
             if cx >= p && cy >= p && cx.min(cy) > reach_out {
                 continue;
             }
-            let (mut best, mut bx, mut by, mut inside) = (f32::MAX, 0.0f32, 0.0f32, true);
-            for w in pts.windows(2) {
+            let (mut best, mut inside) = (f32::MAX, true);
+            let mut sn = (-0.7071f32, -0.7071f32);
+            for (k, w) in pts.windows(2).enumerate() {
                 let (x0, y0) = w[0];
                 let (dx, dy) = (w[1].0 - x0, w[1].1 - y0);
                 let l2 = (dx * dx + dy * dy).max(1e-9);
@@ -3968,21 +3976,18 @@ pub(crate) fn bevel_pixels(
                 let dd = (cx - qx2) * (cx - qx2) + (cy - qy2) * (cy - qy2);
                 if dd < best {
                     best = dd;
-                    bx = qx2;
-                    by = qy2;
                     // the glass is on the side (dy, -dx) of the outline's direction
                     inside = (cx - qx2) * dy - (cy - qy2) * dx >= 0.0;
+                    let (n0, n1) = (vn[k], vn[k + 1]);
+                    let (x, y) = (n0.0 + (n1.0 - n0.0) * t, n0.1 + (n1.1 - n0.1) * t);
+                    let l = (x * x + y * y).sqrt().max(1e-6);
+                    sn = (x / l, y / l);
                 }
             }
             let dist = best.sqrt();
             let sd = if inside { dist } else { -dist };
-            // the edge's outward direction (from the pixel to the edge)
-            let (mut nx, mut ny) = if dist > 1e-3 { ((bx - cx) / dist, (by - cy) / dist) } else { (-0.7071, -0.7071) };
-            if !inside {
-                nx = -nx;
-                ny = -ny;
-            }
-            quad[qy * qn + qx] = (sd, nx, ny);
+            // the edge's outward direction there
+            quad[qy * qn + qx] = (sd, sn.0, sn.1);
         }
     }
     let mut out = vec![0u32; n * n];
@@ -4016,7 +4021,24 @@ pub(crate) fn bevel_pixels(
             // Apple's glass; no dark line
             // (p564: finer, and closer to the very edge; p568: the Control Center's as it was before)
             let (w, c0) = if full { (line_w * 0.47, 0.55 * px1) } else { (line_w * 0.34, 0.40 * px1) };
-            let line = ((rim_erf((sd + 0.5 - c0) / w) - rim_erf((sd - 0.5 - c0) / w)) * 0.886_227 * w).clamp(0.0, 1.0);
+            // p579: how much of the line falls in this pixel, measured over the whole square pixel (8 x 8 points):
+            // a straight edge comes out exactly as before (as thin, as bright), while on a curve the pixels on its
+            // diagonal no longer miss the line (taken straight across, it broke into beads round the corners)
+            let line = if (sd - c0).abs() > 1.2 + 3.0 * w {
+                0.0
+            } else {
+                let mut acc = 0.0f32;
+                for sy in 0..8 {
+                    let oy = (sy as f32 + 0.5) / 8.0 - 0.5;
+                    for sx in 0..8 {
+                        let ox = (sx as f32 + 0.5) / 8.0 - 0.5;
+                        let t = (sd - (ox * nx + oy * ny) - c0) / w;
+                        acc += (-t * t).exp();
+                    }
+                }
+                // (each point stands for an eighth of the pixel each way, across a line `w` wide)
+                (acc / 64.0).min(1.0)
+            };
             // p571: the light fades out sooner along the sides (Apple's): it hugs the corners that face the light
             // p573: the light on the rims ends sooner, as on Apple's glass: it stays on the corners (as bright as
             // before) and the long sides keep only a faint line

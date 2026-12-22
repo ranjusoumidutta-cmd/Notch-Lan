@@ -748,7 +748,10 @@ impl Host {
             let (r, rad, op) = shapes.get(i).copied().unwrap_or((Rect::default(), 0.0, 0.0));
             let on = op > 0.002 && r.w > 1.0 && r.h > 1.0;
             // p552: the gaps' blur has no Windows blur under it (strong and grey: it would look milky)
-            let base_on = on && self.styles.get(i).map_or(true, |s| s & 15 != 10) && BASE_HOLD.with(|h| h.get()) != key;
+            // (p579: nor the Siri orb's glass ball: it lies over the launcher's own glass, which blurs already)
+            let base_on = on
+                && self.styles.get(i).map_or(true, |s| s & 15 != 10 && s & 15 != 3)
+                && BASE_HOLD.with(|h| h.get()) != key;
             if base_on != g.visible {
                 let _ = g.sprite.SetIsVisible(base_on);
                 g.visible = base_on;

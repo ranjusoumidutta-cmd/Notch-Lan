@@ -29,6 +29,7 @@ mod lowkeys;
 mod menubar;
 mod mission;
 mod modules;
+mod openwith;
 mod pacer;
 mod pods3d;
 mod procs;
@@ -104,6 +105,8 @@ fn main() {
     updater::tidy();
     std::panic::set_hook(Box::new(|info| {
         log!("PANIC: {info}");
+        // p579: a Windows box hidden behind a macOS alert must not stay invisible if the app goes down
+        alerts::show_hidden_boxes();
     }));
 
     unsafe {

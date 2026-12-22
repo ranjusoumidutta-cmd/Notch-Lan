@@ -2525,7 +2525,12 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 // p553: the gaps' blur fades out softly toward its edge (no hard square edge)
                 let f = ((0.5 - d) / (32.0 / DOWN)).clamp(0.0, 1.0);
                 f * f * (3.0 - 2.0 * f)
-            } else if orb || cover {
+            } else if orb {
+                // p579: the Siri orb's glass bends only in its lower half (as Apple's listening orb: the top is its dark
+                // glass), coming in softly just under its middle
+                let t = ((py / hy.max(1.0) + 0.04) / 0.18).clamp(0.0, 1.0);
+                (0.5 - d).clamp(0.0, 1.0) * t * t * (3.0 - 2.0 * t)
+            } else if cover {
                 (0.5 - d).clamp(0.0, 1.0)
             } else {
                 k * k * (3.0 - 2.0 * k) * (0.5 - d).clamp(0.0, 1.0)
@@ -2552,7 +2557,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 let big_r = hx.min(hy).max(1.0);
                 let u = ((px * px + py * py).sqrt() / big_r).min(1.0);
                 let m = 0.55 + 0.30 * u * u;
-                (-px * (1.0 + m), -py * (1.0 + m))
+                // (p579: as strong as the glass bend setting says, full at the usual setting)
+                let s = (amt / 0.9).clamp(0.2, 1.0);
+                (-px * (1.0 + m) * s, -py * (1.0 + m) * s)
             } else if twist {
                 // straight in from past the edge all the way round, and hardest at the corners (where the normal points
                 // out at 45 degrees), so what lies beyond a corner is drawn into it and stretched round the curve

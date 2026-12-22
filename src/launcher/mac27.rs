@@ -9372,6 +9372,30 @@ impl Launcher {
                     styles.push(6);
                 }
             }
+            // p579: the Siri orb's lower half is a glass ball that bends what is behind it (upside down), with the same
+            // liquid glass setting as the dock: only when the dock's glass bends, as strongly
+            let ball_k = {
+                let q = ((1.25 - shape.w / shape.h.max(1.0)) / 0.20).clamp(0.0, 1.0);
+                let round = q * q * (3.0 - 2.0 * q);
+                // (as the dock decides: the clear glass look, or the dock's own bend switch)
+                let dock_bends = crate::menubar::clear_glass() || crate::host::dock_bend();
+                if dock_bends && crate::host::bend_level() > 0.001 {
+                    orb_raw * round * round
+                } else {
+                    0.0
+                }
+            };
+            if ball_k > 0.01 {
+                // (after the bar's, the panel's and the buttons' pieces)
+                while glass.len() < 2 + lens.len() {
+                    glass.push((Rect::default(), 0.0, 0.0));
+                }
+                styles.resize(glass.len(), 0);
+                let br = shape.w.min(shape.h) * 0.5 - 0.5;
+                let ball = scale_about(Rect::centered(shape.cx(), shape.cy(), br * 2.0, br * 2.0), os, ox, oy);
+                glass.push((map(ball), br * os * sc, e * ball_k));
+                styles.push(3);
+            }
             // (p554: no bright rim on the bar and the results, as in macOS 27)
             self.host.set_no_rim(true);
             self.host.set_glass_styles(&styles);
