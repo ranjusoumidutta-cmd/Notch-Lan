@@ -2318,7 +2318,10 @@ fn side_panel(
         let c = &side[*i];
         // p567: a little lighter while the pointer is on it
         p.fill_rounded(r, 22.0, Color::white(0.075 + 0.04 * shov(p, r)));
+        // (p583: the chat cards keep 582's rim, lit as Apple's icons)
+        crate::gfx::set_icon_rims(true);
         super::rim(p, r, 22.0, 0.4);
+        crate::gfx::set_icon_rims(false);
         if c.id == open_id {
             p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
         }
