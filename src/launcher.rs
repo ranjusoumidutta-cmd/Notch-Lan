@@ -682,6 +682,10 @@ pub struct Launcher {
     apps_slot: Slot,
     files_slot: Slot,
     files_started: bool,
+    /// p585: when the list of files was last made (it is made again, in the background, when the launcher opens at
+    /// least two minutes later), and the clock time it was begun (what is newer is looked for at each opening)
+    files_at: Instant,
+    files_sys: SystemTime,
     usage: HashMap<String, u32>,
     /// What was chosen for what was typed: (typed text, path) -> times. It makes the same typing find the same thing first.
     learn: HashMap<(String, String), u32>,
@@ -794,6 +798,8 @@ impl Launcher {
             apps_slot,
             files_slot: Arc::new(Mutex::new(None)),
             files_started: false,
+            files_at: Instant::now(),
+            files_sys: UNIX_EPOCH,
             usage: load_usage(),
             learn: load_learn(),
             icons: HashMap::new(),
@@ -1133,6 +1139,16 @@ impl Launcher {
             self.notes = load_notes();
             self.notes_text = notes_text(&self.notes);
         }
+        // p585: files downloaded or saved since the list was made show up at once (and the whole list is made again in
+        // the background now and then), so nothing has to be restarted to find them
+        if self.cfg.files && self.files_started && self.mode == Mode::Search {
+            self.fresh_files();
+            if self.files_at.elapsed().as_secs() >= 120 {
+                self.files_at = Instant::now();
+                self.files_sys = SystemTime::now();
+                spawn_files(self.files_slot.clone(), SendHwnd::new(self.hwnd), self.cfg.folders.clone());
+            }
+        }
         // nothing typed yet: the apps used most are what the Down arrow lists (a combo shows its own thing)
         self.sync_procs();
         if let Some(h) = self.pinned.take() {
@@ -1145,6 +1161,8 @@ impl Launcher {
         self.list_open = matches!(self.mode, Mode::Clip | Mode::Emoji) && !self.hits.is_empty();
         if self.cfg.files && !self.files_started && self.mode == Mode::Search {
             self.files_started = true;
+            self.files_at = Instant::now();
+            self.files_sys = SystemTime::now();
             spawn_files(self.files_slot.clone(), SendHwnd::new(self.hwnd), self.cfg.folders.clone());
         }
         if !again {
@@ -2630,6 +2648,66 @@ impl Launcher {
     }
 
     /// Look for the installed apps again (in the background; the list is replaced when that is done).
+    /// p585: what was downloaded or saved into the usual folders (their top level) since the list of files was begun:
+    /// added to the list straight away. Only the entries of a few folders are read (no file is opened).
+    fn fresh_files(&mut self) {
+        let since = self.files_sys.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(UNIX_EPOCH);
+        if since == UNIX_EPOCH {
+            return;
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            for d in ["Downloads", "Desktop", "Documents", "Pictures", "Videos", "Music"] {
+                roots.push(Path::new(&home).join(d));
+            }
+        }
+        if let Some(od) = std::env::var_os("OneDrive") {
+            for d in ["Desktop", "Documents", "Pictures"] {
+                roots.push(Path::new(&od).join(d));
+            }
+        }
+        roots.extend(self.cfg.folders.iter().map(PathBuf::from));
+        let mut added = 0;
+        for r in &roots {
+            let Ok(rd) = std::fs::read_dir(r) else { continue };
+            for e in rd.flatten() {
+                let fname = e.file_name();
+                let Some(name) = fname.to_str() else { continue };
+                if name.starts_with('.') || name.starts_with('$') || name.starts_with("~$") {
+                    continue;
+                }
+                // (a download still coming in is not listed)
+                let low = name.to_ascii_lowercase();
+                if low.ends_with(".crdownload") || low.ends_with(".part") || low.ends_with(".tmp") {
+                    continue;
+                }
+                let Ok(md) = e.metadata() else { continue };
+                if md.file_attributes() & 0x6 != 0 {
+                    continue;
+                }
+                let newest = md.created().ok().into_iter().chain(md.modified().ok()).max();
+                if newest.is_none_or(|t| t < since) {
+                    continue;
+                }
+                let path = e.path();
+                let Some(ps) = path.to_str() else { continue };
+                if !ps.ends_with(name) || self.files.iter().any(|f| &*f.path == ps) {
+                    continue;
+                }
+                self.files.push(Entry {
+                    path: ps.into(),
+                    label: None,
+                    at: (ps.len() - name.len()) as u32,
+                    kind: if md.is_dir() { Kind::Folder } else { Kind::File },
+                });
+                added += 1;
+                if added >= 200 {
+                    return;
+                }
+            }
+        }
+    }
+
     fn rescan_apps(&mut self) {
         self.apps_at = Instant::now();
         spawn_apps(self.apps_slot.clone(), SendHwnd::new(self.hwnd));

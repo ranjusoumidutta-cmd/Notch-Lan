@@ -1906,6 +1906,55 @@ $t = $sb.ToString()
     (!out.is_empty()).then_some(out)
 }
 
+/// p585: files and folders in the user's own folder whose names hold every one of `words`, from Windows' own search
+/// index (for the Siri window, which has no list of the files of its own). Each: its name, full path, and whether it
+/// is a folder.
+fn search_names(words: &[&str]) -> Vec<serde_json::Value> {
+    let like: Vec<String> = words
+        .iter()
+        .take(6)
+        .map(|w| {
+            let w: String = w.chars().filter(|c| !matches!(c, '\'' | '"' | '%' | '[' | ']' | '`' | '$')).collect();
+            format!("System.FileName LIKE '%{w}%'")
+        })
+        .collect();
+    if like.is_empty() {
+        return Vec::new();
+    }
+    let cond = like.join(" AND ");
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$c = New-Object -ComObject ADODB.Connection
+$c.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
+$scope = 'file:' + $env:USERPROFILE.Replace('\','/')
+$q = "SELECT TOP 20 System.ItemPathDisplay, System.ItemType FROM SYSTEMINDEX WHERE SCOPE='$scope' AND {cond} AND NOT System.ItemPathDisplay LIKE '%\AppData\%' ORDER BY System.DateModified DESC"
+$rs = $c.Execute($q)
+while (-not $rs.EOF) {{
+  [Console]::Out.WriteLine([string]$rs.Fields.Item(0).Value + "`t" + [string]$rs.Fields.Item(1).Value)
+  $rs.MoveNext()
+}}
+"#
+    );
+    let mut out = Vec::new();
+    if let Ok(text) = ps_run(&script, 15) {
+        for line in text.lines() {
+            if line.starts_with("[errors]") {
+                break;
+            }
+            let (path, kind) = line.split_once('\t').unwrap_or((line, ""));
+            let path = path.trim();
+            if path.is_empty() || !Path::new(path).exists() {
+                continue;
+            }
+            let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let dir = kind.trim().eq_ignore_ascii_case("directory") || Path::new(path).is_dir();
+            out.push(serde_json::json!({ "name": name, "path": path, "is_folder": dir }));
+        }
+    }
+    out
+}
+
 /// p584: the user's documents that are about `q` (best first): Windows' own search index, which has read inside Word
 /// files, PDFs, slides and the like in the user's folders, and then a look through the plain text files that are
 /// listed in `index`, for the words of the question. Each result: its name, its full path and a line from it.
@@ -2316,6 +2365,11 @@ fn run_tool(name: &str, args: &serde_json::Value, index: &[(String, String, bool
             let words: Vec<&str> = q.split_whitespace().collect();
             if words.is_empty() {
                 return serde_json::json!({ "error": "give some words to look for" });
+            }
+            // p585: the Siri window has no list of the files: it asks Windows' own search for the names instead
+            if index.is_empty() {
+                let found = search_names(&words);
+                return serde_json::json!({ "results": found });
             }
             let mut found: Vec<serde_json::Value> = Vec::new();
             for pass in 0..2 {
@@ -5101,7 +5155,8 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
     // p561: Siri's card: black over its top, then a long, deep fade (measured on Apple's: still dark at 40%)
     // p584: and it stays dark under the words all the way down (the thinking dots and the newest answer sit low on
     // the card, and a clear bottom let the window behind show through them as a smeared blur)
-    let soft = black_soft(0.95, 0.50, 0.97, floor.max(0.72 * card.clamp(0.0, 1.0)));
+    // p585: the same dark all the way down: anything lighter let the window behind show through as blurred lines
+    let soft = black_soft(0.95, 0.50, 0.97, floor.max(0.95 * card.clamp(0.0, 1.0)));
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
         for w in st.windows(2) {
             if u <= w[1].0 {
@@ -6650,13 +6705,6 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
         p.fill_circle(cx, cy, rad, Color::white(0.05 * lk));
         lens_rims(p, cx, cy, rad, lk);
     }
-    // p584: lit like a bead of glass (see `button_body`), less so as it turns into a clear lens
-    if lk < 0.99 {
-        let a0 = p.alpha;
-        p.alpha = a0 * (1.0 - lk);
-        button_body(p, cx, cy, rad, false);
-        p.alpha = a0;
-    }
     // its rim: the real glass edge (handed over to the lens's as it comes in)
     p.glass_rim(r, rad, 0.85 * (1.0 - lk), GLASS_LIGHT);
 }
@@ -6673,8 +6721,7 @@ fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
     let hk = lhov(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0));
     p.fill_circle(cx, cy, rad, Color::white(0.10 + 0.07 * hk));
     dome(p, cx, cy, rad, 1.0);
-    // p584: it sits a little above the card (a deeper shadow under it)
-    glass_shadow(p, cx, cy, rad, 0.30);
+    glass_shadow(p, cx, cy, rad, 0.16);
 }
 
 /// p566: the rim of a round glass button, as Apple's measure (macOS 27, the Siri panel's buttons): the button itself is
@@ -6691,9 +6738,6 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
     }
     let base = p.alpha;
     p.alpha = base * k.min(1.0);
-    // p584: the body is lit like a bead of glass (macOS 27's round buttons): light pooled under the top edge, a soft
-    // shade toward the bottom, and a narrow glint of light just inside the top
-    button_body(p, cx, cy, rad, light);
     if let Some(g) = p.path(|b| {
         b.circle(cx, cy, rad, true);
         b.circle(cx, cy, (rad - 1.0).max(0.5), false);
@@ -6712,40 +6756,6 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
         p.fill_geometry_vgrad(&g, cy - rad, cy + rad, stops);
     }
     p.alpha = base;
-}
-
-/// p584: what makes a round button look 3D, as macOS 27's: a soft glow of light inside its upper half, a little shade
-/// in its lower half, and a thin bright crescent just under its top edge. A few plain fills (nothing at rest).
-pub(super) fn button_body(p: &mut Painter, cx: f32, cy: f32, rad: f32, light: bool) {
-    if rad < 3.0 {
-        return;
-    }
-    if let Some(g) = p.path(|b| b.circle(cx, cy, rad - 0.5, true)) {
-        let stops: &[(f32, Color)] = if light {
-            &[
-                (0.0, Color::white(0.55)),
-                (0.45, Color::white(0.0)),
-                (0.75, Color::black(0.0)),
-                (1.0, Color::black(0.06)),
-            ]
-        } else {
-            &[
-                (0.0, Color::white(0.13)),
-                (0.38, Color::white(0.035)),
-                (0.6, Color::black(0.0)),
-                (1.0, Color::black(0.16)),
-            ]
-        };
-        p.fill_geometry_vgrad(&g, cy - rad, cy + rad, stops);
-    }
-    // the glint: a thin crescent of light under the top edge (the outer circle less one dropped a little lower)
-    if let Some(g) = p.path(|b| {
-        b.circle(cx, cy, rad - 1.2, true);
-        b.circle(cx, cy + rad * 0.16, rad - 1.0, false);
-    }) {
-        let a = if light { 0.75 } else { 0.22 };
-        p.fill_geometry_vgrad(&g, cy - rad, cy, &[(0.0, Color::white(a)), (0.6, Color::white(0.0))]);
-    }
 }
 
 /// p566: a faint shadow under a round button, outside it only (a thin crescent below it), `a` how dark.
@@ -10737,22 +10747,23 @@ impl Launcher {
                     const LR: f32 = 18.0;
                     const BAR: f32 = 38.0;
                     p.shadow(c, LR, 0.55);
-                    p.fill_rounded(c, LR, Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    p.fill_rounded(c, LR, Color::rgba(0.118, 0.118, 0.125, 1.0));
                     let clipped = p.push_round_clip(c, LR);
                     // the bar at the top: a light grey strip with a hairline under it
-                    p.fill_rect(Rect::new(c.x, c.y, c.w, BAR), Color::rgba(0.925, 0.925, 0.93, 1.0));
-                    p.fill_rect(Rect::new(c.x, c.y + BAR - 0.5, c.w, 0.5), Color::rgba(0.0, 0.0, 0.0, 0.12));
-                    let ink = Color::rgba(0.11, 0.11, 0.12, 1.0);
-                    let dim = Color::rgba(0.42, 0.42, 0.45, 1.0);
+                    p.fill_rect(Rect::new(c.x, c.y, c.w, BAR), Color::rgba(0.17, 0.17, 0.18, 1.0));
+                    p.fill_rect(Rect::new(c.x, c.y + BAR - 0.5, c.w, 0.5), Color::rgba(0.0, 0.0, 0.0, 0.55));
+                    // p585: dark, as Quick Look in macOS's dark mode (a light page read as a glaring empty space)
+                    let ink = Color::rgba(0.92, 0.92, 0.93, 1.0);
+                    let dim = Color::rgba(0.60, 0.60, 0.63, 1.0);
                     let close = Rect::centered(c.x + 20.0, c.y + BAR * 0.5, 14.0, 14.0);
-                    p.fill_rounded(close, 7.0, Color::rgba(0.0, 0.0, 0.0, 0.13));
-                    p.icon(Icon::Close, close.inset(3.5), Color::rgba(0.0, 0.0, 0.0, 0.62));
+                    p.fill_rounded(close, 7.0, Color::white(0.16));
+                    p.icon(Icon::Close, close.inset(3.5), Color::white(0.75));
                     hot.close = close.expand(7.0);
                     let ow_st = TextStyle::new(11.5, ink).center();
                     let (ow_w, _) = p.measure(&look.open_with, &ow_st);
                     let open = Rect::new(c.right() - 14.0 - (ow_w + 22.0), c.y + 8.0, ow_w + 22.0, BAR - 16.0);
-                    p.fill_rounded(open, open.h * 0.5, Color::rgba(1.0, 1.0, 1.0, 1.0));
-                    p.stroke_rounded(open, open.h * 0.5, 0.75, Color::rgba(0.0, 0.0, 0.0, 0.16));
+                    p.fill_rounded(open, open.h * 0.5, Color::white(0.12));
+                    p.stroke_rounded(open, open.h * 0.5, 0.75, Color::white(0.14));
                     p.text(&look.open_with, open, &ow_st);
                     hot.chip = open;
                     let name_x = close.right() + 10.0;
@@ -10760,7 +10771,7 @@ impl Launcher {
                     p.text(&logic::mid(&look.name, 40), tr, &TextStyle::new(12.5, ink).semibold());
                     let area = Rect::new(c.x + 14.0, c.y + BAR + 12.0, c.w - 28.0, c.h - BAR - 12.0 - 14.0);
                     hot.area = area;
-                    // (the page is white: only the 3D model and the video sit on a dark plate)
+                    // (the page is dark; the 3D model and the video sit on a plate a shade darker)
                     let plate = |_p: &mut Painter| {};
                     let dark_plate = |p: &mut Painter| {
                         p.fill_rounded(area, 12.0, Color::rgba(0.10, 0.10, 0.11, 1.0));
@@ -10816,11 +10827,7 @@ impl Launcher {
                                 p.icon(
                                     ic,
                                     Rect::centered(x + 12.0, y + 14.0, 18.0, 18.0),
-                                    if *dir {
-                                        Color::rgba(0.20, 0.50, 0.95, 1.0)
-                                    } else {
-                                        Color::rgba(0.0, 0.0, 0.0, 0.50)
-                                    },
+                                    if *dir { Color::rgba(0.20, 0.50, 0.95, 1.0) } else { Color::white(0.55) },
                                 );
                                 p.text(&logic::mid(name, 24), Rect::new(x + 30.0, y, colw - 36.0, 28.0), &st);
                             }
@@ -10859,7 +10866,7 @@ impl Launcher {
                                     if r.bottom() >= inner.y - 20.0 && r.y <= inner.bottom() {
                                         match pg {
                                             Some(img) => p.image(img, r, 4.0, 1.0),
-                                            None => p.fill_rounded(r, 4.0, Color::rgba(0.0, 0.0, 0.0, 0.06)),
+                                            None => p.fill_rounded(r, 4.0, Color::white(0.06)),
                                         }
                                         p.text(
                                             &format!("{} of {}", i + 1, pdf.total),
@@ -11147,9 +11154,10 @@ impl Launcher {
                     if last && done {
                         // copy and ask again, under the newest answer
                         let cp = Rect::centered(area.x + 12.0, y + 17.0, 22.0, 22.0);
-                        // (in a faint capsule, as the share and more buttons are in macOS 27)
-                        p.fill_rounded(Rect::new(area.x - 4.0, y + 3.0, 66.0, 28.0), 14.0, Color::white(0.06));
+                        // p585: each on a round button of liquid glass (it bends what is under it)
                         let ag = Rect::centered(area.x + 46.0, y + 17.0, 22.0, 22.0);
+                        card_btn(&mut p, cp.cx(), cp.cy(), 15.0);
+                        card_btn(&mut p, ag.cx(), ag.cy(), 15.0);
                         // copied: the icon turns into a tick that pops in, and back after a moment
                         let ca = btn_age("copy");
                         let tick = (ca / 0.18).clamp(0.0, 1.0) * (1.0 - ((ca - 1.1) / 0.3).clamp(0.0, 1.0));
@@ -11192,13 +11200,11 @@ impl Launcher {
                 p.fill_rounded(inp, 20.0, Color::white(0.10));
                 rim(&mut p, inp, 20.0, 0.5);
                 let plus = Rect::centered(c.x + 32.0, iy, 36.0, 36.0);
-                disc(&mut p, g_img, g_whole, c.right() - 32.0, iy, 18.0 * bk);
-                // (p563: and lit like a dome, so it looks 3D)
-                dome(&mut p, c.right() - 32.0, iy, 18.0 * bk, 1.0);
+                // p585: liquid glass: the button bends what is under it (as the close and expand buttons do)
+                card_btn(&mut p, c.right() - 32.0, iy, 18.0 * bk);
                 if !mini_on {
                     hot.plus = plus.expand(4.0);
-                    disc(&mut p, g_img, g_whole, plus.cx(), plus.cy(), 18.0 * bk);
-                    dome(&mut p, plus.cx(), plus.cy(), 18.0 * bk, 1.0);
+                    card_btn(&mut p, plus.cx(), plus.cy(), 18.0 * bk);
                     // attach: the plus turns a quarter round as the files are picked
                     let pa = btn_age("plus");
                     let turn = if pa < 0.45 {

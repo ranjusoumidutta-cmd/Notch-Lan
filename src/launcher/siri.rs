@@ -1419,8 +1419,10 @@ impl Win {
             provs,
             q,
             history,
+            // p585: the Siri window can do what the launcher's Siri does: look through the files on the PC (by name
+            // and by what is in them, with Windows' own search), act on the PC, search the web and look at the screen
             Vec::new(),
-            false,
+            true,
             atts,
         );
         self.pending = Some(Pending { shared, seq: self.seq, cancel });
@@ -2558,8 +2560,8 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     // the bottom, and a faint shadow below it; no shading inside. In the header (a flat colour that nothing scrolls
     // under) the lens would bend nothing: the tint goes straight over the window there, which looks the same and saves
     // the graphics card a copy and a bend per button each frame
-    let flat = r.bottom() <= HEAD;
-    if !flat && !p.lens_under(cx, cy, rad, 1.0) {
+    // p585: every button is liquid glass now, the header's too (it bends the window under it)
+    if !p.lens_under(cx, cy, rad, 1.0) {
         let db = crate::gfx::DARK_BASE;
         let plain = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(db, db, db, 1.0) };
         p.fill_circle(cx, cy, rad, plain);
