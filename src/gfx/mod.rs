@@ -1882,6 +1882,7 @@ thread_local! {
 }
 
 /// p583: the Siri window's chat cards keep 582's rims: on while they draw, off again once they are drawn.
+#[allow(dead_code)]
 pub fn set_icon_rims(on: bool) {
     ICON_RIMS.with(|c| c.set(on));
 }

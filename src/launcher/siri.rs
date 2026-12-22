@@ -59,6 +59,10 @@ const SIDE_MAX: f32 = 560.0;
 const SIDE_S: f32 = 0.22;
 /// (Windows' "the pointer left the window", not in the windows crate's list)
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// p588: how long a deleted chat takes to fade and fold away.
+const DIE_S: f32 = 0.34;
+/// p588: the window's dark grey, darker than the other windows' (as Apple's Siri app's chat).
+const WIN_DB: f32 = crate::gfx::DARK_BASE * 0.70;
 
 /// One question and its answer.
 struct Turn {
@@ -141,6 +145,8 @@ struct Win {
     side_max: f32,
     side_q: String,
     side_search: bool,
+    /// p588: chats being deleted (they fade and fold away before they leave the lists), and when each started.
+    dying: Vec<(u64, Instant)>,
     /// p563: the side list: its width, whether it is put away (and how far in it is, 0 - 1), whether it peeks in over
     /// the chat while the pointer is at the left edge (and how far), its edge being dragged (and the pointer on it),
     /// the last frame's time, quick frames while it slides, and whether the pointer's leaving is watched.
@@ -310,6 +316,7 @@ pub fn open(
         side_max: 0.0,
         side_q: String::new(),
         side_search: false,
+        dying: Vec::new(),
         side_w: SIDE_PREF.with(|c| c.get().0),
         side_hide: SIDE_PREF.with(|c| c.get().1),
         side_open: if SIDE_PREF.with(|c| c.get().1) { 0.0 } else { 1.0 },
@@ -533,7 +540,7 @@ impl Win {
                     }
                     self.peek_on = false;
                     self.peek = 0.0;
-                    self.side_search = false;
+                    self.set_search(false);
                     self.side_q.clear();
                     SIDE_PREF.with(|c| c.set((self.side_w, self.side_hide)));
                     self.kick();
@@ -574,7 +581,7 @@ impl Win {
                     }
                     if self.hot.side_search.is_some_and(|r| r.contains(x, y)) {
                         super::btn_fire("s-search");
-                        self.side_search = !self.side_search;
+                        self.set_search(!self.side_search);
                         // p566: the search is at the top right of the chat now: with the side list put away, it comes back
                         // to show what is found
                         if self.side_search && self.side_hide {
@@ -592,7 +599,10 @@ impl Win {
                     }
                     if x < self.side_x() && y > HEAD {
                         if let Some(&(_, i)) = self.hot.side_dels.iter().find(|(r, _)| r.contains(x, y)) {
-                            self.delete_side(i);
+                            // p588: it fades and folds away first, the rows under it sliding up
+                            if let Some(id) = self.side.get(i).map(|c| c.id) {
+                                self.start_dying(id);
+                            }
                         } else if let Some(&(_, i)) = self.hot.side_rows.iter().find(|(r, _)| r.contains(x, y)) {
                             self.load_side(i);
                         }
@@ -642,7 +652,10 @@ impl Win {
                 } else if let Some(&(_, i)) =
                     self.hot.dels.iter().find(|(r, _)| r.contains(x, y) && in_area).filter(|_| self.list.is_some())
                 {
-                    self.delete_chat(i);
+                    // p588: it fades and folds away first
+                    if let Some(id) = self.list.as_ref().and_then(|l| l.get(i)).map(|c| c.id) {
+                        self.start_dying(id);
+                    }
                 } else if let Some(&(_, i)) =
                     self.hot.rows.iter().find(|(r, _)| r.contains(x, y) && in_area).filter(|_| self.list.is_some())
                 {
@@ -694,7 +707,7 @@ impl Win {
                         '\r' => {
                             if let Some(&i) = self.side_shown().first() {
                                 self.load_side(i);
-                                self.side_search = false;
+                                self.set_search(false);
                                 self.side_q.clear();
                             }
                         }
@@ -736,7 +749,7 @@ impl Win {
                 if vk == VK_ESCAPE.0 {
                     // p561: Esc ends the side list's search first
                     if self.split && self.side_search {
-                        self.side_search = false;
+                        self.set_search(false);
                         self.side_q.clear();
                         self.draw(gfx);
                         return (Some(LRESULT(0)), false);
@@ -1009,7 +1022,8 @@ impl Win {
         // p567: and the hover lights easing, or the tick of a copy popping in and going
         let wiping = wiping
             || S_HOV.with(|h| h.borrow().moving())
-            || self.copied.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 1.5);
+            || self.copied.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 1.5)
+            || !self.dying.is_empty();
         let loading = self.turns.last().is_some_and(|t| super::pic_tags(&t.a).iter().any(|g| super::pic_loading(g)));
         wiping || loading
     }
@@ -1291,28 +1305,6 @@ impl Win {
         self.stick = true;
     }
 
-    /// Delete a saved chat (the one open now is emptied with it).
-    fn delete_chat(&mut self, i: usize) {
-        let Some(id) = self.list.as_ref().and_then(|l| l.get(i)).map(|c| c.id) else { return };
-        super::chat_delete(id);
-        if let Some(l) = self.list.as_mut() {
-            l.retain(|c| c.id != id);
-        }
-        if id == self.chat_id {
-            if let Some(p) = self.pending.take() {
-                p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            self.turns.clear();
-            self.chat_id = 0;
-        }
-        KEPT.with(|k| {
-            let mut k = k.borrow_mut();
-            if k.0 == id {
-                *k = (0, Vec::new());
-            }
-        });
-    }
-
     /// p561: the side list: go on with one of its chats.
     fn load_side(&mut self, i: usize) {
         let Some(c) = self.side.get(i).cloned() else { return };
@@ -1326,11 +1318,21 @@ impl Win {
         self.stick = true;
     }
 
-    /// p561: the side list: delete one of its chats (the one open now is emptied with it).
-    fn delete_side(&mut self, i: usize) {
-        let Some(id) = self.side.get(i).map(|c| c.id) else { return };
+    /// p588: the side list's search on or off (its box at the top right grows open and folds back).
+    fn set_search(&mut self, on: bool) {
+        if self.side_search != on {
+            self.side_search = on;
+            self.beat();
+        }
+    }
+
+    /// p588: a chat is deleted: it is gone from the disk at once, and fades and folds away in the lists before it
+    /// leaves them (see `reap`).
+    fn start_dying(&mut self, id: u64) {
+        if self.dying.iter().any(|d| d.0 == id) {
+            return;
+        }
         super::chat_delete(id);
-        self.side.retain(|c| c.id != id);
         if id == self.chat_id {
             if let Some(p) = self.pending.take() {
                 p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1344,6 +1346,26 @@ impl Win {
                 *k = (0, Vec::new());
             }
         });
+        self.dying.push((id, Instant::now()));
+        self.beat();
+    }
+
+    /// p588: the chats whose going has played out leave the lists.
+    fn reap(&mut self) {
+        let gone: Vec<u64> = self.dying.iter().filter(|d| d.1.elapsed().as_secs_f32() >= DIE_S).map(|d| d.0).collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.side.retain(|c| !gone.contains(&c.id));
+        if let Some(l) = self.list.as_mut() {
+            l.retain(|c| !gone.contains(&c.id));
+        }
+        self.dying.retain(|d| !gone.contains(&d.0));
+    }
+
+    /// p588: how far each chat being deleted has gone (0 - 1).
+    fn dying_k(&self) -> Vec<(u64, f32)> {
+        self.dying.iter().map(|d| (d.0, (d.1.elapsed().as_secs_f32() / DIE_S).min(1.0))).collect()
     }
 
     /// p561: the side list's chats that show: all, or those that match what is typed in its search.
@@ -1483,6 +1505,9 @@ impl Win {
             crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / sc, pt.y as f32 / sc)));
             S_HOV.with(|h| h.borrow_mut().frame());
         }
+        // p588: deleted chats whose going has played out leave the lists
+        self.reap();
+        let die = self.dying_k();
         // p563: the side list's slides, and where it is
         self.step_side();
         let (lay, side_w, open_k) = (self.lay(), self.side_w, side_ease(self.side_open));
@@ -1521,8 +1546,18 @@ impl Win {
         // behind it; its round buttons bend the window's own picture (see `glass_btn`)
         S_LENS.with(|l| l.borrow_mut().clear());
         let _ = s_lens_step(false);
-        self.host.set_glass_styles(&[]);
-        self.host.set_glass(&[]);
+        // p588: the side list floats on its own glass, as Apple's Siri app: Windows' own blur of what is behind the
+        // window, very softly tinted (plain blur: no bend, so nothing is filmed and nothing is redrawn for it)
+        let pan = Rect::new(lay - side_w + 8.0, body.y + 8.0, (side_w - 12.0).max(1.0), (body.h - 16.0).max(1.0));
+        let pan_r = (body_r - 8.0).max(12.0);
+        let side_glass = self.split && open_k > 0.001 && gt >= 1.0;
+        self.host.set_glass_bend(0.0);
+        self.host.set_glass_styles(&[0]);
+        if side_glass {
+            self.host.set_glass(&[(Rect::new(pan.x * sc, pan.y * sc, pan.w * sc, pan.h * sc), pan_r * sc, open_k)]);
+        } else {
+            self.host.set_glass(&[]);
+        }
         // the contents come in once the glass has mostly grown
         let ca = ((gt - 0.35) / 0.5).clamp(0.0, 1.0);
         let ca = ca * ca * (3.0 - 2.0 * ca);
@@ -1549,7 +1584,8 @@ impl Win {
             p.clear();
             let light = apps_light();
             // (p565: the window's dark grey: the fades and the cards on it are worked out from it)
-            const DB: f32 = crate::gfx::DARK_BASE;
+            // (p588: darker, as Apple's Siri app's chat)
+            const DB: f32 = WIN_DB;
             // dark mode: black glass, a touch lighter toward the bottom
             // (the round buttons that are lenses are cut out of the black, so their own glass shows through)
             let holes: Vec<(Rect, f32)> = S_LENS
@@ -1558,6 +1594,10 @@ impl Win {
                 super::rr(b, body, body_r);
                 for (hr, hrad) in &holes {
                     b.smooth_rounded_rect_ccw(*hr, *hrad);
+                }
+                // p588: the side list's glass shows through
+                if side_glass {
+                    b.rounded_rect(pan, pan_r, false);
                 }
             }) {
                 // p565: solid, as Windows' apps are set (dark grey, or white), and a hairline edge
@@ -1568,19 +1608,40 @@ impl Win {
             p.stroke_rounded(body.inset(0.25), (body_r - 0.25).max(0.0), 0.5, edge);
             // (in light mode everything drawn on it from here on has its greys turned round: black words on white)
             crate::gfx::set_grey_flip(light);
-            // p561: the side list's own shade, and a hairline between it and the chat
-            if self.split {
+            // p588: the side list: a floating panel of soft glass (Apple's Siri app), a faint tint and a fine edge over
+            // the blur; while the window grows it is a plain panel
+            if self.split && open_k > 0.001 {
                 p.push_clip(body);
                 let rc = p.push_round_clip(body, body_r);
-                p.fill_rect(
-                    Rect::new(body.x, body.y, (lay.min(body.right()) - body.x).max(0.0), body.h),
-                    Color::white(0.035),
-                );
-                if body.right() > lay && lay > 1.0 {
-                    // (p563: brighter while the pointer is on it: it can be dragged)
-                    let on = self.side_drag || self.div_hot;
-                    let (lw, la) = if on { (2.0, 0.28) } else { (1.0, 0.09) };
-                    p.line(lay, body.y + 14.0, lay, body.bottom() - 14.0, lw, Color::white(la));
+                let base = p.alpha;
+                p.alpha = base * open_k;
+                let tint = match (light, side_glass) {
+                    (true, true) => Color::rgba(0.97, 0.97, 0.98, 0.55),
+                    (true, false) => Color::rgba(0.95, 0.95, 0.96, 1.0),
+                    (false, true) => Color::rgba(0.13, 0.13, 0.15, 0.50),
+                    (false, false) => Color::rgba(0.15, 0.15, 0.17, 1.0),
+                };
+                p.fill_rounded(pan, pan_r, tint);
+                if let Some(g) = p.path(|b| {
+                    b.rounded_rect(pan, pan_r, true);
+                    b.rounded_rect(pan.inset(1.0), (pan_r - 1.0).max(0.0), false);
+                }) {
+                    let stops: &[(f32, Color)] = if light {
+                        &[(0.0, Color::black(0.06)), (1.0, Color::black(0.10))]
+                    } else {
+                        &[
+                            (0.0, Color::white(0.16)),
+                            (0.3, Color::white(0.06)),
+                            (0.7, Color::white(0.05)),
+                            (1.0, Color::white(0.10)),
+                        ]
+                    };
+                    p.fill_geometry_vgrad(&g, pan.y, pan.bottom(), stops);
+                }
+                p.alpha = base;
+                // (p563: the edge can be dragged: a line shows while the pointer is on it)
+                if body.right() > lay && lay > 1.0 && (self.side_drag || self.div_hot) {
+                    p.line(lay - 2.0, body.y + 22.0, lay - 2.0, body.bottom() - 22.0, 2.0, Color::white(0.28));
                 }
                 if rc {
                     p.pop_round_clip();
@@ -1611,6 +1672,7 @@ impl Win {
                         pulse,
                         self.hwnd,
                         &mut hot,
+                        &die,
                     );
                     p.reset_local();
                     shift_side(&mut hot, off);
@@ -1690,6 +1752,11 @@ impl Win {
                             Ok(sec) => p.text(sec, Rect::new(r.x + 6.0, r.y + 12.0, r.w, 20.0), &sec_st),
                             Err(i) => {
                                 let c = &list[*i];
+                                // p588: deleted: it shrinks and fades away
+                                let dk = die.iter().find(|d| d.0 == c.id).map_or(0.0, |d| side_ease(d.1));
+                                let a_card = p.alpha;
+                                p.alpha = a_card * (1.0 - dk);
+                                let shrink = p.push_scale(1.0 - 0.18 * dk, r.cx(), r.cy());
                                 let open = c.id == self.chat_id && !self.turns.is_empty();
                                 p.fill_rounded(r, 26.0, Color::rgba(0.17, 0.17, 0.17, 0.97));
                                 // p567: a little lighter while the pointer is on it
@@ -1720,8 +1787,12 @@ impl Win {
                                 p.pop_clip();
                                 let del = Rect::centered(r.right() - 20.0, r.y + 21.0, 24.0, 24.0);
                                 p.icon(Icon::Trash, del.inset(6.0), Color::white(0.28 + 0.5 * shov(&p, del)));
-                                hot.dels.push((del.expand(2.0), *i));
-                                hot.rows.push((r, *i));
+                                p.pop_local(shrink);
+                                p.alpha = a_card;
+                                if dk <= 0.0 {
+                                    hot.dels.push((del.expand(2.0), *i));
+                                    hot.rows.push((r, *i));
+                                }
                             }
                         }
                     }
@@ -1782,7 +1853,7 @@ impl Win {
                     let na = super::btn_age("s-new");
                     let wig = if na < 0.6 { 14.0 * (na * 30.0).sin() * (1.0 - na / 0.6) } else { 0.0 };
                     let prev = p.push_rotate(wig, nb.cx(), nb.cy());
-                    p.icon(Icon::Edit, grow_r(nb.inset(14.0), super::btn_press(na)), white);
+                    super::sf_compose(&mut p, nb.cx(), nb.cy(), 18.0 * super::btn_press(na), white);
                     p.pop_local(prev);
                     hot.compose = Some(nb.expand(3.0));
                     // p567: the search field opens out from the search button (and folds back), it does not just appear
@@ -2099,7 +2170,8 @@ impl Win {
                     let na = super::btn_age("s-new");
                     let wig = if na < 0.6 { 14.0 * (na * 30.0).sin() * (1.0 - na / 0.6) } else { 0.0 };
                     let prev = p.push_rotate(wig, nb.cx(), nb.cy());
-                    p.icon(Icon::Edit, grow_r(nb.inset(10.5), super::btn_press(na)), white);
+                    // (p588: Apple's square and pencil)
+                    super::sf_compose(&mut p, nb.cx(), nb.cy(), 15.0 * super::btn_press(na), white);
                     p.pop_local(prev);
                     if peek_k < 0.5 {
                         hot.compose = Some(nb.expand(4.0));
@@ -2135,6 +2207,7 @@ impl Win {
                             pulse,
                             self.hwnd,
                             &mut ph,
+                            &die,
                         );
                         p.reset_local();
                         shift_side(&mut ph, off);
@@ -2148,7 +2221,14 @@ impl Win {
                     let tb_x = LIGHTS_X + 78.0 + (side_w - 34.0 - LIGHTS_X - 78.0) * open_k;
                     let tb = Rect::centered(tb_x, 30.0, 36.0, 36.0);
                     glass_btn(&mut p, tb, false);
-                    side_glyph(&mut p, tb.cx(), tb.cy(), white, super::btn_press(super::btn_age("s-side")));
+                    // (p588: Apple's three lines, each shorter)
+                    super::sf_filter(
+                        &mut p,
+                        tb.cx(),
+                        tb.cy(),
+                        16.0 * super::btn_press(super::btn_age("s-side")),
+                        white,
+                    );
                     hot.side_toggle = Some(tb.expand(4.0));
                 }
                 if !self.split && (!listing || !self.turns.is_empty()) {
@@ -2161,13 +2241,41 @@ impl Win {
                     hot.back = Some(back.expand(4.0));
                 }
                 // p566: the search at the top right of the chat, as Apple's Siri app (it was at the side list's top)
+                // p588: a box of glass with "Search" in it, as Apple's; clicked, it grows open toward the left with a little
+                // spring and takes what is typed (and folds back when the search ends)
                 if self.split {
-                    let sb = Rect::centered(w - 34.0, 30.0, 36.0, 36.0);
-                    glass_btn(&mut p, sb, self.side_search);
+                    let sk = S_HOV.with(|h| h.borrow_mut().ease(5, if self.side_search { 1.0 } else { 0.0 }, 0.30));
+                    let sp = if self.side_search { super::pop(sk) } else { sk * sk * (3.0 - 2.0 * sk) };
+                    let left = lay.max(0.0) + 34.0 + 30.0 + 14.0;
+                    let room = (w - 16.0 - left).max(96.0);
+                    let rest_w = 176.0f32.min(room);
+                    let open_w = 300.0f32.min(room).max(rest_w);
+                    let bw = (rest_w + (open_w - rest_w) * sp).max(60.0);
+                    let sb = Rect::new(w - 16.0 - bw, 30.0 - 17.0, bw, 34.0);
+                    glass_bar(&mut p, sb, 17.0);
+                    let hk = shov(&p, sb).max(sk);
+                    if hk > 0.001 {
+                        p.fill_rounded(sb, 17.0, Color::white(0.05 * hk));
+                    }
                     let sa = super::btn_age("s-search");
-                    let k = 0.85 * super::btn_press(sa) * (1.0 + 0.25 * super::btn_bump(sa, 0.35));
-                    magnifier(&mut p, sb.cx(), sb.cy(), k, white);
-                    hot.side_search = Some(sb.expand(4.0));
+                    let mk = super::btn_press(sa) * (1.0 + 0.2 * super::btn_bump(sa, 0.35));
+                    super::sf_search(&mut p, sb.x + 19.0, sb.cy(), 14.0 * mk, Color::white(0.80));
+                    let tr = Rect::new(sb.x + 34.0, sb.y, (sb.w - 44.0).max(1.0), sb.h);
+                    p.push_clip(tr);
+                    if self.side_search && !self.side_q.is_empty() {
+                        let st = TextStyle::new(13.5, Color::white(0.96));
+                        let q = super::tail(&self.side_q, 40);
+                        let (qw, _) = p.measure(&q, &st);
+                        p.text(&q, tr, &st);
+                        super::caret(&mut p, tr.x + qw.min(tr.w - 2.0) + 1.5, sb.cy(), 16.0, pulse);
+                    } else {
+                        p.text("Search", tr, &TextStyle::new(13.5, Color::white(0.55)));
+                        if self.side_search {
+                            super::caret(&mut p, tr.x - 1.0, sb.cy(), 16.0, pulse);
+                        }
+                    }
+                    p.pop_clip();
+                    hot.side_search = Some(sb.expand(3.0));
                 }
                 // p566: close, minimise and zoom: the three window lights at the top left, as macOS (no x at the right)
                 let flip = crate::gfx::grey_flip();
@@ -2234,62 +2342,36 @@ fn side_panel(
     scroll: f32,
     h: f32,
     sw: f32,
-    pulse: f32,
-    hwnd: HWND,
+    _pulse: f32,
+    _hwnd: HWND,
     hot: &mut Hot,
+    die: &[(u64, f32)],
 ) -> (f32, f32) {
-    const GAP: f32 = 10.0;
-    const PAD: f32 = 14.0;
-    // p566: the side list's top holds the window lights at the left and its own button at the right, as Apple's Siri
-    // app (no title; its search is at the top right of the chat now)
-    let mut top = HEAD + 2.0;
-    if searching {
-        let fr = Rect::new(PAD, HEAD, sw - PAD * 2.0, 36.0);
-        p.fill_rounded(fr, 18.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
-        super::rim(p, fr, 18.0, 0.55);
-        let ir = Rect::new(fr.x + 14.0, fr.y, fr.w - 28.0, fr.h);
-        if q.is_empty() {
-            p.text("Search", ir, &TextStyle::new(14.0, Color::white(0.42)));
-            super::caret(p, ir.x - 1.0, fr.cy(), 18.0, pulse);
-        } else {
-            let st = TextStyle::new(14.0, Color::white(0.96));
-            let s = super::tail(q, 26);
-            let (qw, _) = p.measure(&s, &st);
-            p.text(&s, ir, &st);
-            super::caret(p, ir.x + qw.min(ir.w) + 1.5, fr.cy(), 18.0, pulse);
-        }
-        top += 44.0;
-    }
-    let area = Rect::new(PAD, top, sw - PAD * 2.0, (h - top).max(10.0));
-    // (p563: one column of cards once the list is narrow)
-    let two = area.w >= 300.0;
-    let cw = if two { ((area.w - GAP) * 0.5).floor() } else { area.w };
-    // p568: the cards' heights come from their titles as they really wrap (measured once each and kept) and from how
-    // long their first words are
-    let title_st = TextStyle::new(15.0, Color::white(0.96)).weight(700).top().wrap();
-    let mut lay: Vec<(Rect, usize, Option<String>)> = Vec::with_capacity(shown.len());
-    let mut col_y = [0.0f32, 0.0];
+    // p588: as Apple's Siri app: the chats as rows under "Today", "Yesterday" and so on (a bold title, then two lines
+    // of the answer in grey, a hairline between them), the open one on a soft lighter rounded strip; a deleted one fades,
+    // slides a little to the left and folds away, the rows under it sliding up. Its search is the box at the top right.
+    const SEC: f32 = 30.0;
+    const ROW: f32 = 64.0;
+    let top = HEAD + 4.0;
+    let area = Rect::new(12.0, top, (sw - 22.0).max(10.0), (h - top - 22.0).max(10.0));
+    // (where each section's title and each row lie, and how far each row has gone)
+    let mut lay: Vec<(f32, f32, Result<&'static str, usize>, f32)> = Vec::with_capacity(shown.len() + 8);
+    let mut y = 0.0f32;
+    let mut last = "";
     for &i in shown {
         let c = &side[i];
-        let tag = c.turns.iter().find_map(|(_, a)| super::pic_tags(a).into_iter().next());
-        let th = title_h(p, &c.title, &title_st, cw - 24.0, 4.0);
-        let extra = if tag.is_some() {
-            8.0 + cw * 0.78
-        } else {
-            let n = c.turns.first().map(|(_, a)| a.chars().count().min(150)).unwrap_or(0);
-            let pl = ((n as f32 * 6.2 / (cw - 24.0).max(20.0)).ceil()).clamp(0.0, 5.0);
-            if pl > 0.0 {
-                8.0 + pl * 15.0
-            } else {
-                0.0
-            }
-        };
-        let ch = (36.0 + th + extra + 14.0).max(if two { cw * 0.9 } else { 120.0 });
-        let k = if two && col_y[1] < col_y[0] { 1 } else { 0 };
-        lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), i, tag));
-        col_y[k] += ch + GAP;
+        let k = die.iter().find(|d| d.0 == c.id).map_or(0.0, |d| d.1);
+        let sec = section_of(c.at);
+        if sec != last {
+            lay.push((y, SEC, Ok(sec), 0.0));
+            y += SEC;
+            last = sec;
+        }
+        let rh = ROW * (1.0 - side_ease(k));
+        lay.push((y, rh, Err(i), k));
+        y += rh;
     }
-    let total = col_y[0].max(col_y[1]) + 28.0;
+    let total = y + 24.0;
     let max = (total - area.h).max(0.0);
     let scroll = scroll.clamp(0.0, max);
     if shown.is_empty() {
@@ -2306,77 +2388,107 @@ fn side_panel(
         );
         p.text(small, Rect::new(area.x, cy + 2.0, area.w, 20.0), &TextStyle::new(12.0, Color::white(0.42)).center());
     }
-    let prev_st = TextStyle::new(12.0, Color::white(0.50)).top().wrap();
-    let when_st = TextStyle::new(11.0, Color::white(0.45)).semibold();
+    let sec_st = TextStyle::new(13.0, Color::white(0.70)).weight(700);
+    let title_st = TextStyle::new(13.5, Color::white(0.96)).weight(700);
+    let prev_st = TextStyle::new(12.0, Color::white(0.52)).top().wrap();
     p.push_clip(area);
-    // (pictures are only asked for while their card shows, a few at a time)
-    let mut asked = 0;
-    for (lr, i, tag) in &lay {
-        let r = Rect::new(area.x + lr.x, area.y + lr.y - scroll, lr.w, lr.h);
-        // only what shows is drawn (a long list stays cheap)
-        if r.y > area.bottom() || r.bottom() < area.y {
+    for (n, (ly, rh, what, k)) in lay.iter().enumerate() {
+        let r = Rect::new(area.x, area.y + ly - scroll, area.w, *rh);
+        if *rh < 0.5 || r.y > area.bottom() || r.bottom() < area.y {
             continue;
         }
-        let c = &side[*i];
-        // p567: a little lighter while the pointer is on it
-        p.fill_rounded(r, 22.0, Color::white(0.075 + 0.04 * shov(p, r)));
-        // (p583: the chat cards keep 582's rim, lit as Apple's icons)
-        crate::gfx::set_icon_rims(true);
-        super::rim(p, r, 22.0, 0.4);
-        crate::gfx::set_icon_rims(false);
-        if c.id == open_id {
-            p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
-        }
-        p.text(&super::chat_when(c.at), Rect::new(r.x + 12.0, r.y + 11.0, r.w - 40.0, 15.0), &when_st);
-        // p568: the title's real height, so the picture or the words under it never cover it (and a title longer than
-        // its four lines stops cleanly at the last one)
-        let th = title_h(p, &c.title, &title_st, r.w - 24.0, 4.0);
-        let inner = Rect::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, (th + 1.0).min((r.h - 40.0).max(1.0)));
-        p.push_clip(inner);
-        p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
-        p.pop_clip();
-        let by = r.y + 30.0 + th + 8.0;
-        let below = Rect::new(r.x + 8.0, by, r.w - 16.0, (r.bottom() - 8.0 - by).max(0.0));
-        match tag {
-            Some(g) => {
-                if asked < 6 {
-                    super::pic_request(g, hwnd);
-                    asked += 1;
+        match what {
+            Ok(sec) => p.text(sec, Rect::new(r.x + 10.0, r.y + 9.0, r.w - 20.0, 18.0), &sec_st),
+            Err(i) => {
+                let c = &side[*i];
+                let e = side_ease(*k);
+                let base = p.alpha;
+                p.alpha = base * (1.0 - (*k * 1.6).min(1.0));
+                p.push_clip(r);
+                // (the row is drawn whole and cut to what is left of its height as it folds)
+                let rr = Rect::new(r.x - 18.0 * e, r.y, r.w, ROW);
+                let sel = c.id == open_id;
+                let hk = if *k > 0.0 { 0.0 } else { shov(p, r) };
+                let strip = Rect::new(rr.x, rr.y + 2.0, rr.w, ROW - 4.0);
+                if sel {
+                    p.fill_rounded(strip, 11.0, Color::white(0.14));
+                } else if hk > 0.001 {
+                    p.fill_rounded(strip, 11.0, Color::white(0.06 * hk));
                 }
-                match super::pic_ready(g) {
-                    Some(img) => p.image(&img, below, 16.0, 1.0),
-                    None => p.fill_rounded(below, 16.0, Color::white(0.05)),
-                }
-            }
-            None => {
+                let trash = if hk > 0.02 { 26.0 } else { 0.0 };
+                let tr = Rect::new(rr.x + 12.0, rr.y + 10.0, (rr.w - 24.0 - trash).max(1.0), 19.0);
+                p.push_clip(tr);
+                let tt = fit(p, &c.title, &title_st, tr.w);
+                p.text(&tt, tr, &title_st);
+                p.pop_clip();
                 if let Some((_, a)) = c.turns.first() {
-                    let pv = preview(a);
-                    p.push_clip(below);
-                    p.text(&pv, Rect::new(below.x + 4.0, below.y, below.w - 8.0, below.h + 40.0), &prev_st);
+                    let pr = Rect::new(rr.x + 12.0, rr.y + 30.0, (rr.w - 24.0).max(1.0), 30.0);
+                    p.push_clip(pr);
+                    p.text(&preview(a), Rect::new(pr.x, pr.y, pr.w, 60.0), &prev_st);
                     p.pop_clip();
                 }
+                // (a hairline under it, unless it or the next one is on its strip)
+                let next_sel = match lay.get(n + 1) {
+                    Some((_, _, Err(j), _)) => side[*j].id == open_id,
+                    _ => true,
+                };
+                if !sel && !next_sel && hk < 0.5 {
+                    p.line(rr.x + 12.0, rr.y + ROW - 0.5, rr.right() - 12.0, rr.y + ROW - 0.5, 1.0, Color::white(0.08));
+                }
+                // the bin shows while the pointer is on the row
+                let del = Rect::centered(rr.right() - 19.0, rr.y + 19.0, 22.0, 22.0);
+                if hk > 0.01 {
+                    p.icon(Icon::Trash, del.inset(5.0), Color::white((0.32 + 0.55 * shov(p, del)) * hk));
+                }
+                p.pop_clip();
+                p.alpha = base;
+                if *k <= 0.0 {
+                    if hk > 0.3 {
+                        hot.side_dels.push((del.expand(2.0), *i));
+                    }
+                    hot.side_rows.push((r, *i));
+                }
             }
         }
-        let del = Rect::centered(r.right() - 17.0, r.y + 18.0, 22.0, 22.0);
-        p.icon(Icon::Trash, del.inset(5.5), Color::white(0.28 + 0.5 * shov(p, del)));
-        hot.side_dels.push((del.expand(2.0), *i));
-        hot.side_rows.push((r, *i));
     }
     p.pop_clip();
-    // the list fades out at the bottom
-    let fade = Rect::new(0.0, h - 56.0, sw, 56.0);
-    if let Some(g) = p.path(|b| super::rr(b, fade, 0.0)) {
-        p.fill_geometry_vgrad(
-            &g,
-            fade.y,
-            fade.bottom(),
-            &[
-                (0.0, Color::rgba(0.0, 0.0, 0.0, 0.0)),
-                (1.0, Color::rgba(crate::gfx::DARK_BASE, crate::gfx::DARK_BASE, crate::gfx::DARK_BASE, 0.85)),
-            ],
-        );
-    }
     (max, scroll)
+}
+
+/// p588: a line of text cut to `w` with "…" at the end when it is longer (each title is worked out once a width).
+fn fit(p: &mut Painter, s: &str, st: &TextStyle, w: f32) -> String {
+    thread_local! {
+        static FIT: RefCell<std::collections::HashMap<(String, i32), String>> = RefCell::new(Default::default());
+    }
+    let key = (s.to_string(), w as i32);
+    if let Some(v) = FIT.with(|f| f.borrow().get(&key).cloned()) {
+        return v;
+    }
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let out = if p.measure(&one, st).0 <= w {
+        one
+    } else {
+        let ch: Vec<char> = one.chars().collect();
+        let (mut lo, mut hi) = (0usize, ch.len());
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let t: String = ch[..mid].iter().collect::<String>().trim_end().to_string() + "\u{2026}";
+            if p.measure(&t, st).0 <= w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        ch[..lo].iter().collect::<String>().trim_end().to_string() + "\u{2026}"
+    };
+    FIT.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.len() > 400 {
+            f.clear();
+        }
+        f.insert(key, out.clone());
+    });
+    out
 }
 
 /// p563: eased (slow at both ends).
@@ -2395,13 +2507,6 @@ fn shift_side(hot: &mut Hot, dx: f32) {
         e.0 = sh(e.0);
     }
     hot.side_search = hot.side_search.map(sh);
-}
-
-/// p563: the side list's button: a rounded window with a bar down its left side (as macOS has it), `k` its size.
-fn side_glyph(p: &mut Painter, cx: f32, cy: f32, c: Color, k: f32) {
-    let r = Rect::centered(cx, cy, 17.0 * k, 14.0 * k);
-    p.stroke_rounded(r, 3.5 * k, 1.6, c);
-    p.line(r.x + 5.5 * k, r.y + 1.5, r.x + 5.5 * k, r.bottom() - 1.5, 1.6, c);
 }
 
 /// Which day group a chat goes under (iOS 27 groups the conversations by how long ago they were).
@@ -2562,7 +2667,7 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     // the graphics card a copy and a bend per button each frame
     // p585: every button is liquid glass now, the header's too (it bends the window under it)
     if !p.lens_under(cx, cy, rad, 1.0) {
-        let db = crate::gfx::DARK_BASE;
+        let db = WIN_DB;
         let plain = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(db, db, db, 1.0) };
         p.fill_circle(cx, cy, rad, plain);
     }
@@ -2725,8 +2830,8 @@ fn lights_area() -> Rect {
 }
 
 fn magnifier(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
-    p.stroke_circle(cx - 1.5 * k, cy - 1.5 * k, 6.5 * k, 2.2 * k, c);
-    p.line(cx + 3.3 * k, cy + 3.3 * k, cx + 8.0 * k, cy + 8.0 * k, 2.4 * k, c);
+    // (p588: Apple's magnifying glass)
+    super::sf_search(p, cx, cy, 19.0 * k, c);
 }
 
 thread_local! {

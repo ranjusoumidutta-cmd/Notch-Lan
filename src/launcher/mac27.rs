@@ -6723,7 +6723,8 @@ fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
     }
     // p567: lit a little while the pointer is on it (the Siri panel's buttons; eased in and out)
     let hk = lhov(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0));
-    p.fill_circle(cx, cy, rad, Color::white(0.10 + 0.07 * hk));
+    // (p588: 34 of 255 over the card's black, as Apple's)
+    p.fill_circle(cx, cy, rad, Color::white(0.125 + 0.07 * hk));
     dome(p, cx, cy, rad, 1.0);
     glass_shadow(p, cx, cy, rad, 0.16);
 }
@@ -6749,17 +6750,123 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
         let stops: &[(f32, Color)] = if light {
             &[(0.0, Color::black(0.05)), (0.5, Color::black(0.065)), (1.0, Color::black(0.10))]
         } else {
+            // p588: as Apple's measure (macOS 27's Siri panel, its close, expand, speaker and keyboard buttons): about
+            // a quarter white right at the top and the bottom, a tenth a twelfth of the way round, and nothing at the sides
             &[
-                (0.0, Color::white(0.17)),
-                (0.22, Color::white(0.07)),
-                (0.5, Color::white(0.025)),
-                (0.78, Color::white(0.07)),
-                (1.0, Color::white(0.13)),
+                (0.0, Color::white(0.27)),
+                (0.067, Color::white(0.11)),
+                (0.25, Color::white(0.02)),
+                (0.5, Color::white(0.0)),
+                (0.75, Color::white(0.025)),
+                (0.933, Color::white(0.12)),
+                (1.0, Color::white(0.28)),
             ]
         };
         p.fill_geometry_vgrad(&g, cy - rad, cy + rad, stops);
     }
+    // p588: the rim light: a faint glow just inside the rim at the top and the bottom, as Apple's (dark buttons only)
+    if !light && rad >= 8.0 {
+        if let Some(g) = p.path(|b| {
+            b.circle(cx, cy, rad - 0.8, true);
+            b.circle(cx, cy, (rad - 0.8 - rad * 0.22).max(1.0), false);
+        }) {
+            p.fill_geometry_vgrad(
+                &g,
+                cy - rad,
+                cy + rad,
+                &[
+                    (0.0, Color::white(0.055)),
+                    (0.12, Color::white(0.025)),
+                    (0.3, Color::white(0.0)),
+                    (0.7, Color::white(0.0)),
+                    (0.88, Color::white(0.03)),
+                    (1.0, Color::white(0.06)),
+                ],
+            );
+        }
+    }
     p.alpha = base;
+}
+
+// p588: the Siri panel's and window's symbols, drawn as Apple's (SF Symbols' shapes, measured from macOS 27's Siri):
+// round ends, a little bolder than a hairline, each in its button's middle. `r` is the button's radius.
+
+/// xmark: two strokes across, a third of the button wide.
+pub(super) fn sf_close(p: &mut Painter, cx: f32, cy: f32, r: f32, c: Color) {
+    let e = r * 0.34;
+    let w = (r * 0.095).clamp(1.4, 2.2);
+    p.line(cx - e, cy - e, cx + e, cy + e, w, c);
+    p.line(cx - e, cy + e, cx + e, cy - e, w, c);
+}
+
+/// arrow.up.left.and.arrow.down.right: two arrows out to the corners (`m` pushes them out a little).
+pub(super) fn sf_expand(p: &mut Painter, cx: f32, cy: f32, r: f32, m: f32, c: Color) {
+    let w = (r * 0.085).clamp(1.3, 2.0);
+    let (a, b, h) = (r * 0.07 * m, r * 0.38 * m, r * 0.22);
+    for s in [1.0f32, -1.0] {
+        let (tx, ty) = (cx + s * b, cy - s * b);
+        p.line(cx + s * a, cy - s * a, tx, ty, w, c);
+        p.line(tx, ty, tx - s * h, ty, w, c);
+        p.line(tx, ty, tx, ty + s * h, w, c);
+    }
+}
+
+/// plus: two strokes, bolder (as Apple's + by the "Ask Siri" box).
+pub(super) fn sf_plus(p: &mut Painter, cx: f32, cy: f32, r: f32, c: Color) {
+    let e = r * 0.36;
+    let w = (r * 0.11).clamp(1.6, 2.4);
+    p.line(cx - e, cy, cx + e, cy, w, c);
+    p.line(cx, cy - e, cx, cy + e, w, c);
+}
+
+/// mic.fill: a filled capsule, its holder round under it and the stand. `s` is the symbol's height.
+pub(super) fn sf_mic(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let (cw, ch) = (s * 0.36, s * 0.56);
+    let top = cy - s * 0.5;
+    p.fill_rounded(Rect::new(cx - cw * 0.5, top, cw, ch), cw * 0.5, c);
+    let w = (s * 0.085).max(1.3);
+    let hr = s * 0.30;
+    let hy = top + ch - cw * 0.5;
+    p.arc(cx, hy, hr, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, w, c);
+    p.line(cx, hy + hr, cx, cy + s * 0.5, w, c);
+}
+
+/// square.and.pencil: a rounded square open at its top right, a pencil going into it from there.
+pub(super) fn sf_compose(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let w = (s * 0.085).clamp(1.3, 2.0);
+    let (x0, y0, x1, y1) = (cx - s * 0.46, cy - s * 0.36, cx + s * 0.36, cy + s * 0.46);
+    let rr = s * 0.16;
+    use std::f32::consts::{FRAC_PI_2, PI};
+    p.line(x0 + rr, y0, cx + s * 0.02, y0, w, c);
+    p.line(x0, y0 + rr, x0, y1 - rr, w, c);
+    p.line(x0 + rr, y1, x1 - rr, y1, w, c);
+    p.line(x1, y1 - rr, x1, cy - s * 0.02, w, c);
+    p.arc(x0 + rr, y0 + rr, rr, 3.0 * FRAC_PI_2, FRAC_PI_2, w, c);
+    p.arc(x0 + rr, y1 - rr, rr, PI, FRAC_PI_2, w, c);
+    p.arc(x1 - rr, y1 - rr, rr, FRAC_PI_2, FRAC_PI_2, w, c);
+    // the pencil: from the top right corner down to the middle, its point a little thinner
+    let (px0, py0, px1, py1) = (cx + s * 0.44, cy - s * 0.46, cx - s * 0.06, cy + s * 0.04);
+    p.line(px0, py0, px1, py1, w * 1.55, c);
+}
+
+/// line.3.horizontal.decrease: three lines, each shorter (the Siri window's list button).
+pub(super) fn sf_filter(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let w = (s * 0.09).clamp(1.3, 2.0);
+    let gap = s * 0.27;
+    for (i, f) in [0.5f32, 0.34, 0.17].iter().enumerate() {
+        let y = cy + (i as f32 - 1.0) * gap;
+        p.line(cx - s * f, y, cx + s * f, y, w, c);
+    }
+}
+
+/// magnifyingglass: a ring and its handle down to the right.
+pub(super) fn sf_search(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let w = (s * 0.11).clamp(1.3, 2.0);
+    let rr = s * 0.31;
+    let (rx, ry) = (cx - s * 0.08, cy - s * 0.08);
+    p.stroke_circle(rx, ry, rr, w, c);
+    let d = rr * std::f32::consts::FRAC_1_SQRT_2;
+    p.line(rx + d + w * 0.3, ry + d + w * 0.3, cx + s * 0.42, cy + s * 0.42, w * 1.15, c);
 }
 
 /// p566: a faint shadow under a round button, outside it only (a thin crescent below it), `a` how dark.
@@ -6995,7 +7102,8 @@ fn mic(p: &mut Painter, x: f32, y: f32, k: f32, pulse: f32) -> Rect {
     }
     // (pressed: it dips and springs back)
     let size = 22.0 * (1.0 + 0.12 * b) * btn_press(btn_age("mic"));
-    p.icon(Icon::Mic, Rect::centered(x, y, size, size), Color::white(0.55 + 0.43 * k));
+    // (p588: Apple's filled mic)
+    sf_mic(p, x, y, size * 0.78, Color::white(0.78 + 0.2 * k));
     Rect::centered(x, y, 36.0, 36.0)
 }
 
@@ -11073,22 +11181,15 @@ impl Launcher {
                 let xa = btn_age("close");
                 let xturn = if xa < 0.3 { 90.0 * (xa / 0.3) } else { 0.0 };
                 let prev = p.push_rotate(xturn, close.cx(), close.cy());
-                p.icon(Icon::Close, grow(close.inset(10.0), bk * btn_press(xa)), Color::white(0.90));
+                // (p588: Apple's xmark)
+                sf_close(&mut p, close.cx(), close.cy(), 17.0 * bk * btn_press(xa), Color::white(0.94));
                 p.pop_local(prev);
                 let ex = Rect::centered(c.right() - 30.0, c.y + 30.0, 34.0, 34.0);
                 card_btn(&mut p, ex.cx(), ex.cy(), 17.0 * bk);
                 {
-                    // two corners pointing out
-                    let (x, y) = (ex.cx(), ex.cy());
-                    let w = Color::white(0.85);
-                    // opening the window: the corners push out
-                    let m = bk * (1.0 + 0.45 * btn_bump(btn_age("expand"), 0.35));
-                    p.line(x + 1.0 * m, y - 1.0 * m, x + 5.0 * m, y - 5.0 * m, 1.4, w);
-                    p.line(x + 5.0 * m, y - 5.0 * m, x + 5.0 * m, y - 1.5 * m, 1.4, w);
-                    p.line(x + 5.0 * m, y - 5.0 * m, x + 1.5 * m, y - 5.0 * m, 1.4, w);
-                    p.line(x - 1.0 * m, y + 1.0 * m, x - 5.0 * m, y + 5.0 * m, 1.4, w);
-                    p.line(x - 5.0 * m, y + 5.0 * m, x - 5.0 * m, y + 1.5 * m, 1.4, w);
-                    p.line(x - 5.0 * m, y + 5.0 * m, x - 1.5 * m, y + 5.0 * m, 1.4, w);
+                    // p588: Apple's two arrows out to the corners; opening the window, they push out
+                    let m = 1.0 + 0.3 * btn_bump(btn_age("expand"), 0.35);
+                    sf_expand(&mut p, ex.cx(), ex.cy(), 17.0 * bk, m, Color::white(0.94));
                 }
                 hot.close = close.expand(4.0);
                 hot.expand = ex.expand(4.0);
@@ -11308,7 +11409,7 @@ impl Launcher {
                         0.0
                     };
                     let prev = p.push_rotate(turn, plus.cx(), plus.cy());
-                    p.icon(Icon::Plus, grow(plus.inset(10.0), bk * btn_press(pa)), Color::white(0.88));
+                    sf_plus(&mut p, plus.cx(), plus.cy(), 18.0 * bk * btn_press(pa), Color::white(0.94));
                     p.pop_local(prev);
                 }
                 if attach_n > 0 && !mini_on {
