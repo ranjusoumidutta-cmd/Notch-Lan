@@ -215,7 +215,8 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     // (the Wi-Fi menu's switch, everywhere: its shape, scaled down to fit the room it is given, so it is never cut off)
     let tw = r.w.clamp(30.0, 54.0);
     let k = tw / 54.0;
-    let track = Rect::centered(r.cx(), r.cy(), tw, 26.0 * k);
+    // p576: the track on whole screen pixels (half a pixel off, its edges and its knob's came out soft and chipped)
+    let track = px_snap(Rect::centered(r.cx(), r.cy(), tw, 26.0 * k), ui.p.scale);
     let trr = track.h * 0.5;
     if ui.hovered(r) {
         ui.hot = true;
@@ -242,7 +243,8 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.22, 1.0);
     // the track as it looks under the glass (its colour over the dark panel)
     let under = Color::rgba(0.27, 0.27, 0.29, 1.0).lerp(on_col, t);
-    glass_knob(ui.p, track, pos, lift, under, (32.0 * k, 21.0 * k), 2.5 * k, PANEL_BEHIND);
+    // p576: a knob 22 tall, 2 in from the track (21 and 2.5 put its top and bottom edges on half pixels)
+    glass_knob(ui.p, track, pos, lift, under, (32.0 * k, track.h - 4.0 * k), 2.0 * k, PANEL_BEHIND);
     ui.clicked(r)
 }
 
@@ -454,6 +456,14 @@ pub fn knob_show(v: f32) {
     KNOB_SHOW.with(|k| k.set(v));
 }
 
+/// p576: `r` with its edges on whole screen pixels (`sc` screen pixels a dip), so its outline is drawn crisp.
+pub fn px_snap(r: Rect, sc: f32) -> Rect {
+    let sc = sc.max(0.5);
+    let s = |v: f32| (v * sc).round() / sc;
+    let (x0, y0, x1, y1) = (s(r.x), s(r.y), s(r.right()), s(r.bottom()));
+    Rect::new(x0, y0, (x1 - x0).max(1.0 / sc), (y1 - y0).max(1.0 / sc))
+}
+
 /// Signed distance from a point to a rounded rectangle (below 0 inside), in the same units.
 fn rr_sdf(x: f32, y: f32, r: Rect, rr: f32) -> f32 {
     let qx = (x - r.cx()).abs() - r.w * 0.5 + rr;
@@ -496,10 +506,20 @@ fn knob_at(
     let e = l * l * (3.0 - 2.0 * l);
     let (w, h) = (base.0 * (1.0 + look.grow * e) + base.1 * look.widen * e, base.1 * (1.0 + look.grow * e));
     let k = Rect::centered(cx, cy, w, h);
-    let rad = h * 0.5;
-    // a hairline shadow at rest; a soft one below it as it lifts
+    // p576: at rest its top and bottom edges sit on whole screen pixels (so the white capsule's outline is smooth all
+    // the way round; it moves freely across, and while it lifts)
+    let k = if e < 0.01 {
+        let s = px_snap(k, p.scale);
+        Rect::new(k.x, s.y, k.w, s.h)
+    } else {
+        k
+    };
+    let rad = k.h * 0.5;
+    // p576: a soft shadow under the knob at rest, as Apple's (the hard dark hairline round it read as a chipped edge)
     if e < 0.99 {
-        p.fill_rounded(k.inset(-0.6), rad + 0.6, Color::black(0.10 * (1.0 - e)));
+        let a = 1.0 - e;
+        p.fill_rounded(k.translate(0.0, 1.0).inset(-1.0), rad + 1.0, Color::black(0.06 * a));
+        p.fill_rounded(k.translate(0.0, 0.5).inset(-0.5), rad + 0.5, Color::black(0.06 * a));
     }
     if e > 0.01 {
         // the track's colour glows softly round the lifted glass (faint rings, wider and fainter outward)

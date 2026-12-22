@@ -549,7 +549,8 @@ fn glass_fill(p: &Painter, r: Rect, rad: f32) {
 
 /// A menu's light dark on its clear glass, so its words read on any screen (the same whatever is behind the Control
 /// Center).
-const MENU_DARK: f32 = 0.10;
+// p576: darker (0.10 let words and windows behind show through, as in the screenshot), as Apple's Wi-Fi menu
+const MENU_DARK: f32 = 0.34;
 
 /// The grey the clear glass is drawn toward over a dark screen (Apple's, as measured: near-black comes out at 42 of 255).
 const TINT_DARK: f32 = 0.47;
@@ -6110,12 +6111,25 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             let wifi = m.act == Act::Radio(true);
             let kpos = radio_pos(wifi, onv);
             let kc = kpos.clamp(0.0, 1.0);
-            let tr = Rect::new(r.right() - 12.0 - 54.0, r.cy() - 13.0, 54.0, 26.0);
+            // p576: on whole screen pixels, with a knob 22 tall 2 in from the edge (its outline was soft and chipped)
+            let tr = crate::modules::widgets::px_snap(
+                Rect::new(r.right() - 12.0 - 54.0, r.cy() - 13.0, 54.0, 26.0),
+                p.scale,
+            );
             let mix = |a: f32, b: f32| a + (b - a) * kc;
-            p.fill_rounded(tr, 13.0, Color::rgba(mix(1.0, 0.0), mix(1.0, 0.43), 1.0, mix(0.20, 1.0)));
+            p.fill_rounded(tr, tr.h * 0.5, Color::rgba(mix(1.0, 0.0), mix(1.0, 0.43), 1.0, mix(0.20, 1.0)));
             // Liquid Glass: the knob lifts into a glass lens as it springs across, then settles back
             let under = Color::rgba(0.27, 0.27, 0.29, 1.0).lerp(Color::rgba(0.0, 0.43, 1.0, 1.0), kc);
-            crate::modules::widgets::glass_knob(p, tr, kpos, radio_lift(wifi), under, (32.0, 21.0), 2.5, MENU_BEHIND);
+            crate::modules::widgets::glass_knob(
+                p,
+                tr,
+                kpos,
+                radio_lift(wifi),
+                under,
+                (32.0, tr.h - 4.0),
+                2.0,
+                MENU_BEHIND,
+            );
         }
         2 => {
             p.text(
@@ -6209,7 +6223,8 @@ fn dropdown(
     for m in items {
         h += item_h(m);
     }
-    let panel = Rect::new(x, top, w, h);
+    // p576: on whole screen pixels, so its outline and rim are crisp
+    let panel = crate::modules::widgets::px_snap(Rect::new(x, top, w, h), p.scale);
     if clear_glass() {
         // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
         p.fill_rounded(panel, MENU_R, Color::black(MENU_DARK));
@@ -6219,7 +6234,8 @@ fn dropdown(
         // (macOS 27 in dark mode: a dark frosted glass)
         // p567: lighter, so the liquid glass under it shows (as the Control Center's: a soft dark, a breath of white at
         // the top); the words still read on any wallpaper
-        p.fill_rounded(panel, MENU_R, Color::rgba(0.07, 0.07, 0.08, 0.36));
+        // p576: more solid (0.36 let what is behind show through the list)
+        p.fill_rounded(panel, MENU_R, Color::rgba(0.07, 0.07, 0.08, 0.58));
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(panel, MENU_R)) {
             p.fill_geometry_vgrad(
                 &g,

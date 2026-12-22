@@ -9165,6 +9165,8 @@ impl Launcher {
         if !self.visible || self.win_px.2 == 0 {
             return;
         }
+        // p576: Siri's card shows (or went): the window takes the size and the place it was given for Siri
+        self.sp_siri_layout();
         if self.needs_anim() {
             self.kick();
         }
@@ -11087,6 +11089,10 @@ pub(super) fn note_hidden() {
     if let Ok(mut g) = HID.lock() {
         *g = Some(Instant::now());
     }
+    // p576: the next time, Siri's card is back in its usual place (its size is kept)
+    SIRI_SHIFT.with(|c| c.set((0, 0)));
+    SIRI_LAID.with(|c| c.set(false));
+    SIRI_DRAG.with(|c| c.set(None));
 }
 
 fn hidden_recently() -> bool {
@@ -12064,4 +12070,173 @@ fn draw_timer(p: &mut Painter, pr: Rect, v: f32, a: f32) {
 /// The last part of a path (what an attachment is called).
 fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
+}
+
+thread_local! {
+    /// p576: Siri's card being moved or sized: the pointer and the window where the press began (pixels), its size
+    /// and how far it was moved then, whether it is the corner (sizing), and whether it has started to move.
+    #[allow(clippy::type_complexity)]
+    static SIRI_DRAG: std::cell::Cell<Option<((i32, i32), (i32, i32), f32, (i32, i32), bool, bool)>> =
+        const { std::cell::Cell::new(None) };
+    /// p576: how far Siri's card was moved from its usual place (pixels; until the launcher goes away)
+    static SIRI_SHIFT: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    /// p576: how big Siri's card was made (1 as it comes; kept while the app runs)
+    static SIRI_ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// p576: the window is laid out for Siri's card now
+    static SIRI_LAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// the size setting the window was last placed with
+    static LAST_UI: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// p576: how much bigger the window is drawn for Siri's card now (1 while it does not show).
+pub(super) fn siri_zoom_now() -> f32 {
+    if SIRI_LAID.with(|c| c.get()) {
+        SIRI_ZOOM.with(|c| c.get())
+    } else {
+        1.0
+    }
+}
+
+/// p576: how far the window is moved for Siri's card now (pixels).
+pub(super) fn siri_shift_now() -> (i32, i32) {
+    if SIRI_LAID.with(|c| c.get()) {
+        SIRI_SHIFT.with(|c| c.get())
+    } else {
+        (0, 0)
+    }
+}
+
+pub(super) fn note_ui(u: f32) {
+    LAST_UI.with(|c| c.set(u));
+}
+
+/// p576: how near the card's lower right corner (dips) a press sizes it.
+const SIRI_CORNER: f32 = 22.0;
+
+impl Launcher {
+    /// Siri's card as it is now (the launcher's own dips).
+    fn siri_card(&self) -> Option<Rect> {
+        (self.sp.phase == Phase::Siri && self.sp.a_siri > 0.9 && self.sp.w > 1.0)
+            .then(|| Rect::new(W * 0.5 - self.sp.w * 0.5, self.sp.top, self.sp.w, self.sp.h))
+    }
+
+    fn sp_siri_layout(&mut self) {
+        let now = self.sp.phase == Phase::Siri;
+        if now == SIRI_LAID.with(|c| c.get()) {
+            return;
+        }
+        SIRI_LAID.with(|c| c.set(now));
+        let changed = (SIRI_ZOOM.with(|c| c.get()) - 1.0).abs() > 0.001 || SIRI_SHIFT.with(|c| c.get()) != (0, 0);
+        if changed {
+            self.place(LAST_UI.with(|c| c.get()));
+        }
+    }
+
+    /// The pointer is on Siri's card's sizing corner.
+    pub(super) fn sp_corner_here(&self) -> bool {
+        if SIRI_DRAG.with(|c| c.get()).is_some_and(|d| d.4) {
+            return true;
+        }
+        let Some(card) = self.siri_card() else { return false };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (wx, wy, _, _) = self.win_px;
+        let x = (pt.x - wx) as f32 / self.scale - E - wide_extra();
+        let y = (pt.y - wy) as f32 / self.scale;
+        x > card.right() - SIRI_CORNER
+            && x <= card.right() + 2.0
+            && y > card.bottom() - SIRI_CORNER
+            && y <= card.bottom() + 2.0
+    }
+
+    /// A press on Siri's card: it may become a move (or, on its corner, a size) once the pointer moves.
+    pub(super) fn sp_drag_begin(&mut self, lp: LPARAM) {
+        SIRI_DRAG.with(|c| c.set(None));
+        let Some(card) = self.siri_card() else { return };
+        let (x, y) = self.pt(lp);
+        if !card.contains(x, y) || grab_hit(x, y) {
+            return;
+        }
+        let corner = x > card.right() - SIRI_CORNER && y > card.bottom() - SIRI_CORNER;
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let start = (
+            (pt.x, pt.y),
+            (self.win_px.0, self.win_px.1),
+            SIRI_ZOOM.with(|c| c.get()),
+            SIRI_SHIFT.with(|c| c.get()),
+            corner,
+            false,
+        );
+        SIRI_DRAG.with(|c| c.set(Some(start)));
+    }
+
+    /// The pointer moved while Siri's card is pressed: it follows (true: taken care of here).
+    pub(super) fn sp_drag_move(&mut self) -> bool {
+        let Some((p0, w0, z0, s0, corner, started)) = SIRI_DRAG.with(|c| c.get()) else { return false };
+        // (the button was let go where this window did not hear it: the drag is over)
+        let held = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
+            )
+        } < 0;
+        if !held || self.siri_card().is_none() || GRAB_DRAG.with(|g| g.get()).is_some() {
+            SIRI_DRAG.with(|c| c.set(None));
+            return false;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (dx, dy) = (pt.x - p0.0, pt.y - p0.1);
+        if !started {
+            if dx.abs() + dy.abs() < 5 {
+                return false;
+            }
+            SIRI_DRAG.with(|c| c.set(Some((p0, w0, z0, s0, corner, true))));
+            self.sp.press = None;
+            unsafe {
+                let _ = SetCapture(self.hwnd);
+            }
+        }
+        if corner {
+            // bigger toward the lower right, smaller back (from three quarters to one and a half times)
+            let base = (self.sp.w.max(200.0) * self.scale / z0.max(0.1)).max(100.0);
+            let z = (z0 * (1.0 + (dx + dy) as f32 * 0.5 / base)).clamp(0.75, 1.5);
+            if (z - SIRI_ZOOM.with(|c| c.get())).abs() > 0.008 {
+                SIRI_ZOOM.with(|c| c.set(z));
+                self.place(LAST_UI.with(|c| c.get()));
+                self.kick();
+            }
+        } else {
+            let (x, y) = (w0.0 + dx, w0.1 + dy);
+            if (x, y) != (self.win_px.0, self.win_px.1) {
+                SIRI_SHIFT.with(|c| c.set((s0.0 + dx, s0.1 + dy)));
+                self.win_px.0 = x;
+                self.win_px.1 = y;
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+        }
+        true
+    }
+
+    /// The press on Siri's card ended: true if it moved or sized it (then it is not a click).
+    pub(super) fn sp_drag_end(&mut self) -> bool {
+        let Some(d) = SIRI_DRAG.with(|c| c.replace(None)) else { return false };
+        if !d.5 {
+            return false;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        self.sp.press = None;
+        self.kick();
+        true
+    }
 }

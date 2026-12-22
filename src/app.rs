@@ -992,6 +992,8 @@ impl App {
     /// Second-stage init once the app is reachable from the window proc.
     pub fn start(&mut self) {
         crate::haptic::set_enabled(self.cfg.general.haptics);
+        // p576: plain Windows message boxes become macOS alerts
+        crate::alerts::set_on(self.cfg.general.mac_alerts);
         crate::corners::configure(self.hwnd, &self.cfg.menubar);
         crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
         crate::host::set_bend(self.cfg.launcher.glass_lens);
@@ -1080,6 +1082,8 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        // p576: any Windows box behind a macOS alert shows again
+        crate::alerts::close_all();
         for (i, m) in self.modules.iter_mut().enumerate() {
             if self.started[i] {
                 m.stop();
@@ -2498,6 +2502,10 @@ impl App {
             LoadResult::Ok(c) => {
                 let autostart_changed = c.general.start_with_windows != self.cfg.general.start_with_windows;
                 self.cfg = c;
+                crate::alerts::set_on(self.cfg.general.mac_alerts);
+                if !self.cfg.general.mac_alerts {
+                    crate::alerts::close_all();
+                }
                 crate::launcher::ask_siri_menu(self.cfg.launcher.ask_siri_menu);
                 crate::ui::set_white_beams(self.cfg.appearance.white_beams);
                 crate::haptic::set_enabled(self.cfg.general.haptics);
@@ -5108,6 +5116,16 @@ impl App {
         s.handle(&self.gfx, msg, wp, lp)
     }
 
+    /// p576: a Windows message box opened in another app: a macOS alert in its place.
+    pub fn alert_open(&mut self, h: isize) {
+        crate::alerts::open(&self.gfx, self.host.compositor.clone(), h);
+    }
+
+    /// p576: messages for a macOS alert's own window.
+    pub fn alert_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        crate::alerts::handle(&self.gfx, hwnd, msg, wp, lp)
+    }
+
     /// Messages for the radial menu's own window.
     pub fn radial_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let r = self.radial.as_mut()?;
@@ -5341,6 +5359,7 @@ impl App {
             }
             // p566: and the Siri window (it stayed frozen)
             crate::launcher::mac27::siri::recover(&self.gfx);
+            crate::alerts::recover(&self.gfx);
             self.snap_all = None;
             self.snap_pages = None;
             if let Ok(r) = Res::new(&self.gfx) {

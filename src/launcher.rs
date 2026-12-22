@@ -1466,7 +1466,9 @@ impl Launcher {
             }
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            let scale = dx as f32 / 96.0 * ui_scale * mac27::mini_k();
+            // p576: Siri's card can be made bigger or smaller by its corner (only while it shows)
+            mac27::note_ui(ui_scale);
+            let scale = dx as f32 / 96.0 * ui_scale * mac27::mini_k() * mac27::siri_zoom_now();
             let work = mi.rcWork;
             let (wpx, hpx) = (((W3 + 2.0 * mac27::wide_extra()) * scale).ceil() as i32, (FULL_H * scale).ceil() as i32);
             let x = (work.left + work.right) / 2 - wpx / 2;
@@ -1477,6 +1479,9 @@ impl Launcher {
                 y = (work.bottom - 8 - hpx).max(work.top + 8);
             }
             let (x, y) = mac27::anchored_origin(work.left, work.right, wpx, scale).unwrap_or((x, y));
+            // p576: where Siri's card was dragged to
+            let (sx, sy) = mac27::siri_shift_now();
+            let (x, y) = (x + sx, y + sy);
             let geom = (x, y, wpx, hpx);
             if geom != self.win_px || (scale - self.scale).abs() > 0.001 {
                 self.scale = scale;
@@ -2771,7 +2776,20 @@ impl Launcher {
                 }
                 Some(LRESULT(0))
             }
+            // p576: Siri's card is moved by dragging its glass, and sized by its lower right corner (a press that does
+            // not move still clicks as before)
+            WM_MOUSEMOVE if self.open && self.mac27_on() && self.sp_drag_move() => Some(LRESULT(0)),
+            WM_LBUTTONUP if self.open && self.mac27_on() && self.sp_drag_end() => Some(LRESULT(0)),
+            WM_SETCURSOR if self.open && self.mac27_on() && (lp.0 & 0xFFFF) == 1 && self.sp_corner_here() => {
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, IDC_SIZENWSE) {
+                        SetCursor(Some(c));
+                    }
+                }
+                Some(LRESULT(1))
+            }
             WM_LBUTTONDOWN if self.open && self.mac27_on() => {
+                self.sp_drag_begin(lp);
                 self.sp_down(lp);
                 Some(LRESULT(0))
             }

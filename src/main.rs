@@ -3,6 +3,7 @@
 #![deny(unreachable_patterns)]
 
 mod alcove;
+mod alerts;
 mod anim;
 mod app;
 mod appswitch;

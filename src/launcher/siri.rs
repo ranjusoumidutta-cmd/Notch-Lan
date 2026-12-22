@@ -161,7 +161,15 @@ struct Win {
     lights_on: bool,
     active: bool,
     zoom_from: Option<(i32, i32, i32, i32)>,
+    /// p576: an edge or corner being dragged to size the window: which (left 1, right 2, top 4, bottom 8), the window
+    /// where it was when the drag began, and the pointer then (pixels)
+    edge: Option<(u8, (i32, i32, i32, i32), (i32, i32))>,
 }
+
+/// p576: how near an edge (dips) the pointer sizes the window, and the smallest the window goes.
+const EDGE: f32 = 6.0;
+const MIN_W: f32 = 420.0;
+const MIN_H: f32 = 440.0;
 
 thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
@@ -169,6 +177,8 @@ thread_local! {
     static KEPT: RefCell<(u64, Vec<(String, String)>)> = const { RefCell::new((0, Vec::new())) };
     /// p563: the side list's width and whether it was put away (kept while the app runs).
     static SIDE_PREF: std::cell::Cell<(f32, bool)> = const { std::cell::Cell::new((SIDE_W, false)) };
+    /// p576: the size the window was last given by its edges (dips; kept while the app runs)
+    static SIZE_PREF: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -243,6 +253,11 @@ pub fn open(
     let split = aw as f32 / sc >= SPLIT_W + 60.0;
     let w_dips = if split { SPLIT_W } else { WIN_W };
     let h_dips = WIN_H.min((ah as f32 / sc) * 0.92);
+    // p576: the size it was last given, as far as the screen allows
+    let (w_dips, h_dips) = match SIZE_PREF.with(|c| c.get()) {
+        Some((w, h)) => (w.min(aw as f32 / sc - 16.0).max(MIN_W), h.min(ah as f32 / sc - 16.0).max(MIN_H)),
+        None => (w_dips, h_dips),
+    };
     let (px, py) = ((w_dips * sc).round() as i32, (h_dips * sc).round() as i32);
     let (x, y) = (ax + (aw - px) / 2, ay + (ah - py) / 2);
     let Ok(hwnd) = create_window(x, y, px, py) else { return };
@@ -309,6 +324,7 @@ pub fn open(
         lights_on: false,
         active: true,
         zoom_from: None,
+        edge: None,
     };
     if chats {
         win.show_list();
@@ -479,8 +495,22 @@ impl Win {
                 // p563: the side list's edge (dragged to size it), and the side list while it peeks in, are the window's
                 // own (not the handle)
                 let side = self.near_div(x, y) || (self.peek_on && x < self.side_w);
+                // p576: the edges and corners size the window (its own, not the handle)
+                if self.edge.is_some() || self.edge_at(x, y) != 0 {
+                    return (Some(LRESULT(1)), false);
+                }
                 // the header is a handle: Windows moves the window itself
                 (Some(LRESULT(if y < HEAD && !on_button && !side { 2 } else { 1 })), false)
+            }
+            WM_LBUTTONUP if self.edge.is_some() => {
+                // p576: the end of sizing the window: the size is kept for the next window
+                self.edge = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                SIZE_PREF.with(|c| c.set(Some((self.w, self.h))));
+                self.draw(gfx);
+                (Some(LRESULT(0)), false)
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.pt(lp);
@@ -800,6 +830,20 @@ impl Win {
             // p563: the side list's edge is dragged to size it
             WM_LBUTTONDOWN => {
                 let (x, y) = self.pt(lp);
+                // p576: an edge or a corner: the window is sized with the pointer
+                let e = self.edge_at(x, y);
+                if e != 0 {
+                    let mut wr = windows::Win32::Foundation::RECT::default();
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetWindowRect(self.hwnd, &mut wr);
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetCapture(self.hwnd);
+                    }
+                    self.edge = Some((e, (wr.left, wr.top, wr.right, wr.bottom), (pt.x, pt.y)));
+                    self.zoom_from = None;
+                    return (Some(LRESULT(0)), false);
+                }
                 if self.near_div(x, y) {
                     self.side_drag = true;
                     unsafe {
@@ -810,6 +854,10 @@ impl Win {
                 (None, false)
             }
             // p566: the three lights show their signs while the pointer is over them
+            WM_MOUSEMOVE if self.edge.is_some() => {
+                self.edge_drag(gfx);
+                (Some(LRESULT(0)), false)
+            }
             WM_MOUSEMOVE if !self.split => {
                 let (x, y) = self.pt(lp);
                 self.track_leave();
@@ -885,6 +933,28 @@ impl Win {
                 if redraw {
                     self.draw(gfx);
                 }
+                (Some(LRESULT(0)), false)
+            }
+            // p576: the sizing pointer over the edges and corners
+            WM_SETCURSOR if (lp.0 & 0xFFFF) == 1 && (self.edge.is_some() || self.edge_here() != 0) => {
+                let e = self.edge.map_or_else(|| self.edge_here(), |d| d.0);
+                let which = match e {
+                    5 | 10 => IDC_SIZENWSE,
+                    6 | 9 => IDC_SIZENESW,
+                    1 | 2 => IDC_SIZEWE,
+                    _ => IDC_SIZENS,
+                };
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, which) {
+                        SetCursor(Some(c));
+                    }
+                }
+                (Some(LRESULT(1)), false)
+            }
+            WM_CAPTURECHANGED if self.edge.is_some() => {
+                self.edge = None;
+                SIZE_PREF.with(|c| c.set(Some((self.w, self.h))));
+                self.draw(gfx);
                 (Some(LRESULT(0)), false)
             }
             WM_SETCURSOR if (lp.0 & 0xFFFF) == 1 && self.split => {
@@ -1012,6 +1082,79 @@ impl Win {
         self.h = h as f32 / self.scale;
         self.side_w = self.side_w.clamp(SIDE_MIN, SIDE_MAX.min(self.w - 380.0).max(SIDE_MIN));
         self.lights_on = false;
+        self.draw(gfx);
+    }
+
+    /// p576: which edges the pointer at (`x`, `y`) is on (left 1, right 2, top 4, bottom 8; 0 none). The corners
+    /// reach a little further in, so they are easy to catch.
+    fn edge_at(&self, x: f32, y: f32) -> u8 {
+        if x < -1.0 || y < -1.0 || x > self.w + 1.0 || y > self.h + 1.0 {
+            return 0;
+        }
+        let c = EDGE * 2.5;
+        let near = |d: f32, r: f32| d <= r;
+        let (l, r, t, b) = (x, self.w - x, y, self.h - y);
+        let corner = (near(l, c) || near(r, c)) && (near(t, c) || near(b, c));
+        let lim = if corner { c } else { EDGE };
+        let mut e = 0u8;
+        if near(l, lim) {
+            e |= 1;
+        } else if near(r, lim) {
+            e |= 2;
+        }
+        if near(t, lim) {
+            e |= 4;
+        } else if near(b, lim) {
+            e |= 8;
+        }
+        e
+    }
+
+    /// The edges the pointer is on right now.
+    fn edge_here(&self) -> u8 {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        self.edge_at(pt.x as f32 / self.scale, pt.y as f32 / self.scale)
+    }
+
+    /// p576: the window follows the pointer while an edge or corner is dragged (never smaller than it can be drawn).
+    fn edge_drag(&mut self, gfx: &Gfx) {
+        let Some((e, (l0, t0, r0, b0), (px, py))) = self.edge else { return };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (dx, dy) = (pt.x - px, pt.y - py);
+        let sc = self.scale;
+        let min_w = (if self.split { MIN_W.max(self.side_w + 380.0) } else { MIN_W } * sc).round() as i32;
+        let min_h = (MIN_H * sc).round() as i32;
+        let (mut l, mut t, mut r, mut b) = (l0, t0, r0, b0);
+        if e & 1 != 0 {
+            l = (l0 + dx).min(r0 - min_w);
+        }
+        if e & 2 != 0 {
+            r = (r0 + dx).max(l0 + min_w);
+        }
+        if e & 4 != 0 {
+            t = (t0 + dy).min(b0 - min_h);
+        }
+        if e & 8 != 0 {
+            b = (b0 + dy).max(t0 + min_h);
+        }
+        let (w, h) = (r - l, b - t);
+        if (w as f32 - self.w * sc).abs() < 0.5 && (h as f32 - self.h * sc).abs() < 0.5 {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, l, t, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let _ = self.host.resize(w, h);
+        self.w = w as f32 / sc;
+        self.h = h as f32 / sc;
+        self.side_w = self.side_w.clamp(SIDE_MIN, SIDE_MAX.min(self.w - 380.0).max(SIDE_MIN));
         self.draw(gfx);
     }
 

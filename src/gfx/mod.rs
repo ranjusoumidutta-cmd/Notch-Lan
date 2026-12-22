@@ -2051,6 +2051,12 @@ impl<'a> Painter<'a> {
         let r = Rect::new(r.x - ol, r.y - ol, r.w + 2.0 * ol, r.h + 2.0 * ol);
         // the corners as they are, the middle row and column stretched; the pieces meet on whole device pixels
         let snap = |v: f32| (v * sc).round() / sc;
+        // p576: the whole picture on whole device pixels too (half a pixel off, each corner was smeared across two
+        // pixels and the stretched edges did not meet it: the light caught oddly at the corners)
+        let r = {
+            let (x0, y0) = (snap(r.x), snap(r.y));
+            Rect::new(x0, y0, snap(r.right()) - x0, snap(r.bottom()) - y0)
+        };
         let cl = c / sc;
         let xl = snap(r.x + cl.min(r.w * 0.5));
         let xr = snap(r.right() - cl.min(r.w * 0.5)).max(xl);
@@ -2064,8 +2070,12 @@ impl<'a> Painter<'a> {
             if d[2] - d[0] > 0.01 && d[3] - d[1] > 0.01 && s[2] > s[0] && s[3] > s[1] {
                 let dst = D2D_RECT_F { left: d[0], top: d[1], right: d[2], bottom: d[3] };
                 let src = D2D_RECT_F { left: s[0], top: s[1], right: s[2], bottom: s[3] };
+                // p576: a one-pixel strip stretched along an edge is copied as it is (smoothed, it took in the colour of
+                // the corner pixels next to it, and the edge's light ran into the corners)
+                let thin = s[2] - s[0] <= 1.0 || s[3] - s[1] <= 1.0;
+                let mode = if thin { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_LINEAR };
                 unsafe {
-                    self.dc.DrawBitmap(&b, Some(&dst), a, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                    self.dc.DrawBitmap(&b, Some(&dst), a, mode, Some(&src), None);
                 }
             }
         };

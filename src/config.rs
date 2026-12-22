@@ -68,6 +68,8 @@ pub struct General {
     /// "notch" (always visible), "pill" (thin line when idle) or "hidden" (only on activity/hover).
     pub idle_style: String,
     pub start_with_windows: bool,
+    /// p576: Windows' plain message boxes (in any app) are shown as macOS alerts.
+    pub mac_alerts: bool,
 }
 
 impl Default for General {
@@ -85,6 +87,7 @@ impl Default for General {
             hide_in_fullscreen: true,
             idle_style: "notch".into(),
             start_with_windows: false,
+            mac_alerts: true,
         }
     }
 }
