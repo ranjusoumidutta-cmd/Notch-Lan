@@ -1,3 +1,6 @@
+//! p580: Windows' box is recognised by its program or its name, whatever its size when it appears, and what was seen
+//! is noted in notch.log.
+//!
 //! p579: an Apple-style "Open with" picker in place of Windows' "How do you want to open this file?" box.
 //!
 //! When Explorer's "Open with" box (Windows' own OpenWith program) appears, it is hidden at once, and the file it is
@@ -126,19 +129,27 @@ thread_local! {
     static SEEN: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     /// boxes waiting for the finder, and since when
     static WAITING: RefCell<Vec<(isize, Instant)>> = const { RefCell::new(Vec::new()) };
-    /// which programs are Windows' OpenWith (by process id; the last few asked)
-    static PIDS: RefCell<Vec<(u32, bool)>> = const { RefCell::new(Vec::new()) };
+    /// the programs' names (by process id; the last few asked)
+    static PIDS: RefCell<Vec<(u32, String)>> = const { RefCell::new(Vec::new()) };
+    /// p580: kinds of window already noted in the log
+    static NOTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Whether window `h` is the top window of Windows' "Open with" box (a quick look; a program's name is asked once).
+/// Whether window `h` is the top window of Windows' "Open with" box: a window of Windows' OpenWith program, or one
+/// called "Open With" or titled like that box (p580: whatever its size when it appears, as long as it is not
+/// minimised: OpenWith first makes a minimised stand-in window). A program's name is asked once.
 pub fn is_open_with(h: HWND) -> bool {
     unsafe {
-        if GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() {
+        if GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
             return false;
         }
-        let mut r = RECT::default();
-        let _ = GetWindowRect(h, &mut r);
-        if r.right - r.left < 200 || r.bottom - r.top < 150 {
+        let class = {
+            let mut buf = [0u16; 96];
+            let n = GetClassNameW(h, &mut buf);
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        };
+        // (menus, tooltips and the stand-in window are never the box)
+        if class.starts_with("#3276") || class.contains("Dummy") || class.contains("tooltips") {
             return false;
         }
         let mut pid = 0u32;
@@ -146,18 +157,58 @@ pub fn is_open_with(h: HWND) -> bool {
         if pid == 0 {
             return false;
         }
-        if let Some(b) = PIDS.with(|p| p.borrow().iter().find(|(x, _)| *x == pid).map(|(_, b)| *b)) {
-            return b;
-        }
-        let b = crate::alerts::exe_name(h).eq_ignore_ascii_case("OpenWith.exe");
-        PIDS.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.len() >= 12 {
-                p.remove(0);
+        let exe = match PIDS.with(|p| p.borrow().iter().find(|(x, _)| *x == pid).map(|(_, e)| e.clone())) {
+            Some(e) => e,
+            None => {
+                let e = crate::alerts::exe_name(h).to_lowercase();
+                PIDS.with(|p| {
+                    let mut p = p.borrow_mut();
+                    if p.len() >= 12 {
+                        p.remove(0);
+                    }
+                    p.push((pid, e.clone()));
+                });
+                e
             }
-            p.push((pid, b));
-        });
-        b
+        };
+        let title = {
+            let n = GetWindowTextLengthW(h).max(0) as usize;
+            let mut buf = vec![0u16; n + 1];
+            let got = GetWindowTextW(h, &mut buf).max(0) as usize;
+            String::from_utf16_lossy(&buf[..got])
+        };
+        let t = title.to_lowercase();
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        let (w, hh) = (r.right - r.left, r.bottom - r.top);
+        let opener = exe == "openwith.exe";
+        let named = class.eq_ignore_ascii_case("Open With")
+            || t.starts_with("open with")
+            || t.contains("how do you want to open")
+            || t.contains("select an app to open")
+            || t.contains("choose an app to open");
+        // p580: notes for notch.log, so a box that still slips past can be put right: each kind of window from the
+        // programs that can show the box is noted once (at most 25 in a run)
+        let watch =
+            opener || named || exe == "applicationframehost.exe" || (exe == "explorer.exe" && w >= 200 && hh >= 120);
+        if watch {
+            let key = format!("{exe}|{class}|{}", opener || named);
+            let first = NOTED.with(|n| {
+                let mut n = n.borrow_mut();
+                if n.len() >= 25 || n.contains(&key) {
+                    return false;
+                }
+                n.push(key);
+                true
+            });
+            if first {
+                crate::log!(
+                    "open with: a window appeared from {exe}: kind '{class}', title '{title}', {w} x {hh}{}",
+                    if opener || named { " (taken for the Open with box)" } else { "" }
+                );
+            }
+        }
+        (opener || named) && w >= 120 && hh >= 80
     }
 }
 
@@ -177,6 +228,14 @@ pub fn seen(h: HWND) {
         return;
     }
     let from = opened_from(h);
+    crate::log!(
+        "open with: Windows' Open with box appeared (opened from {}): it is hidden while the file and its apps are found",
+        match from {
+            From::Explorer(_) => "an Explorer window",
+            From::Desktop => "the desktop",
+            From::Other => "another app",
+        }
+    );
     unsafe {
         let _ = ShowWindowAsync(h, SW_HIDE);
     }

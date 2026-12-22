@@ -31,6 +31,10 @@
 //! anything else is done with it, so the Windows box is not seen while its words are read; the reader asks for all
 //! the words in one go. If the box is then left as Windows draws it after all, it is shown again at once.
 //!
+//! p580: a newer-style box's button is pressed through Windows' accessibility reader (as a screen reader presses it),
+//! not with the task dialog's own message: Explorer's rename warning is its own kind of box, where that message means
+//! something else.
+//!
 //! p579: Explorer's "Open with" box gets an Apple-style picker in its place (see openwith.rs); it is caught here,
 //! with the other boxes, and only while the macOS alerts are on.
 
@@ -86,9 +90,6 @@ static ON: AtomicBool = AtomicBool::new(false);
 static HOOK: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
 /// p577: the second watch (a window appeared)
 static HOOK2: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
-
-/// p578: a task dialog's own "press this button" message (TDM_CLICK_BUTTON)
-const TDM_CLICK_BUTTON: u32 = 0x0400 + 102;
 
 /// p578: what Windows' accessibility reader found in a task dialog: its lines of words and its buttons' names
 type TaskRead = Result<(Vec<String>, Vec<String>), String>;
@@ -256,7 +257,8 @@ unsafe extern "system" fn dlg_event(
         return;
     }
     // p579: Explorer's "Open with" box: an Apple-style picker stands in for it
-    if event == SHOWN && class_of(hwnd) != "#32770" && crate::openwith::is_open_with(hwnd) {
+    // (p580: whatever kind of window it is: on some Windows it may be a dialog box too)
+    if event == SHOWN && crate::openwith::is_open_with(hwnd) {
         crate::openwith::seen(hwnd);
         return;
     }
@@ -561,6 +563,51 @@ fn read_task(panel: isize) -> TaskRead {
                 return Err(format!("it has {what} in it"));
             }
             Ok((lines, btns))
+        })();
+        if inited {
+            CoUninitialize();
+        }
+        out
+    }
+}
+
+/// p580: press the button called `label` in box `dlg` as a screen reader does (Windows' accessibility reader).
+fn invoke_button(dlg: isize, label: &str) -> Result<(), String> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
+        UIA_ControlTypePropertyId, UIA_InvokePatternId,
+    };
+    let e = |what: &str, x: windows::core::Error| format!("{what} ({:#x})", x.code().0);
+    unsafe {
+        let inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let out = (|| {
+            let ua: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|x| e("it would not start", x))?;
+            let root = ua.ElementFromHandle(HWND(dlg as _)).map_err(|x| e("the box was not found", x))?;
+            let cond = ua
+                .CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &windows::Win32::System::Variant::VARIANT::from(UIA_ButtonControlTypeId.0),
+                )
+                .map_err(|x| e("it would not start", x))?;
+            let all = root.FindAll(TreeScope_Descendants, &cond).map_err(|x| e("no buttons were found", x))?;
+            let n = all.Length().unwrap_or(0);
+            let want = plain(label);
+            for i in 0..n {
+                let Ok(el) = all.GetElement(i) else { continue };
+                let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                if !plain(&name).eq_ignore_ascii_case(&want) {
+                    continue;
+                }
+                let inv: IUIAutomationInvokePattern = el
+                    .GetCurrentPatternAs(UIA_InvokePatternId)
+                    .map_err(|x| e("the button cannot be pressed this way", x))?;
+                return inv.Invoke().map_err(|x| e("the press was refused", x));
+            }
+            Err(format!("no button called '{want}' among {n}"))
         })();
         if inited {
             CoUninitialize();
@@ -1091,9 +1138,25 @@ impl Alert {
         let Some(b) = self.btns.get(i) else { return };
         unsafe {
             if self.task {
-                // p578: a task dialog is pressed with its own message (the alert waits to see it close)
-                let _ =
-                    PostMessageW(Some(HWND(self.orig as _)), TDM_CLICK_BUTTON, WPARAM(b.id as u16 as usize), LPARAM(0));
+                // p580: a newer-style box's button is pressed as a screen reader presses it (Windows' accessibility
+                // reader, by the button's name), on a thread of its own. Not with the task dialog's own "press this
+                // button" message any more: Explorer's rename warning only looks like a task dialog, and in its own
+                // box that message means something else (the rename went back after Yes). If the reader cannot, the
+                // button itself is clicked. The alert waits to see the box close.
+                let (dlg, bh, label, id) = (self.orig, b.hwnd, b.label.clone(), b.id);
+                let started = std::thread::Builder::new().name("alert press".into()).spawn(move || {
+                    let how = match invoke_button(dlg, &label) {
+                        Ok(()) => "Windows' accessibility reader".to_string(),
+                        Err(why) => {
+                            let _ = PostMessageW(Some(HWND(bh as _)), BM_CLICK, WPARAM(0), LPARAM(0));
+                            format!("a click on the button itself (the reader could not: {why})")
+                        }
+                    };
+                    crate::log!("alerts: pressed '{label}' (id {id}) in a newer-style box with {how}");
+                });
+                if started.is_err() {
+                    let _ = PostMessageW(Some(HWND(bh as _)), BM_CLICK, WPARAM(0), LPARAM(0));
+                }
                 self.pressed = Some((Instant::now(), i, false));
             } else {
                 let _ =
@@ -1128,14 +1191,15 @@ impl Alert {
                         return (Some(LRESULT(0)), !self.k().1);
                     }
                     let ms = t.elapsed().as_millis();
-                    if ms > 350 && !again {
+                    // (p580: still open: the button itself is clicked, the same button, never another way)
+                    if ms > 700 && !again {
                         if let Some(b) = self.btns.get(i) {
                             unsafe {
                                 let _ = PostMessageW(Some(HWND(b.hwnd as _)), BM_CLICK, WPARAM(0), LPARAM(0));
                             }
                         }
                         self.pressed = Some((t, i, true));
-                    } else if ms > 1200 {
+                    } else if ms > 1800 {
                         crate::log!(
                             "alerts: a press did not reach the box from {}: it shows again as Windows draws it",
                             exe_name(oh)
