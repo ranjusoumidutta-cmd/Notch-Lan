@@ -1199,8 +1199,9 @@ fn parse_stl(b: &[u8]) -> Option<Vec<[f32; 3]>> {
     };
     if binary {
         let n = (b.len() - 84) / 50;
-        // very big models: keep an even sample of the triangles
-        let step = (n / 12_000).max(1);
+        // very big models: keep an even sample of the triangles (p586: more of them, now that they are drawn by a
+        // renderer of its own)
+        let step = (n / 40_000).max(1);
         for t in (0..n).step_by(step) {
             let o = 84 + t * 50 + 12;
             for k in 0..3 {
@@ -1220,6 +1221,12 @@ fn parse_stl(b: &[u8]) -> Option<Vec<[f32; 3]>> {
             }
         }
         v.truncate(v.len() / 3 * 3);
+        // (p586: a big text STL keeps an even sample too)
+        let n = v.len() / 3;
+        let step = (n / 40_000).max(1);
+        if step > 1 {
+            v = (0..n).step_by(step).flat_map(|t| [v[t * 3], v[t * 3 + 1], v[t * 3 + 2]]).collect();
+        }
     }
     if v.len() < 3 {
         return None;
@@ -5153,10 +5160,7 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
         (1.0, 0.50),
     ];
     // p561: Siri's card: black over its top, then a long, deep fade (measured on Apple's: still dark at 40%)
-    // p584: and it stays dark under the words all the way down (the thinking dots and the newest answer sit low on
-    // the card, and a clear bottom let the window behind show through them as a smeared blur)
-    // p585: the same dark all the way down: anything lighter let the window behind show through as blurred lines
-    let soft = black_soft(0.95, 0.50, 0.97, floor.max(0.95 * card.clamp(0.0, 1.0)));
+    let soft = black_soft(0.95, 0.34, 0.86, floor);
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
         for w in st.windows(2) {
             if u <= w[1].0 {
@@ -6861,13 +6865,52 @@ const CLEAR_RIM: [(f32, Color); 5] = [
     (1.0, Color::rgba(1.0, 1.0, 1.0, 0.62)),
 ];
 
-/// The 3D model: lit triangles (or, for a very big model, its edges), seen from `yaw`/`pitch`.
+thread_local! {
+    /// p586: the 3D model's last picture and what it was drawn for (model, turn, zoom, size): it is drawn again only
+    /// when one of those changes, so a model that stands still costs nothing but showing the picture.
+    static MODEL_PIX: std::cell::RefCell<Option<([u64; 4], usize, usize, Vec<u32>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// p586: lets go of the 3D model's picture (Quick Look closed).
+fn model_pix_free() {
+    MODEL_PIX.with(|c| c.borrow_mut().take());
+}
+
+/// The 3D model, seen from `yaw`/`pitch`: p586: every triangle filled in colour (a soft blue that turns violet lower
+/// down), lit from above and the left with a little shine, drawn by a small renderer of its own into one picture
+/// (with a depth buffer, so it is right however the triangles lie). The picture is kept while nothing changes.
 fn draw_model(p: &mut Painter, v: &[[f32; 3]], area: Rect, yaw: f32, pitch: f32, zoom: f32) {
+    // (a little finer than the screen's pixels, so the edges come out smooth when it is shown at its size)
+    let k = (p.scale * 1.25).clamp(1.0, 3.0);
+    let w = ((area.w * k) as usize).clamp(8, 1400);
+    let h = ((area.h * k) as usize).clamp(8, 1000);
+    let key = [
+        v.as_ptr() as u64 ^ ((v.len() as u64) << 40),
+        (u64::from(yaw.to_bits()) << 32) | u64::from(pitch.to_bits()),
+        u64::from(zoom.to_bits()),
+        ((w as u64) << 32) | h as u64,
+    ];
+    MODEL_PIX.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.as_ref().is_none_or(|e| e.0 != key) {
+            let px = raster_model(v, w, h, yaw, pitch, zoom);
+            *c = Some((key, w, h, px));
+        }
+        if let Some((_, w, h, px)) = c.as_ref() {
+            p.draw_pixels(area, *w, *h, px, 1.0);
+        }
+    });
+}
+
+/// p586: the model drawn into `w` x `h` pixels (premultiplied BGRA, clear where there is no model).
+fn raster_model(v: &[[f32; 3]], w: usize, h: usize, yaw: f32, pitch: f32, zoom: f32) -> Vec<u32> {
+    let mut px = vec![0u32; w * h];
+    let mut zb = vec![f32::NEG_INFINITY; w * h];
     let n = v.len() / 3;
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
-    let scale = area.w.min(area.h) * 0.40 * zoom;
-    let (ox, oy) = (area.cx(), area.cy());
+    let scale = w.min(h) as f32 * 0.40 * zoom;
+    let (ox, oy) = (w as f32 * 0.5, h as f32 * 0.5);
     let rot = |q: &[f32; 3]| -> [f32; 3] {
         let x = q[0] * cy + q[2] * sy;
         let z = -q[0] * sy + q[2] * cy;
@@ -6875,49 +6918,68 @@ fn draw_model(p: &mut Painter, v: &[[f32; 3]], area: Rect, yaw: f32, pitch: f32,
         let z = q[1] * sp + z * cp;
         [x, y, z]
     };
-    let fill = n <= 900;
-    let step = if fill { 1 } else { (n / 2400).max(1) };
-    // (depth, triangle) back to front
-    let mut order: Vec<(f32, usize)> = Vec::with_capacity(n / step + 1);
-    let mut pts: Vec<[[f32; 3]; 3]> = Vec::with_capacity(n / step + 1);
-    for t in (0..n).step_by(step) {
+    // the light (from above, the left and a little in front) and the half-way vector for the shine
+    let norm = |a: [f32; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let light = norm([-0.45, 0.70, 0.55]);
+    let half = norm([light[0], light[1], light[2] + 1.0]);
+    for t in 0..n {
         let a = rot(&v[t * 3]);
         let b = rot(&v[t * 3 + 1]);
         let c = rot(&v[t * 3 + 2]);
-        order.push(((a[2] + b[2] + c[2]) / 3.0, pts.len()));
-        pts.push([a, b, c]);
-    }
-    order.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let scr = |q: &[f32; 3]| (ox + q[0] * scale, oy - q[1] * scale);
-    for (_, i) in order {
-        let [a, b, c] = pts[i];
         let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let mut nrm = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
-        let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-9);
-        for x in nrm.iter_mut() {
-            *x /= len;
+        let q = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let mut nr = norm([u[1] * q[2] - u[2] * q[1], u[2] * q[0] - u[0] * q[2], u[0] * q[1] - u[1] * q[0]]);
+        // (both sides are lit: STL files do not always wind their triangles the same way)
+        if nr[2] < 0.0 {
+            nr = [-nr[0], -nr[1], -nr[2]];
         }
-        // light from above, left and the viewer
-        let lit = (nrm[0] * -0.35 + nrm[1] * 0.5 + nrm[2] * 0.8).abs();
-        let (pa, pb, pc) = (scr(&a), scr(&b), scr(&c));
-        if fill {
-            let l = 0.18 + 0.82 * lit;
-            if let Some(g) = p.path(|bd| {
-                bd.move_to(pa.0, pa.1);
-                bd.line_to(pb.0, pb.1);
-                bd.line_to(pc.0, pc.1);
-                bd.close();
-            }) {
-                p.fill_geometry(&g, Color::rgba(0.62 * l, 0.72 * l, 0.95 * l, 1.0));
+        let dif = (nr[0] * light[0] + nr[1] * light[1] + nr[2] * light[2]).max(0.0);
+        let spec = (nr[0] * half[0] + nr[1] * half[1] + nr[2] * half[2]).max(0.0).powi(28);
+        // its colour: a soft blue at the top turning violet lower down (by the triangle's height on the screen)
+        let hy = (((a[1] + b[1] + c[1]) / 3.0) * 0.5 + 0.5).clamp(0.0, 1.0);
+        let base = [0.62 + 0.10 * (1.0 - hy), 0.50 + 0.22 * hy, 0.98];
+        let lit = 0.24 + 0.70 * dif;
+        let ch = |i: usize| ((base[i] * lit + 0.45 * spec).min(1.0) * 255.0) as u32;
+        let col = 0xFF00_0000 | (ch(0) << 16) | (ch(1) << 8) | ch(2);
+        let (x0, y0) = (ox + a[0] * scale, oy - a[1] * scale);
+        let (x1, y1) = (ox + b[0] * scale, oy - b[1] * scale);
+        let (x2, y2) = (ox + c[0] * scale, oy - c[1] * scale);
+        let area2 = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if area2.abs() < 1e-6 {
+            continue;
+        }
+        let minx = x0.min(x1).min(x2).floor().max(0.0) as i32;
+        let maxx = x0.max(x1).max(x2).ceil().min(w as f32 - 1.0) as i32;
+        let miny = y0.min(y1).min(y2).floor().max(0.0) as i32;
+        let maxy = y0.max(y1).max(y2).ceil().min(h as f32 - 1.0) as i32;
+        if minx > maxx || miny > maxy {
+            continue;
+        }
+        let inv = 1.0 / area2;
+        for py in miny..=maxy {
+            let fy = py as f32 + 0.5;
+            let row = py as usize * w;
+            for pxx in minx..=maxx {
+                let fx = pxx as f32 + 0.5;
+                let w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * inv;
+                let w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * inv;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
+                let i = row + pxx as usize;
+                if z > zb[i] {
+                    zb[i] = z;
+                    px[i] = col;
+                }
             }
-        } else {
-            let col = Color::white(0.10 + 0.30 * lit);
-            p.line(pa.0, pa.1, pb.0, pb.1, 0.6, col);
-            p.line(pb.0, pb.1, pc.0, pc.1, 0.6, col);
-            p.line(pc.0, pc.1, pa.0, pa.1, 0.6, col);
         }
     }
+    px
 }
 
 /// The mic: dim when idle, a pulsing white glow while it listens. Returns where it can be clicked.
@@ -7987,6 +8049,7 @@ impl Launcher {
     fn sp_look_free(&mut self) {
         self.sp.look_gone = None;
         self.sp.look_at = None;
+        model_pix_free();
         if let Some(l) = self.sp.look.take() {
             match l.body {
                 LookBody::Pdf(pdf) => {
@@ -9732,7 +9795,10 @@ impl Launcher {
             // the sliders set how dark and frosted the glass over it is
             // the blur sits exactly under what is drawn: the same scale as the drawing, about the same points
             let os = launch_scale(e);
-            let mut glass = vec![(map(scale_about(shape, os, ox, oy)), shape_r * os * sc, e)];
+            // p586: the thinking capsule has no live glass under it (a solid dark capsule, as Apple's): the live blur
+            // left a blurred box round it, wider than the capsule, smearing what was behind
+            let no_glass = self.sp.a_work.clamp(0.0, 1.0) * if self.sp.phase == Phase::Siri { 0.0 } else { 1.0 };
+            let mut glass = vec![(map(scale_about(shape, os, ox, oy)), shape_r * os * sc, e * (1.0 - no_glass))];
             if lh > 8.0 {
                 let pr_s = scale_about(scale_about(pr, pgrow, pr.cx(), pr.y + 6.0).translate(0.0, pdy), os, ox, oy);
                 glass.push((map(pr_s), pan_r * pgrow * os * sc, e * pv));
@@ -10286,11 +10352,10 @@ impl Launcher {
                         shape.x,
                         shape.right(),
                         &[
-                            // p584: dark enough that nothing behind it shows through as a blur
-                            (0.0, Color::black(0.92)),
-                            (0.35, Color::black(0.88)),
-                            (0.7, Color::black(0.85)),
-                            (1.0, Color::black(0.82)),
+                            // p586: a solid dark capsule (nothing behind it shows through)
+                            (0.0, Color::rgba(0.04, 0.04, 0.045, 0.97)),
+                            (0.5, Color::rgba(0.06, 0.06, 0.065, 0.96)),
+                            (1.0, Color::rgba(0.08, 0.08, 0.085, 0.96)),
                         ],
                     );
                 }
