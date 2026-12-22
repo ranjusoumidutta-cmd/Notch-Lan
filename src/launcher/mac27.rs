@@ -9559,6 +9559,28 @@ impl Launcher {
             // p584: Quick Look over the launcher
             r = r.union(&self.sp_look_rect());
         }
+        // p586: while it thinks, the window is cut to the capsule itself: a box of blur showed round it, wider than the
+        // capsule (as wide as the room the window keeps for its shadow), and nothing outside the capsule can show now
+        if self.sp.phase == Phase::Working && self.sp.voice.is_none() && self.sp.look.is_none() {
+            let shape = Rect::new(cx - s.w * 0.5, s.top, s.w, s.h);
+            SP_HIT.with(|h| h.set((shape.x, shape.y, shape.w, shape.h)));
+            let l = (((ex() + shape.x) * sc).floor() as i32).max(0);
+            let t = ((shape.y * sc).floor() as i32).max(0);
+            let rt = (((ex() + shape.right()) * sc).ceil() as i32).min(wpx);
+            let b = ((shape.bottom() * sc).ceil() as i32).min(hpx);
+            // (a mark that it is the capsule's cut, so the usual box is set again as soon as the thinking ends)
+            let key = (l, t, rt, -b);
+            if self.sp.reg == key {
+                return;
+            }
+            self.sp.reg = key;
+            let d = (b - t).max(2);
+            unsafe {
+                let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(l, t, rt + 1, b + 1, d, d);
+                SetWindowRgn(self.hwnd, Some(rgn), false);
+            }
+            return;
+        }
         // p553: room round the glass for its soft shadow (wider at the sides, the most below)
         SP_HIT.with(|h| h.set((r.x, r.y, r.w, r.h)));
         let (ps, pt, pb) = (((34.0 * sc) as i32).max(14), ((16.0 * sc) as i32).max(14), ((50.0 * sc) as i32).max(14));
@@ -9568,7 +9590,8 @@ impl Launcher {
         let b = ((r.bottom() * sc).ceil() as i32 + pb).min(hpx);
         // the shape changes smoothly: only renew the region when it moved a few pixels
         let (ol, ot, or, ob) = self.sp.reg;
-        if (l - ol).abs() < 6 && (t - ot).abs() < 6 && (rt - or).abs() < 6 && (b - ob).abs() < 6 && ol >= 0 {
+        // (after the capsule's cut, always set again)
+        if ob >= 0 && (l - ol).abs() < 6 && (t - ot).abs() < 6 && (rt - or).abs() < 6 && (b - ob).abs() < 6 && ol >= 0 {
             return;
         }
         self.sp.reg = (l, t, rt, b);
@@ -10616,7 +10639,13 @@ impl Launcher {
                 // p567: as macOS 27's: the two best hits' icons at its left (the second peeking out behind the first), then
                 // the words; when the best hits change, the old icons shrink away and the new ones pop in (one that only
                 // changed places slides there)
-                if panel == Panel::None && !self.query.trim().is_empty() && !self.hits.is_empty() && self.sp.ck > 0.01 {
+                // (p587: never while Siri thinks: its outline could linger round the capsule)
+                if self.sp.phase == Phase::Find
+                    && panel == Panel::None
+                    && !self.query.trim().is_empty()
+                    && !self.hits.is_empty()
+                    && self.sp.ck > 0.01
+                {
                     let k = glide(self.sp.ck);
                     let c = Rect::new(cx - 68.0, shape.bottom() + 8.0 - 8.0 * (1.0 - k), 136.0, 30.0);
                     p.alpha = base * a_find * k;
