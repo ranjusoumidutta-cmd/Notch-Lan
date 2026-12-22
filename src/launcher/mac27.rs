@@ -493,8 +493,26 @@ impl Hot {
 }
 
 /// The Quick Look card.
-const LOOK_W: f32 = 440.0;
-const LOOK_H: f32 = 430.0;
+/// p584: how long Quick Look takes to pop open out of the results, and to shrink back into them (seconds; the video)
+const LOOK_OPEN_T: f32 = 0.24;
+const LOOK_SHUT_T: f32 = 0.17;
+
+/// p584: how far Quick Look has come: where it is between the results and its place (0 - 1), how big (its scale),
+/// and how solid. `t` is the time since it opened; `gone` the time since it began to go.
+fn look_pop(t: f32, gone: Option<f32>) -> (f32, f32, f32) {
+    if let Some(g) = gone {
+        let v = (g / LOOK_SHUT_T).clamp(0.0, 1.0);
+        let sm = v * v * (3.0 - 2.0 * v);
+        let fade = ((v - 0.30) / 0.70).clamp(0.0, 1.0);
+        return (1.0 - sm, 1.0 - 0.42 * v * v, 1.0 - fade * fade * (3.0 - 2.0 * fade));
+    }
+    let u = (t / LOOK_OPEN_T).clamp(0.0, 1.0);
+    // (a touch past full size, then back: as the video's frames)
+    let c1 = 0.7;
+    let e = 1.0 + (c1 + 1.0) * (u - 1.0).powi(3) + c1 * (u - 1.0).powi(2);
+    let m = 1.0 - (1.0 - u).powi(3);
+    (m, 0.55 + 0.45 * e, (t / 0.05).clamp(0.0, 1.0))
+}
 /// The words of the capsule while it waits, and how wide the capsule is for each.
 
 fn label_text(stage: usize, _q: &str) -> String {
@@ -1125,6 +1143,38 @@ struct Look {
     /// p569: what a model is like (its size, volume and area), and how near it is
     facts: String,
     zoom: f32,
+    /// p584: what its button says ("Open with Notepad", as Apple's "Open with TextEdit")
+    open_with: String,
+}
+
+/// p584: the name of the program that opens files like `path` ("Notepad"), when Windows knows one.
+fn opener_name(path: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{
+        AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYAPPNAME,
+    };
+    let ext = ext_of(path);
+    if ext.is_empty() {
+        return None;
+    }
+    let dotted: Vec<u16> = format!(".{ext}").encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 260];
+    let mut n = buf.len() as u32;
+    let hr = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            windows::core::PCWSTR(dotted.as_ptr()),
+            windows::core::PCWSTR::null(),
+            Some(windows::core::PWSTR(buf.as_mut_ptr())),
+            &mut n,
+        )
+    };
+    if hr.is_err() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let name = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    (!name.is_empty() && name.chars().count() <= 40).then_some(name)
 }
 
 fn size_text(n: u64) -> String {
@@ -1370,7 +1420,23 @@ fn build_look(h: &Hit, hwnd: isize) -> Look {
         }
         LookBody::Plain(dragdrop::thumbnail(path, 256))
     };
-    Look { name: h.name.clone(), sub, body, scroll: 0.0, max_scroll: 0.0, yaw: 0.6, pitch: 0.35, facts, zoom: 1.0 }
+    let open_with = match h.kind {
+        Kind::File => opener_name(path).map(|a| format!("Open with {a}")).unwrap_or_else(|| "Open".to_string()),
+        Kind::Folder => "Open in File Explorer".to_string(),
+        _ => "Open".to_string(),
+    };
+    Look {
+        name: h.name.clone(),
+        sub,
+        body,
+        scroll: 0.0,
+        max_scroll: 0.0,
+        yaw: 0.6,
+        pitch: 0.35,
+        facts,
+        zoom: 1.0,
+        open_with,
+    }
 }
 
 /// The speech recognizer that ships with Windows, run through PowerShell: it prints what it hears as it
@@ -1485,7 +1551,7 @@ static APPS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// What Siri can do on this PC: (name, what it does, the argument, its type, a hint). A tool without an argument has
 /// an empty argument name.
-const TOOLS: [(&str, &str, &str, &str, &str); 26] = [(
+const TOOLS: [(&str, &str, &str, &str, &str); 27] = [(
         "search_files",
         "Search the files and folders on the user's PC by words in their name. Returns full paths.",
         "query",
@@ -1493,7 +1559,23 @@ const TOOLS: [(&str, &str, &str, &str, &str); 26] = [(
         "words from the name",
     ),
     ("list_folder", "List what is inside a folder on the user's PC.", "path", "string", "the full folder path"),
-    ("read_text_file", "Read the start of a text file on the user's PC.", "path", "string", "the full file path"),
+    // p584: what a file is about, not only its name (Windows' own search index, which reads inside Word files, PDFs and
+    // the like, and a look through the plain text files)
+    (
+        "search_file_contents",
+        "Search inside the user's documents for what they are about (the words in them, not only their names): Word \
+         files, PDFs, slides, text files and more, in all of the user's folders. Returns full paths, best first.",
+        "query",
+        "string",
+        "a few words about the topic, for example history Canada",
+    ),
+    (
+        "read_text_file",
+        "Read the start of a file on the user's PC: text files, and the words of Word, PowerPoint and PDF files.",
+        "path",
+        "string",
+        "the full file path",
+    ),
     (
         "open_app",
         "Open (launch) an app on the user's PC by its name.",
@@ -1720,6 +1802,196 @@ fn ps_b64(data: &[u8]) -> String {
         s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
     }
     s
+}
+
+/// p584: the words that matter in a question about what a file is about ("the history of Canada" -> history, canada).
+fn topic_words(q: &str) -> Vec<String> {
+    const SKIP: [&str; 34] = [
+        "a",
+        "an",
+        "the",
+        "of",
+        "about",
+        "on",
+        "in",
+        "for",
+        "to",
+        "and",
+        "or",
+        "my",
+        "me",
+        "find",
+        "document",
+        "documents",
+        "file",
+        "files",
+        "doc",
+        "docs",
+        "paper",
+        "essay",
+        "report",
+        "that",
+        "is",
+        "was",
+        "with",
+        "some",
+        "any",
+        "this",
+        "those",
+        "these",
+        "i",
+        "wrote",
+    ];
+    q.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 1 && !SKIP.contains(w))
+        .map(|w| w.to_string())
+        .take(8)
+        .collect()
+}
+
+/// p584: Word, PowerPoint, OpenDocument and PDF files (their words are read out of them, see `doc_text`).
+fn is_office_doc(path: &str) -> bool {
+    matches!(ext_of(path).as_str(), "docx" | "docm" | "pptx" | "odt" | "pdf" | "rtf")
+}
+
+/// p584: the words inside a Word, PowerPoint, OpenDocument, RTF or PDF file (the start of them), read by PowerShell:
+/// the XML inside the zip for the Office kinds, Windows' own PDF reader for PDFs.
+fn doc_text(path: &str) -> Option<String> {
+    let lit = path.replace('\'', "''");
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$p = '{lit}'
+$ext = [System.IO.Path]::GetExtension($p).ToLower()
+if ($ext -eq '.pdf') {{
+  $s = ''
+  try {{
+    $cmd = New-Object -ComObject ADODB.Connection
+    $cmd.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
+    $u = 'file:' + $p.Replace('\','/').Replace("'", "''")
+    $rs = $cmd.Execute("SELECT System.Search.AutoSummary FROM SYSTEMINDEX WHERE System.ItemUrl = '$u'")
+    if (-not $rs.EOF) {{ $s = [string]$rs.Fields.Item(0).Value }}
+  }} catch {{}}
+  if ($s) {{ [Console]::Out.Write($s) }} else {{ [Console]::Out.Write('(this PDF is not in the Windows search index; only its name and place are known)') }}
+  exit
+}}
+if ($ext -eq '.rtf') {{
+  $t = [System.IO.File]::ReadAllText($p)
+  $t = [regex]::Replace($t, '\\[a-z]+-?\d* ?|[{{}}]', '')
+  [Console]::Out.Write($t.Substring(0, [Math]::Min(12000, $t.Length)))
+  exit
+}}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [System.IO.Compression.ZipFile]::OpenRead($p)
+$sb = New-Object System.Text.StringBuilder
+foreach ($e in $z.Entries) {{
+  $n = $e.FullName
+  if ($n -eq 'word/document.xml' -or $n -eq 'content.xml' -or ($n -like 'ppt/slides/slide*.xml')) {{
+    $r = New-Object System.IO.StreamReader($e.Open())
+    $x = $r.ReadToEnd(); $r.Close()
+    $x = $x -replace '</w:p>|</a:p>|</text:p>', "`n"
+    $x = [regex]::Replace($x, '<[^>]+>', '')
+    $null = $sb.Append([System.Net.WebUtility]::HtmlDecode($x))
+    if ($sb.Length -gt 12000) {{ break }}
+  }}
+}}
+$z.Dispose()
+$t = $sb.ToString()
+[Console]::Out.Write($t.Substring(0, [Math]::Min(12000, $t.Length)))
+"#
+    );
+    let out = ps_run(&script, 20).ok()?;
+    let out = out.split("\n[errors]").next().unwrap_or("").trim().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+/// p584: the user's documents that are about `q` (best first): Windows' own search index, which has read inside Word
+/// files, PDFs, slides and the like in the user's folders, and then a look through the plain text files that are
+/// listed in `index`, for the words of the question. Each result: its name, its full path and a line from it.
+fn search_contents(q: &str, index: &[(String, String, bool)]) -> Vec<serde_json::Value> {
+    let words = topic_words(q);
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 1. Windows Search (everything it has indexed under the user's own folder; AppData left out)
+    let free = words.join(" ").replace('\'', "");
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$c = New-Object -ComObject ADODB.Connection
+$c.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
+$scope = 'file:' + $env:USERPROFILE.Replace('\','/')
+$q = "SELECT TOP 25 System.ItemPathDisplay, System.Search.AutoSummary FROM SYSTEMINDEX WHERE SCOPE='$scope' AND FREETEXT('{free}') AND System.ItemType <> 'Directory' AND NOT System.ItemPathDisplay LIKE '%\AppData\%' ORDER BY System.Search.Rank DESC"
+$rs = $c.Execute($q)
+while (-not $rs.EOF) {{
+  $sum = [string]$rs.Fields.Item(1).Value
+  $sum = ($sum -replace '\s+', ' ')
+  if ($sum.Length -gt 160) {{ $sum = $sum.Substring(0, 160) }}
+  [Console]::Out.WriteLine([string]$rs.Fields.Item(0).Value + "`t" + $sum)
+  $rs.MoveNext()
+}}
+"#
+    );
+    if let Ok(text) = ps_run(&script, 15) {
+        for line in text.lines() {
+            if line.starts_with("[errors]") {
+                break;
+            }
+            let (path, sum) = line.split_once('\t').unwrap_or((line, ""));
+            let path = path.trim();
+            if path.is_empty() || !Path::new(path).is_file() || !seen.insert(path.to_lowercase()) {
+                continue;
+            }
+            let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push(serde_json::json!({ "name": name, "path": path, "from_inside": sum.trim() }));
+            if out.len() >= 15 {
+                break;
+            }
+        }
+    }
+    // 2. the plain text files the launcher knows of (a few thousand at most, for a few seconds at most), scored by how
+    // many of the words are in them; and any file whose name holds the words
+    let start = Instant::now();
+    let mut scored: Vec<(usize, String, String)> = Vec::new();
+    const PLAIN: [&str; 9] = ["txt", "md", "markdown", "csv", "html", "htm", "json", "log", "tex"];
+    let mut looked = 0;
+    for (name, path, dir) in index {
+        if *dir || seen.contains(&path.to_lowercase()) {
+            continue;
+        }
+        let ln = name.to_lowercase();
+        let in_name = words.iter().filter(|w| ln.contains(w.as_str())).count();
+        if in_name == words.len() {
+            scored.push((100 + in_name, name.clone(), path.clone()));
+            continue;
+        }
+        if looked >= 4000 || start.elapsed().as_secs_f32() > 4.0 || !PLAIN.contains(&ext_of(path).as_str()) {
+            continue;
+        }
+        if path.to_lowercase().contains("\\appdata\\") {
+            continue;
+        }
+        looked += 1;
+        use std::io::Read;
+        let mut buf = vec![0u8; 64_000];
+        let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)) else { continue };
+        buf.truncate(n);
+        let text = String::from_utf8_lossy(&buf).to_lowercase();
+        let hits = words.iter().filter(|w| text.contains(w.as_str())).count();
+        if hits * 2 > words.len() && hits > 0 {
+            scored.push((hits, name.clone(), path.clone()));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, name, path) in scored.into_iter().take(15usize.saturating_sub(out.len()).max(5)) {
+        if seen.insert(path.to_lowercase()) {
+            out.push(serde_json::json!({ "name": name, "path": path }));
+        }
+    }
+    out
 }
 
 /// A PowerShell script, run hidden; what it printed, or why it failed. Stopped after `secs` seconds.
@@ -2083,6 +2355,19 @@ fn run_tool(name: &str, args: &serde_json::Value, index: &[(String, String, bool
                 Err(e) => serde_json::json!({ "error": e.to_string() }),
             }
         }
+        "search_file_contents" => {
+            let q = arg("query");
+            let found = search_contents(&q, index);
+            if found.is_empty() {
+                serde_json::json!({ "results": [], "note": "nothing found inside the documents; try other words, or search_files for words in the name" })
+            } else {
+                serde_json::json!({ "results": found })
+            }
+        }
+        "read_text_file" if is_office_doc(&arg("path")) => match doc_text(&arg("path")) {
+            Some(t) => serde_json::json!({ "text": t }),
+            None => serde_json::json!({ "error": "could not read the words of this file" }),
+        },
         "read_text_file" => {
             use std::io::Read;
             let path = arg("path");
@@ -3415,7 +3700,12 @@ pub(super) fn spawn_ai_att(
         let system = if files {
             format!(
                 "{} You are Siri on the user's Windows PC and may look through their files with the tools: search_files, \
-                 list_folder and read_text_file. When asked to find or open something, use them, then answer with the \
+                 search_file_contents, list_folder and read_text_file. To find a document by what it is about (for \
+                 example 'a document about the history of Canada'), call search_file_contents with a few topic words \
+                 and search_files with words its name might have, then read the most likely ones with read_text_file to \
+                 make sure. Look through the whole PC yourself: never ask the user which folder to look in. If nothing \
+                 fits, try other words (other spellings, related words) before saying you found nothing. \
+                 When asked to find or open something, use them, then answer with the \
                  full path of each file you found, one per line with nothing else on the line (the app shows a preview of \
                  each file itself). Before the list, say one short sentence. You can also act on the PC: open_app, \
                  open_path, open_url, set_volume, mute_speakers, mute_microphone, media, lock_screen, set_theme (dark or light \
@@ -4060,9 +4350,13 @@ pub(super) struct Spot {
     frows: Vec<Rect>,
     found_done: bool,
     back_siri: bool,
-    /// Quick Look, the last time Space was typed, and a drag on the 3D model (x, y, moved).
+    /// Quick Look, and a drag on the 3D model (x, y, moved).
     look: Option<Look>,
-    last_space: Option<Instant>,
+    /// p584: when Quick Look popped open, and when it began to shrink away (it is let go once it has gone)
+    look_at: Option<Instant>,
+    look_gone: Option<Instant>,
+    /// p584: the result being dragged out (its place in the list stays empty until it is dropped)
+    dragged: Option<String>,
     drag: Option<(f32, f32, bool)>,
     /// Voice typing.
     voice: Option<Voice>,
@@ -4184,7 +4478,9 @@ impl Spot {
             found_done: false,
             back_siri: false,
             look: None,
-            last_space: None,
+            look_at: None,
+            look_gone: None,
+            dragged: None,
             drag: None,
             voice: None,
             note: String::new(),
@@ -4279,8 +4575,9 @@ impl Spot {
                 }
                 (top_y(), self.label_w, WORK_H)
             }
-            Phase::Look => (ctop(), LOOK_W, LOOK_H),
-            Phase::Siri => {
+            // p584: the preview floats over the launcher, which stays as it was behind it
+            Phase::Look if !self.back_siri => (top_y(), pw(), PH + q_extra()),
+            Phase::Look | Phase::Siri => {
                 let h = if self.expanded {
                     CARD_MAX
                 } else {
@@ -4299,7 +4596,8 @@ impl Spot {
             Phase::Find => (1.0, 0.0, 0.0, 0.0),
             Phase::Working => (0.0, 1.0, 0.0, 0.0),
             Phase::Siri => (0.0, 0.0, 1.0, 0.0),
-            Phase::Look => (0.0, 0.0, 0.0, 1.0),
+            Phase::Look if self.back_siri => (0.0, 0.0, 1.0, 1.0),
+            Phase::Look => (1.0, 0.0, 0.0, 1.0),
         }
     }
 }
@@ -4801,7 +5099,9 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
         (1.0, 0.50),
     ];
     // p561: Siri's card: black over its top, then a long, deep fade (measured on Apple's: still dark at 40%)
-    let soft = black_soft(0.95, 0.34, 0.86, floor);
+    // p584: and it stays dark under the words all the way down (the thinking dots and the newest answer sit low on
+    // the card, and a clear bottom let the window behind show through them as a smeared blur)
+    let soft = black_soft(0.95, 0.50, 0.97, floor.max(0.72 * card.clamp(0.0, 1.0)));
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
         for w in st.windows(2) {
             if u <= w[1].0 {
@@ -6350,6 +6650,13 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
         p.fill_circle(cx, cy, rad, Color::white(0.05 * lk));
         lens_rims(p, cx, cy, rad, lk);
     }
+    // p584: lit like a bead of glass (see `button_body`), less so as it turns into a clear lens
+    if lk < 0.99 {
+        let a0 = p.alpha;
+        p.alpha = a0 * (1.0 - lk);
+        button_body(p, cx, cy, rad, false);
+        p.alpha = a0;
+    }
     // its rim: the real glass edge (handed over to the lens's as it comes in)
     p.glass_rim(r, rad, 0.85 * (1.0 - lk), GLASS_LIGHT);
 }
@@ -6366,7 +6673,8 @@ fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
     let hk = lhov(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0));
     p.fill_circle(cx, cy, rad, Color::white(0.10 + 0.07 * hk));
     dome(p, cx, cy, rad, 1.0);
-    glass_shadow(p, cx, cy, rad, 0.16);
+    // p584: it sits a little above the card (a deeper shadow under it)
+    glass_shadow(p, cx, cy, rad, 0.30);
 }
 
 /// p566: the rim of a round glass button, as Apple's measure (macOS 27, the Siri panel's buttons): the button itself is
@@ -6383,6 +6691,9 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
     }
     let base = p.alpha;
     p.alpha = base * k.min(1.0);
+    // p584: the body is lit like a bead of glass (macOS 27's round buttons): light pooled under the top edge, a soft
+    // shade toward the bottom, and a narrow glint of light just inside the top
+    button_body(p, cx, cy, rad, light);
     if let Some(g) = p.path(|b| {
         b.circle(cx, cy, rad, true);
         b.circle(cx, cy, (rad - 1.0).max(0.5), false);
@@ -6401,6 +6712,40 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
         p.fill_geometry_vgrad(&g, cy - rad, cy + rad, stops);
     }
     p.alpha = base;
+}
+
+/// p584: what makes a round button look 3D, as macOS 27's: a soft glow of light inside its upper half, a little shade
+/// in its lower half, and a thin bright crescent just under its top edge. A few plain fills (nothing at rest).
+pub(super) fn button_body(p: &mut Painter, cx: f32, cy: f32, rad: f32, light: bool) {
+    if rad < 3.0 {
+        return;
+    }
+    if let Some(g) = p.path(|b| b.circle(cx, cy, rad - 0.5, true)) {
+        let stops: &[(f32, Color)] = if light {
+            &[
+                (0.0, Color::white(0.55)),
+                (0.45, Color::white(0.0)),
+                (0.75, Color::black(0.0)),
+                (1.0, Color::black(0.06)),
+            ]
+        } else {
+            &[
+                (0.0, Color::white(0.13)),
+                (0.38, Color::white(0.035)),
+                (0.6, Color::black(0.0)),
+                (1.0, Color::black(0.16)),
+            ]
+        };
+        p.fill_geometry_vgrad(&g, cy - rad, cy + rad, stops);
+    }
+    // the glint: a thin crescent of light under the top edge (the outer circle less one dropped a little lower)
+    if let Some(g) = p.path(|b| {
+        b.circle(cx, cy, rad - 1.2, true);
+        b.circle(cx, cy + rad * 0.16, rad - 1.0, false);
+    }) {
+        let a = if light { 0.75 } else { 0.22 };
+        p.fill_geometry_vgrad(&g, cy - rad, cy, &[(0.0, Color::white(a)), (0.6, Color::white(0.0))]);
+    }
 }
 
 /// p566: a faint shadow under a round button, outside it only (a thin crescent below it), `a` how dark.
@@ -6679,7 +7024,9 @@ impl Launcher {
 
     /// What is dropped out of the pill right now.
     fn sp_panel(&self) -> Panel {
-        if self.sp.phase != Phase::Find || self.sp.voice.is_some() || self.sp.kmenu || mini() {
+        // (p584: the results stay behind Quick Look)
+        let looking = self.sp.phase == Phase::Look && !self.sp.back_siri;
+        if (self.sp.phase != Phase::Find && !looking) || self.sp.voice.is_some() || self.sp.kmenu || mini() {
             return Panel::None;
         }
         match self.sp.tool {
@@ -6785,6 +7132,8 @@ impl Launcher {
             || (self.sp.phase == Phase::Working && self.sp.label_t < 0.995)
             || grid_moving()
             || (self.sp.a_look - alk).abs() > 0.004
+            || self.sp.look_gone.is_some()
+            || self.sp.look_at.is_some_and(|t| t.elapsed().as_secs_f32() < LOOK_OPEN_T + 0.05)
             || (self.sp.w - w).abs() > 0.05
             || (self.sp.h - h).abs() > 0.05
             || (self.sp.a_find - af).abs() > 0.004
@@ -7532,14 +7881,9 @@ impl Launcher {
             return true;
         }
         if self.sp.phase == Phase::Siri && c == ' ' && self.query.is_empty() && !self.sp.found.is_empty() {
-            // two quick Spaces: a big preview of the chosen file
-            let now = Instant::now();
-            let fast = self.sp.last_space.is_some_and(|t| now.duration_since(t).as_millis() < 450);
-            self.sp.last_space = if fast { None } else { Some(now) };
-            if fast {
-                self.sp_look_found(self.sp.fsel);
-                self.draw(gfx);
-            }
+            // p584: one Space: a big preview of the chosen file
+            self.sp_look_found(self.sp.fsel);
+            self.draw(gfx);
             return true;
         }
         match self.sp.phase {
@@ -7568,25 +7912,16 @@ impl Launcher {
             self.sp.cats = false;
             self.sp.hi = 0;
         }
-        if c == ' ' && self.sp.phase == Phase::Find && !self.hits.is_empty() {
-            let now = Instant::now();
-            let fast = self.sp.last_space.is_some_and(|t| now.duration_since(t).as_millis() < 450);
-            self.sp.last_space = Some(now);
-            if fast {
-                // two quick Spaces: a big preview of the chosen result
-                self.sp.last_space = None;
-                let keep = self.sel;
-                if self.query.ends_with(' ') {
-                    self.query.pop();
-                    self.changed();
-                    if keep < self.hits.len() {
-                        self.sel = keep;
-                    }
-                }
-                self.sp_look_open();
-                self.draw(gfx);
-                return true;
-            }
+        // p584: in the results panel one Space opens Quick Look of the chosen result (as Apple's); it is not typed,
+        // so the results stay as they are and the chosen one stays chosen
+        if c == ' '
+            && self.sp.phase == Phase::Find
+            && !self.hits.is_empty()
+            && matches!(self.sp_panel(), Panel::Hits | Panel::Grid)
+        {
+            self.sp_look_open();
+            self.draw(gfx);
+            return true;
         }
         false
     }
@@ -7597,8 +7932,10 @@ impl Launcher {
         if !matches!(h.kind, Kind::App | Kind::Folder | Kind::File) || h.path.starts_with("shell:") {
             return;
         }
+        self.sp_look_free();
         self.sp.look = Some(build_look(&h, self.hwnd.0 as isize));
         self.sp.phase = Phase::Look;
+        self.sp.look_at = Some(Instant::now());
         self.sp.drag = None;
         self.kick();
     }
@@ -7611,6 +7948,8 @@ impl Launcher {
         self.sp.fsel = i;
         self.hits = self.sp.found.clone();
         self.sel = i;
+        self.sp_look_free();
+        self.sp.look_at = Some(Instant::now());
         self.sp.look = Some(build_look(&h, self.hwnd.0 as isize));
         self.sp.back_siri = true;
         self.sp.phase = Phase::Look;
@@ -7618,8 +7957,26 @@ impl Launcher {
         self.kick();
     }
 
+    /// p584: Quick Look shrinks back into the results (it is let go once it has gone, see `sp_look_free`).
     fn sp_look_close(&mut self) {
+        if self.sp.phase != Phase::Look {
+            return;
+        }
         self.sp.phase = if std::mem::take(&mut self.sp.back_siri) { Phase::Siri } else { Phase::Find };
+        self.sp.look_gone = Some(Instant::now());
+        // (a video goes quiet at once)
+        self.sp_video_stop();
+        self.sp.drag = None;
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        self.kick();
+    }
+
+    /// p584: Quick Look has gone: what it held is let go.
+    fn sp_look_free(&mut self) {
+        self.sp.look_gone = None;
+        self.sp.look_at = None;
         if let Some(l) = self.sp.look.take() {
             match l.body {
                 LookBody::Pdf(pdf) => {
@@ -7637,11 +7994,15 @@ impl Launcher {
                 _ => {}
             }
         }
-        self.sp.drag = None;
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
-        self.kick();
+    }
+
+    /// p584: where Quick Look sits: over the launcher, wider than the results and nearly as tall as the window.
+    fn sp_look_rect(&self) -> Rect {
+        let lw = (W3 + 2.0 * wide_extra() - 56.0).clamp(300.0, 640.0);
+        let wh = if self.win_px.3 > 0 { self.win_px.3 as f32 / self.scale } else { FULL_H };
+        let top = ctop();
+        let h = (wh - top - 46.0).clamp(240.0, 600.0);
+        Rect::new(W * 0.5 - lw * 0.5, top, lw, h)
     }
 
     /// Things Siri does itself: open something, show files.
@@ -7682,6 +8043,14 @@ impl Launcher {
                 let r = r.trim();
                 if r.is_empty() {
                     continue;
+                }
+                // p584: "find me a document about the history of Canada" is for Siri, who looks inside the files
+                if r.contains(" about ")
+                    || r.starts_with("about ")
+                    || r.contains(" on the ")
+                    || r.starts_with("something")
+                {
+                    return false;
                 }
                 self.sp.phase = Phase::Find;
                 self.query = r.to_string();
@@ -8777,8 +9146,16 @@ impl Launcher {
                 if let Some(h) = self.hits.get(i) {
                     if matches!(h.kind, Kind::File | Kind::Folder) && !h.path.is_empty() {
                         let path = h.path.clone();
+                        // p584: as Apple's: the file itself goes with the pointer (Windows' own picture of it, the
+                        // way a file dragged from a folder looks) and its place in the list stays empty until it is
+                        // dropped
+                        self.sp.dragged = Some(path.clone());
+                        self.draw(gfx);
                         let _ = dragdrop::drag_out(self.hwnd, &[path]);
+                        self.sp.dragged = None;
                         self.sp.quiet = Some(Instant::now());
+                        self.kick();
+                        self.draw(gfx);
                     }
                 }
                 return;
@@ -8964,6 +9341,9 @@ impl Launcher {
                 } else if hot.chip.contains(x, y) {
                     self.sp_enter();
                     return;
+                } else if !self.sp_look_rect().contains(x, y) {
+                    // p584: a click beside it puts it away, as Apple's
+                    self.sp_look_close();
                 }
             }
             Phase::Working => {}
@@ -9102,6 +9482,10 @@ impl Launcher {
         }
         let under = if self.sp.voice.is_some() { 330.0 } else { 120.0 };
         r = r.union(&Rect::new(cx - under * 0.5, s.top + s.h, under, 46.0));
+        if self.sp.look.is_some() {
+            // p584: Quick Look over the launcher
+            r = r.union(&self.sp_look_rect());
+        }
         // p553: room round the glass for its soft shadow (wider at the sides, the most below)
         SP_HIT.with(|h| h.set((r.x, r.y, r.w, r.h)));
         let (ps, pt, pb) = (((34.0 * sc) as i32).max(14), ((16.0 * sc) as i32).max(14), ((50.0 * sc) as i32).max(14));
@@ -9167,6 +9551,10 @@ impl Launcher {
         }
         // p576: Siri's card shows (or went): the window takes the size and the place it was given for Siri
         self.sp_siri_layout();
+        // p584: Quick Look has shrunk away: what it held is let go
+        if self.sp.look_gone.is_some_and(|t| t.elapsed().as_secs_f32() > LOOK_SHUT_T + 0.02) {
+            self.sp_look_free();
+        }
         if self.needs_anim() {
             self.kick();
         }
@@ -9411,7 +9799,7 @@ impl Launcher {
             let t = ((a - 0.45) / 0.55).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let (a_find, a_work, a_siri, a_look) =
+        let (a_find, a_work, a_siri, _a_look) =
             (seq(self.sp.a_find), seq(self.sp.a_work), seq(self.sp.a_siri), seq(self.sp.a_look));
         // how far the capsule has got in growing into the card (a hump: 0 before and after, 1 halfway)
         let morph_m = if self.sp.phase == Phase::Siri && self.sp.a_work > 0.02 {
@@ -9529,6 +9917,11 @@ impl Launcher {
         let mut max_scroll = self.ai.max_scroll;
         let mut scroll = self.ai.scroll;
         {
+            // p584: Quick Look: whether it shows, where, and how long since it opened (and began to go)
+            let look_live = self.sp.phase == Phase::Look || self.sp.look_gone.is_some();
+            let lr0 = self.sp_look_rect();
+            let t_open = self.sp.look_at.map_or(9.0, |t| t.elapsed().as_secs_f32());
+            let t_gone = self.sp.look_gone.map(|t| t.elapsed().as_secs_f32());
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, ex() * sc, 0.0);
             // the launcher's panels (the results, Siri's card) get Apple's smooth corners
             p.smooth = true;
@@ -9697,7 +10090,11 @@ impl Launcher {
                             }
                             self.sp.kchips = rects;
                         }
-                        if hl_a > 0.0 {
+                        // (p584: the row being dragged out leaves an empty place, its highlight with it)
+                        let dragged = self.sp.dragged.clone();
+                        let sel_dragged =
+                            dragged.is_some() && self.hits.get(self.sel).map(|h| &h.path) == dragged.as_ref();
+                        if hl_a > 0.0 && !sel_dragged {
                             p.alpha = base * hl_a;
                             let hl = Rect::new(pr.x + 8.0, y0 + hl_off, pr.w - 16.0, ROW - 2.0);
                             p.fill_rounded(hl, (PANEL_R - 8.0).min(hl.h * 0.5), Color::white(0.13));
@@ -9720,6 +10117,9 @@ impl Launcher {
                                     ),
                                     &TextStyle::new(11.0, Color::white(0.46)).semibold(),
                                 );
+                            }
+                            if dragged.as_ref() == Some(&h.path) {
+                                continue;
                             }
                             let row = Rect::new(pr.x + 8.0, y0 + row_off(i) + (1.0 - ra) * 8.0, pr.w - 16.0, ROW - 2.0);
                             let age = age_of(&self.sp.rborn, &h.path) - (i - self.top) as f32 * 0.03;
@@ -9876,10 +10276,11 @@ impl Launcher {
                         shape.x,
                         shape.right(),
                         &[
-                            (0.0, Color::black(0.62)),
-                            (0.35, Color::black(0.52)),
-                            (0.7, Color::black(0.45)),
-                            (1.0, Color::black(0.40)),
+                            // p584: dark enough that nothing behind it shows through as a blur
+                            (0.0, Color::black(0.92)),
+                            (0.35, Color::black(0.88)),
+                            (0.7, Color::black(0.85)),
+                            (1.0, Color::black(0.82)),
                         ],
                     );
                 }
@@ -10321,29 +10722,48 @@ impl Launcher {
             }
 
             // -- Quick Look ---------------------------------------------------------------------------------
-            if a_look > 0.01 {
+            // p584: as Apple's: a window of its own that pops out of the results (from smaller, a touch past its size,
+            // then back) and shrinks back into them; a white page, its name and a close button at the top left, and
+            // "Open with ..." at the top right. The launcher stays as it was behind it.
+            if look_live && self.sp.look.is_some() {
+                let (pm, ps, pa) = look_pop(t_open, t_gone);
+                // it grows out of the middle of the results (or of the card or the bar when there are none)
+                let from = if lh > 24.0 { (pr.cx(), pr.y + pr.h * 0.5) } else { (shape.cx(), shape.cy()) };
                 if let Some(look) = self.sp.look.as_mut() {
-                    p.alpha = base * a_look;
-                    p.push_clip(shape);
-                    let c = shape;
-                    let ink = Color::white(0.95);
-                    let dim = Color::white(0.50);
-                    let lk = 0.55 + 0.45 * pop(a_look);
-                    let close = Rect::centered(c.x + 26.0, c.y + 26.0, 24.0, 24.0);
-                    disc(&mut p, g_img, g_whole, close.cx(), close.cy(), 12.0 * lk);
-                    p.icon(Icon::Close, grow(close.inset(6.5), lk), Color::white(0.85));
-                    hot.close = close.expand(4.0);
-                    let tr = Rect::new(c.x + 70.0, c.y + 8.0, c.w - 70.0 - 110.0, 20.0);
-                    p.text(&logic::mid(&look.name, 34), tr, &TextStyle::new(13.5, ink).semibold().center());
-                    p.text(&look.sub, Rect::new(tr.x, c.y + 27.0, tr.w, 16.0), &TextStyle::new(10.5, dim).center());
-                    let open = Rect::new(c.right() - 92.0, c.y + 12.0, 76.0, 28.0);
-                    p.fill_rounded(open, 14.0, Color::white(0.10));
-                    p.text("Open", open, &TextStyle::new(12.0, ink).center());
+                    p.alpha = base * pa;
+                    let mv = p.push_move((from.0 - lr0.cx()) * (1.0 - pm), (from.1 - lr0.cy()) * (1.0 - pm));
+                    let sc_prev = p.push_scale(ps, lr0.cx(), lr0.cy());
+                    let c = lr0;
+                    const LR: f32 = 18.0;
+                    const BAR: f32 = 38.0;
+                    p.shadow(c, LR, 0.55);
+                    p.fill_rounded(c, LR, Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    let clipped = p.push_round_clip(c, LR);
+                    // the bar at the top: a light grey strip with a hairline under it
+                    p.fill_rect(Rect::new(c.x, c.y, c.w, BAR), Color::rgba(0.925, 0.925, 0.93, 1.0));
+                    p.fill_rect(Rect::new(c.x, c.y + BAR - 0.5, c.w, 0.5), Color::rgba(0.0, 0.0, 0.0, 0.12));
+                    let ink = Color::rgba(0.11, 0.11, 0.12, 1.0);
+                    let dim = Color::rgba(0.42, 0.42, 0.45, 1.0);
+                    let close = Rect::centered(c.x + 20.0, c.y + BAR * 0.5, 14.0, 14.0);
+                    p.fill_rounded(close, 7.0, Color::rgba(0.0, 0.0, 0.0, 0.13));
+                    p.icon(Icon::Close, close.inset(3.5), Color::rgba(0.0, 0.0, 0.0, 0.62));
+                    hot.close = close.expand(7.0);
+                    let ow_st = TextStyle::new(11.5, ink).center();
+                    let (ow_w, _) = p.measure(&look.open_with, &ow_st);
+                    let open = Rect::new(c.right() - 14.0 - (ow_w + 22.0), c.y + 8.0, ow_w + 22.0, BAR - 16.0);
+                    p.fill_rounded(open, open.h * 0.5, Color::rgba(1.0, 1.0, 1.0, 1.0));
+                    p.stroke_rounded(open, open.h * 0.5, 0.75, Color::rgba(0.0, 0.0, 0.0, 0.16));
+                    p.text(&look.open_with, open, &ow_st);
                     hot.chip = open;
-                    let area = Rect::new(c.x + 14.0, c.y + 54.0, c.w - 28.0, c.h - 54.0 - 14.0);
+                    let name_x = close.right() + 10.0;
+                    let tr = Rect::new(name_x, c.y, (open.x - 12.0 - name_x).max(20.0), BAR);
+                    p.text(&logic::mid(&look.name, 40), tr, &TextStyle::new(12.5, ink).semibold());
+                    let area = Rect::new(c.x + 14.0, c.y + BAR + 12.0, c.w - 28.0, c.h - BAR - 12.0 - 14.0);
                     hot.area = area;
-                    let plate = |p: &mut Painter| {
-                        p.fill_rounded(area, 14.0, Color::white(0.055));
+                    // (the page is white: only the 3D model and the video sit on a dark plate)
+                    let plate = |_p: &mut Painter| {};
+                    let dark_plate = |p: &mut Painter| {
+                        p.fill_rounded(area, 12.0, Color::rgba(0.10, 0.10, 0.11, 1.0));
                     };
                     match &mut look.body {
                         LookBody::Image(img) => {
@@ -10366,7 +10786,8 @@ impl Launcher {
                         LookBody::Text(t) => {
                             plate(&mut p);
                             let inner = area.inset(14.0);
-                            let st = TextStyle::new(12.5, ink).top().wrap();
+                            // (as Apple's: the text as it is, in a fixed-width face, dark on the white page)
+                            let st = TextStyle::new(11.5, ink).mono().top().wrap();
                             let hgt = p.measure_wrapped(t, &st, inner.w) + 4.0;
                             look.max_scroll = (hgt - inner.h).max(0.0);
                             look.scroll = look.scroll.clamp(0.0, look.max_scroll);
@@ -10395,7 +10816,11 @@ impl Launcher {
                                 p.icon(
                                     ic,
                                     Rect::centered(x + 12.0, y + 14.0, 18.0, 18.0),
-                                    Color::white(if *dir { 0.92 } else { 0.62 }),
+                                    if *dir {
+                                        Color::rgba(0.20, 0.50, 0.95, 1.0)
+                                    } else {
+                                        Color::rgba(0.0, 0.0, 0.0, 0.50)
+                                    },
                                 );
                                 p.text(&logic::mid(name, 24), Rect::new(x + 30.0, y, colw - 36.0, 28.0), &st);
                             }
@@ -10434,7 +10859,7 @@ impl Launcher {
                                     if r.bottom() >= inner.y - 20.0 && r.y <= inner.bottom() {
                                         match pg {
                                             Some(img) => p.image(img, r, 4.0, 1.0),
-                                            None => p.fill_rounded(r, 4.0, Color::white(0.10)),
+                                            None => p.fill_rounded(r, 4.0, Color::rgba(0.0, 0.0, 0.0, 0.06)),
                                         }
                                         p.text(
                                             &format!("{} of {}", i + 1, pdf.total),
@@ -10452,7 +10877,7 @@ impl Launcher {
                         LookBody::Video(v) => {
                             // p569: the video as it plays (its first picture until it starts); a click pauses it
                             v.sync();
-                            plate(&mut p);
+                            dark_plate(&mut p);
                             let (iw, ih) = match (&v.pic, &v.poster) {
                                 (Some(f), _) => (f.0 as f32, f.1 as f32),
                                 (None, Some(i)) => (i.width.max(1) as f32, i.height.max(1) as f32),
@@ -10504,7 +10929,7 @@ impl Launcher {
                             }
                         }
                         LookBody::Model(tris) => {
-                            plate(&mut p);
+                            dark_plate(&mut p);
                             p.push_clip(area);
                             draw_model(&mut p, tris, area, look.yaw, look.pitch, look.zoom);
                             p.pop_clip();
@@ -10513,17 +10938,22 @@ impl Launcher {
                                 p.text(
                                     &look.facts,
                                     Rect::new(area.x, area.bottom() - 46.0, area.w, 20.0),
-                                    &TextStyle::new(11.5, ink).center(),
+                                    &TextStyle::new(11.5, Color::white(0.92)).center(),
                                 );
                             }
                             p.text(
                                 "Drag to turn \u{00B7} scroll to zoom",
                                 Rect::new(area.x, area.bottom() - 26.0, area.w, 20.0),
-                                &TextStyle::new(10.5, dim).center(),
+                                &TextStyle::new(10.5, Color::white(0.55)).center(),
                             );
                         }
                     }
-                    p.pop_clip();
+                    if clipped {
+                        p.pop_round_clip();
+                    }
+                    p.pop_local(sc_prev);
+                    p.pop_local(mv);
+                    p.alpha = base;
                 }
             }
 
@@ -10627,7 +11057,9 @@ impl Launcher {
                     scroll = max_scroll;
                 }
                 scroll = scroll.clamp(0.0, max_scroll);
-                p.push_clip(area);
+                // p584: the conversation is cut off only above and below: at the sides there is room for the thinking
+                // dots' glow and the copy button's capsule, which reach a little past the words' edge
+                p.push_clip(Rect::new(area.x - 20.0, area.y - 4.0, area.w + 40.0, area.h + 4.0));
                 let mut y = area.y - scroll;
                 for (n, ((q, a), (bw, bh, ah))) in turns.iter().zip(&sizes).enumerate() {
                     let last = n + 1 == turns.len();
