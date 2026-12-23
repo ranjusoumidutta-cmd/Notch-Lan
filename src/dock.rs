@@ -823,7 +823,7 @@ impl Dock {
             }
             if clear {
                 // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
-                crate::menubar::glass_skin(&p, bar, radius);
+                thin_rims(|| crate::menubar::glass_skin(&p, bar, radius));
             } else if self.cfg.glass {
                 // cheap liquid glass: Windows' own blur behind, a black wash (the slider), a soft light along the
                 // top and a thin highlight just inside the edge (no screen copy, so it costs next to nothing)
@@ -858,7 +858,7 @@ impl Dock {
                     }
                 } else {
                     // p595: the Control Center's rim
-                    crate::menubar::cc_rim(&p, bar, radius);
+                    thin_rims(|| crate::menubar::cc_rim(&p, bar, radius));
                 }
             }
             let icon_bottom = bar.bottom() - pad;
@@ -918,24 +918,24 @@ impl Dock {
                 let lx = (cx - lw * 0.5).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
                 let pill = Rect::new(lx, (top - lh - 8.0).max(2.0), lw, lh);
                 p.fill_rounded(pill, lh * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
-                crate::menubar::cc_rim(&p, pill, lh * 0.5);
+                thin_rims(|| crate::menubar::cc_rim(&p, pill, lh * 0.5));
                 p.text(&text, pill, &st);
             }
             if let (Some(mr), Some(m)) = (menu_r, self.dmenu.as_ref()) {
                 // p561: the glass right-click menu, as Apple's: rounded groups of rows on a piece of glass
                 p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
                 if clear {
-                    crate::menubar::glass_skin(&p, mr, MENU_R);
+                    thin_rims(|| crate::menubar::glass_skin(&p, mr, MENU_R));
                 } else {
                     p.fill_rounded(mr, MENU_R, Color::rgba(0.08, 0.08, 0.10, if self.cfg.glass { 0.62 } else { 0.96 }));
-                    crate::menubar::cc_rim(&p, mr, MENU_R);
+                    thin_rims(|| crate::menubar::cc_rim(&p, mr, MENU_R));
                 }
                 let mut y = mr.y + MENU_PAD;
                 for g in &m.groups {
                     let gh = g.len() as f32 * MENU_ROW + 2.0 * MENU_IN;
                     let gr = Rect::new(mr.x + MENU_PAD, y, mr.w - 2.0 * MENU_PAD, gh);
                     p.fill_rounded(gr, MENU_R - MENU_PAD, Color::white(0.07));
-                    crate::menubar::cc_rim(&p, gr, MENU_R - MENU_PAD);
+                    thin_rims(|| crate::menubar::cc_rim(&p, gr, MENU_R - MENU_PAD));
                     for (k, (cmd, ic, words, red)) in g.iter().enumerate() {
                         let row = Rect::new(gr.x + 4.0, gr.y + MENU_IN + k as f32 * MENU_ROW, gr.w - 8.0, MENU_ROW);
                         let col = if *red { Color::rgba(1.0, 0.36, 0.36, 0.96) } else { Color::white(0.94) };
@@ -2381,6 +2381,18 @@ pub fn icon_for(label: &str, path: &str) -> Option<ImageData> {
         key: String::new(),
     });
     load_icon(&it, &icons_dir())
+}
+
+/// p597: the dock's rims a little thinner than the Control Center's: their lines this share as wide, every other value
+/// the same.
+const DOCK_RIM: f32 = 0.75;
+
+/// p597: draw with the dock's thinner rims, then put the width back as it was.
+fn thin_rims(draw: impl FnOnce()) {
+    let old = crate::menubar::rim_scale();
+    crate::menubar::set_rim_scale(old * DOCK_RIM);
+    draw();
+    crate::menubar::set_rim_scale(old);
 }
 
 /// The white rim of the melted dock as one filled outline: round top corners, straight sides and

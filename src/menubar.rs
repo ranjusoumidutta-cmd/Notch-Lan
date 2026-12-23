@@ -494,10 +494,34 @@ pub(crate) fn thick_edge(p: &Painter, r: Rect, rad: f32) {
     }
     // (the light comes straight from above, so the gradients run from the top edge to the bottom edge)
     let (lx, ly) = (r.cx(), r.y - 100_000.0);
-    p.stroke_rounded_lit_from(r.inset(1.0), (rad - 1.0).max(0.0), 2.0, &THICK_SIDE, lx, ly);
+    // p597: the whole band of lines `k` as wide (the dock's a little thinner): each line's width and its place from the
+    // edge shrink together, so the lines still touch and no gap opens between them (1: exactly as always)
+    let k = rim_scale();
+    p.stroke_rounded_lit_from(r.inset(k), (rad - k).max(0.0), 2.0 * k, &THICK_SIDE, lx, ly);
+    thick_light(p, r, rad, k);
+}
+
+/// p597: the band of light along the top and the bottom edge of `thick_edge`, its two lines touching, `k` as wide.
+fn thick_light(p: &Painter, r: Rect, rad: f32, k: f32) {
+    let (lx, ly) = (r.cx(), r.y - 100_000.0);
     let half: Vec<(f32, Color)> = THICK_TOPBOT.iter().map(|(t, c)| (*t, c.alpha(0.45))).collect();
-    p.stroke_rounded_lit_from(r.inset(1.9), (rad - 1.9).max(0.0), 1.0, &half, lx, ly);
-    p.stroke_rounded_lit_from(r.inset(0.75), (rad - 0.75).max(0.0), 1.5, &THICK_TOPBOT, lx, ly);
+    p.stroke_rounded_lit_from(r.inset(1.9 * k), (rad - 1.9 * k).max(0.0), k, &half, lx, ly);
+    p.stroke_rounded_lit_from(r.inset(0.75 * k), (rad - 0.75 * k).max(0.0), 1.5 * k, &THICK_TOPBOT, lx, ly);
+}
+
+thread_local! {
+    /// p597: how wide the Control Center's rim is drawn now, as a share of its own width (1: as it is).
+    static RIM_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// p597: the Control Center's rim drawn from now on `k` as wide, all its lines in step (1: as it always was).
+pub(crate) fn set_rim_scale(k: f32) {
+    RIM_SCALE.with(|c| c.set(if k.is_finite() { k.clamp(0.1, 1.0) } else { 1.0 }));
+}
+
+/// p597: how wide the Control Center's rim is drawn now (see `set_rim_scale`).
+pub(crate) fn rim_scale() -> f32 {
+    RIM_SCALE.with(|c| c.get())
 }
 
 /// p595: the Control Center's own rim, for every piece of glass in the app. It is the very code the Control Center's
@@ -521,6 +545,36 @@ pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
         p.stroke_rounded(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, Color::white(0.07));
     }
     crate::gfx::set_rim_squeeze(old);
+    crate::gfx::set_full_rims(was);
+}
+
+/// p597: only the bottom edge of the Control Center's rim, half as thick, every other value the same (the launcher's
+/// bar and its results): the band of light along the bottom edge of `thick_edge`, both of its lines, the whole band
+/// half as wide so the two lines still touch (no gap between them), fading out up the sides just before the corners as
+/// every rim outside the Control Center does (p596). The rest of that rim (its light along the top, the dark line down
+/// the sides, the breath of shadow round it) is left off, as it runs all the way round.
+pub(crate) fn cc_rim_bottom(p: &Painter, r: Rect, rad: f32) {
+    if r.w <= 1.0 || r.h <= 1.0 {
+        return;
+    }
+    // (drawn at the Control Center's own width, then the whole band halved, its lines in step)
+    let was = crate::gfx::full_rims();
+    crate::gfx::set_full_rims(true);
+    let old_k = rim_scale();
+    set_rim_scale(old_k * 0.5);
+    let old = crate::gfx::rim_squeeze();
+    crate::gfx::set_rim_squeeze((CORNER_REACH * rad.min(r.w * 0.5).min(r.h * 0.5) / (0.2 * r.h).max(0.01)).min(1.0));
+    // (the lower half: the light is gone well before the middle of the sides, so nothing is cut off)
+    p.push_clip(Rect::new(r.x - 4.0, r.cy(), r.w + 8.0, r.h * 0.5 + 6.0));
+    if thick_glass() {
+        thick_light(p, r, rad, rim_scale());
+    } else {
+        // (the thick look off: the clear glass's thin dim edge, half as wide, along the bottom)
+        p.stroke_rounded(r.inset(0.25), (rad - 0.25).max(0.0), 0.5, Color::white(0.07));
+    }
+    p.pop_clip();
+    crate::gfx::set_rim_squeeze(old);
+    set_rim_scale(old_k);
     crate::gfx::set_full_rims(was);
 }
 

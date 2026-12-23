@@ -5108,10 +5108,6 @@ thread_local! {
     static SP_HIT: std::cell::Cell<(f32, f32, f32, f32)> = const { std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)) };
 }
 
-fn rim_moving() -> f32 {
-    RIM_MOTION.with(|c| c.get().0)
-}
-
 /// Apple's adaptive shadow: a soft shadow just outside the glass (not under it), lighter over a light background.
 /// p553: Apple's launcher shadow (measured in the macOS 27 video): about 0.34 dark right under the glass, fading out over
 /// ~35 px below, ~25 px at the sides and hardly any above. One soft shadow picture (made once), drawn 1.6 times larger,
@@ -5185,50 +5181,6 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
         *o = (u, Color::rgba(0.0, 0.0, 0.0, v));
     }
     out
-}
-
-fn lit_rim(p: &mut Painter, r: Rect, rad: f32, k: f32) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if k <= 0.01 || r.w < 2.0 || r.h < 2.0 {
-        return;
-    }
-    // (the rim follows the glass: the more it bends, the brighter and wider the light and the further it reaches round
-    // the corners; it lights up while the launcher moves and settles after, as the orb's edge does)
-    let refr = crate::host::bend_level().clamp(0.0, 1.0);
-    let mv = rim_moving();
-    // (bigger glass is thicker: a wider rim; smaller glass a thinner one)
-    let thick = (r.w.min(r.h) / 56.0).clamp(0.75, 1.35);
-    let width = f32::from_bits(EDGE_W.load(Relaxed)) * (0.75 + 0.5 * refr + 0.7 * mv) * thick;
-    let b = f32::from_bits(EDGE_B.load(Relaxed)) * (0.65 + 0.55 * refr + 0.5 * mv);
-    let f = (f32::from_bits(EDGE_F.load(Relaxed)) * (0.8 + 0.5 * refr + 0.4 * mv)).min(0.48);
-    if b <= 0.001 {
-        return;
-    }
-    // light at the top left and the bottom right corners, gone `f` along the diagonal from each
-    let a = |v: f32| Color::rgba(1.0, 1.0, 1.0, (v * b).min(1.0));
-    // (a faint line of light all the way round, brighter at the corners, as in macOS 27)
-    let stops = [
-        (0.0, a(0.66)),
-        (f * 0.385, a(0.30)),
-        (f, a(0.13)),
-        (1.0 - f, a(0.13)),
-        (1.0 - f * 0.385, a(0.28)),
-        (1.0, a(0.58)),
-    ];
-    let rad = rad.min(r.w * 0.5).min(r.h * 0.5);
-    let inset = width * 0.5;
-    let base = p.alpha;
-    p.alpha = base * k.min(1.0);
-    match crate::gfx::pointer().filter(|_| crate::glasscap::light_follow()) {
-        Some((lx, ly)) => {
-            // (bright on the side facing the light, its reflection on the far side fainter, as in Apple's glass)
-            let s: Vec<(f32, Color)> =
-                stops.iter().map(|(t, c)| (*t, if *t > 0.5 { c.alpha(1.0 - 0.9 * (t - 0.5)) } else { *c })).collect();
-            p.stroke_rounded_lit_from(r.inset(inset), (rad - inset).max(0.0), width, &s, lx, ly)
-        }
-        None => p.stroke_rounded_lit(r.inset(inset), (rad - inset).max(0.0), width, &stops),
-    }
-    p.alpha = base;
 }
 
 /// The lower lip of a piece of glass: light gathers along the bottom edge the way it does in a thick lens, with
@@ -5510,6 +5462,10 @@ thread_local! {
     /// p573: how loud this speaker usually talks (the orb's own loudness scale) and the last frame's time; kept from
     /// one time Siri listens to the next.
     static ORB_GAIN: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([1.15, -1.0]) };
+    /// p597: how fast this speaker talks: whether the loudness is going up, how high (or low) it got, when the last beat
+    /// was, the beats a second, how calm the light is for that (eased), the usual loudness while talking and the last
+    /// frame's time; kept from one time Siri listens to the next.
+    static ORB_PACE: std::cell::Cell<[f32; 7]> = const { std::cell::Cell::new([1.0, 0.0, -1.0, 4.0, 1.0, 1.15, -1.0]) };
     /// The orb's picture, kept from frame to frame so it is not made again each time.
     static ORB_PX: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -5551,6 +5507,62 @@ fn orb(p: &mut Painter, c: Rect, k: f32, light: f32, t: f32, live: f32, heard: O
             }
         })
     });
+    // p597: how fast this person is talking: the beats in the loudness, about one a syllable (a normal pace is about four
+    // a second). Slower talk calms the light: it rolls slower, swells less and is less restless; at a normal pace or
+    // faster nothing changes. (1: as always; down to 0.35 for very slow talk.)
+    let [pace, usual_lvl] = ORB_PACE.with(|o| {
+        let [mut rising, mut ext, mut beat, mut rate, mut pace, mut mean, last] = o.get();
+        let dt = if last < 0.0 { 0.0 } else { (t - last).clamp(0.0, 0.1) };
+        if beat > t {
+            // (the launcher's clock started again)
+            beat = -1.0;
+        }
+        if let Some(v) = heard {
+            if rising > 0.5 {
+                ext = ext.max(v);
+                if v < ext - PACE_TURN {
+                    // the loudness turned back down: a beat, if it was clearly talking
+                    if ext > 0.75 {
+                        let gap = if beat >= 0.0 { t - beat } else { 99.0 };
+                        if (0.12..=1.0).contains(&gap) {
+                            rate += (1.0 / gap - rate) * 0.22;
+                        }
+                        beat = t;
+                    }
+                    rising = 0.0;
+                    ext = v;
+                }
+            } else {
+                ext = ext.min(v);
+                if v > ext + PACE_TURN {
+                    rising = 1.0;
+                    ext = v;
+                }
+            }
+            // (a long drawn-out sound with no beat in it slows the count; a pause in the talk does not)
+            if beat >= 0.0 && v > 0.6 {
+                let gap = t - beat;
+                if gap > 1.0 / rate.max(0.5) {
+                    rate += (1.0 / gap - rate) * (1.0 - (-dt * 1.2).exp());
+                }
+            }
+            rate = rate.clamp(0.8, 8.0);
+            if v > 0.4 {
+                mean += (v - mean) * (1.0 - (-dt * 0.8).exp());
+            }
+        }
+        let want = if heard.is_some() {
+            let x = ((rate - 1.6) / 1.8).clamp(0.0, 1.0);
+            0.35 + 0.65 * x * x * (3.0 - 2.0 * x)
+        } else {
+            1.0
+        };
+        pace += (want - pace) * (1.0 - (-dt * 1.0).exp());
+        o.set([rising, ext, beat, rate, pace, mean, t]);
+        [pace, mean]
+    });
+    // (how quickly the light follows the voice: a little slower for slow talk)
+    let follow = 0.4 + 0.6 * pace;
     // p572: what the voice sounds like, eased; the orb is sure of it once the voice is clearly heard, and lets go after
     // a moment of quiet
     let voice = ORB_VOICE.with(|o| {
@@ -5559,13 +5571,13 @@ fn orb(p: &mut Painter, c: Rect, k: f32, light: f32, t: f32, live: f32, heard: O
         let ease = |rate: f32| 1.0 - (-dt * rate).exp();
         let sure = match (heard, tone) {
             (Some(v), Some([b, tr, pi])) => {
-                bass += (b.clamp(0.0, 1.0) - bass) * ease(8.0);
-                treb += (tr.clamp(0.0, 1.0) - treb) * ease(8.0);
+                bass += (b.clamp(0.0, 1.0) - bass) * ease(8.0 * follow);
+                treb += (tr.clamp(0.0, 1.0) - treb) * ease(8.0 * follow);
                 if pi >= 0.0 {
                     // (partly how high the voice is, partly how high it is for this speaker)
                     usual += (pi - usual) * ease(0.25);
                     let own = (0.5 + 1.5 * (pi - usual)).clamp(0.0, 1.0);
-                    pitch += (0.6 * pi + 0.4 * own - pitch) * ease(5.0);
+                    pitch += (0.6 * pi + 0.4 * own - pitch) * ease(5.0 * follow);
                 }
                 if v > 0.6 {
                     quiet = 0.0;
@@ -5589,9 +5601,12 @@ fn orb(p: &mut Painter, c: Rect, k: f32, light: f32, t: f32, live: f32, heard: O
         let (target, lively, rate) = match heard {
             Some(v) => {
                 // how much the voice just changed: a lively voice makes the light restless
-                let jump = ((v - prev).abs() * 3.0).min(1.0);
+                // (p597: slow talk: less restless, its swells a little smaller and gentler)
+                let jump = ((v - prev).abs() * 3.0).min(1.0) * pace;
                 prev = v;
-                (v.max(0.08), jump, if v > lvl { 13.0 } else { 8.0 })
+                let talk = ((v - 0.25) / 0.45).clamp(0.0, 1.0);
+                let v = v + (usual_lvl - v) * 0.6 * (1.0 - pace) * talk * talk * (3.0 - 2.0 * talk);
+                (v.max(0.08), jump, (if v > lvl { 13.0 } else { 8.0 }) * follow)
             }
             None if live >= 0.5 => (
                 // listening, but the loudness is not known: it moves the way talking does, on its own
@@ -5608,7 +5623,9 @@ fn orb(p: &mut Painter, c: Rect, k: f32, light: f32, t: f32, live: f32, heard: O
         let lv = lvl.min(2.2) / 1.6;
         // (p572: a higher voice or more treble a little faster, a deeper one slower)
         let sound = voice[3] * (0.6 * voice[2] + 0.5 * voice[1] - 0.6 * voice[0]);
-        ph += dt * (2.9 + 1.9 * lv.min(1.0) + 0.8 * ((lv - 1.0) / 0.375).clamp(0.0, 1.0) + exc + sound);
+        // (p597: what talking adds to the speed, less for slow talk)
+        let talking = 1.9 * lv.min(1.0) + 0.8 * ((lv - 1.0) / 0.375).clamp(0.0, 1.0) + exc + sound;
+        ph += dt * (2.9 + talking * (0.3 + 0.7 * pace));
         if ph > 2000.0 {
             // a whole number of turns for every wave, so nothing jumps
             ph -= 200.0 * std::f32::consts::PI;
@@ -5653,6 +5670,9 @@ thread_local! {
     /// p570: when the ball finished turning round (seconds on the launcher's clock; below 0: not yet)
     static ORB_LIT: std::cell::Cell<f32> = const { std::cell::Cell::new(-1.0) };
 }
+
+/// p597: how far the loudness has to turn back for a beat of talking to count (about 3 dB).
+const PACE_TURN: f32 = 0.2;
 
 /// The orb's picture is at most this many pixels across (it is soft, so the graphics card can stretch it).
 const ORB_MAX: usize = 176;
@@ -6715,8 +6735,7 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
     if lk > 0.01 {
         p.fill_circle(cx, cy, rad, Color::white(0.05 * lk));
     }
-    // its rim: p595, the Control Center's (the same whether it is a lens or not)
-    crate::menubar::cc_rim(p, r, rad);
+    // (its rim: p597, none: the launcher has no rims)
 }
 
 /// p561: Siri's card: a round button of dark glass over the card itself (it blurs the card, not the screen, so on
@@ -10068,7 +10087,8 @@ impl Launcher {
             }
             // (p554: no bright rim on the bar and the results, as in macOS 27)
             // p595: the thin line Windows draws under the glass, as the Control Center has it
-            self.host.set_no_rim(false);
+            // p597: no rims on the launcher (not even Windows' hairline round its glass)
+            self.host.set_no_rim(true);
             self.host.set_glass_styles(&styles);
             crate::glasscap::set_probe(self.hwnd.0 as isize);
             self.host.set_glass(&glass);
@@ -10269,7 +10289,9 @@ impl Launcher {
                     );
                 }
                 // p595: the Control Center's rim round the results
-                crate::menubar::cc_rim(&p, pr, pan_r);
+                // p597: the launcher has no rims, only one along the bottom edge of the results, half as thick as the
+                // Control Center's
+                crate::menubar::cc_rim_bottom(&p, pr, pan_r);
                 p.push_clip(pr);
                 let head = match panel {
                     Panel::Cats => CAT_HEAD,
@@ -10453,7 +10475,6 @@ impl Launcher {
                                 let r = Rect::new(cx0, pr.y + 12.0, w, 24.0);
                                 let on = k == cat;
                                 p.fill_rounded(r, 12.0, if on { Color::white(0.22) } else { Color::white(0.08) });
-                                rim(&mut p, r, 12.0, 1.0);
                                 p.text(label, r, &st.clone().center());
                                 chips.push((r, k));
                                 cx0 = r.right() + 6.0;
@@ -10584,10 +10605,12 @@ impl Launcher {
             // (p554: no edge round the bar, as in macOS 27)
             // (no light line under the glass: its edge stays clean)
             // p595: the Control Center's rim round the bar and Siri's card (fading out as it turns into the orb)
+            // p597: no rims on the launcher, only one along the bottom edge of the bar, half as thick as the Control
+            // Center's
             if orb_raw < 0.99 {
                 let a0 = p.alpha;
                 p.alpha = a0 * (1.0 - orb_raw);
-                crate::menubar::cc_rim(&p, shape, shape_r);
+                crate::menubar::cc_rim_bottom(&p, shape, shape_r);
                 p.alpha = a0;
             }
 
@@ -10850,12 +10873,12 @@ impl Launcher {
                     let g = grow(c, 0.94 + 0.06 * pop(self.sp.ck));
                     p.fill_rounded(g, 15.0, Color::rgba(0.10, 0.10, 0.11, 0.85 - 0.55 * lk));
                     if lk > 0.01 {
-                        lit_rim(&mut p, g, 15.0, lk);
+                        let _ = lk; // (p597: no rim: the launcher has none)
                     }
                     // p594: a real rim, as the Control Center's glass has (a band of light along the top and the
                     // bottom, a dark line down the ends, a breath of shadow outside), where it had only a hairline
                     // (p595: the Control Center's own rim, full width as it draws it)
-                    crate::menubar::cc_rim(&p, g, 15.0 * g.h / c.h);
+                    // (p597: no rim: the launcher has none)
                     let sw = (self.sp.chip_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
                     let ic = 18.0;
                     let slot = |i: usize| c.x + 9.0 + ic * 0.5 + i as f32 * ic * 0.62;
@@ -11560,12 +11583,10 @@ impl Launcher {
                 for (name, thumb) in &chips {
                     let chip = Rect::new(x, row_y, cw, 40.0);
                     p.fill_rounded(chip, 20.0, Color::rgba(0.04, 0.04, 0.05, 0.94));
-                    lit(&mut p, chip, 20.0, 1.4);
                     let tr = Rect::new(chip.x + 4.0, chip.y + 4.0, 32.0, 32.0);
                     match thumb {
                         Some(img) => {
                             p.image(img, tr, 16.0, 1.0);
-                            lit(&mut p, tr, 16.0, 1.0);
                         }
                         None => {
                             p.fill_circle(tr.cx(), tr.cy(), 16.0, Color::white(0.12));
@@ -11599,7 +11620,6 @@ impl Launcher {
                 if chips.len() < 6 {
                     let add = Rect::new(x, row_y, 40.0, 40.0);
                     p.fill_circle(add.cx(), add.cy(), 20.0, Color::rgba(0.04, 0.04, 0.05, 0.94));
-                    lit(&mut p, add, 20.0, 1.4);
                     kglyph(&mut p, KG::Plus, add.cx(), add.cy(), 7.5, Color::white(0.9), Color::white(0.0));
                     add_hit = add;
                 }
@@ -11634,7 +11654,6 @@ impl Launcher {
                         p.fill_circle(bx, by, d * 0.5 + 6.0, Color::white(0.05));
                     }
                     p.fill_circle(bx, by, d * 0.5, fill);
-                    lit(&mut p, br, d * 0.5, if on { 1.8 } else { 1.3 });
                     kglyph(&mut p, *glyph, bx, by, d * 0.20, Color::white(if on { 0.98 } else { 0.86 }), fill);
                     if i < 9 {
                         p.text(
@@ -11652,7 +11671,6 @@ impl Launcher {
                 let (tw, _) = p.measure(label, &st);
                 let cap = Rect::centered(cx, yc + 68.0, tw + 40.0, 28.0);
                 p.fill_rounded(cap, 14.0, Color::rgba(0.04, 0.04, 0.05, 0.94));
-                lit(&mut p, cap, 14.0, 1.2);
                 p.text(label, cap, &st);
                 p.alpha = base;
             }
