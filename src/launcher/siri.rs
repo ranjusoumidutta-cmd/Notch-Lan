@@ -120,6 +120,8 @@ struct Win {
     w: f32,
     h: f32,
     cfg: crate::config::GeminiCfg,
+    /// p602: this chat has used the screen (a fresh picture of it goes with every question from then on)
+    screen_chat: bool,
     turns: Vec<Turn>,
     input: String,
     pending: Option<Pending>,
@@ -204,6 +206,16 @@ pub fn grow_from(r: [i32; 4]) {
     GROW_FROM.with(|g| g.set(Some(r)));
 }
 
+thread_local! {
+    /// p602: the conversation the window opens on has used the screen
+    static CARRY_SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// p602: the conversation handed to the window next has used the screen (so the window goes on showing it to Siri).
+pub fn carry_screen(on: bool) {
+    CARRY_SCREEN.with(|c| c.set(on));
+}
+
 /// Open the window (or bring the open one forward). `convo` is the conversation of the card: the turns so far,
 /// the last one included, and `chat_id` its saved chat (0: none). When it is empty the chat that was kept from
 /// before comes back. `chats`: open on the list of saved chats.
@@ -217,6 +229,7 @@ pub fn open(
     scale: f32,
 ) {
     let grow = GROW_FROM.with(|g| g.take());
+    let carried = CARRY_SCREEN.with(|c| c.replace(false)) && !convo.is_empty();
     let existing = WIN.with(|w| {
         let Ok(mut g) = w.try_borrow_mut() else { return true };
         if let Some(win) = g.as_mut() {
@@ -227,6 +240,7 @@ pub fn open(
                 win.chat_id = if chat_id != 0 { chat_id } else { super::chat_now() };
                 win.list = None;
                 win.stick = true;
+                win.screen_chat = carried;
             }
             if chats {
                 win.show_list();
@@ -299,6 +313,7 @@ pub fn open(
         w: w_dips,
         h: h_dips,
         cfg: cfg.clone(),
+        screen_chat: carried,
         turns,
         input: String::new(),
         pending: None,
@@ -1285,6 +1300,7 @@ impl Win {
         }
         self.turns.clear();
         self.chat_id = 0;
+        self.screen_chat = false;
         self.list = None;
         self.scroll = 0.0;
         self.stick = true;
@@ -1329,6 +1345,7 @@ impl Win {
         }
         self.turns = c.turns.into_iter().map(|(q, a)| Turn { q, a, err: false, files: 0 }).collect();
         self.chat_id = c.id;
+        self.screen_chat = false;
         self.list = None;
         self.stick = true;
     }
@@ -1341,6 +1358,7 @@ impl Win {
         }
         self.turns = c.turns.into_iter().map(|(q, a)| Turn { q, a, err: false, files: 0 }).collect();
         self.chat_id = c.id;
+        self.screen_chat = false;
         self.list = None;
         self.scroll = 0.0;
         self.stick = true;
@@ -1449,6 +1467,10 @@ impl Win {
             self.turns.iter().filter(|t| !t.err && !t.a.is_empty()).map(|t| (t.q.clone(), t.a.clone())).collect();
         self.turns.push(Turn { q: q.clone(), a: String::new(), err: false, files: atts.len() });
         self.stick = true;
+        // p602: the Siri settings as they are now (switched on while the window was open: they count at once)
+        if let crate::config::LoadResult::Ok(c) = crate::config::load() {
+            self.cfg = c.gemini;
+        }
         let provs = super::ai_providers(&self.cfg);
         if provs.is_empty() {
             if let Some(t) = self.turns.last_mut() {
@@ -1458,7 +1480,13 @@ impl Win {
             return;
         }
         self.seq += 1;
-        let shared = Arc::new(Mutex::new(AiShared { seq: self.seq, text: String::new(), done: false, err: None }));
+        let shared = Arc::new(Mutex::new(AiShared {
+            seq: self.seq,
+            text: String::new(),
+            done: false,
+            err: None,
+            screen: false,
+        }));
         let cancel = Arc::new(AtomicBool::new(false));
         super::spawn_ai_att(
             shared.clone(),
@@ -1474,6 +1502,7 @@ impl Win {
             Vec::new(),
             true,
             atts,
+            self.screen_chat,
         );
         self.pending = Some(Pending { shared, seq: self.seq, cancel });
         self.born = Instant::now();
@@ -1485,13 +1514,17 @@ impl Win {
             Some(p) => (p.shared.clone(), p.seq),
             None => return,
         };
-        let (text, done, err) = {
+        let (text, done, err, saw) = {
             let Ok(sh) = shared.lock() else { return };
             if sh.seq != seq {
                 return;
             }
-            (sh.text.clone(), sh.done, sh.err.clone())
+            (sh.text.clone(), sh.done, sh.err.clone(), sh.screen)
         };
+        // p602: once Siri has seen the screen in this chat, it goes with every question after
+        if done && saw {
+            self.screen_chat = true;
+        }
         let mut revealed = false;
         if let Some(t) = self.turns.last_mut() {
             match err {
@@ -1636,12 +1669,7 @@ impl Win {
                 let solid = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(DB, DB, DB, 1.0) };
                 p.fill_geometry(&g, solid);
             }
-            // p595: dark, the Control Center's rim (its light would not show on white)
-            if light {
-                p.stroke_rounded(body.inset(0.25), (body_r - 0.25).max(0.0), 0.5, Color::black(0.16));
-            } else {
-                crate::menubar::cc_rim(&p, body, body_r);
-            }
+            // p602: no rim round the window
             // (in light mode everything drawn on it from here on has its greys turned round: black words on white)
             crate::gfx::set_grey_flip(light);
             // p588: the side list: a floating panel of soft glass (Apple's Siri app), a faint tint and a fine edge over
@@ -1658,20 +1686,7 @@ impl Win {
                     (false, false) => Color::rgba(0.15, 0.15, 0.17, 1.0),
                 };
                 p.fill_rounded(pan, pan_r, tint);
-                // p595: dark, the Control Center's rim
-                if !light {
-                    crate::menubar::cc_rim(&p, pan, pan_r);
-                } else if let Some(g) = p.path(|b| {
-                    b.rounded_rect(pan, pan_r, true);
-                    b.rounded_rect(pan.inset(1.0), (pan_r - 1.0).max(0.0), false);
-                }) {
-                    p.fill_geometry_vgrad(
-                        &g,
-                        pan.y,
-                        pan.bottom(),
-                        &[(0.0, Color::black(0.06)), (1.0, Color::black(0.10))],
-                    );
-                }
+                // p602: no rim round the side list
                 p.alpha = base;
                 // (p563: the edge can be dragged: a line shows while the pointer is on it)
                 if body.right() > lay && lay > 1.0 && (self.side_drag || self.div_hot) {
@@ -1798,7 +1813,7 @@ impl Win {
                                 if rk > 0.001 {
                                     p.fill_rounded(r, 26.0, Color::white(0.04 * rk));
                                 }
-                                super::rim(&mut p, r, 26.0, 0.5);
+                                // p602: no rim (the open chat keeps its blue outline)
                                 if open {
                                     p.stroke_rounded(r.inset(1.0), 25.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
                                 }
@@ -1898,7 +1913,7 @@ impl Win {
                         let full = nb.x - 10.0 - (sb.right() + 10.0);
                         let fr = Rect::new(sb.right() + 10.0, sb.y, full * (0.55 + 0.45 * super::glide(sk)), 48.0);
                         p.fill_rounded(fr, 24.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
-                        super::rim(&mut p, fr, 24.0, 0.55);
+                        // p602: the chats' search bar has no rim
                         let ir = Rect::new(fr.x + 18.0, fr.y, fr.w - 36.0, fr.h);
                         if self.input.is_empty() {
                             p.text("Search", ir, &TextStyle::new(15.0, Color::white(0.42)));
@@ -2090,7 +2105,7 @@ impl Win {
                         let (tw, _) = p.measure(&name, &TextStyle::new(12.0, Color::white(0.9)));
                         let chip = Rect::new(cx0, inp.y - CHIPS + 6.0, (tw + 66.0).min(w - 40.0 - (cx0 - inp.x)), 30.0);
                         p.fill_rounded(chip, 15.0, Color::white(0.12));
-                        super::rim(&mut p, chip, 15.0, 0.5);
+                        // p602: no rim
                         p.icon(
                             if a.mime.starts_with("image/") { Icon::Image } else { Icon::File },
                             Rect::centered(chip.x + 17.0, chip.cy(), 14.0, 14.0),
@@ -2672,10 +2687,7 @@ fn side_cards(
         let shrink = p.push_scale(1.0 - 0.18 * dk, r.cx(), r.cy());
         // p567: a little lighter while the pointer is on it
         p.fill_rounded(r, 22.0, Color::white(0.075 + 0.04 * shov(p, r)));
-        // (p583: the chat cards keep 582's rim, lit as Apple's icons)
-        crate::gfx::set_icon_rims(true);
-        super::rim(p, r, 22.0, 0.4);
-        crate::gfx::set_icon_rims(false);
+        // p602: the chat cards have no rim
         if c.id == open_id {
             p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
         }
@@ -2863,20 +2875,7 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
     p.fill_rounded(r, rad, if light { Color::black(0.03) } else { Color::white(0.075) });
-    // p595: dark, the Control Center's rim
-    if !light {
-        crate::menubar::cc_rim(p, r, rad);
-    } else if let Some(g) = p.path(|b| {
-        b.rounded_rect(r, rad, true);
-        b.rounded_rect(r.inset(1.0), (rad - 1.0).max(0.0), false);
-    }) {
-        p.fill_geometry_vgrad(
-            &g,
-            r.y,
-            r.bottom(),
-            &[(0.0, Color::black(0.06)), (0.5, Color::black(0.07)), (1.0, Color::black(0.11))],
-        );
-    }
+    // p602: no rim round the box
     crate::gfx::set_grey_flip(light);
 }
 
@@ -2912,7 +2911,7 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     if hk > 0.001 {
         p.fill_circle(cx, cy, rad, if light { Color::black(0.045 * hk) } else { Color::white(0.075 * hk) });
     }
-    super::glass_ring(p, cx, cy, rad, 1.0, light);
+    // p602: no rim round the button (its soft shadow stays)
     super::glass_shadow(p, cx, cy, rad, if light { 0.04 } else { 0.16 });
     crate::gfx::set_grey_flip(light);
 }

@@ -460,6 +460,8 @@ struct AiShared {
     text: String,
     done: bool,
     err: Option<String>,
+    /// p602: this answer saw the user's screen (its picture came with the question, or Siri looked)
+    screen: bool,
 }
 
 /// The Gemini mode: one question, one answer.
@@ -488,7 +490,13 @@ impl Ai {
             q: Glide::new(Q_SIZES[0]),
             a: Glide::new(A_SIZES[0]),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            shared: Arc::new(Mutex::new(AiShared { seq: 0, text: String::new(), done: false, err: None })),
+            shared: Arc::new(Mutex::new(AiShared {
+                seq: 0,
+                text: String::new(),
+                done: false,
+                err: None,
+                screen: false,
+            })),
         }
     }
 
@@ -2160,7 +2168,7 @@ impl Launcher {
         self.ai.state = AiState::Waiting;
         self.ai.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Ok(mut sh) = self.ai.shared.lock() {
-            *sh = AiShared { seq: self.ai.seq, text: String::new(), done: false, err: None };
+            *sh = AiShared { seq: self.ai.seq, text: String::new(), done: false, err: None, screen: false };
         }
         if provs[0].0 {
             // Groq answers (all at once, no file tools here)

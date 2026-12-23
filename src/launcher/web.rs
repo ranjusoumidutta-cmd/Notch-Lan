@@ -17,7 +17,12 @@ pub(super) const KEY_VAR: &str = "TAVILY_API_KEY";
 /// The model that takes over, with Groq's browser search, when Tavily has no credits left.
 pub(super) const FALLBACK_MODEL: &str = "openai/gpt-oss-120b";
 /// The tools that stay on while web text is in play: none of them reads a file, opens a link or runs a command.
-pub(super) const SAFE_TOOLS: [&str; 8] = [
+pub(super) const SAFE_TOOLS: [&str; 12] = [
+    // p602: harmless too: none reads anything, opens a link or runs a command
+    "set_brightness",
+    "show_desktop",
+    "battery_status",
+    "window_layout",
     "open_app",
     "set_volume",
     "mute_speakers",
