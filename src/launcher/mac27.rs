@@ -6724,7 +6724,7 @@ fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
     // p567: lit a little while the pointer is on it (the Siri panel's buttons; eased in and out)
     let hk = lhov(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0));
     // (p588: 34 of 255 over the card's black, as Apple's)
-    p.fill_circle(cx, cy, rad, Color::white(0.125 + 0.07 * hk));
+    p.fill_circle(cx, cy, rad, Color::white(0.13 + 0.07 * hk));
     dome(p, cx, cy, rad, 1.0);
     glass_shadow(p, cx, cy, rad, 0.16);
 }
@@ -6743,47 +6743,80 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
     }
     let base = p.alpha;
     p.alpha = base * k.min(1.0);
-    if let Some(g) = p.path(|b| {
-        b.circle(cx, cy, rad, true);
-        b.circle(cx, cy, (rad - 1.0).max(0.5), false);
-    }) {
-        let stops: &[(f32, Color)] = if light {
-            &[(0.0, Color::black(0.05)), (0.5, Color::black(0.065)), (1.0, Color::black(0.10))]
-        } else {
-            // p588: as Apple's measure (macOS 27's Siri panel, its close, expand, speaker and keyboard buttons): about
-            // a quarter white right at the top and the bottom, a tenth a twelfth of the way round, and nothing at the sides
-            &[
-                (0.0, Color::white(0.27)),
-                (0.067, Color::white(0.11)),
-                (0.25, Color::white(0.02)),
-                (0.5, Color::white(0.0)),
-                (0.75, Color::white(0.025)),
-                (0.933, Color::white(0.12)),
-                (1.0, Color::white(0.28)),
-            ]
-        };
-        p.fill_geometry_vgrad(&g, cy - rad, cy + rad, stops);
-    }
-    // p588: the rim light: a faint glow just inside the rim at the top and the bottom, as Apple's (dark buttons only)
-    if !light && rad >= 8.0 {
-        if let Some(g) = p.path(|b| {
-            b.circle(cx, cy, rad - 0.8, true);
-            b.circle(cx, cy, (rad - 0.8 - rad * 0.22).max(1.0), false);
-        }) {
+    let ring = |p: &mut Painter, r0: f32, r1: f32| {
+        p.path(|b| {
+            b.circle(cx, cy, r0, true);
+            b.circle(cx, cy, r1.max(0.5), false);
+        })
+    };
+    if light {
+        if let Some(g) = ring(p, rad, rad - 1.0) {
             p.fill_geometry_vgrad(
                 &g,
                 cy - rad,
                 cy + rad,
-                &[
-                    (0.0, Color::white(0.055)),
-                    (0.12, Color::white(0.025)),
-                    (0.3, Color::white(0.0)),
-                    (0.7, Color::white(0.0)),
-                    (0.88, Color::white(0.03)),
-                    (1.0, Color::white(0.06)),
-                ],
+                &[(0.0, Color::black(0.05)), (0.5, Color::black(0.065)), (1.0, Color::black(0.10))],
             );
         }
+        p.alpha = base;
+        return;
+    }
+    // (p588: the rim light, redone in 589)
+    // p589: as Apple's, measured close up (macOS 27's Siri panel buttons, pixel by pixel round the edge): the sides
+    // darken softly into the edge (the dome turning away), a soft glow lies just inside the rim (stronger at the
+    // bottom), and a crisp line of light about a point wide runs over the top and the bottom, gone at the sides
+    if let Some(g) = ring(p, rad, rad - 2.5) {
+        p.fill_geometry_hgrad(
+            &g,
+            cx - rad,
+            cx + rad,
+            &[
+                (0.0, Color::black(0.16)),
+                (0.1, Color::black(0.04)),
+                (0.2, Color::black(0.0)),
+                (0.8, Color::black(0.0)),
+                (0.9, Color::black(0.04)),
+                (1.0, Color::black(0.16)),
+            ],
+        );
+    }
+    let glow = |a: f32| -> [(f32, Color); 6] {
+        [
+            (0.0, Color::white(0.06 * a)),
+            (0.1, Color::white(0.035 * a)),
+            (0.25, Color::white(0.0)),
+            (0.75, Color::white(0.0)),
+            (0.9, Color::white(0.055 * a)),
+            (1.0, Color::white(0.09 * a)),
+        ]
+    };
+    if rad >= 8.0 {
+        if let Some(g) = ring(p, rad - 1.2, rad - 2.4) {
+            p.fill_geometry_vgrad(&g, cy - rad, cy + rad, &glow(1.0));
+        }
+        if let Some(g) = ring(p, rad - 2.4, rad - 4.2) {
+            p.fill_geometry_vgrad(&g, cy - rad, cy + rad, &glow(0.45));
+        }
+    }
+    if let Some(g) = ring(p, rad, rad - 1.2) {
+        p.fill_geometry_vgrad(
+            &g,
+            cy - rad,
+            cy + rad,
+            &[
+                (0.0, Color::white(0.27)),
+                (0.03, Color::white(0.24)),
+                (0.067, Color::white(0.11)),
+                (0.12, Color::white(0.06)),
+                (0.25, Color::white(0.015)),
+                (0.5, Color::white(0.0)),
+                (0.75, Color::white(0.02)),
+                (0.88, Color::white(0.07)),
+                (0.933, Color::white(0.13)),
+                (0.97, Color::white(0.25)),
+                (1.0, Color::white(0.27)),
+            ],
+        );
     }
     p.alpha = base;
 }
@@ -6856,6 +6889,27 @@ pub(super) fn sf_filter(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
     for (i, f) in [0.5f32, 0.34, 0.17].iter().enumerate() {
         let y = cy + (i as f32 - 1.0) * gap;
         p.line(cx - s * f, y, cx + s * f, y, w, c);
+    }
+}
+
+/// p589: square.grid.2x2: four rounded squares (the squircle cards).
+pub(super) fn sf_grid(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let w = (s * 0.085).clamp(1.2, 1.8);
+    let q = s * 0.40;
+    let g = s * 0.12;
+    for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let r = Rect::new(cx + dx * (g * 0.5 + q * 0.5) - q * 0.5, cy + dy * (g * 0.5 + q * 0.5) - q * 0.5, q, q);
+        p.stroke_rounded(r, q * 0.3, w, c);
+    }
+}
+
+/// p589: list.bullet: three rows, a dot and a line each (the rows).
+pub(super) fn sf_list_rows(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let w = (s * 0.085).clamp(1.2, 1.8);
+    for i in 0..3 {
+        let y = cy + (i as f32 - 1.0) * s * 0.30;
+        p.fill_circle(cx - s * 0.40, y, w * 0.95, c);
+        p.line(cx - s * 0.20, y, cx + s * 0.48, y, w, c);
     }
 }
 

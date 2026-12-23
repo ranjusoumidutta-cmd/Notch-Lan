@@ -69,6 +69,8 @@ pub struct Host {
     lens_amt: f32,
     /// How much this window's pieces of glass bend at their edges (None: the setting for all of them).
     piece_amt: Option<f32>,
+    /// p589: how much more this window's glass is blurred than Windows' own blur (0: not).
+    heavy: f32,
     /// How each piece of glass bends (by its place in the list; 0 = the usual way).
     styles: Vec<u8>,
     lens_failed: bool,
@@ -188,6 +190,7 @@ impl Host {
                 lens_last2: [f32::NAN; 6],
                 lens_amt: 0.0,
                 piece_amt: None,
+                heavy: 0.0,
                 styles: Vec::new(),
                 lens_failed: false,
                 _content: content,
@@ -673,7 +676,12 @@ impl Host {
     fn make_glass(&self) -> Result<Glass> {
         let c = &self.compositor;
         let sprite = c.CreateSpriteVisual()?;
-        sprite.SetBrush(&c.CreateHostBackdropBrush()?)?;
+        let hb = c.CreateHostBackdropBrush()?;
+        // p589: this window's glass frostier (see `set_glass_heavy`), else Windows' own blur
+        match (self.heavy > 0.0).then(|| glassfx::blur_brush(c, &hb, self.heavy).ok()).flatten() {
+            Some(b) => sprite.SetBrush(&b)?,
+            None => sprite.SetBrush(&hb)?,
+        }
         sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let geom = c.CreateRoundedRectangleGeometry()?;
         sprite.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
@@ -859,6 +867,73 @@ mod glassfx {
 
     /// CLSID_D2D1Saturation: one source, one float property (the saturation).
     const SATURATION: GUID = GUID::from_u128(0x5cb2d9cf_327d_459f_a0ce_40c0b2086bf7);
+    /// p589: CLSID_D2D1GaussianBlur: properties standard deviation (0), optimization (1), border mode (2).
+    const GAUSSIAN: GUID = GUID::from_u128(0x1feb6d69_2fe6_4ac9_8c58_1d7f93e7a6a5);
+
+    /// p589: a further soft blur over Windows' own (a frostier glass, as Apple's sidebars).
+    #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+    struct Blur {
+        sigma: f32,
+        source: IGraphicsEffectSource,
+        name: RefCell<HSTRING>,
+    }
+
+    impl IGraphicsEffect_Impl for Blur_Impl {
+        fn Name(&self) -> Result<HSTRING> {
+            Ok(self.name.borrow().clone())
+        }
+        fn SetName(&self, name: &HSTRING) -> Result<()> {
+            *self.name.borrow_mut() = name.clone();
+            Ok(())
+        }
+    }
+
+    impl IGraphicsEffectSource_Impl for Blur_Impl {}
+
+    impl IGraphicsEffectD2D1Interop_Impl for Blur_Impl {
+        fn GetEffectId(&self) -> Result<GUID> {
+            Ok(GAUSSIAN)
+        }
+        fn GetNamedPropertyMapping(
+            &self,
+            _name: &PCWSTR,
+            _index: *mut u32,
+            _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetPropertyCount(&self) -> Result<u32> {
+            Ok(3)
+        }
+        fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+            match index {
+                0 => PropertyValue::CreateSingle(self.sigma)?.cast(),
+                // (balanced; the edges clamped, so the glass never fades out at its sides)
+                1 => PropertyValue::CreateUInt32(1)?.cast(),
+                _ => PropertyValue::CreateUInt32(1)?.cast(),
+            }
+        }
+        fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+            if index == 0 {
+                Ok(self.source.clone())
+            } else {
+                Err(E_INVALIDARG.into())
+            }
+        }
+        fn GetSourceCount(&self) -> Result<u32> {
+            Ok(1)
+        }
+    }
+
+    /// p589: a brush that shows `host` (the live blur) blurred `sigma` more.
+    pub fn blur_brush(c: &Compositor, host: &CompositionBackdropBrush, sigma: f32) -> Result<CompositionEffectBrush> {
+        let name = HSTRING::from("backdrop");
+        let source: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&name)?.cast()?;
+        let effect: IGraphicsEffect = Blur { sigma, source, name: RefCell::new(HSTRING::new()) }.into();
+        let brush = c.CreateEffectFactory(&effect)?.CreateBrush()?;
+        brush.SetSourceParameter(&name, host)?;
+        Ok(brush)
+    }
 
     #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
     struct Saturate {
@@ -1334,6 +1409,25 @@ impl Host {
     /// This window's own edge bend (0 - 1) instead of the setting for all (the dock's switch).
     pub fn set_glass_bend(&mut self, amount: f32) {
         self.piece_amt = Some(amount.clamp(0.0, 1.0));
+    }
+
+    /// p589: this window's pieces of glass blurred `sigma` more than Windows' own blur (a frostier glass; 0 is
+    /// Windows' own). Set once; the pieces made from then on take it, and those there now are given it.
+    pub fn set_glass_heavy(&mut self, sigma: f32) {
+        if (sigma - self.heavy).abs() < 0.01 {
+            return;
+        }
+        self.heavy = sigma.max(0.0);
+        let c = self.compositor.clone();
+        for g in self.glass.iter_mut() {
+            let Ok(hb) = c.CreateHostBackdropBrush() else {
+                return;
+            };
+            let _ = match (self.heavy > 0.0).then(|| glassfx::blur_brush(&c, &hb, self.heavy).ok()).flatten() {
+                Some(b) => g.sprite.SetBrush(&b),
+                None => g.sprite.SetBrush(&hb),
+            };
+        }
     }
 }
 

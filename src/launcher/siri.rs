@@ -102,6 +102,8 @@ struct Hot {
     side_search: Option<Rect>,
     /// p563: the side list's button (puts it away, or brings it back).
     side_toggle: Option<Rect>,
+    /// p589: rows or squircle cards.
+    side_mode: Option<Rect>,
     /// p566: the yellow and green window lights (the red one is `close`).
     min: Option<Rect>,
     zoom: Option<Rect>,
@@ -183,6 +185,8 @@ thread_local! {
     static KEPT: RefCell<(u64, Vec<(String, String)>)> = const { RefCell::new((0, Vec::new())) };
     /// p563: the side list's width and whether it was put away (kept while the app runs).
     static SIDE_PREF: std::cell::Cell<(f32, bool)> = const { std::cell::Cell::new((SIDE_W, false)) };
+    /// p589: the side list shows its chats as squircle cards (else as rows, as Apple's).
+    static SIDE_CARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// p576: the size the window was last given by its edges (dips; kept while the app runs)
     static SIZE_PREF: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
 }
@@ -493,6 +497,7 @@ impl Win {
                     self.hot.compose,
                     self.hot.side_search,
                     self.hot.side_toggle,
+                    self.hot.side_mode,
                     self.hot.min,
                     self.hot.zoom,
                 ]
@@ -532,6 +537,14 @@ impl Win {
                     return (Some(LRESULT(0)), false);
                 }
                 // p563: the side list's button puts it away, or brings it back (from where it peeks in, if it does)
+                // p589: rows or squircle cards in the side list
+                if self.split && self.hot.side_mode.is_some_and(|r| r.contains(x, y)) {
+                    super::btn_fire("s-mode");
+                    SIDE_CARDS.with(|c| c.set(!c.get()));
+                    self.side_scroll = 0.0;
+                    self.draw(gfx);
+                    return (Some(LRESULT(0)), false);
+                }
                 if self.split && self.hot.side_toggle.is_some_and(|r| r.contains(x, y)) {
                     super::btn_fire("s-side");
                     self.side_hide = !self.side_hide;
@@ -1552,6 +1565,8 @@ impl Win {
         let pan_r = (body_r - 8.0).max(12.0);
         let side_glass = self.split && open_k > 0.001 && gt >= 1.0;
         self.host.set_glass_bend(0.0);
+        // (p589: frostier, as Apple's sidebar: Windows' blur blurred more on top)
+        self.host.set_glass_heavy(16.0 * sc);
         self.host.set_glass_styles(&[0]);
         if side_glass {
             self.host.set_glass(&[(Rect::new(pan.x * sc, pan.y * sc, pan.w * sc, pan.h * sc), pan_r * sc, open_k)]);
@@ -1616,9 +1631,9 @@ impl Win {
                 let base = p.alpha;
                 p.alpha = base * open_k;
                 let tint = match (light, side_glass) {
-                    (true, true) => Color::rgba(0.97, 0.97, 0.98, 0.55),
+                    (true, true) => Color::rgba(0.97, 0.97, 0.98, 0.62),
                     (true, false) => Color::rgba(0.95, 0.95, 0.96, 1.0),
-                    (false, true) => Color::rgba(0.13, 0.13, 0.15, 0.50),
+                    (false, true) => Color::rgba(0.13, 0.13, 0.15, 0.58),
                     (false, false) => Color::rgba(0.15, 0.15, 0.17, 1.0),
                 };
                 p.fill_rounded(pan, pan_r, tint);
@@ -2230,6 +2245,24 @@ impl Win {
                         white,
                     );
                     hot.side_toggle = Some(tb.expand(4.0));
+                    // p589: beside it, the button that shows the chats as rows or as squircle cards (it shows what it
+                    // turns them into); it comes and goes with the side list
+                    if open_k > 0.02 {
+                        let mb = Rect::centered(tb.cx() - 44.0, 30.0, 36.0, 36.0);
+                        let base = p.alpha;
+                        p.alpha = base * open_k;
+                        glass_btn(&mut p, mb, false);
+                        let mk = super::btn_press(super::btn_age("s-mode"));
+                        if SIDE_CARDS.with(|c| c.get()) {
+                            super::sf_list_rows(&mut p, mb.cx(), mb.cy(), 16.0 * mk, white);
+                        } else {
+                            super::sf_grid(&mut p, mb.cx(), mb.cy(), 15.0 * mk, white);
+                        }
+                        p.alpha = base;
+                        if open_k > 0.9 {
+                            hot.side_mode = Some(mb.expand(3.0));
+                        }
+                    }
                 }
                 if !self.split && (!listing || !self.turns.is_empty()) {
                     // (p566: right of the window lights)
@@ -2347,6 +2380,10 @@ fn side_panel(
     hot: &mut Hot,
     die: &[(u64, f32)],
 ) -> (f32, f32) {
+    // p589: the squircle cards when they are chosen (the button beside the side list's)
+    if SIDE_CARDS.with(|c| c.get()) {
+        return side_cards(p, side, shown, open_id, searching, q, scroll, h, sw, _pulse, _hwnd, hot, die);
+    }
     // p588: as Apple's Siri app: the chats as rows under "Today", "Yesterday" and so on (a bold title, then two lines
     // of the answer in grey, a hairline between them), the open one on a soft lighter rounded strip; a deleted one fades,
     // slides a little to the left and folds away, the rows under it sliding up. Its search is the box at the top right.
@@ -2489,6 +2526,142 @@ fn fit(p: &mut Painter, s: &str, st: &TextStyle, w: f32) -> String {
         f.insert(key, out.clone());
     });
     out
+}
+
+fn side_cards(
+    p: &mut Painter,
+    side: &[super::SavedChat],
+    shown: &[usize],
+    open_id: u64,
+    searching: bool,
+    q: &str,
+    scroll: f32,
+    h: f32,
+    sw: f32,
+    pulse: f32,
+    hwnd: HWND,
+    hot: &mut Hot,
+    die: &[(u64, f32)],
+) -> (f32, f32) {
+    const GAP: f32 = 10.0;
+    const PAD: f32 = 14.0;
+    // p566: the side list's top holds the window lights at the left and its own button at the right, as Apple's Siri
+    // app (no title; its search is at the top right of the chat now)
+    let top = HEAD + 4.0;
+    let _ = pulse;
+    let area = Rect::new(PAD, top, sw - PAD * 2.0 - 2.0, (h - top - 20.0).max(10.0));
+    // (p563: one column of cards once the list is narrow)
+    let two = area.w >= 300.0;
+    let cw = if two { ((area.w - GAP) * 0.5).floor() } else { area.w };
+    // p568: the cards' heights come from their titles as they really wrap (measured once each and kept) and from how
+    // long their first words are
+    let title_st = TextStyle::new(15.0, Color::white(0.96)).weight(700).top().wrap();
+    let mut lay: Vec<(Rect, usize, Option<String>)> = Vec::with_capacity(shown.len());
+    let mut col_y = [0.0f32, 0.0];
+    for &i in shown {
+        let c = &side[i];
+        let tag = c.turns.iter().find_map(|(_, a)| super::pic_tags(a).into_iter().next());
+        let th = title_h(p, &c.title, &title_st, cw - 24.0, 4.0);
+        let extra = if tag.is_some() {
+            8.0 + cw * 0.78
+        } else {
+            let n = c.turns.first().map(|(_, a)| a.chars().count().min(150)).unwrap_or(0);
+            let pl = ((n as f32 * 6.2 / (cw - 24.0).max(20.0)).ceil()).clamp(0.0, 5.0);
+            if pl > 0.0 {
+                8.0 + pl * 15.0
+            } else {
+                0.0
+            }
+        };
+        let ch = (36.0 + th + extra + 14.0).max(if two { cw * 0.9 } else { 120.0 });
+        let k = if two && col_y[1] < col_y[0] { 1 } else { 0 };
+        lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), i, tag));
+        col_y[k] += ch + GAP;
+    }
+    let total = col_y[0].max(col_y[1]) + 28.0;
+    let max = (total - area.h).max(0.0);
+    let scroll = scroll.clamp(0.0, max);
+    if shown.is_empty() {
+        let (big, small) = if searching && !q.trim().is_empty() {
+            ("No results", "Try other words.")
+        } else {
+            ("No conversations yet", "Every chat with Siri is kept here.")
+        };
+        let cy = area.y + area.h * 0.40;
+        p.text(
+            big,
+            Rect::new(area.x, cy - 24.0, area.w, 24.0),
+            &TextStyle::new(16.0, Color::white(0.80)).semibold().center(),
+        );
+        p.text(small, Rect::new(area.x, cy + 2.0, area.w, 20.0), &TextStyle::new(12.0, Color::white(0.42)).center());
+    }
+    let prev_st = TextStyle::new(12.0, Color::white(0.50)).top().wrap();
+    let when_st = TextStyle::new(11.0, Color::white(0.45)).semibold();
+    p.push_clip(area);
+    // (pictures are only asked for while their card shows, a few at a time)
+    let mut asked = 0;
+    for (lr, i, tag) in &lay {
+        let r = Rect::new(area.x + lr.x, area.y + lr.y - scroll, lr.w, lr.h);
+        // only what shows is drawn (a long list stays cheap)
+        if r.y > area.bottom() || r.bottom() < area.y {
+            continue;
+        }
+        let c = &side[*i];
+        // p589: deleted: it shrinks and fades away
+        let dk = die.iter().find(|d| d.0 == c.id).map_or(0.0, |d| side_ease(d.1));
+        let a_card = p.alpha;
+        p.alpha = a_card * (1.0 - dk);
+        let shrink = p.push_scale(1.0 - 0.18 * dk, r.cx(), r.cy());
+        // p567: a little lighter while the pointer is on it
+        p.fill_rounded(r, 22.0, Color::white(0.075 + 0.04 * shov(p, r)));
+        // (p583: the chat cards keep 582's rim, lit as Apple's icons)
+        crate::gfx::set_icon_rims(true);
+        super::rim(p, r, 22.0, 0.4);
+        crate::gfx::set_icon_rims(false);
+        if c.id == open_id {
+            p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
+        }
+        p.text(&super::chat_when(c.at), Rect::new(r.x + 12.0, r.y + 11.0, r.w - 40.0, 15.0), &when_st);
+        // p568: the title's real height, so the picture or the words under it never cover it (and a title longer than
+        // its four lines stops cleanly at the last one)
+        let th = title_h(p, &c.title, &title_st, r.w - 24.0, 4.0);
+        let inner = Rect::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, (th + 1.0).min((r.h - 40.0).max(1.0)));
+        p.push_clip(inner);
+        p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
+        p.pop_clip();
+        let by = r.y + 30.0 + th + 8.0;
+        let below = Rect::new(r.x + 8.0, by, r.w - 16.0, (r.bottom() - 8.0 - by).max(0.0));
+        match tag {
+            Some(g) => {
+                if asked < 6 {
+                    super::pic_request(g, hwnd);
+                    asked += 1;
+                }
+                match super::pic_ready(g) {
+                    Some(img) => p.image(&img, below, 16.0, 1.0),
+                    None => p.fill_rounded(below, 16.0, Color::white(0.05)),
+                }
+            }
+            None => {
+                if let Some((_, a)) = c.turns.first() {
+                    let pv = preview(a);
+                    p.push_clip(below);
+                    p.text(&pv, Rect::new(below.x + 4.0, below.y, below.w - 8.0, below.h + 40.0), &prev_st);
+                    p.pop_clip();
+                }
+            }
+        }
+        let del = Rect::centered(r.right() - 17.0, r.y + 18.0, 22.0, 22.0);
+        p.icon(Icon::Trash, del.inset(5.5), Color::white(0.28 + 0.5 * shov(p, del)));
+        p.pop_local(shrink);
+        p.alpha = a_card;
+        if dk <= 0.0 {
+            hot.side_dels.push((del.expand(2.0), *i));
+            hot.side_rows.push((r, *i));
+        }
+    }
+    p.pop_clip();
+    (max, scroll)
 }
 
 /// p563: eased (slow at both ends).
