@@ -548,36 +548,6 @@ pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
     crate::gfx::set_full_rims(was);
 }
 
-/// p597: only the bottom edge of the Control Center's rim, half as thick, every other value the same (the launcher's
-/// bar and its results): the band of light along the bottom edge of `thick_edge`, both of its lines, the whole band
-/// half as wide so the two lines still touch (no gap between them), fading out up the sides just before the corners as
-/// every rim outside the Control Center does (p596). The rest of that rim (its light along the top, the dark line down
-/// the sides, the breath of shadow round it) is left off, as it runs all the way round.
-pub(crate) fn cc_rim_bottom(p: &Painter, r: Rect, rad: f32) {
-    if r.w <= 1.0 || r.h <= 1.0 {
-        return;
-    }
-    // (drawn at the Control Center's own width, then the whole band halved, its lines in step)
-    let was = crate::gfx::full_rims();
-    crate::gfx::set_full_rims(true);
-    let old_k = rim_scale();
-    set_rim_scale(old_k * 0.5);
-    let old = crate::gfx::rim_squeeze();
-    crate::gfx::set_rim_squeeze((CORNER_REACH * rad.min(r.w * 0.5).min(r.h * 0.5) / (0.2 * r.h).max(0.01)).min(1.0));
-    // (the lower half: the light is gone well before the middle of the sides, so nothing is cut off)
-    p.push_clip(Rect::new(r.x - 4.0, r.cy(), r.w + 8.0, r.h * 0.5 + 6.0));
-    if thick_glass() {
-        thick_light(p, r, rad, rim_scale());
-    } else {
-        // (the thick look off: the clear glass's thin dim edge, half as wide, along the bottom)
-        p.stroke_rounded(r.inset(0.25), (rad - 0.25).max(0.0), 0.5, Color::white(0.07));
-    }
-    p.pop_clip();
-    crate::gfx::set_rim_squeeze(old);
-    set_rim_scale(old_k);
-    crate::gfx::set_full_rims(was);
-}
-
 /// p596: how far from the edge the rim's light has faded out, in corner radii (the Control Center's 173-point tiles with
 /// 26-point corners: a fifth of 173 is 1.33 times 26), just before the smooth corner meets the straight side.
 const CORNER_REACH: f32 = 1.33;

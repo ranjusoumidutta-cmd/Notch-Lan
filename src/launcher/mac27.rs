@@ -5150,17 +5150,7 @@ fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32, hole: 
 /// p553: the bar's black, as in macOS 27's Search or Ask (measured in the video): 0.95 at the top easing almost
 /// straight down to 0.50 at the bottom, so the bar never turns clear; Siri's card (`card` 1) keeps its own fall.
 fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
-    const APPLE: [(f32, f32); 9] = [
-        (0.0, 0.96),
-        (0.02, 0.95),
-        (0.16, 0.90),
-        (0.30, 0.84),
-        (0.44, 0.79),
-        (0.57, 0.73),
-        (0.71, 0.66),
-        (0.85, 0.59),
-        (1.0, 0.50),
-    ];
+    const APPLE: [(f32, f32); 9] = BAR_APPLE;
     // p561: Siri's card: black over its top, then a long, deep fade (measured on Apple's: still dark at 40%)
     let soft = black_soft(0.95, 0.34, 0.86, floor);
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
@@ -5678,6 +5668,41 @@ const PACE_TURN: f32 = 0.2;
 const ORB_MAX: usize = 176;
 /// The picture reaches this far past the ball (1 = its edge), for the soft shadow under it.
 const ORB_EXT: f32 = 1.24;
+/// p598: under the streak the ball turns to clear glass between these depths below the streak's middle (in its
+/// radius): nothing dark and, quiet, no light, only the screen behind it, bent by the glass ball and barely blurred.
+const CLEAR_FROM: f32 = 0.03;
+const CLEAR_TO: f32 = 0.11;
+/// p598: the line round the ball that marks its shape: how wide (device pixels) and how bright, and the faint dark
+/// line just outside it (so it shows over a light screen too).
+const RING_PX: f32 = 1.1;
+const RING_LIGHT: f32 = 0.42;
+const RING_DARK: f32 = 0.16;
+/// p598: the light tint of the launcher's glass, which the ball's top now carries itself (with the bar's dark).
+const PANE_DARK: f32 = 0.06;
+/// p553: Apple's bar: how dark it is from its top (0) to its bottom (1).
+const BAR_APPLE: [(f32, f32); 9] = [
+    (0.0, 0.96),
+    (0.02, 0.95),
+    (0.16, 0.90),
+    (0.30, 0.84),
+    (0.44, 0.79),
+    (0.57, 0.73),
+    (0.71, 0.66),
+    (0.85, 0.59),
+    (1.0, 0.50),
+];
+
+/// p598: how dark the launcher's bar is at `u` (0 its top, 1 its bottom).
+fn bar_dark(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    for w in BAR_APPLE.windows(2) {
+        if u <= w[1].0 {
+            let t = ((u - w[0].0) / (w[1].0 - w[0].0).max(1e-4)).clamp(0.0, 1.0);
+            return w[0].1 + (w[1].1 - w[0].1) * t;
+        }
+    }
+    BAR_APPLE[BAR_APPLE.len() - 1].1
+}
 
 /// p582: the Siri wave's own numbers, from the Siri27SiriAnimation shader by Will Suo (MIT License,
 /// Copyright (c) 2026 Will Suo; https://github.com/WillSuo-Github/Siri27SiriAnimation), a Metal port of the Siri GLSL
@@ -6167,19 +6192,29 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
             let u = un(x);
             let d = (u * u + v * v).sqrt();
             let cover = ((1.0 - d) * edge_px + 0.5).clamp(0.0, 1.0);
+            // p598: under the streak the ball is clear glass
+            let clear = ss(CLEAR_FROM, CLEAR_TO, v - mids[x]);
+            // (and a crisp line round it marks its shape: bright just inside the edge, faintly dark just outside)
+            let ring = cover - ((1.0 - d) * edge_px + 0.5 - RING_PX).clamp(0.0, 1.0);
+            let halo = RING_DARK * (((1.0 - d) * edge_px + 1.5).clamp(0.0, 1.0) - cover);
             // the soft shadow round the ball (a little lower than it), where the ball does not cover
+            // (p598: none round the clear glass)
             let sd = (u * u + (v - 0.08) * (v - 0.08)).sqrt();
-            let shadow = 0.18 * (1.0 - ss(0.90, 1.22, sd)) * (1.0 - cover);
+            let shadow = 0.18 * (1.0 - ss(0.90, 1.22, sd)) * (1.0 - cover) * (1.0 - clear);
             // (a faint glow just outside the glass's edge)
-            let og = 0.06 * ss(1.04, 1.0, d) * (1.0 - cover);
+            let og = 0.06 * ss(1.04, 1.0, d) * (1.0 - cover) * (1.0 - clear);
             if cover <= 0.0 {
-                *out = (to8(shadow + og) << 24) | (to8(og * 0.92) << 16) | (to8(og * 0.94) << 8) | to8(og);
+                *out = (to8(shadow + og + halo) << 24) | (to8(og * 0.92) << 16) | (to8(og * 0.94) << 8) | to8(og);
                 continue;
             }
             // the glass: dark, a little more toward the top (the launcher's glass lies under it)
             let mut a = 0.34 + 0.30 * ss(0.25, -0.85, v);
             // (p583: quiet, as Apple's listening orb: the glass above the horizon is nearly black)
             a += 0.12 * s * (1.0 - open) * ss(0.0, -0.5, v);
+            // p598: the launcher's dark glass is no longer under the ball, so its top carries that dark itself (as dark
+            // as the two were together); the clear glass under the streak has none
+            a = 1.0 - (1.0 - a) * (1.0 - bar_dark((v + 1.0) * 0.5)) * (1.0 - PANE_DARK);
+            a *= 1.0 - clear;
             let mut l = [0f32; 3];
             let mid = mids[x];
             let dv = v - mid;
@@ -6302,6 +6337,10 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                     }
                 }
             }
+            // p598: quiet, nothing lights the clear glass under the streak (talking, the three lights still fill the
+            // ball)
+            let keep = 1.0 - clear * (1.0 - ss(0.0, 0.3, open));
+            l = l.map(|c| c * keep);
             // the ball's own soft edge, as a glass marble's: a little brighter toward the top left
             let face = (-(0.5 * u + 0.85 * v) / d.max(1e-3)).max(0.0);
             let edge = (0.0 + 0.04 * face) * (1.0 - open) * ss(0.86, 0.99, d) * (1.0 - ss(0.994, 1.0, d));
@@ -6322,6 +6361,8 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                 * (1.0 - ss(0.994, 1.0, d))
                 * ss(0.0, 0.5, v)
                 * ss(0.2, -0.6, u);
+            // (p598: on the clear glass the line round the ball takes their place)
+            let (rw, edge) = (rw * (1.0 - clear), edge * (1.0 - clear));
             l[0] += rw;
             l[1] += rw * 0.72;
             l[2] += rw * 0.45;
@@ -6332,7 +6373,11 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
             let rgb = l.map(|c| c.min(1.0));
             let m = rgb[0].max(rgb[1]).max(rgb[2]);
             a = a * (1.0 - m) + m;
-            *out = (to8(a * cover + shadow) << 24)
+            // p598: the line round the ball, white light over the glass
+            let w = RING_LIGHT * ring / cover.max(1e-3);
+            let rgb = rgb.map(|c| c + w * (1.0 - c));
+            a += w * (1.0 - a);
+            *out = (to8(a * cover + shadow + halo) << 24)
                 | (to8(rgb[0] * cover) << 16)
                 | (to8(rgb[1] * cover) << 8)
                 | to8(rgb[2] * cover);
@@ -6822,16 +6867,34 @@ pub(super) fn sf_plus(p: &mut Painter, cx: f32, cy: f32, r: f32, c: Color) {
     p.line(cx, cy - e, cx, cy + e, w, c);
 }
 
-/// mic.fill: a filled capsule, its holder round under it and the stand. `s` is the symbol's height.
+/// mic.fill: a filled capsule, the U-shaped holder round its lower half (its arms reaching up beside it), the stem and a
+/// short foot. `s` is the symbol's height.
+/// p598: drawn as one shape, filled once: its parts were drawn one over another, so where they met the see-through
+/// white doubled into bright blots, and the holder had no arms (it read as a wine glass, not a microphone).
 pub(super) fn sf_mic(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
-    let (cw, ch) = (s * 0.36, s * 0.56);
+    use std::f32::consts::PI;
+    let w = (s * 0.095).max(1.4);
+    let h = w * 0.5;
+    let (cw, ch) = (s * 0.38, s * 0.58);
     let top = cy - s * 0.5;
-    p.fill_rounded(Rect::new(cx - cw * 0.5, top, cw, ch), cw * 0.5, c);
-    let w = (s * 0.085).max(1.3);
-    let hr = s * 0.30;
+    // (the holder's middle line: a little gap round the capsule)
+    let hr = cw * 0.5 + s * 0.07 + h;
     let hy = top + ch - cw * 0.5;
-    p.arc(cx, hy, hr, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, w, c);
-    p.line(cx, hy + hr, cx, cy + s * 0.5, w, c);
+    let arm = hy - s * 0.12;
+    let foot = cy + s * 0.5 - h;
+    let fw = s * 0.40;
+    // (every part runs clockwise, so where they overlap they still fill once)
+    let shape = p.path(|b| {
+        b.rounded_rect(Rect::new(cx - cw * 0.5, top, cw, ch), cw * 0.5, true);
+        b.rounded_rect(Rect::new(cx - hr - h, arm - h, w, hy - arm + w), h, true);
+        b.rounded_rect(Rect::new(cx + hr - h, arm - h, w, hy - arm + w), h, true);
+        b.arc_stroke(cx, hy, hr, PI * 0.5, PI, w);
+        b.rounded_rect(Rect::new(cx - h, hy + hr - h, w, foot - hy - hr + w), h, true);
+        b.rounded_rect(Rect::new(cx - fw * 0.5 - h, foot - h, fw + w, w), h, true);
+    });
+    if let Some(g) = shape {
+        p.fill_geometry(&g, c);
+    }
 }
 
 /// square.and.pencil: a rounded square open at its top right, a pencil going into it from there.
@@ -10061,18 +10124,12 @@ impl Launcher {
                     styles.push(6);
                 }
             }
-            // p579: the Siri orb's lower half is a glass ball that bends what is behind it (upside down), with the same
-            // liquid glass setting as the dock: only when the dock's glass bends, as strongly
+            // p579: the Siri orb's lower half is a glass ball that bends what is behind it (upside down)
+            // p598: always, whatever the dock's glass does (its lower half is clear glass, barely blurred)
             let ball_k = {
                 let q = ((1.25 - shape.w / shape.h.max(1.0)) / 0.20).clamp(0.0, 1.0);
                 let round = q * q * (3.0 - 2.0 * q);
-                // (as the dock decides: the clear glass look, or the dock's own bend switch)
-                let dock_bends = crate::menubar::clear_glass() || crate::host::dock_bend();
-                if dock_bends && crate::host::bend_level() > 0.001 {
-                    orb_raw * round * round
-                } else {
-                    0.0
-                }
+                orb_raw * round * round
             };
             if ball_k > 0.01 {
                 // (after the bar's, the panel's and the buttons' pieces)
@@ -10288,10 +10345,7 @@ impl Launcher {
                         ],
                     );
                 }
-                // p595: the Control Center's rim round the results
-                // p597: the launcher has no rims, only one along the bottom edge of the results, half as thick as the
-                // Control Center's
-                crate::menubar::cc_rim_bottom(&p, pr, pan_r);
+                // p598: no rim on the results at all (nor anywhere on the launcher)
                 p.push_clip(pr);
                 let head = match panel {
                     Panel::Cats => CAT_HEAD,
@@ -10554,7 +10608,14 @@ impl Launcher {
             // (p553: the bar's shadow falls in the gap, never over the results)
             let hole = if lh > 8.0 && panel != Panel::None { Some((pr, pan_r)) } else { None };
             soft_shadow(&mut p, shape, shape_r, self.cfg.glass_shadow * (1.0 - orb_raw), light_bg, hole);
-            pane(&mut p, g_img, g_whole, g_native, shape, shape_r, 0.12);
+            // p598: as the pill turns into the round orb its dark glass goes from under it: the orb carries that dark over
+            // its top itself, and its lower half is clear glass (the screen behind it, bent by the glass ball and barely
+            // blurred). The same amount the orb is drawn with, so the two hand over evenly.
+            let orb_in = {
+                let q = ((1.25 - shape.w / shape.h.max(1.0)) / 0.20).clamp(0.0, 1.0);
+                orb_raw * q * q * (3.0 - 2.0 * q)
+            };
+            pane(&mut p, g_img, g_whole, g_native, shape, shape_r, 0.12 * (1.0 - orb_in));
             // (the buttons that are lenses are cut out of the black, so their own glass shows through)
             let holes: Vec<(Rect, f32)> = lens.iter().filter(|l| l.2).map(|l| (l.0, l.1)).collect();
             if let Some(g) = p.path(|b| {
@@ -10573,11 +10634,11 @@ impl Launcher {
                 // (while it waits the dark lies at the left, behind the dots, and fades out toward the right)
                 let wk = self.sp.a_work.clamp(0.0, 1.0);
                 let a0 = p.alpha;
-                p.alpha = a0 * (1.0 - wk);
+                p.alpha = a0 * (1.0 - wk) * (1.0 - orb_in);
                 // p553: Apple's bar: 0.95 easing to 0.50 at the bottom (Siri's card keeps its own fall)
                 p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &bar_fade(card_t, floor));
                 if wk > 0.001 {
-                    p.alpha = a0 * wk;
+                    p.alpha = a0 * wk * (1.0 - orb_in);
                     // p557: the thinking pill is liquid glass: a light tint (darkest behind the dots) lets the live,
                     // blurred glass under it show, like the rest of the launcher
                     p.fill_geometry_hgrad(
@@ -10604,15 +10665,7 @@ impl Launcher {
             // (a thin, sharp, very dim edge round the launcher)
             // (p554: no edge round the bar, as in macOS 27)
             // (no light line under the glass: its edge stays clean)
-            // p595: the Control Center's rim round the bar and Siri's card (fading out as it turns into the orb)
-            // p597: no rims on the launcher, only one along the bottom edge of the bar, half as thick as the Control
-            // Center's
-            if orb_raw < 0.99 {
-                let a0 = p.alpha;
-                p.alpha = a0 * (1.0 - orb_raw);
-                crate::menubar::cc_rim_bottom(&p, shape, shape_r);
-                p.alpha = a0;
-            }
+            // p598: no rim on the bar or Siri's card at all (nor anywhere on the launcher)
 
             if orb_raw > 0.02 {
                 // how loud the microphone is: the orb moves with the voice (louder more, softer less)

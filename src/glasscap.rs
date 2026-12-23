@@ -52,8 +52,8 @@ pub const DOWN: f32 = 2.0;
 /// The light blur on the picture (in its small pixels), so it matches the soft glass and shows no stair-steps.
 // (3.6 screen pixels, whatever the resolution)
 const BLUR: f32 = 3.6 / DOWN;
-/// The Siri orb is Apple's clear glass: hardly blurred at all, only bent.
-#[allow(dead_code)]
+/// The Siri orb is Apple's clear glass: hardly blurred at all, only bent (in the picture's small pixels).
+/// p598: used again: about one screen pixel, the lightest blur there is (about 5% of the strongest)
 const ORB_BLUR: f32 = 0.6;
 /// The band at the rim that bends is at most this share of the piece's shorter side (its width is a setting).
 const BAND_SHARE: f32 = 0.5;
@@ -2425,7 +2425,10 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
         2.0
     } else if cc {
         f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed))
-    } else if orb || k4 == 6 {
+    } else if orb {
+        // p598: the orb's glass ball barely blurs: its lower half is clear glass
+        ORB_BLUR * DOWN
+    } else if k4 == 6 {
         8.0
     } else if cover {
         // (the launcher's glass blurs strongly and smoothly, as in macOS 27)
@@ -2520,7 +2523,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             } else if orb {
                 // p579: the Siri orb's glass bends only in its lower half (as Apple's listening orb: the top is its dark
                 // glass), coming in softly just under its middle
-                let t = ((py / hy.max(1.0) + 0.04) / 0.18).clamp(0.0, 1.0);
+                // p598: from a little higher, above anywhere the tilted streak reaches, so all of the clear glass under
+                // it is bent and barely blurred (the change from the launcher's blur hides under the top's dark glass)
+                let t = ((py / hy.max(1.0) + 0.34) / 0.14).clamp(0.0, 1.0);
                 (0.5 - d).clamp(0.0, 1.0) * t * t * (3.0 - 2.0 * t)
             } else if cover {
                 (0.5 - d).clamp(0.0, 1.0)
