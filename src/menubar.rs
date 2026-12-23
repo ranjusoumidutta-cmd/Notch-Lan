@@ -505,15 +505,28 @@ pub(crate) fn thick_edge(p: &Painter, r: Rect, rad: f32) {
 /// it (its "full rims", p568) instead of the thinner rim everything else had since 564. With the thick look off, the
 /// clear glass's thin dim edge, as the tiles have then.
 pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
+    // (the Control Center itself draws with its full rims on: there it stays exactly as it is)
     let was = crate::gfx::full_rims();
     crate::gfx::set_full_rims(true);
+    // p596: everywhere else the light fades out just before the corners, as on the Control Center's big tiles (gone
+    // about 1.33 corner radii from the edge), however tall the glass is: it used to reach a fifth of the height, which
+    // ran it far down the sides of a tall panel. Capsules and short glass are as they were. Every value stays the same.
+    let squeeze =
+        if was { 1.0 } else { (CORNER_REACH * rad.min(r.w * 0.5).min(r.h * 0.5) / (0.2 * r.h).max(0.01)).min(1.0) };
+    let old = crate::gfx::rim_squeeze();
+    crate::gfx::set_rim_squeeze(squeeze);
     if thick_glass() {
         thick_rim(p, r, rad);
     } else {
         p.stroke_rounded(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, Color::white(0.07));
     }
+    crate::gfx::set_rim_squeeze(old);
     crate::gfx::set_full_rims(was);
 }
+
+/// p596: how far from the edge the rim's light has faded out, in corner radii (the Control Center's 173-point tiles with
+/// 26-point corners: a fifth of 173 is 1.33 times 26), just before the smooth corner meets the straight side.
+const CORNER_REACH: f32 = 1.33;
 
 /// A Control Center tile being held swells: its rim is drawn swollen with it (by the rims), not here.
 fn swollen(r: Rect) -> bool {

@@ -2059,6 +2059,22 @@ pub fn set_full_rims(on: bool) {
     FULL_RIMS.with(|c| c.set(on));
 }
 
+thread_local! {
+    /// p596: how far a lit outline's light reaches from each end, as a share of its usual reach (1: as it always was).
+    /// Every value of the light stays the same; only where it fades is drawn nearer the ends.
+    static RIM_SQUEEZE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// p596: the lit outlines drawn from now on fade `s` as far from their ends (1: as they always did).
+pub fn set_rim_squeeze(s: f32) {
+    RIM_SQUEEZE.with(|c| c.set(if s.is_finite() { s.clamp(0.05, 1.0) } else { 1.0 }));
+}
+
+/// p596: how far the lit outlines' light reaches now (see `set_rim_squeeze`).
+pub fn rim_squeeze() -> f32 {
+    RIM_SQUEEZE.with(|c| c.get())
+}
+
 /// p568: whether rims are drawn as they were before 564 now.
 /// (p595: asked by the Control Center's rim, so it can draw itself the same anywhere)
 pub fn full_rims() -> bool {
@@ -4136,11 +4152,23 @@ impl<'a> Painter<'a> {
             }
             src[src.len() - 1].1
         };
-        let mut buf = [D2D1_GRADIENT_STOP::default(); 9];
-        for (slot, &pos) in buf.iter_mut().zip(AT.iter()) {
-            *slot = D2D1_GRADIENT_STOP { position: pos, color: d2c(color_at(warp(pos)).alpha(self.alpha)) };
-        }
-        let n = AT.len();
+        let mut buf = [D2D1_GRADIENT_STOP::default(); 10];
+        let squeeze = rim_squeeze();
+        let n = if squeeze < 0.999 {
+            // p596: the same light, its fades drawn nearer the ends (the top half's stops pulled toward the start, the
+            // bottom half's toward the end, the middle held between them)
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let (at, pos) =
+                    if i < 5 { (AT[i], AT[i] * squeeze) } else { (AT[i - 1], 1.0 - (1.0 - AT[i - 1]) * squeeze) };
+                *slot = D2D1_GRADIENT_STOP { position: pos, color: d2c(color_at(warp(at)).alpha(self.alpha)) };
+            }
+            buf.len()
+        } else {
+            for (slot, &pos) in buf.iter_mut().zip(AT.iter()) {
+                *slot = D2D1_GRADIENT_STOP { position: pos, color: d2c(color_at(warp(pos)).alpha(self.alpha)) };
+            }
+            AT.len()
+        };
         // (corners: across the other diagonal, so the top right and bottom left corners are both half way)
         let end = if corners {
             let k = 2.0 * r.w * r.h / (r.w * r.w + r.h * r.h).max(0.01);
