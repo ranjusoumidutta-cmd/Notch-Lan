@@ -3095,7 +3095,8 @@ impl MenuBar {
         crate::glasscap::see_widgets(self.pan.is_some() || crate::toasts::active());
         // (clear glass blurs more gently: 5 px instead of 8)
         // (Apple's measured blur on the clear glass, as in macOS 26's Control Center)
-        crate::glasscap::set_cc_blur(if self.cfg.clear_glass { 5.5 } else { 8.0 });
+        // p599: the Control Center's and the widgets' glass blurs what is behind it more, so words behind it don't show
+        crate::glasscap::set_cc_blur(if self.cfg.clear_glass { 9.0 } else { 12.0 });
         crate::glasscap::set_clear_bend(self.cfg.clear_glass);
         // (a fifth of a Control Center button, 78 dips)
         crate::glasscap::set_clear_band(30.0 * self.scale);
@@ -3165,9 +3166,18 @@ impl MenuBar {
         {
             let lp = self.lay.panel;
             let (zx, zy) = if lp.w > 1.0 { (lp.cx(), lp.cy()) } else { (self.win_w - 199.0, 300.0) };
-            Some((1.0 + 0.06 * (1.0 - e), zx, zy))
+            // p599: no zoom any more: a size that changes every frame makes every piece of glass be made again (the
+            // stutter); the panel fades in with a short slide down instead, its glass only moving
+            Some((1.0, zx, zy))
         } else {
             None
+        };
+        // p599: how far up the panel still is as it comes in (or goes): the glass and the contents slide together
+        let cc_slide = if morph.is_none() && cc_zoom.is_some() {
+            let u = 1.0 - e;
+            -10.0 * u * u
+        } else {
+            0.0
         };
         FOCUS_T.store(e.to_bits(), Ordering::Relaxed);
         let seek_now = match self.drag {
@@ -3369,7 +3379,7 @@ impl MenuBar {
                 if pn == Panel::Ctl(Ctl::Media) {
                     // the big player: the size of the Control Center, in its place, with the same zoom
                     match cc_zoom {
-                        Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
+                        Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy + cc_slide, mw),
                         None => p.set_local(s, win_w - 199.0, 54.0, 0.0, off),
                     }
                     p.alpha = fa;
@@ -3436,7 +3446,7 @@ impl MenuBar {
                         let (x, w, top) = drop_geom(pn, capr, win_w);
                         // (as the Control Center: in from a little larger, settling as it fades in)
                         match cc_zoom {
-                            Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
+                            Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy + cc_slide, mw),
                             None => p.set_local(s, x + w * 0.5, top, 0.0, off),
                         }
                         p.alpha = fa;
@@ -3450,7 +3460,7 @@ impl MenuBar {
                 } else {
                     let (ox, oy) = if pn == Panel::Clock { (win_w - 335.0, 56.0) } else { (win_w - 199.0, 54.0) };
                     match cc_zoom {
-                        Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
+                        Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy + cc_slide, mw),
                         None => p.set_local(s, ox, oy, 0.0, off),
                     }
                     p.alpha = fa;
@@ -3529,9 +3539,10 @@ impl MenuBar {
                     CC_BULGE.lock().ok().and_then(|g| g.iter().find(|(q, _)| q == r).map(|(_, k)| *k)).unwrap_or(1.0);
                 let r = if (k - 1.0).abs() > 0.0005 { Rect::centered(r.cx(), r.cy(), r.w * k, r.h * k) } else { *r };
                 let (r, rad) = match cc_zoom {
-                    Some((zs, zx, zy)) => {
-                        (Rect::new(zx + (r.x - zx) * zs, zy + (r.y - zy) * zs, r.w * zs, r.h * zs), *rad * k * zs)
-                    }
+                    Some((zs, zx, zy)) => (
+                        Rect::new(zx + (r.x - zx) * zs, zy + (r.y - zy) * zs + cc_slide, r.w * zs, r.h * zs),
+                        *rad * k * zs,
+                    ),
                     None => (r, *rad * k),
                 };
                 // (while it morphs the glass is rounder: a drop growing into the panel's shape)

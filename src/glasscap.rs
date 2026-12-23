@@ -2324,6 +2324,10 @@ fn draw_in(
 /// bends, as on Apple's menus.
 const MENU_DEEP: f32 = 18.0;
 
+/// p599: how thick the Control Center's and the widgets' clear glass is at most (screen pixels): a thin edge bends, so
+/// what lies behind a tile is not pulled in and bent across it.
+const CC_DEEP: f32 = 26.0;
+
 fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // the results fading down (1 gently, 2 to a light blur), and the style under it
     let fade = (key[4] / 16) % 4;
@@ -2386,7 +2390,13 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     let deep =
         (w.min(h)).min(f32::from_bits(CLEAR_BAND.load(std::sync::atomic::Ordering::Relaxed)) / DOWN * CLEAR_THICK);
     // (a menu: Apple's thin edge, the same on a long list as on a short one)
-    let deep = if clear && cc && (key[4] / 64) % 64 == 1 { deep.min(MENU_DEEP / DOWN) } else { deep };
+    let deep = if clear && cc && (key[4] / 64) % 64 == 1 {
+        deep.min(MENU_DEEP / DOWN)
+    } else if clear && cc {
+        deep.min(CC_DEEP / DOWN)
+    } else {
+        deep
+    };
     let band = if clear { (deep * CLEAR_DEPTH).max(1.0) } else { band };
     // how much the inside bend stretches (1 = none); the rim then shows what lies (1 - 1/q) of the band inside
     let q = 1.0 + 3.0 * amt * (pull_k / 1.6);
