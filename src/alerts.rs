@@ -1027,12 +1027,12 @@ impl Alert {
                     ],
                 );
             }
-            p.stroke_rounded(
-                card.inset(0.5),
-                CARD_R - 0.5,
-                1.0,
-                if dark { Color::white(0.13) } else { Color::rgba(0.0, 0.0, 0.0, 0.10) },
-            );
+            // p595: dark, the Control Center's rim (its light would not show on a light card)
+            if dark {
+                crate::menubar::cc_rim(&p, card, CARD_R);
+            } else {
+                p.stroke_rounded(card.inset(0.5), CARD_R - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.10));
+            }
             let mut y = card.y + 20.0;
             if let Some(img) = icon.as_ref() {
                 p.image(img, Rect::new(cx - ICON * 0.5, y, ICON, ICON), 0.0, 1.0);
@@ -1096,7 +1096,10 @@ impl Alert {
                     )
                 };
                 p.fill_rounded(r, BTN_H * 0.5, fill);
-                if b.primary {
+                if dark {
+                    // p595: the Control Center's rim on every button
+                    crate::menubar::cc_rim(&p, r, BTN_H * 0.5);
+                } else if b.primary {
                     // (the glass's own light along the top of the blue)
                     p.stroke_rounded(r.inset(0.5), BTN_H * 0.5 - 0.5, 1.0, Color::white(0.18));
                 }

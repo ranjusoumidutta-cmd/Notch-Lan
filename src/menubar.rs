@@ -88,8 +88,6 @@ fn card_a() -> f32 {
 }
 /// How dark the glass over the live blur is (menus, the control center, its widgets).
 const GLASS_A: f32 = 0.17;
-/// No lit rims round the glass (a clean Apple edge).
-const NO_RIMS: bool = true;
 /// Processor and memory use of the whole computer, in percent (read once a second).
 static CPU_PCT: AtomicI32 = AtomicI32::new(0);
 static RAM_PCT: AtomicI32 = AtomicI32::new(0);
@@ -502,6 +500,21 @@ pub(crate) fn thick_edge(p: &Painter, r: Rect, rad: f32) {
     p.stroke_rounded_lit_from(r.inset(0.75), (rad - 0.75).max(0.0), 1.5, &THICK_TOPBOT, lx, ly);
 }
 
+/// p595: the Control Center's own rim, for every piece of glass in the app. It is the very code the Control Center's
+/// tiles draw with (`thick_rim`: with the macOS 26 look off, `thick_edge`), drawn full width as the Control Center draws
+/// it (its "full rims", p568) instead of the thinner rim everything else had since 564. With the thick look off, the
+/// clear glass's thin dim edge, as the tiles have then.
+pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
+    let was = crate::gfx::full_rims();
+    crate::gfx::set_full_rims(true);
+    if thick_glass() {
+        thick_rim(p, r, rad);
+    } else {
+        p.stroke_rounded(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, Color::white(0.07));
+    }
+    crate::gfx::set_full_rims(was);
+}
+
 /// A Control Center tile being held swells: its rim is drawn swollen with it (by the rims), not here.
 fn swollen(r: Rect) -> bool {
     CC_BULGE.lock().ok().and_then(|g| g.iter().find(|(q, _)| *q == r).map(|(_, k)| (*k - 1.0).abs() > 0.0005))
@@ -593,9 +606,10 @@ fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
         }
     }
     // (the thick look: its own rim instead of the thin edge)
+    // (p595: the Control Center's rim, full width wherever it is)
     if thick_glass() {
         if !swollen(r) {
-            thick_rim(p, r, rad);
+            cc_rim(p, r, rad);
         }
         return;
     }
@@ -631,7 +645,7 @@ fn milk_clear(p: &Painter, r: Rect, rad: f32) {
     // a soft band of light just inside the rim (top left and bottom right), so it reads as thick glass
     if thick_glass() {
         if !swollen(r) {
-            thick_rim(p, r, rad);
+            cc_rim(p, r, rad);
         }
     } else if CC_RIMS.load(Ordering::Relaxed) {
         lit_edge(p, r.inset(2.5), (rad - 2.5).max(0.0), 3.5, &LIT_SOFT);
@@ -5928,13 +5942,6 @@ const LIT: [(f32, Color); 6] = [
     (1.00, Color::rgba(1.0, 1.0, 1.0, 0.48)),
 ];
 
-fn rim(p: &Painter, r: Rect, rad: f32) {
-    if NO_RIMS {
-        return;
-    }
-    lit_edge(p, r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
-}
-
 /// A glass edge's light: from the pointer (the setting), else at the top left and the bottom right corners.
 fn lit_edge(p: &Painter, r: Rect, rad: f32, w: f32, stops: &[(f32, Color)]) {
     match crate::gfx::pointer().filter(|_| crate::glasscap::light_follow()) {
@@ -6249,11 +6256,10 @@ fn dropdown(
                 &[(0.0, Color::white(0.07)), (0.4, Color::white(0.035)), (1.0, Color::white(0.025))],
             );
         }
-        // (the thick look's rim on the frosted lists too)
+        // (the thick look's rim on the frosted lists too: p595, the Control Center's)
         if thick_glass() {
-            thick_rim(p, panel, MENU_R);
+            cc_rim(p, panel, MENU_R);
         }
-        rim(p, panel, MENU_R);
     }
     // (Apple's interactive light: a soft glow under the pointer across the menu, brighter while it is pressed)
     if let Some((lx, ly)) = crate::gfx::pointer() {
@@ -7128,9 +7134,9 @@ fn draw_wid(
             );
         }
     }
-    // (the thick look's rim on the notification center's widgets)
+    // (the thick look's rim on the notification center's widgets: p595, the Control Center's)
     if thick_glass() && !swollen(r) {
-        thick_rim(p, r, 36.0);
+        cc_rim(p, r, 36.0);
     }
     match w {
         Wid::Calendar => match sz {
@@ -7405,7 +7411,7 @@ fn draw_clock_panel(
         );
         let gear = Rect::new(win_w - 174.7, y, 29.3, 29.3);
         p.fill_circle(gear.cx(), gear.cy(), 14.65, Color::rgba(0.0, 0.0, 0.0, 0.30));
-        rim(p, gear, 14.65);
+        cc_rim(p, gear, 14.65);
         p.icon(Icon::Settings, gear.center_square(17.0), white);
         lay.hits.push((gear, Hit::Gear));
         end = y + 29.3;

@@ -1636,8 +1636,12 @@ impl Win {
                 let solid = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(DB, DB, DB, 1.0) };
                 p.fill_geometry(&g, solid);
             }
-            let edge = if light { Color::black(0.16) } else { Color::white(0.14) };
-            p.stroke_rounded(body.inset(0.25), (body_r - 0.25).max(0.0), 0.5, edge);
+            // p595: dark, the Control Center's rim (its light would not show on white)
+            if light {
+                p.stroke_rounded(body.inset(0.25), (body_r - 0.25).max(0.0), 0.5, Color::black(0.16));
+            } else {
+                crate::menubar::cc_rim(&p, body, body_r);
+            }
             // (in light mode everything drawn on it from here on has its greys turned round: black words on white)
             crate::gfx::set_grey_flip(light);
             // p588: the side list: a floating panel of soft glass (Apple's Siri app), a faint tint and a fine edge over
@@ -1654,21 +1658,19 @@ impl Win {
                     (false, false) => Color::rgba(0.15, 0.15, 0.17, 1.0),
                 };
                 p.fill_rounded(pan, pan_r, tint);
-                if let Some(g) = p.path(|b| {
+                // p595: dark, the Control Center's rim
+                if !light {
+                    crate::menubar::cc_rim(&p, pan, pan_r);
+                } else if let Some(g) = p.path(|b| {
                     b.rounded_rect(pan, pan_r, true);
                     b.rounded_rect(pan.inset(1.0), (pan_r - 1.0).max(0.0), false);
                 }) {
-                    let stops: &[(f32, Color)] = if light {
-                        &[(0.0, Color::black(0.06)), (1.0, Color::black(0.10))]
-                    } else {
-                        &[
-                            (0.0, Color::white(0.16)),
-                            (0.3, Color::white(0.06)),
-                            (0.7, Color::white(0.05)),
-                            (1.0, Color::white(0.10)),
-                        ]
-                    };
-                    p.fill_geometry_vgrad(&g, pan.y, pan.bottom(), stops);
+                    p.fill_geometry_vgrad(
+                        &g,
+                        pan.y,
+                        pan.bottom(),
+                        &[(0.0, Color::black(0.06)), (1.0, Color::black(0.10))],
+                    );
                 }
                 p.alpha = base;
                 // (p563: the edge can be dragged: a line shows while the pointer is on it)
@@ -2861,21 +2863,19 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
     p.fill_rounded(r, rad, if light { Color::black(0.03) } else { Color::white(0.075) });
-    if let Some(g) = p.path(|b| {
+    // p595: dark, the Control Center's rim
+    if !light {
+        crate::menubar::cc_rim(p, r, rad);
+    } else if let Some(g) = p.path(|b| {
         b.rounded_rect(r, rad, true);
         b.rounded_rect(r.inset(1.0), (rad - 1.0).max(0.0), false);
     }) {
-        let stops: &[(f32, Color)] = if light {
-            &[(0.0, Color::black(0.06)), (0.5, Color::black(0.07)), (1.0, Color::black(0.11))]
-        } else {
-            &[
-                (0.0, Color::white(0.15)),
-                (0.3, Color::white(0.05)),
-                (0.7, Color::white(0.05)),
-                (1.0, Color::white(0.11)),
-            ]
-        };
-        p.fill_geometry_vgrad(&g, r.y, r.bottom(), stops);
+        p.fill_geometry_vgrad(
+            &g,
+            r.y,
+            r.bottom(),
+            &[(0.0, Color::black(0.06)), (0.5, Color::black(0.07)), (1.0, Color::black(0.11))],
+        );
     }
     crate::gfx::set_grey_flip(light);
 }

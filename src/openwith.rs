@@ -791,12 +791,12 @@ impl Picker {
                     ],
                 );
             }
-            p.stroke_rounded(
-                card.inset(0.5),
-                CARD_R - 0.5,
-                1.0,
-                if dark { Color::white(0.13) } else { Color::rgba(0.0, 0.0, 0.0, 0.10) },
-            );
+            // p595: dark, the Control Center's rim (its light would not show on a light card)
+            if dark {
+                crate::menubar::cc_rim(&p, card, CARD_R);
+            } else {
+                p.stroke_rounded(card.inset(0.5), CARD_R - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.10));
+            }
             let mut y = card.y + 20.0;
             if let Some(img) = file_icon.as_ref() {
                 p.image(img, Rect::new(cx - FILE_ICON * 0.5, y, FILE_ICON, FILE_ICON), 6.0, 1.0);
@@ -807,12 +807,11 @@ impl Picker {
             // the list: an inset well, the picked app blue as macOS picks
             list_r = Rect::new(card.x + PAD, y, inner, list_h + 8.0);
             p.fill_rounded(list_r, 10.0, if dark { Color::white(0.06) } else { Color::rgba(0.0, 0.0, 0.0, 0.045) });
-            p.stroke_rounded(
-                list_r.inset(0.5),
-                9.5,
-                1.0,
-                if dark { Color::white(0.08) } else { Color::rgba(0.0, 0.0, 0.0, 0.06) },
-            );
+            if dark {
+                crate::menubar::cc_rim(&p, list_r, 10.0);
+            } else {
+                p.stroke_rounded(list_r.inset(0.5), 9.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.06));
+            }
             let rows_box = Rect::new(list_r.x + 4.0, list_r.y + 4.0, list_r.w - 8.0, list_h);
             p.push_clip(rows_box);
             for (i, row) in rows.iter().enumerate() {
@@ -928,7 +927,10 @@ impl Picker {
                     )
                 };
                 p.fill_rounded(r, BTN_H * 0.5, fill);
-                if primary {
+                if dark {
+                    // p595: the Control Center's rim on every button
+                    crate::menubar::cc_rim(&p, r, BTN_H * 0.5);
+                } else if primary {
                     p.stroke_rounded(r.inset(0.5), BTN_H * 0.5 - 0.5, 1.0, Color::white(0.18));
                 }
                 p.text(label, r, &TextStyle::new(13.0, txt).medium().center());

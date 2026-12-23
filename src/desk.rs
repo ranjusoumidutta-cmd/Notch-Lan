@@ -904,7 +904,7 @@ impl Wd {
                     }
                     // (the thick look's rim, or the old thin light)
                     if crate::menubar::thick_glass() {
-                        crate::menubar::thick_rim(&p, r.inset(1.0), corner);
+                        crate::menubar::cc_rim(&p, r.inset(1.0), corner);
                     } else {
                         p.stroke_rounded_lit(r.inset(0.75), corner - 0.75, 1.6, &LIT);
                     }
@@ -2383,7 +2383,8 @@ fn glass_button(p: &mut Painter, z: Rect, rad: f32) {
     } else {
         p.fill_rounded(z, rad, wa(0.24));
     }
-    p.glass_rim(z, rad, 0.6, (0.0, -1.0));
+    // p595: the Control Center's rim
+    crate::menubar::cc_rim(p, z, rad);
 }
 
 fn siri(p: &mut Painter, size: u8, r: Rect) {

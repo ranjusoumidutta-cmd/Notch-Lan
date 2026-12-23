@@ -1277,7 +1277,8 @@ fn paint(p: &mut Painter, v: &View) {
         }
         p.fill_geometry_vgrad(&g, panel.y, panel.bottom(), &st);
     }
-    p.stroke_rounded(panel.inset(0.5), PANEL_R - 0.5, 1.0, Color::white(0.09));
+    // p595: the Control Center's rim
+    crate::menubar::cc_rim(p, panel, PANEL_R);
     paint_head(p, v);
 
     // the cards, cut off at both ends of the panel
@@ -1516,7 +1517,7 @@ fn kind_info(k: Kind) -> (&'static str, Color, Icon) {
 /// A small round dark button on a card.
 fn dark_pill(p: &mut Painter, b: Rect) {
     p.fill_rounded(b, 9.5, Color::black(0.78));
-    p.stroke_rounded(b.inset(0.5), 9.0, 1.0, Color::white(0.16));
+    crate::menubar::cc_rim(p, b, 9.5);
 }
 
 /// A badge that pops in (with a little overshoot) when it is switched on and shrinks away when it is off.
@@ -1687,7 +1688,7 @@ fn paint_menu(p: &mut Painter, m: &Menu) {
     p.alpha = keep * a;
     p.shadow(m.rect, 10.0, 0.6);
     p.fill_rounded(m.rect, 10.0, Color::hex(0x000000));
-    p.stroke_rounded(m.rect.inset(0.5), 9.5, 1.0, Color::white(0.16));
+    crate::menubar::cc_rim(p, m.rect, 10.0);
     if m.hot_a > 0.01 {
         p.alpha = keep * a * m.hot_a;
         p.fill_rounded(Rect::new(m.rect.x + 5.0, m.hot_y, m.rect.w - 10.0, MENU_ROW), 6.0, Color::white(0.14));

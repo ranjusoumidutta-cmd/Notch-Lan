@@ -4040,19 +4040,10 @@ enum KG {
     Picture,
 }
 
-/// The white light on the rim of the glass (the same as on the widgets and the Control Center buttons).
-const KLIT: [(f32, Color); 6] = [
-    (0.00, Color::rgba(1.0, 1.0, 1.0, 0.85)),
-    (0.14, Color::rgba(1.0, 1.0, 1.0, 0.42)),
-    (0.34, Color::rgba(1.0, 1.0, 1.0, 0.08)),
-    (0.66, Color::rgba(1.0, 1.0, 1.0, 0.08)),
-    (0.86, Color::rgba(1.0, 1.0, 1.0, 0.38)),
-    (1.00, Color::rgba(1.0, 1.0, 1.0, 0.75)),
-];
-
 /// A lit rim round `r` (a round shape for a square `r` with `rad` half its side).
-fn lit(p: &mut Painter, r: Rect, rad: f32, w: f32) {
-    p.stroke_rounded_lit(r.inset(w * 0.5), (rad - w * 0.5).max(0.0), w, &KLIT);
+/// (p595: the Control Center's rim, whatever width was asked)
+fn lit(p: &mut Painter, r: Rect, rad: f32, _w: f32) {
+    crate::menubar::cc_rim(p, r, rad);
 }
 
 /// Where and how a glyph is drawn: its centre, the unit (half the glyph), the line width and the colours.
@@ -5065,13 +5056,10 @@ fn tail(s: &str, n: usize) -> String {
 
 /// The edge of a piece of glass: Apple's Liquid Glass rim (a fine line of light, brightest where it faces the light,
 /// and a soft glow inside it).
-fn rim(p: &mut Painter, r: Rect, rad: f32, k: f32) {
-    p.glass_rim(r, rad, 0.6 * k, GLASS_LIGHT);
+/// (p595: the Control Center's rim, as strong as its own: `_k` no longer dims it)
+fn rim(p: &mut Painter, r: Rect, rad: f32, _k: f32) {
+    crate::menubar::cc_rim(p, r, rad);
 }
-
-/// Where the light on the launcher's glass comes from (the top right, as its lit edges have it).
-// (p561: from the top left, as everywhere else)
-const GLASS_LIGHT: (f32, f32) = (0.0, -1.0);
 
 /// The edge of the launcher's glass the way the control center's tiles have it: light at the top left and the
 /// bottom right corners, fading out toward the middle of each side.
@@ -6701,7 +6689,8 @@ pub(super) fn lens_rims(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32) {
     if k <= 0.01 || rad < 3.0 {
         return;
     }
-    p.glass_rim(Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad, k, GLASS_LIGHT);
+    // p595: the Control Center's rim
+    crate::menubar::cc_rim(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad);
 }
 
 /// A round button of dark glass: it blurs what is behind it (the blurred copy of the screen, when there is one),
@@ -6725,10 +6714,9 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
     p.fill_circle(cx, cy, rad, Color::rgba(0.05, 0.05, 0.06, dark + (0.30 - dark) * lk));
     if lk > 0.01 {
         p.fill_circle(cx, cy, rad, Color::white(0.05 * lk));
-        lens_rims(p, cx, cy, rad, lk);
     }
-    // its rim: the real glass edge (handed over to the lens's as it comes in)
-    p.glass_rim(r, rad, 0.85 * (1.0 - lk), GLASS_LIGHT);
+    // its rim: p595, the Control Center's (the same whether it is a lens or not)
+    crate::menubar::cc_rim(p, r, rad);
 }
 
 /// p561: Siri's card: a round button of dark glass over the card itself (it blurs the card, not the screen, so on
@@ -6779,63 +6767,8 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
         p.alpha = base;
         return;
     }
-    // (p588: the rim light, redone in 589)
-    // p589: as Apple's, measured close up (macOS 27's Siri panel buttons, pixel by pixel round the edge): the sides
-    // darken softly into the edge (the dome turning away), a soft glow lies just inside the rim (stronger at the
-    // bottom), and a crisp line of light about a point wide runs over the top and the bottom, gone at the sides
-    if let Some(g) = ring(p, rad, rad - 2.5) {
-        p.fill_geometry_hgrad(
-            &g,
-            cx - rad,
-            cx + rad,
-            &[
-                (0.0, Color::black(0.16)),
-                (0.1, Color::black(0.04)),
-                (0.2, Color::black(0.0)),
-                (0.8, Color::black(0.0)),
-                (0.9, Color::black(0.04)),
-                (1.0, Color::black(0.16)),
-            ],
-        );
-    }
-    let glow = |a: f32| -> [(f32, Color); 6] {
-        [
-            (0.0, Color::white(0.06 * a)),
-            (0.1, Color::white(0.035 * a)),
-            (0.25, Color::white(0.0)),
-            (0.75, Color::white(0.0)),
-            (0.9, Color::white(0.055 * a)),
-            (1.0, Color::white(0.09 * a)),
-        ]
-    };
-    if rad >= 8.0 {
-        if let Some(g) = ring(p, rad - 1.2, rad - 2.4) {
-            p.fill_geometry_vgrad(&g, cy - rad, cy + rad, &glow(1.0));
-        }
-        if let Some(g) = ring(p, rad - 2.4, rad - 4.2) {
-            p.fill_geometry_vgrad(&g, cy - rad, cy + rad, &glow(0.45));
-        }
-    }
-    if let Some(g) = ring(p, rad, rad - 1.2) {
-        p.fill_geometry_vgrad(
-            &g,
-            cy - rad,
-            cy + rad,
-            &[
-                (0.0, Color::white(0.27)),
-                (0.03, Color::white(0.24)),
-                (0.067, Color::white(0.11)),
-                (0.12, Color::white(0.06)),
-                (0.25, Color::white(0.015)),
-                (0.5, Color::white(0.0)),
-                (0.75, Color::white(0.02)),
-                (0.88, Color::white(0.07)),
-                (0.933, Color::white(0.13)),
-                (0.97, Color::white(0.25)),
-                (1.0, Color::white(0.27)),
-            ],
-        );
-    }
+    // p595: the Control Center's rim
+    crate::menubar::cc_rim(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad);
     p.alpha = base;
 }
 
@@ -10134,7 +10067,8 @@ impl Launcher {
                 styles.push(3);
             }
             // (p554: no bright rim on the bar and the results, as in macOS 27)
-            self.host.set_no_rim(true);
+            // p595: the thin line Windows draws under the glass, as the Control Center has it
+            self.host.set_no_rim(false);
             self.host.set_glass_styles(&styles);
             crate::glasscap::set_probe(self.hwnd.0 as isize);
             self.host.set_glass(&glass);
@@ -10334,6 +10268,8 @@ impl Launcher {
                         ],
                     );
                 }
+                // p595: the Control Center's rim round the results
+                crate::menubar::cc_rim(&p, pr, pan_r);
                 p.push_clip(pr);
                 let head = match panel {
                     Panel::Cats => CAT_HEAD,
@@ -10647,6 +10583,13 @@ impl Launcher {
             // (a thin, sharp, very dim edge round the launcher)
             // (p554: no edge round the bar, as in macOS 27)
             // (no light line under the glass: its edge stays clean)
+            // p595: the Control Center's rim round the bar and Siri's card (fading out as it turns into the orb)
+            if orb_raw < 0.99 {
+                let a0 = p.alpha;
+                p.alpha = a0 * (1.0 - orb_raw);
+                crate::menubar::cc_rim(&p, shape, shape_r);
+                p.alpha = a0;
+            }
 
             if orb_raw > 0.02 {
                 // how loud the microphone is: the orb moves with the voice (louder more, softer less)
@@ -10911,7 +10854,8 @@ impl Launcher {
                     }
                     // p594: a real rim, as the Control Center's glass has (a band of light along the top and the
                     // bottom, a dark line down the ends, a breath of shadow outside), where it had only a hairline
-                    crate::menubar::thick_edge(&p, g, 15.0 * g.h / c.h);
+                    // (p595: the Control Center's own rim, full width as it draws it)
+                    crate::menubar::cc_rim(&p, g, 15.0 * g.h / c.h);
                     let sw = (self.sp.chip_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
                     let ic = 18.0;
                     let slot = |i: usize| c.x + 9.0 + ic * 0.5 + i as f32 * ic * 0.62;
@@ -11110,7 +11054,7 @@ impl Launcher {
                     let (ow_w, _) = p.measure(&look.open_with, &ow_st);
                     let open = Rect::new(c.right() - 14.0 - (ow_w + 22.0), c.y + 8.0, ow_w + 22.0, BAR - 16.0);
                     p.fill_rounded(open, open.h * 0.5, Color::white(0.12));
-                    p.stroke_rounded(open, open.h * 0.5, 0.75, Color::white(0.14));
+                    crate::menubar::cc_rim(&p, open, open.h * 0.5);
                     p.text(&look.open_with, open, &ow_st);
                     hot.chip = open;
                     let name_x = close.right() + 10.0;
@@ -11305,6 +11249,8 @@ impl Launcher {
                     if clipped {
                         p.pop_round_clip();
                     }
+                    // p595: the Control Center's rim
+                    crate::menubar::cc_rim(&p, c, LR);
                     p.pop_local(sc_prev);
                     p.pop_local(mv);
                     p.alpha = base;
@@ -11728,7 +11674,7 @@ impl Launcher {
                 let cmd = ask_pending().unwrap_or_default();
                 let boxr = Rect::new(r.x + 22.0, r.y + 66.0, r.w - 44.0, 62.0);
                 p.fill_rounded(boxr, 12.0, Color::rgba(0.0, 0.0, 0.0, 0.42));
-                p.stroke_rounded(boxr.inset(0.5), 11.5, 1.0, Color::white(0.08));
+                crate::menubar::cc_rim(&p, boxr, 12.0);
                 p.push_clip(boxr.inset(1.0));
                 p.text(&cmd, boxr.inset(10.0), &TextStyle::new(12.0, Color::white(0.82)).top().wrap());
                 p.pop_clip();

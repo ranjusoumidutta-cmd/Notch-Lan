@@ -2060,7 +2060,8 @@ pub fn set_full_rims(on: bool) {
 }
 
 /// p568: whether rims are drawn as they were before 564 now.
-fn full_rims() -> bool {
+/// (p595: asked by the Control Center's rim, so it can draw itself the same anywhere)
+pub fn full_rims() -> bool {
     FULL_RIMS.with(|c| c.get())
 }
 

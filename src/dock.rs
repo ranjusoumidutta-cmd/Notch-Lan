@@ -857,12 +857,8 @@ impl Dock {
                         p.fill_geometry(&g, Color::white(self.cfg.rim_bright));
                     }
                 } else {
-                    p.stroke_rounded(
-                        bar.inset(rw * 0.5),
-                        (radius - rw * 0.5).max(0.0),
-                        rw,
-                        Color::white(self.cfg.rim_bright),
-                    );
+                    // p595: the Control Center's rim
+                    crate::menubar::cc_rim(&p, bar, radius);
                 }
             }
             let icon_bottom = bar.bottom() - pad;
@@ -922,7 +918,7 @@ impl Dock {
                 let lx = (cx - lw * 0.5).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
                 let pill = Rect::new(lx, (top - lh - 8.0).max(2.0), lw, lh);
                 p.fill_rounded(pill, lh * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
-                p.stroke_rounded(pill.inset(0.5), lh * 0.5 - 0.5, 1.0, Color::white(0.16));
+                crate::menubar::cc_rim(&p, pill, lh * 0.5);
                 p.text(&text, pill, &st);
             }
             if let (Some(mr), Some(m)) = (menu_r, self.dmenu.as_ref()) {
@@ -932,14 +928,14 @@ impl Dock {
                     crate::menubar::glass_skin(&p, mr, MENU_R);
                 } else {
                     p.fill_rounded(mr, MENU_R, Color::rgba(0.08, 0.08, 0.10, if self.cfg.glass { 0.62 } else { 0.96 }));
-                    p.glass_rim(mr, MENU_R, 0.8, (0.0, -1.0));
+                    crate::menubar::cc_rim(&p, mr, MENU_R);
                 }
                 let mut y = mr.y + MENU_PAD;
                 for g in &m.groups {
                     let gh = g.len() as f32 * MENU_ROW + 2.0 * MENU_IN;
                     let gr = Rect::new(mr.x + MENU_PAD, y, mr.w - 2.0 * MENU_PAD, gh);
                     p.fill_rounded(gr, MENU_R - MENU_PAD, Color::white(0.07));
-                    p.glass_rim(gr, MENU_R - MENU_PAD, 0.55, (0.0, -1.0));
+                    crate::menubar::cc_rim(&p, gr, MENU_R - MENU_PAD);
                     for (k, (cmd, ic, words, red)) in g.iter().enumerate() {
                         let row = Rect::new(gr.x + 4.0, gr.y + MENU_IN + k as f32 * MENU_ROW, gr.w - 8.0, MENU_ROW);
                         let col = if *red { Color::rgba(1.0, 0.36, 0.36, 0.96) } else { Color::white(0.94) };
