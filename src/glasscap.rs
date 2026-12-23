@@ -112,6 +112,33 @@ struct Maps {
     /// p569: a widget's glass shows only the desktop: where its picture of the screen was last taken (full pixels; it
     /// is kept while a window lies over the widget)
     wall_at: Cell<[f32; 4]>,
+    /// p601: how much it is drawn stretched (1 = as made; the Control Center zooming as it opens and closes), and the
+    /// last size it was asked for with when that came (the exact shape is made once that has held still)
+    zoom: Cell<(f32, f32)>,
+    seen: Cell<([i32; 6], Instant)>,
+}
+
+/// p601: a piece of the Control Center's or the widgets' glass that is only scaled (it zooms as it opens and closes): how much
+/// its shape is drawn stretched, until its size has held still for a moment. Making the shape again costs the glass 70 - 110 ms
+/// for a whole panel, and it was made again and again while the panel zoomed, so the glass fell behind.
+fn zoom_of(m: &Maps, key: &[i32; 6], shape: &[f32; 6], style: u8) -> Option<(f32, f32)> {
+    if m.key == *key || m.key[3..] != key[3..] || !matches!(style & 15, 8 | 9 | 10) {
+        return None;
+    }
+    let (w0, h0) = (m.key[0].max(1) as f32, m.key[1].max(1) as f32);
+    let (zx, zy) = (shape[2] / DOWN / w0, shape[3] / DOWN / h0);
+    // (the same shape, larger or smaller: its sides and its corners all scaled alike)
+    let even = (zx - zy).abs() < 0.03 + 2.0 / w0.min(h0);
+    let round = m.key[2] < 3 || (key[2] as f32 / m.key[2] as f32 - zx).abs() < 0.1 + 1.5 / m.key[2] as f32;
+    if !even || !round || !(0.8..1.25).contains(&zx) || !(0.8..1.25).contains(&zy) {
+        return None;
+    }
+    let (k, t) = m.seen.get();
+    if k != *key {
+        m.seen.set((*key, Instant::now()));
+        return Some((zx, zy));
+    }
+    (t.elapsed() < std::time::Duration::from_millis(90)).then_some((zx, zy))
 }
 
 struct Gpu {
@@ -1838,6 +1865,8 @@ struct Geo {
     /// (small pixels: left, top, right, bottom)
     widget: bool,
     own: [f32; 4],
+    /// p601: how much it is drawn stretched (1 = as made)
+    z: (f32, f32),
 }
 
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
@@ -1945,11 +1974,17 @@ fn draw_in(
             // (its window is hidden: left out)
             let Some((wl, wt)) = at else { continue };
             let key = map_key(&p.shape, p.style);
+            // p601: only zooming: the shape it has, stretched (the exact one is made once it holds still)
+            let zoom = p.maps.as_ref().and_then(|m| zoom_of(m, &key, &p.shape, p.style));
+            if zoom.is_some() {
+                REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // (while it resizes, the shape is kept for 45 ms before it is made again: only the size differs, and making it
             // is costly; the exact shape follows a moment after it settles)
-            let recent = p.maps.as_ref().is_some_and(|m| {
-                m.key != key && m.key[3..] == key[3..] && m.made.elapsed() < std::time::Duration::from_millis(45)
-            });
+            let recent = zoom.is_some()
+                || p.maps.as_ref().is_some_and(|m| {
+                    m.key != key && m.key[3..] == key[3..] && m.made.elapsed() < std::time::Duration::from_millis(45)
+                });
             if recent {
                 REDO.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1959,12 +1994,15 @@ fn draw_in(
                 p.maps = Some(build_maps(dc, key)?);
             }
             let Some(m) = p.maps.as_ref() else { continue };
+            let z = zoom.unwrap_or((1.0, 1.0));
+            m.zoom.set(z);
+            let (mw, mh) = (m.size.0 * z.0, m.size.1 * z.1);
             // the maps' corner in the small picture, centred on the piece
             let cx = (wl as f32 + p.shape[0] + p.shape[2] * 0.5 - gpu.origin.0 as f32) / DOWN;
             let cy = (wt as f32 + p.shape[1] + p.shape[3] * 0.5 - gpu.origin.1 as f32) / DOWN;
-            let (x, y) = (cx - m.size.0 * 0.5, cy - m.size.1 * 0.5);
+            let (x, y) = (cx - mw * 0.5, cy - mh * 0.5);
             // the part of the screen it covers, kept inside the frame (what lies past the screen's edge stays clear)
-            let s0 = (x * DOWN, y * DOWN, (x + m.size.0) * DOWN, (y + m.size.1) * DOWN);
+            let s0 = (x * DOWN, y * DOWN, (x + mw) * DOWN, (y + mh) * DOWN);
             let s1 = (s0.0.max(0.0), s0.1.max(0.0), s0.2.min(fw), s0.3.min(fh));
             if s1.2 <= s1.0 || s1.3 <= s1.1 {
                 continue;
@@ -1972,10 +2010,10 @@ fn draw_in(
             areas.push(s1);
             let from = D2D_RECT_F { left: s1.0, top: s1.1, right: s1.2, bottom: s1.3 };
             let to = D2D_RECT_F {
-                left: (s1.0 - s0.0) / DOWN,
-                top: (s1.1 - s0.1) / DOWN,
-                right: (s1.2 - s0.0) / DOWN,
-                bottom: (s1.3 - s0.1) / DOWN,
+                left: (s1.0 - s0.0) / (DOWN * z.0),
+                top: (s1.1 - s0.1) / (DOWN * z.1),
+                right: (s1.2 - s0.0) / (DOWN * z.0),
+                bottom: (s1.3 - s0.1) / (DOWN * z.1),
             };
             let frost = f32::from(u8::from(frost_on(p.style)));
             // (a piece with a look of its own: its tint and saturation; else the settings')
@@ -1997,7 +2035,8 @@ fn draw_in(
                 s1,
                 from,
                 to,
-                at: [x, y, x + m.size.0, y + m.size.1],
+                at: [x, y, x + mw, y + mh],
+                z,
                 crop: m.crop.as_raw() as usize,
                 nums: [m.blur * group_blur(p.hwnd), t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
                 hwnd: p.hwnd,
@@ -2130,12 +2169,12 @@ fn draw_in(
                 }
                 if let Some((_, brush)) = edge.clone() {
                     brush.SetTransform(&windows_numerics::Matrix3x2 {
-                        M11: 1.0 / DOWN,
+                        M11: 1.0 / (DOWN * g.z.0),
                         M12: 0.0,
                         M21: 0.0,
-                        M22: 1.0 / DOWN,
-                        M31: -g.s0.0 / DOWN,
-                        M32: -g.s0.1 / DOWN,
+                        M22: 1.0 / (DOWN * g.z.1),
+                        M31: -g.s0.0 / (DOWN * g.z.0),
+                        M32: -g.s0.1 / (DOWN * g.z.1),
                     });
                     dc.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: m.size.0, bottom: m.size.1 }, &brush);
                 }
@@ -2216,7 +2255,22 @@ fn draw_in(
                     None => &gpu.out,
                 };
                 let at = Vector2 { X: g.at[0], Y: g.at[1] };
-                dc.DrawImage(img, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                if g.z == (1.0, 1.0) {
+                    dc.DrawImage(img, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                } else {
+                    // p601: zooming: the glass as made, stretched to where the piece is now
+                    let m = |a: f32, d: f32, x: f32, y: f32| windows_numerics::Matrix3x2 {
+                        M11: a,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: d,
+                        M31: x,
+                        M32: y,
+                    };
+                    dc.SetTransform(&m(g.z.0, g.z.1, g.at[0], g.at[1]));
+                    dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    dc.SetTransform(&m(1.0, 1.0, 0.0, 0.0));
+                }
             };
             // p569: the widgets' glass first, then cleared out of the app's other glass (it lies under every window: the
             // launcher over a window over a widget showed the widget's glass), then the other glass
@@ -2683,6 +2737,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             scale: 2.0 * rng,
             rainbow: if clear { CLEAR_RAINBOW } else { 1.0 },
             wall_at: Cell::new([f32::NAN; 4]),
+            zoom: Cell::new((1.0, 1.0)),
+            seen: Cell::new((key, Instant::now())),
         })
     }
 }
@@ -3124,7 +3180,7 @@ fn st_areas(pieces: &HashMap<(usize, usize), Piece>) -> Vec<[i32; 4]> {
         let Some((wl, wt)) = win_pos(p.hwnd) else { continue };
         let (cx, cy) = (wl as f32 + p.shape[0] + p.shape[2] * 0.5, wt as f32 + p.shape[1] + p.shape[3] * 0.5);
         let (w, h) = match p.maps.as_ref() {
-            Some(m) => (m.size.0 * DOWN, m.size.1 * DOWN),
+            Some(m) => (m.size.0 * DOWN * m.zoom.get().0, m.size.1 * DOWN * m.zoom.get().1),
             None => (p.shape[2] + 128.0, p.shape[3] + 128.0),
         };
         if w < 1.0 || h < 1.0 {
