@@ -2401,23 +2401,40 @@ fn melt_ring(
     let h = w * 0.5;
     let e = e.min(bar.h * 0.5).max(h + 0.5);
     let r = r.min(bar.w * 0.5).min(bar.h - e).max(h + 0.5);
+    // p593: Apple's smooth corners: the top corners reach a little further along the edges and ease in with no sudden
+    // start (as the bar's glass is drawn), the feet keep their size and are eased the same way
+    let (pr, n) = crate::gfx::smooth_corner_shape(r, (bar.w * 0.5).min(bar.h - e), crate::gfx::SMOOTHING);
+    let pr = pr.max(h + 0.5);
+    let en = crate::gfx::EAR_SMOOTH_N;
+    const ST: usize = 16;
+    let se = |n: f32, i: usize| {
+        let a = i as f32 / ST as f32 * std::f32::consts::FRAC_PI_2;
+        (a.cos().max(0.0).powf(2.0 / n), a.sin().max(0.0).powf(2.0 / n))
+    };
+    let mut v: Vec<(f32, f32)> = Vec::with_capacity(8 * (ST + 1) + 2);
+    // a quarter of a superellipse round (cx, cy), `ax` across: the point (cx + sx ax c, cy + sy ax s), walked one
+    // way or the other
+    let mut quarter = |cx: f32, cy: f32, ax: f32, sx: f32, sy: f32, rev: bool, n: f32| {
+        for k in 0..=ST {
+            let (c, s) = se(n, if rev { ST - k } else { k });
+            v.push((cx + sx * ax * c, cy + sy * ax * s));
+        }
+    };
+    // the outside of the line: left foot, top corners, right foot
+    quarter(x0 - e, b - e, e - h, 1.0, 1.0, true, en);
+    quarter(x0 + pr, t + pr, pr + h, -1.0, -1.0, false, n);
+    quarter(x1 - pr, t + pr, pr + h, 1.0, -1.0, true, n);
+    quarter(x1 + e, b - e, e - h, -1.0, 1.0, false, en);
+    // (down below the window) and back along the inside
+    quarter(x1 + e, b - e, e + h, -1.0, 1.0, true, en);
+    quarter(x1 - pr, t + pr, pr - h, 1.0, -1.0, false, n);
+    quarter(x0 + pr, t + pr, pr - h, -1.0, -1.0, true, n);
+    quarter(x0 - e, b - e, e + h, 1.0, 1.0, false, en);
     p.path(|g| {
-        g.move_to(x0 - e, b - h);
-        g.arc_to(x0 - h, b - e, e - h, false);
-        g.line_to(x0 - h, t + r);
-        g.arc_to(x0 + r, t - h, r + h, true);
-        g.line_to(x1 - r, t - h);
-        g.arc_to(x1 + h, t + r, r + h, true);
-        g.line_to(x1 + h, b - e);
-        g.arc_to(x1 + e, b - h, e - h, false);
-        g.line_to(x1 + e, b + h);
-        g.arc_to(x1 - h, b - e, e + h, true);
-        g.line_to(x1 - h, t + r);
-        g.arc_to(x1 - r, t + h, r - h, false);
-        g.line_to(x0 + r, t + h);
-        g.arc_to(x0 + h, t + r, r - h, false);
-        g.line_to(x0 + h, b - e);
-        g.arc_to(x0 - e, b + h, e + h, true);
+        g.move_to(v[0].0, v[0].1);
+        for &(x, y) in &v[1..] {
+            g.line_to(x, y);
+        }
         g.close();
     })
 }

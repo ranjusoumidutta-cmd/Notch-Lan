@@ -778,27 +778,41 @@ impl Drop for Radial {
 /// of its angle `hw`, corners rounded by `c`.
 #[allow(clippy::too_many_arguments)]
 fn sector(b: &crate::gfx::PathBuilder, cx: f32, cy: f32, r0: f32, r1: f32, a: f32, hw: f32, c: f32) {
-    let c = c.min((r1 - r0) * 0.4).min(r0 * hw * 0.9).max(0.5);
+    let c0 = c.min((r1 - r0) * 0.4).min(r0 * hw * 0.9).max(0.5);
+    // p593: Apple's smooth corners: each corner reaches further along its edges (as room allows) and its curve holds
+    // closer to the corner, so it eases in with no sudden start
+    let c = (c0 * (1.0 + crate::gfx::SMOOTHING)).min((r1 - r0) * 0.5).min(r0 * hw * 0.95).max(c0);
+    let k = (2.0 / 3.0 + 0.297 * (c / c0 - 1.0)).clamp(2.0 / 3.0, 0.85);
     let (a0, a1) = (a - hw, a + hw);
     let (d1, d0) = (c / r1, c / r0);
     let pt = |r: f32, an: f32| polar(cx, cy, r, an);
+    let corner = |s: (f32, f32), v: (f32, f32), e: (f32, f32)| {
+        b.cubic_to(
+            s.0 + (v.0 - s.0) * k,
+            s.1 + (v.1 - s.1) * k,
+            e.0 + (v.0 - e.0) * k,
+            e.1 + (v.1 - e.1) * k,
+            e.0,
+            e.1,
+        );
+    };
     let start = pt(r1, a0 + d1);
     b.move_to(start.0, start.1);
     let p = pt(r1, a1 - d1);
     b.arc_to(p.0, p.1, r1, true);
-    let (k, e) = (pt(r1, a1), pt(r1 - c, a1));
-    b.quad_to(k.0, k.1, e.0, e.1);
+    let e = pt(r1 - c, a1);
+    corner(p, pt(r1, a1), e);
     let p = pt(r0 + c, a1);
     b.line_to(p.0, p.1);
-    let (k, e) = (pt(r0, a1), pt(r0, a1 - d0));
-    b.quad_to(k.0, k.1, e.0, e.1);
+    let e = pt(r0, a1 - d0);
+    corner(p, pt(r0, a1), e);
     let p = pt(r0, a0 + d0);
     b.arc_to(p.0, p.1, r0, false);
-    let (k, e) = (pt(r0, a0), pt(r0 + c, a0));
-    b.quad_to(k.0, k.1, e.0, e.1);
+    let e = pt(r0 + c, a0);
+    corner(p, pt(r0, a0), e);
     let p = pt(r1 - c, a0);
     b.line_to(p.0, p.1);
-    b.quad_to(pt(r1, a0).0, pt(r1, a0).1, start.0, start.1);
+    corner(p, pt(r1, a0), start);
     b.close();
 }
 

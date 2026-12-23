@@ -469,12 +469,12 @@ pub fn px_snap(r: Rect, sc: f32) -> Rect {
     Rect::new(x0, y0, (x1 - x0).max(1.0 / sc), (y1 - y0).max(1.0 / sc))
 }
 
-/// Signed distance from a point to a rounded rectangle (below 0 inside), in the same units.
+/// Signed distance from a point to a rounded rectangle (below 0 inside), in the same units. p593: with Apple's smooth
+/// corners, as the rest of the app draws them (a capsule, as the switches and sliders are, stays a capsule).
 fn rr_sdf(x: f32, y: f32, r: Rect, rr: f32) -> f32 {
-    let qx = (x - r.cx()).abs() - r.w * 0.5 + rr;
-    let qy = (y - r.cy()).abs() - r.h * 0.5 + rr;
-    let (ax, ay) = (qx.max(0.0), qy.max(0.0));
-    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - rr
+    let (hx, hy) = (r.w * 0.5, r.h * 0.5);
+    let (p, n) = crate::gfx::smooth_corner_shape(rr, hx.min(hy), crate::gfx::SMOOTHING);
+    crate::gfx::smooth_rr_dist(x - r.cx(), y - r.cy(), hx, hy, p, n).0
 }
 
 /// How a knob turns into glass: how much it grows (its height, and extra width in heights), how much smaller (above

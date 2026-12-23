@@ -3523,6 +3523,7 @@ impl App {
         }
         let sc = self.scale;
         let r = self.anim.r.value.min(body.w * 0.5).min(body.h - self.anim.ear.value.min(body.h * 0.5)).max(0.0);
+        let notch_c = crate::gfx::notch_corner(body.w, body.h, r, self.anim.ear.value);
         // while the size changes the shape is followed to a whole pixel (far fewer rebuilds in the slow
         // tail of a move); once it has settled, to a quarter pixel
         let qs = if self.settled { 4.0 } else { 1.0 };
@@ -3597,7 +3598,9 @@ impl App {
             left: (body.x + crate::gfx::wall_taper(body.h) * 0.5) * sc,
             right: (body.right() - crate::gfx::wall_taper(body.h) * 0.5) * sc,
             bottom: body.bottom() * sc,
-            radius: r * sc,
+            // p593: the bottom corners as the notch is drawn (Apple's smooth corners; the Alcove look keeps its own)
+            radius: if crate::ui::look_alcove() { r } else { notch_c.0 } * sc,
+            sq_n: notch_c.1,
             scale: sc,
             tune,
         };

@@ -302,7 +302,7 @@ pub struct Res {
     /// p554: a wide, soft shadow (the launcher's), filled inside
     shadow_wide: Option<ID2D1Bitmap1>,
     /// Tessellated shapes kept on the GPU (see `Painter::fill_cached`).
-    realizations: std::cell::RefCell<HashMap<RKey, (ID2D1GeometryRealization, u64)>>,
+    realizations: std::cell::RefCell<HashMap<(RKey, u8), (ID2D1GeometryRealization, u64)>>,
     /// Glass rims worked out once per corner (see `Painter::glass_rim`): the picture, its size, where its middle is,
     /// how far it reaches outside the shape, and the frame it was last used.
     bevels: std::cell::RefCell<BevelCache>,
@@ -334,40 +334,124 @@ type RimPool = std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, ID2D1Bitmap1)>>>;
 /// Cache key for a realized shape: kind + quantized dimensions.
 pub type RKey = (u8, i32, i32, i32, i32);
 
+/// p593: how smooth every corner in the app is (Apple's continuous corners): 0 is a plain circular corner, 1 the
+/// full smoothing. Measured from the user's reference icon: its corners fit 60% smoothing to within a tenth of a px.
+pub const SMOOTHING: f32 = 0.6;
+
+/// p593: the reach along each edge and the superellipse power of a smooth corner of radius `rad` with `room` px
+/// of edge to reach into (half the shorter side) at smoothing `sm`: |x/p|^n + |y/p|^n = 1 follows the continuous
+/// corner to about 1% of its radius. For shapes worked out pixel by pixel (the glass maps and rims), so their
+/// edge lies on the drawn outline. A capsule (no room) stays a circle.
+pub fn smooth_corner_shape(rad: f32, room: f32, sm: f32) -> (f32, f32) {
+    let rad = rad.min(room).max(0.0);
+    if rad <= 0.01 {
+        return (0.0, 2.0);
+    }
+    let s = sm.clamp(0.0, 1.0).min((room / rad - 1.0).max(0.0));
+    (((1.0 + s) * rad).min(room), 2.0 + 2.55 * s)
+}
+
+/// p593: the signed distance from (`x`, `y`) (from the middle of the shape) to the edge of a rectangle of half sizes
+/// `hx`, `hy` with smooth corners of reach `p` and power `n` (see `smooth_corner_shape`): negative inside. Also the
+/// outward normal there, and how far round the corner the point is (0 on a straight side, 1 at the corner's middle).
+pub fn smooth_rr_dist(x: f32, y: f32, hx: f32, hy: f32, p: f32, n: f32) -> (f32, f32, f32, f32) {
+    let (qx, qy) = (x.abs() - (hx - p), y.abs() - (hy - p));
+    if qx > 0.0 && qy > 0.0 && p > 0.01 {
+        let dist = (qx * qx + qy * qy).sqrt().max(1e-4);
+        let (ax, ay) = ((qx / p).max(1e-4), (qy / p).max(1e-4));
+        let (d, gx, gy) = if (n - 2.0).abs() < 0.01 {
+            (dist - p, qx, qy)
+        } else {
+            let f = ax.powf(n) + ay.powf(n);
+            (dist * (1.0 - f.powf(-1.0 / n)), ax.powf(n - 1.0), ay.powf(n - 1.0))
+        };
+        let gl = (gx * gx + gy * gy).sqrt().max(1e-6);
+        (d, x.signum() * gx / gl, y.signum() * gy / gl, (2.0 * qx * qy / (dist * dist)).clamp(0.0, 1.0))
+    } else if qx > qy {
+        (qx - p, x.signum(), 0.0, 0.0)
+    } else {
+        (qy - p, 0.0, y.signum(), 0.0)
+    }
+}
+
+/// p593: one smooth corner (as `PathBuilder::smooth_outline` draws it) as points, in the corner's own frame: from
+/// (`p`, 0) on the first edge to (0, `p`) on the second, `p` how far along each edge it reaches.
+fn smooth_corner_points(rad: f32, s: f32, p: f32) -> Vec<(f32, f32)> {
+    let arc = 90.0 * (1.0 - s);
+    let arc_len = (arc * 0.5).to_radians().sin() * rad * std::f32::consts::SQRT_2;
+    let alpha = (90.0 - arc) * 0.5;
+    let p34 = rad * (alpha * 0.5).to_radians().tan();
+    let beta = 45.0 * s;
+    let c = p34 * beta.to_radians().cos();
+    let d = c * beta.to_radians().tan();
+    let b = ((p - arc_len - c - d) / 3.0).max(0.0);
+    let a = 2.0 * b;
+    let cubic = |out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            let u = 1.0 - t;
+            let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            out.push((w0 * p0.0 + w1 * p1.0 + w2 * p2.0 + w3 * p3.0, w0 * p0.1 + w1 * p1.1 + w2 * p2.1 + w3 * p3.1));
+        }
+    };
+    let mut pts = vec![(p, 0.0)];
+    let e1 = (p - a - b - c, d);
+    let e2 = (d, p - a - b - c);
+    cubic(&mut pts, (p, 0.0), (p - a, 0.0), (p - a - b, 0.0), e1);
+    if s < 0.999 {
+        let (a0, a1) = ((e1.1 - rad).atan2(e1.0 - rad), (e2.1 - rad).atan2(e2.0 - rad));
+        for i in 1..=12 {
+            let an = a0 + (a1 - a0) * i as f32 / 12.0;
+            pts.push((rad + rad * an.cos(), rad + rad * an.sin()));
+        }
+    }
+    cubic(&mut pts, e2, (0.0, p - a - b), (0.0, p - a), (0.0, p));
+    pts
+}
+
 /// The dashes of a rounded-rectangle outline as little quads (`half` = half the line width). The
-/// dash count is rounded so the pattern closes evenly instead of ending in a stub.
-fn dash_quads(w: f32, h: f32, rad: f32, dash: f32, gap: f32, half: f32) -> Vec<[(f32, f32); 4]> {
+/// dash count is rounded so the pattern closes evenly instead of ending in a stub. p593: round Apple's smooth corners
+/// (`sm` their smoothing; 0 for plain round ones), as the shape they go round is drawn.
+fn dash_quads(w: f32, h: f32, rad: f32, sm: f32, dash: f32, gap: f32, half: f32) -> Vec<[(f32, f32); 4]> {
     let rad = rad.min(w * 0.5).min(h * 0.5).max(0.0);
-    let (a, b) = (w - 2.0 * rad, h - 2.0 * rad);
-    let arc = std::f32::consts::FRAC_PI_2 * rad;
-    let total = 2.0 * (a + b) + 4.0 * arc;
+    // the outline as points, clockwise from the top edge
+    let budget = w.min(h) * 0.5;
+    let s = if rad > 0.01 { sm.clamp(0.0, 1.0).min((budget / rad - 1.0).max(0.0)) } else { 0.0 };
+    let p = ((1.0 + s) * rad).min(budget);
+    let corner = if rad > 0.01 { smooth_corner_points(rad, s, p) } else { vec![(0.0, 0.0)] };
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(4 * corner.len() + 1);
+    for &(u, v) in &corner {
+        pts.push((w - u, v));
+    }
+    for &(u, v) in &corner {
+        pts.push((w - v, h - u));
+    }
+    for &(u, v) in &corner {
+        pts.push((u, h - v));
+    }
+    for &(u, v) in &corner {
+        pts.push((v, u));
+    }
+    pts.push(pts[0]);
+    let mut acc = Vec::with_capacity(pts.len());
+    let mut total = 0.0f32;
+    acc.push(0.0);
+    for k in 1..pts.len() {
+        let (dx, dy) = (pts[k].0 - pts[k - 1].0, pts[k].1 - pts[k - 1].1);
+        total += (dx * dx + dy * dy).sqrt();
+        acc.push(total);
+    }
     if total < dash + gap {
         return Vec::new();
     }
     let n = (total / (dash + gap)).round().max(1.0) as usize;
     let step = total / n as f32;
-    let segs = [(a, 0), (arc, 1), (b, 2), (arc, 3), (a, 4), (arc, 5), (b, 6), (arc, 7)];
     let at = |s: f32| -> (f32, f32) {
-        let mut s = s.rem_euclid(total);
-        for (len, k) in segs {
-            if s <= len {
-                let t = if rad > 0.0 { s / rad } else { 0.0 };
-                let pi = std::f32::consts::PI;
-                let on = |cx: f32, cy: f32, t: f32| (cx + rad * t.sin(), cy - rad * t.cos());
-                return match k {
-                    0 => (rad + s, 0.0),
-                    1 => on(w - rad, rad, t),
-                    2 => (w, rad + s),
-                    3 => on(w - rad, h - rad, pi * 0.5 + t),
-                    4 => (w - rad - s, h),
-                    5 => on(rad, h - rad, pi + t),
-                    6 => (0.0, h - rad - s),
-                    _ => on(rad, rad, pi * 1.5 + t),
-                };
-            }
-            s -= len;
-        }
-        (rad, 0.0)
+        let s = s.rem_euclid(total);
+        let k = acc.partition_point(|&v| v < s).clamp(1, pts.len() - 1);
+        let l = (acc[k] - acc[k - 1]).max(1e-6);
+        let t = ((s - acc[k - 1]) / l).clamp(0.0, 1.0);
+        (pts[k - 1].0 + (pts[k].0 - pts[k - 1].0) * t, pts[k - 1].1 + (pts[k].1 - pts[k - 1].1) * t)
     };
     (0..n)
         .map(|i| {
@@ -731,8 +815,9 @@ impl<'a> Painter<'a> {
             base,
             local: Matrix3x2::identity(),
             dc1,
-            smooth: false,
-            smoothing: 1.0,
+            // p593: every painter draws smooth corners, at the smoothing measured from the user's icon
+            smooth: true,
+            smoothing: SMOOTHING,
             clips: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -894,6 +979,13 @@ impl<'a> Painter<'a> {
             return;
         }
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
+        // p593: smooth corners; a capsule (round ends) is the same either way, so it stays the quick round fill
+        if rad < r.w.min(r.h) * 0.5 - 0.25 && rad > 0.25 {
+            if let Some(g) = self.path(|b| b.smooth_rounded_rect(r, rad)) {
+                unsafe { self.dc.FillGeometry(&g, self.brush(c), None) };
+                return;
+            }
+        }
         let rr = D2D1_ROUNDED_RECT { rect: rf(r), radiusX: rad, radiusY: rad };
         unsafe { self.dc.FillRoundedRectangle(&rr, self.brush(c)) }
     }
@@ -963,7 +1055,11 @@ impl<'a> Painter<'a> {
                 return;
             };
             let Ok(brush) = self.dc.CreateRadialGradientBrush(&props, None, &coll) else { return };
-            self.dc.FillRoundedRectangle(&rr, &brush);
+            // p593: the glow fills the same smooth outline as the shape it lights
+            match self.path(|b| b.smooth_rounded_rect(r, rad)) {
+                Some(g) => self.dc.FillGeometry(&g, &brush, None),
+                None => self.dc.FillRoundedRectangle(&rr, &brush),
+            }
         }
     }
 
@@ -1057,7 +1153,10 @@ impl<'a> Painter<'a> {
         }
         let key = (if self.smooth { self.smooth_kind(11) } else { 1 }, q(r.w), q(r.h), q(rad), 0);
         let smooth = self.smooth;
-        self.fill_cached(key, r.x, r.y, c, |b| {
+        // p593: the shape kept (its size to a quarter px) centred on the real box, so it lies on the glass and the rim
+        // drawn there (it was pinned to the top left: the right and bottom edges up to half a device pixel off them)
+        let (x, y) = (r.x + (r.w - uq(key.1)) * 0.5, r.y + (r.h - uq(key.2)) * 0.5);
+        self.fill_cached(key, x, y, c, |b| {
             let local = Rect::new(0.0, 0.0, uq(key.1), uq(key.2));
             if smooth {
                 b.smooth_rounded_rect(local, uq(key.3));
@@ -1065,6 +1164,25 @@ impl<'a> Painter<'a> {
                 b.rounded_rect(local, uq(key.3), true)
             }
         });
+    }
+
+    /// p593: `r` moved to whole device pixels (when nothing turns or scales the drawing), so a picture drawn over it at
+    /// its own size stays crisp.
+    pub fn snap_px(&self, r: Rect) -> Rect {
+        let m = self.local * self.base;
+        if m.M12.abs() > 1e-6 || m.M21.abs() > 1e-6 || m.M11.abs() < 1e-3 || m.M22.abs() < 1e-3 {
+            return r;
+        }
+        let sx = |v: f32| ((v * m.M11 + m.M31).round() - m.M31) / m.M11;
+        let sy = |v: f32| ((v * m.M22 + m.M32).round() - m.M32) / m.M22;
+        let (x0, y0) = (sx(r.x), sy(r.y));
+        Rect::new(x0, y0, sx(r.right()) - x0, sy(r.bottom()) - y0)
+    }
+
+    /// The size of `r` in device pixels (whole).
+    pub fn px_size(&self, r: Rect) -> (u32, u32) {
+        let m = self.local * self.base;
+        ((r.w * m.M11.abs()).round().max(1.0) as u32, (r.h * m.M22.abs()).round().max(1.0) as u32)
     }
 
     /// Fill a shape that is built at the origin and drawn at (x, y).
@@ -1077,6 +1195,17 @@ impl<'a> Painter<'a> {
         if c.a * self.alpha <= 0.001 {
             return;
         }
+        self.fill_cached_with(key, x, y, self.brush(c), build);
+    }
+
+    /// p593: which smoothing a cached shape was built with (part of its key).
+    fn smooth_tag(&self) -> u8 {
+        (self.smoothing.clamp(0.0, 1.0) * 20.0).round() as u8
+    }
+
+    /// `fill_cached` with any brush (a picture, a gradient). The shape is drawn moved to (`x`, `y`), so a brush that
+    /// is laid out in the painter's own space is moved back by the same amount first.
+    fn fill_cached_with(&self, key: RKey, x: f32, y: f32, brush: &ID2D1Brush, build: impl FnOnce(&PathBuilder)) {
         let at = Matrix3x2::translation(x, y) * self.local * self.base;
         let restore = self.local * self.base;
         let Some(dc1) = &self.dc1 else {
@@ -1084,25 +1213,26 @@ impl<'a> Painter<'a> {
             if let Some(g) = self.path(build) {
                 unsafe {
                     self.dc.SetTransform(&at);
-                    self.dc.FillGeometry(&g, self.brush(c), None);
+                    self.dc.FillGeometry(&g, brush, None);
                     self.dc.SetTransform(&restore);
                 }
             }
             return;
         };
         let frame = self.res.frame;
+        let tag = self.smooth_tag();
         let mut cache = self.res.realizations.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = cache.entry((key, tag)) {
             let Some(g) = self.path(build) else { return };
             let tol = D2D1_DEFAULT_FLATTENING_TOLERANCE / self.scale.max(1.0);
             let Ok(real) = (unsafe { dc1.CreateFilledGeometryRealization(&g, tol) }) else { return };
             e.insert((real, frame));
         }
-        let entry = cache.get_mut(&key).unwrap();
+        let entry = cache.get_mut(&(key, tag)).unwrap();
         entry.1 = frame;
         unsafe {
             self.dc.SetTransform(&at);
-            dc1.DrawGeometryRealization(&entry.0, self.brush(c));
+            dc1.DrawGeometryRealization(&entry.0, brush);
             self.dc.SetTransform(&restore);
         }
     }
@@ -1119,7 +1249,9 @@ impl<'a> Painter<'a> {
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
         let key = (if self.smooth { self.smooth_kind(12) } else { 2 }, q(r.w), q(r.h), q(rad), q(width));
         let smooth = self.smooth;
-        self.fill_cached(key, r.x, r.y, c, |b| {
+        // (p593: centred on the real box, as `fill_rounded`)
+        let (x, y) = (r.x + (r.w - uq(key.1)) * 0.5, r.y + (r.h - uq(key.2)) * 0.5);
+        self.fill_cached(key, x, y, c, |b| {
             let (w, ht, rad, h) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
             let local = Rect::new(0.0, 0.0, w, ht);
             let inner = local.inset(h);
@@ -1172,9 +1304,12 @@ impl<'a> Painter<'a> {
             return;
         }
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
-        let key = (32, q(r.w), q(r.h), q(rad), q(width));
-        self.fill_cached(key, r.x, r.y, c, |b| {
-            for d in dash_quads(uq(key.1), uq(key.2), uq(key.3), 7.0, 6.0, uq(key.4) * 0.5) {
+        // (p593: round smooth corners when the painter draws them; the smoothing is in the kept shape's tag)
+        let sm = if self.smooth { self.smoothing } else { 0.0 };
+        let key = (if self.smooth { 33 } else { 32 }, q(r.w), q(r.h), q(rad), q(width));
+        let (x, y) = (r.x + (r.w - uq(key.1)) * 0.5, r.y + (r.h - uq(key.2)) * 0.5);
+        self.fill_cached(key, x, y, c, |b| {
+            for d in dash_quads(uq(key.1), uq(key.2), uq(key.3), sm, 7.0, 6.0, uq(key.4) * 0.5) {
                 b.move_to(d[0].0, d[0].1);
                 b.line_to(d[1].0, d[1].1);
                 b.line_to(d[2].0, d[2].1);
@@ -1463,12 +1598,13 @@ impl<'a> Painter<'a> {
         let r0 = radius.min(body.w * 0.5).min(h - ear.min(h * 0.5)).max(0.0);
         let e = ear.min(h * 0.5).max(0.0);
         let alcove = crate::ui::look_alcove() && r0 * 2.0 < body.w - 0.5;
-        let (ex, ey, tp, cn, en) = if alcove {
+        let (ex, ey, tp, _, en) = if alcove {
             (e, (e * ear_tall(h)).min(h * 0.5), wall_taper(h), CORNER_N, EAR_N)
         } else {
-            (e, e, 0.0, 2.0, 2.0)
+            (e, e, 0.0, 2.0, EAR_SMOOTH_N)
         };
-        let r = if alcove { r0.min(h - ey).max(0.0) } else { r0 };
+        // p593: the usual look has Apple's smooth corners (as `notch_path` draws them)
+        let (r, cn) = if alcove { (r0.min(h - ey).max(0.0), 0.0) } else { notch_corner(body.w, h, radius, ear) };
         let cn = if alcove { corner_n(r) } else { cn };
         // the notch itself (the same 20 steps as `notch_path`), walked backwards so it cuts a hole out of each ring
         let hole: Vec<(f32, f32)> = notch_outline(x0, x1, h, r, ex, ey, tp, cn, en, 20).into_iter().rev().collect();
@@ -1671,8 +1807,19 @@ impl<'a> Painter<'a> {
             cb.brush.SetTransform(&m);
             cb.brush.SetOpacity(opacity * self.alpha);
             let rad = radius.min(area.w * 0.5).min(area.h * 0.5);
-            let rr = D2D1_ROUNDED_RECT { rect: rf(area), radiusX: rad, radiusY: rad };
-            self.dc.FillRoundedRectangle(&rr, &cb.brush);
+            if rad <= 0.25 {
+                self.dc.FillRectangle(&rf(area), &cb.brush);
+                return;
+            }
+            // p593: smooth corners, the shape kept on the GPU per size (the picture's brush moved to match)
+            let brush: ID2D1Brush = cb.brush.clone().into();
+            let key: RKey = (40, q(area.w), q(area.h), q(rad), 0);
+            let (ox, oy) = (area.x + (area.w - uq(key.1)) * 0.5, area.y + (area.h - uq(key.2)) * 0.5);
+            let mm = Matrix3x2 { M31: m.M31 - ox, M32: m.M32 - oy, ..m };
+            cb.brush.SetTransform(&mm);
+            self.fill_cached_with(key, ox, oy, &brush, |b| {
+                b.smooth_rounded_rect(Rect::new(0.0, 0.0, uq(key.1), uq(key.2)), uq(key.3))
+            });
         }
     }
 
@@ -1701,8 +1848,19 @@ impl<'a> Painter<'a> {
             cb.brush.SetTransform(&m);
             cb.brush.SetOpacity(opacity * self.alpha);
             let rad = radius.min(clip.w * 0.5).min(clip.h * 0.5);
-            let rr = D2D1_ROUNDED_RECT { rect: rf(clip), radiusX: rad, radiusY: rad };
-            self.dc.FillRoundedRectangle(&rr, &cb.brush);
+            if rad <= 0.25 {
+                self.dc.FillRectangle(&rf(clip), &cb.brush);
+                return;
+            }
+            // p593: smooth corners (see `image_zoom`)
+            let brush: ID2D1Brush = cb.brush.clone().into();
+            let key: RKey = (40, q(clip.w), q(clip.h), q(rad), 0);
+            let (ox, oy) = (clip.x + (clip.w - uq(key.1)) * 0.5, clip.y + (clip.h - uq(key.2)) * 0.5);
+            let mm = Matrix3x2 { M31: m.M31 - ox, M32: m.M32 - oy, ..m };
+            cb.brush.SetTransform(&mm);
+            self.fill_cached_with(key, ox, oy, &brush, |b| {
+                b.smooth_rounded_rect(Rect::new(0.0, 0.0, uq(key.1), uq(key.2)), uq(key.3))
+            });
         }
     }
 
@@ -2021,9 +2179,11 @@ impl<'a> Painter<'a> {
         let rad = radius.min(budget).max(0.0);
         // (kept by the corner's size in whole device px, its smoothing in eighths, the glow's width, the light's
         // direction in 32 steps and the screen's scale: a shape that changes size as it moves reuses a few pictures, not a new one a frame)
-        let rad_px = (rad * sc).round();
+        // p593: the corner exactly as the glass under it is drawn: its radius to a quarter px (not a whole one) and
+        // its smoothing in twentieths, so the light lies on the glass's edge all the way round the corner
+        let rad_px = (rad * sc * 4.0).round() / 4.0;
         let sm = if self.smooth && rad > 0.01 {
-            ((budget / rad - 1.0).clamp(0.0, self.smoothing.clamp(0.0, 1.0)) * 8.0).round() / 8.0
+            ((budget / rad - 1.0).clamp(0.0, self.smoothing.clamp(0.0, 1.0)) * 20.0).round() / 20.0
         } else {
             0.0
         };
@@ -2044,7 +2204,7 @@ impl<'a> Painter<'a> {
         let key = (
             q(rad_px),
             q(reach_px),
-            (sm * 8.0) as u32,
+            (sm * 20.0).round() as u32,
             q(band_px),
             step.rem_euclid(32) as u32
                 + 32 * (sc * 8.0).round() as u32
@@ -2052,72 +2212,104 @@ impl<'a> Painter<'a> {
                 + if round { 1 << 21 } else { 0 }
                 + if icon { 1 << 22 } else { 0 },
         );
+        // p593: the rim lies exactly on the glass's edge wherever that falls: each corner's picture is worked out for
+        // where its two edges fall between device pixels (to a quarter px) and drawn on whole pixels, crisp, never
+        // smeared, so the light and the glass meet at every corner with no step or bite (it was drawn half a pixel off
+        // the glass wherever the glass did not start on a whole pixel)
+        let m = self.local * self.base;
+        let exact = (m.M11 - sc).abs() < 1e-3 && (m.M22 - sc).abs() < 1e-3 && m.M12.abs() < 1e-6 && m.M21.abs() < 1e-6;
+        let qq = |v: f32| (v * 4.0).round() / 4.0;
+        let (dx0, dx1) = (qq(r.x * m.M11 + m.M31), qq(r.right() * m.M11 + m.M31));
+        let (dy0, dy1) = (qq(r.y * m.M22 + m.M32), qq(r.bottom() * m.M22 + m.M32));
+        let (gx0, gx1, gy0, gy1) = (dx0.floor(), dx1.ceil(), dy0.floor(), dy1.ceil());
+        // how far in from the picture's pixels each edge lies: left, right, top, bottom
+        let ph = if exact { [dx0 - gx0, gx1 - dx1, dy0 - gy0, gy1 - dy1] } else { [0.0; 4] };
         let frame = self.res.frame;
+        let mut pics: Vec<(ID2D1Bitmap, usize, usize, usize)> = Vec::with_capacity(4);
         let mut cache = self.res.bevels.borrow_mut();
-        if !cache.contains_key(&key) {
-            let pick = if icon { bevel_pixels_icon } else { bevel_pixels };
-            let (n, c, o, px) = pick(
-                key.0 as f32 / 4.0,
-                key.1 as f32 / 4.0,
-                key.2 as f32 / 8.0,
-                key.3 as f32 / 4.0,
-                sc,
-                ang.cos(),
-                ang.sin(),
-                round,
-            );
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                colorContext: ManuallyDrop::new(None),
-            };
-            let made = unsafe {
-                self.dc.CreateBitmap(
-                    D2D_SIZE_U { width: n as u32, height: n as u32 },
-                    Some(px.as_ptr() as *const std::ffi::c_void),
-                    (n * 4) as u32,
-                    &props,
-                )
-            };
-            let Ok(bmp) = made else { return };
-            // (at most 32 kept: the one unused longest goes)
-            if cache.len() >= 32 {
-                if let Some(old) = cache.iter().min_by_key(|(_, v)| v.4).map(|(k, _)| *k) {
-                    cache.remove(&old);
+        for (fx, fy) in [(ph[0], ph[2]), (ph[1], ph[2]), (ph[0], ph[3]), (ph[1], ph[3])] {
+            let (f4x, f4y) = (((fx * 4.0).round() as u32).min(3), ((fy * 4.0).round() as u32).min(3));
+            let key = (key.0, key.1, key.2, key.3, key.4 + (f4x << 23) + (f4y << 25));
+            if !cache.contains_key(&key) {
+                let pick = if icon { bevel_pixels_icon } else { bevel_pixels };
+                let (n, c, o, px) = pick(
+                    key.0 as f32 / 4.0,
+                    key.1 as f32 / 4.0,
+                    key.2 as f32 / 20.0,
+                    key.3 as f32 / 4.0,
+                    sc,
+                    ang.cos(),
+                    ang.sin(),
+                    round,
+                    f4x as f32 / 4.0,
+                    f4y as f32 / 4.0,
+                );
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: ManuallyDrop::new(None),
+                };
+                let made = unsafe {
+                    self.dc.CreateBitmap(
+                        D2D_SIZE_U { width: n as u32, height: n as u32 },
+                        Some(px.as_ptr() as *const std::ffi::c_void),
+                        (n * 4) as u32,
+                        &props,
+                    )
+                };
+                let Ok(bmp) = made else { return };
+                // (at most 96 kept, four corners' worth for a few dozen shapes: the one unused longest goes)
+                if cache.len() >= 96 {
+                    if let Some(old) = cache.iter().min_by_key(|(_, v)| v.4).map(|(k, _)| *k) {
+                        cache.remove(&old);
+                    }
                 }
+                cache.insert(key, (bmp, n, c, o, frame));
             }
-            cache.insert(key, (bmp, n, c, o, frame));
+            let Some(e) = cache.get_mut(&key) else { return };
+            e.4 = frame;
+            let Ok(b) = e.0.cast::<ID2D1Bitmap>() else { return };
+            pics.push((b, e.1, e.2, e.3));
         }
-        let Some(e) = cache.get_mut(&key) else { return };
-        e.4 = frame;
-        let (n, c, ol) = (e.1 as f32, e.2 as f32, e.3 as f32 / sc);
-        let Ok(b) = e.0.cast::<ID2D1Bitmap>() else { return };
         drop(cache);
-        // (the picture reaches a little outside the shape, so the edge's line is smooth there)
-        let r = Rect::new(r.x - ol, r.y - ol, r.w + 2.0 * ol, r.h + 2.0 * ol);
+        let (n, c, o) = (pics[0].1 as f32, pics[0].2 as f32, pics[0].3 as f32);
         // the corners as they are, the middle row and column stretched; the pieces meet on whole device pixels
-        let snap = |v: f32| (v * sc).round() / sc;
-        // p576: the whole picture on whole device pixels too (half a pixel off, each corner was smeared across two
-        // pixels and the stretched edges did not meet it: the light caught oddly at the corners)
-        let r = {
-            let (x0, y0) = (snap(r.x), snap(r.y));
-            Rect::new(x0, y0, snap(r.right()) - x0, snap(r.bottom()) - y0)
+        let (snx, sny): (Box<dyn Fn(f32) -> f32>, Box<dyn Fn(f32) -> f32>) = if exact {
+            (
+                Box::new(move |v: f32| ((v * m.M11 + m.M31).round() - m.M31) / m.M11),
+                Box::new(move |v: f32| ((v * m.M22 + m.M32).round() - m.M32) / m.M22),
+            )
+        } else {
+            (Box::new(move |v: f32| (v * sc).round() / sc), Box::new(move |v: f32| (v * sc).round() / sc))
+        };
+        // (the picture reaches a little outside the shape, so the edge's line is smooth there)
+        let r = if exact {
+            let x0 = (gx0 - o - m.M31) / m.M11;
+            let y0 = (gy0 - o - m.M32) / m.M22;
+            Rect::new(x0, y0, (gx1 + o - m.M31) / m.M11 - x0, (gy1 + o - m.M32) / m.M22 - y0)
+        } else {
+            // p576: the whole picture on whole device pixels too (half a pixel off, each corner was smeared across two
+            // pixels and the stretched edges did not meet it: the light caught oddly at the corners)
+            let ol = o / sc;
+            let r = Rect::new(r.x - ol, r.y - ol, r.w + 2.0 * ol, r.h + 2.0 * ol);
+            let (x0, y0) = (snx(r.x), sny(r.y));
+            Rect::new(x0, y0, snx(r.right()) - x0, sny(r.bottom()) - y0)
         };
         let cl = c / sc;
-        let xl = snap(r.x + cl.min(r.w * 0.5));
-        let xr = snap(r.right() - cl.min(r.w * 0.5)).max(xl);
-        let yt = snap(r.y + cl.min(r.h * 0.5));
-        let yb = snap(r.bottom() - cl.min(r.h * 0.5)).max(yt);
+        let xl = snx(r.x + cl.min(r.w * 0.5));
+        let xr = snx(r.right() - cl.min(r.w * 0.5)).max(xl);
+        let yt = sny(r.y + cl.min(r.h * 0.5));
+        let yb = sny(r.bottom() - cl.min(r.h * 0.5)).max(yt);
         let lw = ((xl - r.x) * sc).clamp(0.0, n);
         let rw = ((r.right() - xr) * sc).clamp(0.0, n);
         let th = ((yt - r.y) * sc).clamp(0.0, n);
         let bh = ((r.bottom() - yb) * sc).clamp(0.0, n);
-        let piece = |d: [f32; 4], s: [f32; 4]| {
+        let piece = |b: &ID2D1Bitmap, d: [f32; 4], s: [f32; 4]| {
             if d[2] - d[0] > 0.01 && d[3] - d[1] > 0.01 && s[2] > s[0] && s[3] > s[1] {
                 let dst = D2D_RECT_F { left: d[0], top: d[1], right: d[2], bottom: d[3] };
                 let src = D2D_RECT_F { left: s[0], top: s[1], right: s[2], bottom: s[3] };
@@ -2126,19 +2318,19 @@ impl<'a> Painter<'a> {
                 let thin = s[2] - s[0] <= 1.0 || s[3] - s[1] <= 1.0;
                 let mode = if thin { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_LINEAR };
                 unsafe {
-                    self.dc.DrawBitmap(&b, Some(&dst), a, mode, Some(&src), None);
+                    self.dc.DrawBitmap(b, Some(&dst), a, mode, Some(&src), None);
                 }
             }
         };
         let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
-        piece([x0, y0, xl, yt], [0.0, 0.0, lw, th]);
-        piece([xr, y0, x1, yt], [n - rw, 0.0, n, th]);
-        piece([x0, yb, xl, y1], [0.0, n - bh, lw, n]);
-        piece([xr, yb, x1, y1], [n - rw, n - bh, n, n]);
-        piece([xl, y0, xr, yt], [c, 0.0, c + 1.0, th]);
-        piece([xl, yb, xr, y1], [c, n - bh, c + 1.0, n]);
-        piece([x0, yt, xl, yb], [0.0, c, lw, c + 1.0]);
-        piece([xr, yt, x1, yb], [n - rw, c, n, c + 1.0]);
+        piece(&pics[0].0, [x0, y0, xl, yt], [0.0, 0.0, lw, th]);
+        piece(&pics[1].0, [xr, y0, x1, yt], [n - rw, 0.0, n, th]);
+        piece(&pics[2].0, [x0, yb, xl, y1], [0.0, n - bh, lw, n]);
+        piece(&pics[3].0, [xr, yb, x1, y1], [n - rw, n - bh, n, n]);
+        piece(&pics[0].0, [xl, y0, xr, yt], [c, 0.0, c + 1.0, th]);
+        piece(&pics[2].0, [xl, yb, xr, y1], [c, n - bh, c + 1.0, n]);
+        piece(&pics[0].0, [x0, yt, xl, yb], [0.0, c, lw, c + 1.0]);
+        piece(&pics[1].0, [xr, yt, x1, yb], [n - rw, c, n, c + 1.0]);
     }
 
     /// p565: a round lens of clear glass over what is already drawn in the window, centred at (`cx`, `cy`), `rad` its
@@ -2431,7 +2623,7 @@ impl<'a> Painter<'a> {
             brush.SetOpacity(a);
             let rad = radius.min(card.w * 0.5).min(card.h * 0.5);
             // (with Apple's smooth corners when the painter draws them, so the blur fits the glass exactly)
-            match if self.smooth { self.path(|b| b.smooth_rounded_rect(card, rad)) } else { None } {
+            match self.path(|b| b.smooth_rounded_rect(card, rad)) {
                 Some(g) => self.dc.FillGeometry(&g, &brush, None),
                 None => {
                     let rr = D2D1_ROUNDED_RECT { rect: rf(card), radiusX: rad, radiusY: rad };
@@ -3469,7 +3661,7 @@ impl PathBuilder {
     fn smooth_outline(&self, r: Rect, radius: f32, ccw: bool) {
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
         if rad <= 0.01 {
-            self.rounded_rect(r, 0.0, !ccw);
+            self.round_arcs_rect(r, 0.0, !ccw);
             return;
         }
         // how far along each edge the corner reaches, and its smoothing, within the room there is
@@ -3526,7 +3718,13 @@ impl PathBuilder {
         self.close();
     }
 
+    /// p593: a rounded rectangle has Apple's smooth corners, at the painter's smoothing (a capsule stays a capsule).
     pub fn rounded_rect(&self, r: Rect, radius: f32, clockwise: bool) {
+        self.smooth_outline(r, radius, !clockwise);
+    }
+
+    /// The same shape with plain circular corners (only for a plain rectangle now).
+    fn round_arcs_rect(&self, r: Rect, radius: f32, clockwise: bool) {
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
         let (l, t, rt, b) = (r.x, r.y, r.right(), r.bottom());
         if clockwise {
@@ -3572,15 +3770,27 @@ impl PathBuilder {
             let (nx, ny) = pts[(i + 1) % n];
             let lp = ((px - x).powi(2) + (py - y).powi(2)).sqrt().max(0.001);
             let ln = ((nx - x).powi(2) + (ny - y).powi(2)).sqrt().max(0.001);
-            let r = radius.min(lp * 0.5).min(ln * 0.5);
-            ((x + (px - x) / lp * r, y + (py - y) / lp * r), (x + (nx - x) / ln * r, y + (ny - y) / ln * r))
+            let r0 = radius.min(lp * 0.5).min(ln * 0.5);
+            // p593: smooth corners: the bend starts further out (up to 1 + smoothing times the radius, as room
+            // allows) and its curve holds closer to the corner, so it eases in with no sudden start
+            let r = (radius * (1.0 + self.smoothing)).min(lp * 0.5).min(ln * 0.5).max(r0);
+            let k = if r0 > 0.01 { (2.0 / 3.0 + 0.297 * (r / r0 - 1.0)).clamp(2.0 / 3.0, 0.85) } else { 2.0 / 3.0 };
+            ((x + (px - x) / lp * r, y + (py - y) / lp * r), (x + (nx - x) / ln * r, y + (ny - y) / ln * r), k)
         };
-        let (_, out0) = corner(0);
+        let (_, out0, _) = corner(0);
         self.move_to(out0.0, out0.1);
         for i in (1..n).chain(std::iter::once(0)) {
-            let (inp, out) = corner(i);
+            let (inp, out, k) = corner(i);
+            let (vx, vy) = pts[i];
             self.line_to(inp.0, inp.1);
-            self.quad_to(pts[i].0, pts[i].1, out.0, out.1);
+            self.cubic_to(
+                inp.0 + (vx - inp.0) * k,
+                inp.1 + (vy - inp.1) * k,
+                out.0 + (vx - out.0) * k,
+                out.1 + (vy - out.1) * k,
+                out.0,
+                out.1,
+            );
         }
         self.close();
     }
@@ -3603,6 +3813,38 @@ impl PathBuilder {
         self.close();
     }
 }
+
+/// p593: a smooth rounded rectangle as a geometry of its own, for Windows' composition shapes (which can only round
+/// corners as circles). Made with a factory kept for it on the thread that asks.
+pub fn smooth_rr_geometry(r: Rect, rad: f32, sm: f32) -> Option<ID2D1Geometry> {
+    thread_local! {
+        static FACTORY: Option<ID2D1Factory1> = unsafe {
+            D2D1CreateFactory::<ID2D1Factory1>(D2D1_FACTORY_TYPE_MULTI_THREADED, Some(&D2D1_FACTORY_OPTIONS::default())).ok()
+        };
+    }
+    FACTORY.with(|f| unsafe {
+        let path = f.as_ref()?.CreatePathGeometry().ok()?;
+        let sink = path.Open().ok()?;
+        sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+        let b = PathBuilder { sink: sink.clone(), open: std::cell::Cell::new(false), smoothing: sm.clamp(0.0, 1.0) };
+        b.smooth_rounded_rect(r, rad);
+        b.finish();
+        sink.Close().ok()?;
+        path.cast().ok()
+    })
+}
+
+/// p593: the notch's bottom corners in the usual look, Apple's smooth corners: how far each reaches along its edges and
+/// the power of its curve (|x|^n + |y|^n = 1), for a notch `w` x `h` with corner radius `r` and ears `ear` tall.
+/// The ears keep their size and get the same smoothing (`EAR_SMOOTH_N`).
+pub fn notch_corner(w: f32, h: f32, r: f32, ear: f32) -> (f32, f32) {
+    let h = h.max(1.0);
+    let e = ear.min(h * 0.5).max(0.0);
+    let r = r.min(w * 0.5).min(h - e).max(0.0);
+    smooth_corner_shape(r, (w * 0.5).min(h - e).max(0.0), SMOOTHING)
+}
+/// p593: the curve of the notch's ears in the usual look (same reach as before, Apple's smoothing).
+pub const EAR_SMOOTH_N: f32 = 2.0 + 2.55 * SMOOTHING;
 
 /// How square the bottom corners of the Alcove notch are: the curve is a superellipse, |x|^n + |y|^n = 1
 /// (2 is a circle, 4 a squircle). Measured from the reference notch: about 3.1.
@@ -3646,26 +3888,8 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
     // Dynamic Island: a floating body, rounded on all four corners
     if crate::ui::island() {
         let rr = bottom_radius.min(body.w * 0.5).min(h * 0.5).max(0.0);
-        return p.path(|b| {
-            b.move_to(x0, rr);
-            b.line_to(x0, h - rr);
-            if rr > 0.0 {
-                b.arc_to(x0 + rr, h, rr, false);
-            }
-            b.line_to(x1 - rr, h);
-            if rr > 0.0 {
-                b.arc_to(x1, h - rr, rr, false);
-            }
-            b.line_to(x1, rr);
-            if rr > 0.0 {
-                b.arc_to(x1 - rr, 0.0, rr, false);
-            }
-            b.line_to(x0 + rr, 0.0);
-            if rr > 0.0 {
-                b.arc_to(x0, rr, rr, false);
-            }
-            b.close();
-        });
+        // p593: Apple's smooth corners (a pill stays a pill)
+        return p.path(|b| b.rounded_rect(Rect::new(x0, 0.0, x1 - x0, h), rr, true));
     }
     // (a full half-circle, the round bubbles, stays a circle)
     if crate::ui::look_alcove() && r * 2.0 < body.w - 0.5 {
@@ -3718,6 +3942,22 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
         });
         if squircle.is_some() {
             return squircle;
+        }
+    }
+    // p593: the usual look has Apple's smooth corners: the bottom corners reach a little further along the edges and
+    // ease in with no sudden start, the ears keep their size and are eased the same way (a full half-circle, the round
+    // bubbles, stays a circle)
+    if r * 2.0 < body.w - 0.5 {
+        let (pr, cn) = notch_corner(body.w, h, bottom_radius, ear);
+        let pts = notch_outline(x0, x1, h, pr, e, e, 0.0, cn, EAR_SMOOTH_N, 24);
+        if let Some(g) = p.path(|b| {
+            b.move_to(pts[0].0, pts[0].1);
+            for &(x, y) in &pts[1..] {
+                b.line_to(x, y);
+            }
+            b.close();
+        }) {
+            return Some(g);
         }
     }
     p.path(|b| {
@@ -3859,8 +4099,9 @@ impl<'a> Painter<'a> {
         };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: start, endPoint: end };
         let frame = self.res.frame;
+        let tag = self.smooth_tag();
         let mut cache = self.res.realizations.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = cache.entry((key, tag)) {
             let Some(g) = self.path(|b| {
                 let (w, ht, rd, h) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
                 let local = Rect::new(0.0, 0.0, w, ht);
@@ -3885,9 +4126,12 @@ impl<'a> Painter<'a> {
             let Ok(real) = (unsafe { dc1.CreateFilledGeometryRealization(&g, tol) }) else { return };
             e.insert((real, frame));
         }
-        let entry = cache.get_mut(&key).unwrap();
+        let entry = cache.get_mut(&(key, tag)).unwrap();
         entry.1 = frame;
-        let at = Matrix3x2::translation(r.x, r.y) * self.local * self.base;
+        // (p593: centred on the real box, as `fill_rounded`)
+        let at = Matrix3x2::translation(r.x + (r.w - uq(key.1)) * 0.5, r.y + (r.h - uq(key.2)) * 0.5)
+            * self.local
+            * self.base;
         let restore = self.local * self.base;
         unsafe {
             let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
@@ -3928,6 +4172,8 @@ pub(crate) fn bevel_pixels(
     lx: f32,
     ly: f32,
     round: bool,
+    fx: f32,
+    fy: f32,
 ) -> (usize, usize, usize, Vec<u32>) {
     // (p568: the Control Center's rim as it was before 564)
     let full = full_rims();
@@ -4014,9 +4260,10 @@ pub(crate) fn bevel_pixels(
     let mut quad = vec![(f32::MIN, 0.0f32, 0.0f32); qn * qn];
     let reach_out = dark_at + 3.0 * dark_w;
     for qy in 0..qn {
-        let cy = qy as f32 + 0.5 - of;
+        // (p593: the edge `fx`, `fy` px in from the picture's pixel grid, where it really falls)
+        let cy = qy as f32 + 0.5 - of - fy;
         for qx in 0..qn {
-            let cx = qx as f32 + 0.5 - of;
+            let cx = qx as f32 + 0.5 - of - fx;
             // (deep inside along a straight edge: nothing to draw)
             if cx >= p && cy >= p && cx.min(cy) > reach_out {
                 continue;
@@ -4144,6 +4391,8 @@ pub(crate) fn bevel_pixels_icon(
     lx: f32,
     ly: f32,
     round: bool,
+    fx: f32,
+    fy: f32,
 ) -> (usize, usize, usize, Vec<u32>) {
     // (p568: the Control Center's rim as it was before 564)
     let full = full_rims();
@@ -4243,9 +4492,10 @@ pub(crate) fn bevel_pixels_icon(
     let mut quad = vec![(f32::MIN, 0.0f32, 0.0f32, 0.0f32); qn * qn];
     let reach_out = dark_at + 3.0 * dark_w;
     for qy in 0..qn {
-        let cy = qy as f32 + 0.5 - of;
+        // (p593: the edge `fx`, `fy` px in from the picture's pixel grid, where it really falls)
+        let cy = qy as f32 + 0.5 - of - fy;
         for qx in 0..qn {
-            let cx = qx as f32 + 0.5 - of;
+            let cx = qx as f32 + 0.5 - of - fx;
             // (deep inside along a straight edge: nothing to draw)
             if cx >= p && cy >= p && cx.min(cy) > reach_out {
                 continue;

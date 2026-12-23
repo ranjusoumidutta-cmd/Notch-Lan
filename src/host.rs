@@ -907,11 +907,44 @@ impl Host {
         let key = self._root.as_raw() as usize;
         let Some((ox, oy)) = crate::glasscap::offset(key) else { return };
         for g in &self.glass {
-            if let Some((_, _, b, _, _)) = g.cap.as_ref() {
+            if let Some((_, _, b, _, _, _, _)) = g.cap.as_ref() {
                 let _ = b.SetOffset(v2(ox, oy));
             }
         }
         crate::glasscap::moved();
+    }
+}
+
+/// p593: Windows' composition shapes round corners only as circles: the glass's hairline rim gets Apple's smooth
+/// corners from an outline made by Direct2D, handed to Windows through this.
+mod smooth_geo {
+    use windows::core::{implement, Ref, Result};
+    use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
+    use windows::Win32::Foundation::E_NOTIMPL;
+    use windows::Win32::Graphics::Direct2D::{ID2D1Factory, ID2D1Geometry};
+    use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
+    use windows::UI::Composition::{CompositionPath, CompositionPathGeometry, Compositor};
+
+    #[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+    struct Source(ID2D1Geometry);
+
+    impl IGeometrySource2D_Impl for Source_Impl {}
+
+    impl IGeometrySource2DInterop_Impl for Source_Impl {
+        fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+            Ok(self.0.clone())
+        }
+        fn TryGetGeometryUsingFactory(&self, _factory: Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    /// The smooth rounded rectangle `r` (corner radius `rad`) as a composition shape's geometry.
+    pub fn rounded(c: &Compositor, r: crate::util::Rect, rad: f32) -> Option<CompositionPathGeometry> {
+        let g = crate::gfx::smooth_rr_geometry(r, rad, crate::gfx::SMOOTHING)?;
+        let src: IGeometrySource2D = Source(g).into();
+        let path = CompositionPath::Create(&src).ok()?;
+        c.CreatePathGeometryWithPath(&path).ok()
     }
 }
 
@@ -1500,7 +1533,16 @@ impl Host {
 
 /// The live layer over a piece of glass, its shape and the picture it shows, and the glass's thin bright rim (a
 /// stroke round the same shape) with its shape.
-type CapLayer = (SpriteVisual, RClip, CompositionSurfaceBrush, ShapeVisual, CompositionRoundedRectangleGeometry);
+/// (p593: also the rim's shape and the outline it was last given, so it gets Apple's smooth corners only when it changes)
+type CapLayer = (
+    SpriteVisual,
+    RClip,
+    CompositionSurfaceBrush,
+    ShapeVisual,
+    CompositionRoundedRectangleGeometry,
+    CompositionSpriteShape,
+    std::cell::Cell<[f32; 5]>,
+);
 
 fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     let surface = crate::glasscap::source(c).ok_or_else(crate::glasscap::fail)?;
@@ -1539,7 +1581,7 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     sv.SetIsVisible(false)?;
     let over: Visual = v.cast()?;
     base.Parent()?.Children()?.InsertAbove(&sv, &over)?;
-    Ok((v, g, b, sv, rg))
+    Ok((v, g, b, sv, rg, shape, std::cell::Cell::new([f32::NAN; 5])))
 }
 
 /// Puts piece `idx`'s live layer on its shape (`op` 0 or `amt` 0: hidden), bent the way `style` says (0 the usual
@@ -1574,7 +1616,7 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     let restart = want && !crate::glasscap::running();
     // (the window may have moved since: the live picture is looked up where it is now)
     if want {
-        if let (Some((_, _, b, _, _)), Some((ox, oy))) = (g.cap.as_ref(), crate::glasscap::offset(key)) {
+        if let (Some((_, _, b, _, _, _, _)), Some((ox, oy))) = (g.cap.as_ref(), crate::glasscap::offset(key)) {
             let _ = b.SetOffset(v2(ox, oy));
         }
     }
@@ -1584,7 +1626,7 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     }
     let was_on = g.rlast[0].is_finite() && g.rlast[0] != -1.0;
     g.rlast = now;
-    let Some((v, geo, b, sv, rg)) = g.cap.as_ref() else {
+    let Some((v, geo, b, sv, rg, shape, shaped)) = g.cap.as_ref() else {
         return;
     };
     if !want {
@@ -1608,6 +1650,23 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     let _ = rg.SetOffset(v2(r.x + 0.5, r.y + 0.5));
     let _ = rg.SetSize(v2((r.w - 1.0).max(1.0), (r.h - 1.0).max(1.0)));
     let _ = rg.SetCornerRadius(v2((rad - 0.5).max(0.0), (rad - 0.5).max(0.0)));
+    // p593: the hairline follows the glass's smooth corners (Windows' own rounded shape stays as the fallback; a capsule
+    // or a circle is the same either way)
+    let outline = [r.x, r.y, r.w, r.h, rad];
+    if outline != shaped.get() {
+        shaped.set(outline);
+        let inner = Rect::new(r.x + 0.5, r.y + 0.5, (r.w - 1.0).max(1.0), (r.h - 1.0).max(1.0));
+        let ir = (rad - 0.5).max(0.0);
+        let capsule = ir >= inner.w.min(inner.h) * 0.5 - 0.25 || ir < 0.5;
+        match if capsule { None } else { smooth_geo::rounded(c, inner, ir) } {
+            Some(pg) => {
+                let _ = shape.SetGeometry(&pg);
+            }
+            None => {
+                let _ = shape.SetGeometry(rg);
+            }
+        }
+    }
     let _ = v.SetOpacity(op);
     let _ = sv.SetOpacity(op);
     crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op);
@@ -1699,13 +1758,13 @@ unsafe fn cap_check() {
 fn lower_glass(root: &ContainerVisual, g: &Glass) -> Result<()> {
     let kids = root.Children()?;
     let base: Visual = g.sprite.cast()?;
-    if let Some((v, _, _, sv, _)) = g.cap.as_ref() {
+    if let Some((v, _, _, sv, _, _, _)) = g.cap.as_ref() {
         kids.Remove(sv)?;
         kids.Remove(v)?;
     }
     kids.Remove(&base)?;
     kids.InsertAtBottom(&base)?;
-    if let Some((v, _, _, sv, _)) = g.cap.as_ref() {
+    if let Some((v, _, _, sv, _, _, _)) = g.cap.as_ref() {
         kids.InsertAbove(v, &base)?;
         let over: Visual = v.cast()?;
         kids.InsertAbove(sv, &over)?;

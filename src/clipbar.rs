@@ -814,7 +814,9 @@ impl ClipBar {
                 let _ = self.host.resize(wpx, hpx);
             }
             // rounded, so the corners of the window never catch a click
-            let r = (PANEL_R * 2.0 * scale) as i32;
+            // p593: a window's cut has hard, stepped edges: it is a little squarer than the panel (a smaller radius),
+            // so it only ever cuts clear pixels outside the panel's smooth, soft edge and never takes a bite out of it
+            let r = ((PANEL_R * scale - 3.0).max(0.0) * 2.0) as i32;
             let rgn = CreateRoundRectRgn(0, 0, wpx + 1, hpx + 1, r, r);
             SetWindowRgn(self.hwnd, Some(rgn), false);
         }
@@ -1263,16 +1265,8 @@ fn paint(p: &mut Painter, v: &View) {
     // the whole panel grows a little as it opens
     let whole = p.push_scale(0.94 + 0.06 * v.e, v.w * 0.5, PANEL_H);
     if let Some(g) = p.path(|b| {
-        let (r, rad) = (panel, PANEL_R);
-        b.move_to(r.x + rad, r.y);
-        b.line_to(r.right() - rad, r.y);
-        b.arc_to(r.right(), r.y + rad, rad, true);
-        b.line_to(r.right(), r.bottom() - rad);
-        b.arc_to(r.right() - rad, r.bottom(), rad, true);
-        b.line_to(r.x + rad, r.bottom());
-        b.arc_to(r.x, r.bottom() - rad, rad, true);
-        b.line_to(r.x, r.y + rad);
-        b.arc_to(r.x + rad, r.y, rad, true);
+        // p593: Apple's smooth corners
+        b.rounded_rect(panel, PANEL_R, true);
     }) {
         let mut st = [(0.0f32, Color::rgba(0.0, 0.0, 0.0, 1.0)); 8];
         for (i, s) in st.iter_mut().enumerate() {

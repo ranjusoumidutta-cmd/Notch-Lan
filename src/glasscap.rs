@@ -2457,23 +2457,15 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // the shape is the same in all four quarters: one quarter is worked out and mirrored into the others (the
     // map is exactly the piece plus the same margin all round, so the mirrored pixels line up)
     let (rows, cols) = if mirror { (ch.div_ceil(2), cw.div_ceil(2)) } else { (ch, cw) };
+    // p593: the piece's corners are Apple's smooth ones, as it is drawn: each reaches `cp` along its edges
+    let (cp, cn) = crate::gfx::smooth_corner_shape(rad, hx.min(hy), crate::gfx::SMOOTHING);
     for j in 0..rows {
         let py = j as f32 + 0.5 - margin - hy;
         for i in 0..cols {
             let px = i as f32 + 0.5 - margin - hx;
             // signed distance to the rounded rectangle (below 0 inside) and the way out of it
             let (qx, qy) = (px.abs() - hx + rad, py.abs() - hy + rad);
-            let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-            let outer = (ox * ox + oy * oy).sqrt();
-            let d = outer + qx.max(qy).min(0.0) - rad;
-            let (nx, ny) = if qx > 0.0 && qy > 0.0 {
-                (ox / outer.max(1e-4), oy / outer.max(1e-4))
-            } else if qx > qy {
-                (1.0, 0.0)
-            } else {
-                (0.0, 1.0)
-            };
-            let (nx, ny) = (nx * px.signum(), ny * py.signum());
+            let (d, nx, ny, _) = crate::gfx::smooth_rr_dist(px, py, hx, hy, cp, cn);
             // (which side this pixel is on: top / bottom, or left / right, and in between at the corners)
             let (rnx, rny) = (nx, ny);
             // LENS_CURVE: inside the glass the bend follows the glass's curve like a lens: it points away from the middle

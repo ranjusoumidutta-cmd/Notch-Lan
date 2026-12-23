@@ -196,6 +196,9 @@ pub struct Shape {
     pub fade: f32,
     /// How see-through the whole notch is (0 = solid black).
     pub clear: f32,
+    /// p593: the power of the bottom corners' curve (a superellipse reaching `radius` along each edge; 2 is a circle):
+    /// Apple's smooth corners, the same as the notch is drawn with (see `gfx::notch_corner`).
+    pub sq_n: f32,
 }
 
 /// A quick fingerprint of the part of the screen copy the rim actually reads: a thin ring around
@@ -442,7 +445,7 @@ pub fn rim(shot: &Shot, sh: Shape, step: usize) -> Option<Rim> {
     let cell = if hybrid && !everywhere { 2_usize } else { 1 };
     let fine_d = if hybrid && !everywhere { width * t.sharp } else { f32::MAX };
     // the corner curve of the Alcove notch is a superellipse (see `gfx::notch_path`); elsewhere a circle
-    let sq_n = if crate::ui::look_alcove() { crate::gfx::corner_n(r / sc.max(0.01)) } else { 2.0 };
+    let sq_n = if crate::ui::look_alcove() { crate::gfx::corner_n(r / sc.max(0.01)) } else { sh.sq_n.max(2.0) };
     // distance inside the edge, the direction pointing out of the notch, and the corner weight
     let geom = |x: f32, y: f32| -> (f32, f32, f32, f32) {
         if y > cb && (x < cl || x > cr) {
@@ -1055,26 +1058,18 @@ pub fn bar_rim(x: i32, y: i32, bw: i32, bh: i32, radius: f32, scale: f32, t: Tun
     let mut px = vec![0u32; w * h];
     let (hx, hy) = (bw as f32 * 0.5, bh as f32 * 0.5);
     let r = radius.min(hx).min(hy).max(1.0);
-    let (ix, iy) = (hx - r, hy - r);
+    // p593: the bar's corners are Apple's smooth ones (as it is drawn): each reaches `p` along its edges
+    let (p, sq_n) = crate::gfx::smooth_corner_shape(r, hx.min(hy), crate::gfx::SMOOTHING);
+    let (ix, iy) = (hx - p, hy - p);
     let hw = t.lw * sc;
     let shade = |fx: f32, fy: f32| -> u32 {
         let (dx, dy) = (fx - hx, fy - hy);
-        let (qx, qy) = (dx.abs() - ix, dy.abs() - iy);
-        let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-        let out = (ox * ox + oy * oy).sqrt();
         // distance inside the edge, the direction pointing out of the bar, and the corner weight
-        let d = r - (out + qx.max(qy).min(0.0));
+        let (sd, nx, ny, corner) = crate::gfx::smooth_rr_dist(dx, dy, hx, hy, p, sq_n);
+        let d = -sd;
         if d >= width || d <= -1.0 {
             return 0;
         }
-        let (nx, ny, corner) = if qx > 0.0 && qy > 0.0 {
-            let n = out.max(0.001);
-            (dx.signum() * ox / n, dy.signum() * oy / n, (2.0 * ox * oy / (n * n)).clamp(0.0, 1.0))
-        } else if qx > qy {
-            (dx.signum(), 0.0, 0.0)
-        } else {
-            (0.0, dy.signum(), 0.0)
-        };
         let u = 1.0 - d / width;
         let fade = u * u * (1.5 - 0.5 * u);
         let base = (t.strength + 0.1 * corner).min(1.0);

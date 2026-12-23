@@ -6966,26 +6966,107 @@ fn pane(p: &mut Painter, img: Option<&ImageData>, whole: Rect, native: bool, r: 
     }
 }
 
-/// The icon in front of a result: the program's own icon, or a plain symbol on a soft tile.
+thread_local! {
+    /// p593: the dark tiles behind the launcher's icons, by their size in device px (each made once).
+    static TILES: std::cell::RefCell<Vec<((u32, u32), ImageData)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// p593: the tile every icon in the launcher sits on, made from the user's reference icon (measured from it): a dark
+/// squircle with Apple's smooth corners (60% smoothing, the radius a little over a quarter of its width), falling
+/// evenly from #1F1F1F at the top to #0F0F0F at the bottom, and its rim: a bright line of light along the top edge
+/// (about +83 at the very edge), a crisp softer band along the bottom (about +47), each easing round the corners, and
+/// a faint dark line down the sides. `w`, `h` its size in device px. Clear outside, no shadow.
+fn icon_tile(w: u32, h: u32) -> ImageData {
+    let found = TILES.with(|t| t.borrow().iter().find(|(s, _)| *s == (w, h)).map(|(_, i)| i.clone()));
+    if let Some(i) = found {
+        return i;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let (hx, hy) = (wf * 0.5, hf * 0.5);
+    let (p, n) = crate::gfx::smooth_corner_shape(0.258 * wf.min(hf), hx.min(hy), 0.6);
+    // the rim, measured from the reference across its edges (in its px: its tile was 217 px across; at least 0.6 of
+    // a device px each, so on a small icon the line of light is still a whole pixel wide), by how far in from the edge:
+    // along the top a bright line easing away over about 4 px, along the bottom a crisp band about 2 px wide, down the
+    // sides a faint dark line
+    let unit = (wf.min(hf) / 217.2).max(0.6);
+    let top = |d: f32| 83.0 * (0.66 * (-(d / 1.9).powf(3.2)).exp() + 0.34 * (-d / 3.25).exp());
+    let bottom = |d: f32| 47.0 / (1.0 + ((d - 1.9) / 0.22).exp());
+    let side = |d: f32| -16.0 * (-(d / 0.85) * (d / 0.85)).exp();
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let fy = y as f32 + 0.5 - hy;
+        // (the reference holds its lightest grey over the top tenth, then falls evenly to its darkest near the bottom)
+        let t = (((y as f32 + 0.5) / hf - 0.1) / 0.85).clamp(0.0, 1.0);
+        let fill = 31.0 - 16.0 * t;
+        for x in 0..w {
+            let fx = x as f32 + 0.5 - hx;
+            let (d, _nx, ny, _) = crate::gfx::smooth_rr_dist(fx, fy, hx, hy, p, n);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let din = (-d).max(0.0) / unit;
+            let lit = if ny < 0.0 { top(din) } else { bottom(din) };
+            let lift = ny * ny * lit + (1.0 - ny * ny) * side(din);
+            let v = ((fill + lift).clamp(0.0, 255.0) / 255.0) * cov;
+            let b8 = (v * 255.0 + 0.5) as u8;
+            let o = ((y * w + x) * 4) as usize;
+            px[o] = b8;
+            px[o + 1] = b8;
+            px[o + 2] = b8;
+            px[o + 3] = (cov * 255.0 + 0.5) as u8;
+        }
+    }
+    let img = ImageData::from_pbgra(w, h, px);
+    TILES.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() >= 8 {
+            t.remove(0);
+        }
+        t.push(((w, h), img.clone()));
+    });
+    img
+}
+
+/// p593: the dark tile behind an icon in the launcher, on whole device pixels so its rim stays crisp; the box the
+/// icon itself goes in (smaller, in the middle, as on the user's reference: about two thirds of the tile).
+fn tile_under(p: &mut Painter, r: Rect) -> Rect {
+    let tr = p.snap_px(r);
+    let (w, h) = p.px_size(tr);
+    if w >= 4 && h >= 4 {
+        let tile = icon_tile(w, h);
+        p.image(&tile, tr, 0.0, 1.0);
+    }
+    r.inset(r.w * 0.18)
+}
+
+/// The icon in front of a result: the program's own icon (p593: on the user's dark tile, smaller, as on their reference
+/// icon), or a plain symbol on the same tile.
 fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
+    // (a picture's preview stays a picture: it is not an icon)
+    if let (Some(i), true) = (img, h.kind == Kind::File && is_image(&h.path)) {
+        p.image(i, r, r.w * 0.22, 1.0);
+        return;
+    }
+    let inner = tile_under(p, r);
     if h.kind == Kind::Folder {
         if let Some(f) = crate::gfx::image::folder_icon() {
             let k = f.height as f32 / f.width.max(1) as f32;
-            p.image(f, Rect::centered(r.cx(), r.cy(), r.w, r.w * k), 0.0, 1.0);
+            p.image(f, Rect::centered(inner.cx(), inner.cy(), inner.w, inner.w * k), 0.0, 1.0);
             return;
         }
     }
     if let Some(i) = img {
         // (p569: an app with only Windows' icon shows that icon; clear glass only with the dock's clear icons on)
         if h.kind == Kind::App && crate::dock::clear_look() && crate::dock::is_plain_icon(i.id) {
-            clear_app(p, r, i);
+            p.image(&crate::dock::clear_icon(i), inner, 0.0, 0.95);
             return;
         }
-        let round = if matches!(h.kind, Kind::Folder | Kind::App) { 0.0 } else { r.w * 0.22 };
-        p.image(i, r, round, 1.0);
+        let round = if matches!(h.kind, Kind::Folder | Kind::App) { 0.0 } else { inner.w * 0.22 };
+        p.image(i, inner, round, 1.0);
         return;
     }
-    p.fill_rounded(r, r.w * 0.26, Color::white(0.11));
+    let r = Rect::centered(inner.cx(), inner.cy(), inner.w * 1.15, inner.h * 1.15);
     let ink = Color::white(0.88);
     // p566: the Actions list's app actions have their own pictures (New Event: today's date, as Apple's Calendar icon)
     if h.path == "act:event" {
@@ -7018,31 +7099,6 @@ fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
     };
     p.icon(icon, r.inset(r.w * 0.22), ink);
 }
-
-/// An app with no picture of its own (only Windows' icon): a squircle of dark clear glass with a light rim (brightest at the
-/// top left and the bottom right), and the icon on it as frosted clear glass, as the dock's clear icons are.
-fn clear_app(p: &mut Painter, r: Rect, img: &ImageData) {
-    let rad = r.w * 0.24;
-    if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
-        p.fill_geometry_vgrad(
-            &g,
-            r.y,
-            r.bottom(),
-            &[(0.0, Color::rgba(0.17, 0.17, 0.19, 0.62)), (1.0, Color::rgba(0.07, 0.07, 0.08, 0.72))],
-        );
-    }
-    p.stroke_rounded_lit_corners(r.inset(0.6), (rad - 0.6).max(0.0), 1.2, &CLEAR_RIM);
-    p.image(&crate::dock::clear_icon(img), r.inset(r.w * 0.17), 0.0, 0.95);
-}
-
-/// The light rim of a clear app icon: bright at the top left and the bottom right, a faint line all the way round.
-const CLEAR_RIM: [(f32, Color); 5] = [
-    (0.0, Color::rgba(1.0, 1.0, 1.0, 0.70)),
-    (0.22, Color::rgba(1.0, 1.0, 1.0, 0.32)),
-    (0.5, Color::rgba(1.0, 1.0, 1.0, 0.16)),
-    (0.78, Color::rgba(1.0, 1.0, 1.0, 0.30)),
-    (1.0, Color::rgba(1.0, 1.0, 1.0, 0.62)),
-];
 
 thread_local! {
     /// p586: the 3D model's last picture and what it was drawn for (model, turn, zoom, size): it is drawn again only
@@ -10210,8 +10266,9 @@ impl Launcher {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, ex() * sc, 0.0);
             // the launcher's panels (the results, Siri's card) get Apple's smooth corners
             p.smooth = true;
-            // p592: Siri's card with half the smoothing (it eases in as the card grows from the bar)
-            p.smoothing = 1.0 - (1.0 - SIRI_SMOOTHING) * card_t;
+            // p592: Siri's card with half the smoothing (it eases in as the card grows from the bar); p593: from the
+            // app's smoothing (60%, measured from the user's icon), not from 100%
+            p.smoothing = crate::gfx::SMOOTHING + (SIRI_SMOOTHING - crate::gfx::SMOOTHING) * card_t;
             p.clear();
             p.alpha = e;
             {
