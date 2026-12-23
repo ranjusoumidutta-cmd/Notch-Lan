@@ -5,7 +5,7 @@
 //! The Gemini key goes to `%APPDATA%\DynamicNotch\.env`, never to the config.
 
 use std::any::Any;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::gemini;
 use super::widgets::{chip, segmented, slider, switch, toml_str, TextField};
@@ -17,25 +17,10 @@ use crate::ui::{ButtonStyle, Ui};
 use crate::updater;
 use crate::util::{app_dir, palette, Color, Rect, SendHwnd};
 
+#[path = "settings_sys.rs"]
+mod sys_pages;
+
 const ID: ModuleId = "settings";
-const TABS: [&str; 16] = [
-    "General",
-    "Look",
-    "Home",
-    "Modules",
-    "Weather",
-    "Gemini",
-    "Notch",
-    "Tabs",
-    "Dock",
-    "Glass",
-    "Combos",
-    "Radial",
-    "Widgets",
-    "Launcher",
-    "Control Center",
-    "Tint",
-];
 const ROW_H: f32 = 36.0;
 const ROW_GAP: f32 = 4.0;
 const TAB_H: f32 = 32.0;
@@ -126,6 +111,8 @@ enum Focus {
     GModel,
     ComboTarget,
     ComboFind,
+    /// p590: the sidebar's search field.
+    Find,
 }
 
 /// Where the "Check for updates" button stands.
@@ -181,6 +168,19 @@ pub struct Settings {
     has_orkey: bool,
     status: Option<(String, Instant, bool)>,
     hwnd: SendHwnd,
+    /// p590: the pages opened, for back and forward, and where in that list we are.
+    hist: Vec<usize>,
+    hpos: usize,
+    /// p590: the sidebar's scroll, its search field and the first page it finds, and the last search.
+    side_scroll: f32,
+    find: TextField,
+    find_first: Option<usize>,
+    last_find: String,
+    /// p590: Windows' settings for the Windows page that is open, and how tall that page came out.
+    sys: Option<sys_pages::Sys>,
+    sys_h: f32,
+    /// p590: a page to open at the next drawing (Enter in the search field).
+    pending_go: Option<usize>,
 }
 
 impl Settings {
@@ -222,6 +222,15 @@ impl Settings {
             has_orkey: false,
             status: None,
             hwnd: SendHwnd(0),
+            hist: Vec::new(),
+            hpos: 0,
+            side_scroll: 0.0,
+            find: TextField::new(40),
+            find_first: None,
+            last_find: String::new(),
+            sys: None,
+            sys_h: 0.0,
+            pending_go: None,
         }
     }
 
@@ -534,7 +543,8 @@ fn dock_row(body: Rect, n: usize, page: u8) -> Rect {
 }
 
 fn label(ui: &mut Ui, row: Rect, text: &str) {
-    ui.row_bg(row, false, None);
+    // p590: every row sits in a rounded group, as in Apple's System Settings (drawn under the rows)
+    sys_pages::group_row(row);
     ui.p.text(text, Rect::new(row.x + 12.0, row.y, row.w * 0.5, row.h), &TextStyle::new(13.0, palette::TEXT));
 }
 
@@ -657,8 +667,23 @@ impl Module for Settings {
             Focus::GModel => self.gmodel.key(key, self.hwnd),
             Focus::ComboFind => self.combo_find.key(key, self.hwnd),
             Focus::ComboTarget => self.combo_target.key(key, self.hwnd),
+            Focus::Find => {
+                let e = self.find.key(key, self.hwnd);
+                cx.fx.redraw = true;
+                e
+            }
             Focus::None => false,
         };
+        if enter && self.focus == Focus::Find {
+            // p590: Enter in the sidebar's search opens the first page it found
+            if let Some(p) = self.find_enter() {
+                self.pending_go = Some(p);
+            }
+            cx.fx.keyboard_focus = Some(false);
+            self.focus = Focus::None;
+            cx.fx.redraw = true;
+            return;
+        }
         if enter && self.focus == Focus::ComboTarget {
             if let Some(list) = self.add_combo() {
                 cx.fx.save_config.push(("combos".into(), "items".into(), list_value(&list)));
@@ -706,7 +731,7 @@ impl Module for Settings {
                         self.say("Groq model saved", true);
                     }
                 }
-                Focus::None | Focus::ComboTarget | Focus::ComboFind => {}
+                Focus::None | Focus::ComboTarget | Focus::ComboFind | Focus::Find => {}
             }
             cx.fx.keyboard_focus = Some(false);
             self.focus = Focus::None;
@@ -715,56 +740,17 @@ impl Module for Settings {
     }
 
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
-        let _accent = ui.accent;
-
-        // --- sections ---------------------------------------------------------
-        let gap = 6.0;
-        // (two rows of tabs: there are too many for one)
-        let per = TABS.len().div_ceil(2);
-        let tw = (r.w - gap * (per as f32 - 1.0)) / per as f32;
-        for (i, name) in TABS.iter().enumerate() {
-            let b = Rect::new(r.x + (i % per) as f32 * (tw + gap), r.y + (i / per) as f32 * (TAB_H + gap), tw, TAB_H);
-            let on = i == self.tab;
-            let style = if on {
-                ButtonStyle::inverted()
-            } else {
-                ButtonStyle::filled(Color::white(0.07)).fg(palette::TEXT_DIM)
-            };
-            let hit = if crate::ui::look_alcove() {
-                crate::alcove::chip(ui, b, name, None, on)
-            } else {
-                ui.pill_button(b, name, None, style)
-            };
-            if hit && !on {
-                self.tab = i;
-                self.scroll = 0.0;
-                self.picker = false;
-                self.radial_slot = None;
-                if self.recording {
-                    self.recording = false;
-                    crate::lowkeys::cancel_capture();
-                }
-                self.focus = Focus::None;
-                ui.fx.keyboard_focus = Some(false);
-                ui.fx.layout_changed = true;
-            }
+        // p590: laid out like Apple's System Settings (see settings_sys.rs)
+        if let Some(p) = self.pending_go.take() {
+            self.go(ui, p, true);
         }
-        let body = Rect::new(r.x, r.y + TAB_H * 2.0 + 16.0, r.w, r.h - TAB_H * 2.0 - 16.0 - FOOT_H);
+        self.mac_page(ui, r);
+    }
+}
 
-        // a tab taller than the page scrolls with the wheel, a row at a time
-        let content_h = tab_rows(self.tab) * (ROW_H + ROW_GAP);
-        let long = content_h > body.h + 0.5;
-        let (page, was_live) = (body, ui.interactive);
-        let body = if long {
-            let shown =
-                crate::alcove::scroll_rows(ui, page, &mut self.scroll, content_h, ROW_H + ROW_GAP, "settings-scroll");
-            ui.p.push_clip(page);
-            // rows scrolled out of view must not answer the pointer
-            ui.interactive = was_live && ui.input.mouse.is_some_and(|(x, y)| page.contains(x, y));
-            Rect::new(page.x, page.y - shown, page.w, content_h)
-        } else {
-            body
-        };
+impl Settings {
+    /// One of Dynamic Notch's own pages.
+    fn old_page(&mut self, ui: &mut Ui, body: Rect) {
         match self.tab {
             0 => self.general(ui, body),
             1 => self.look(ui, body),
@@ -785,26 +771,6 @@ impl Module for Settings {
             10 => self.combos(ui, body),
             11 => self.radial(ui, body),
             _ => self.desk_tab(ui, body),
-        }
-        if long {
-            ui.p.pop_clip();
-            ui.interactive = was_live;
-        }
-
-        // --- status line ------------------------------------------------------
-        if let Some((text, at, good)) = self.status.clone() {
-            if at.elapsed() < Duration::from_secs(4) {
-                let col = if good { palette::GREEN } else { palette::ORANGE };
-                ui.p.text(&text, Rect::new(r.x, r.bottom() - FOOT_H, r.w, FOOT_H), &TextStyle::new(11.5, col).right());
-            } else {
-                self.status = None;
-            }
-        } else {
-            ui.p.text(
-                "Build v3.0.1 · Changes apply right away",
-                Rect::new(r.x, r.bottom() - FOOT_H, r.w, FOOT_H),
-                &TextStyle::new(11.0, palette::TEXT_FAINT).right(),
-            );
         }
     }
 }

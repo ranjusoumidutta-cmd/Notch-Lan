@@ -31,8 +31,8 @@ const CLASS: PCWSTR = w!("DynamicNotch.Settings");
 /// The size of the page area, in logical pixels (smaller screens get a smaller window).
 const WIN_W: f32 = 940.0;
 const WIN_H: f32 = 660.0;
-/// Room around the page.
-const PAD: f32 = 22.0;
+/// Room around the page (p590: the sidebar floats this far in, as Apple's).
+const PAD: f32 = 10.0;
 const TIMER_ID: usize = 1;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -57,6 +57,8 @@ pub struct SettingsWin {
     /// The animation timer's interval in milliseconds, 0 when it is off.
     timer: u32,
     closed: bool,
+    /// p590: whether the window is drawn light (it follows Windows' apps setting), None before the first drawing.
+    light: Option<bool>,
 }
 
 impl SettingsWin {
@@ -99,6 +101,7 @@ impl SettingsWin {
             dirty: true,
             timer: 0,
             closed: false,
+            light: None,
         })
     }
 
@@ -247,6 +250,12 @@ impl SettingsWin {
                 }
                 Some(LRESULT(0))
             }
+            // p590: light or dark may have changed: look again
+            WM_SETTINGCHANGE => {
+                crate::winset::theme_changed();
+                self.dirty = true;
+                None
+            }
             WM_TIMER if wp.0 == TIMER_ID => {
                 self.dirty = true;
                 Some(LRESULT(0))
@@ -282,10 +291,18 @@ impl SettingsWin {
             hwheel: 0.0,
         };
         crate::ui::reset_wheel_taken();
+        // p590: light or dark as Windows' apps are; the title bar takes the page's colour, so it is one surface
+        let light = crate::winset::light_now();
+        if self.light != Some(light) {
+            self.light = Some(light);
+            set_bar(self.hwnd, light);
+        }
+        crate::gfx::set_grey_flip(light);
         {
             let mut p = Painter::new(dc, gfx, &mut self.res, self.scale, 0.0, 0.0);
             p.clear();
-            p.fill_rounded(Rect::new(0.0, 0.0, self.w, self.h), 0.0, Color::rgba(0.075, 0.075, 0.09, 1.0));
+            let base = crate::gfx::DARK_BASE;
+            p.fill_rounded(Rect::new(0.0, 0.0, self.w, self.h), 0.0, Color::rgba(base, base, base, 1.0));
             let mut ui = Ui {
                 p: &mut p,
                 input: &input,
@@ -302,6 +319,7 @@ impl SettingsWin {
                 Rect::new(PAD, PAD, (self.w - 2.0 * PAD).max(100.0), (self.h - 2.0 * PAD).max(100.0)),
             );
         }
+        crate::gfx::set_grey_flip(false);
         if let Err(e) = self.host.end_draw() {
             crate::log!("settings window: end_draw failed: {e}");
         }
@@ -366,6 +384,29 @@ fn create_window() -> Result<HWND> {
         let on = BOOL(1);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
         Ok(hwnd)
+    }
+}
+
+/// p590: the title bar dark or light, in the page's own colour (Windows 11; older Windows keeps its own bar).
+fn set_bar(hwnd: HWND, light: bool) {
+    unsafe {
+        let dark = BOOL(if light { 0 } else { 1 });
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+        // (COLORREF: 0x00BBGGRR; the page's grey, `DARK_BASE`, is 30 of 255, and white in light mode)
+        let caption: u32 = if light { 0x00FF_FFFF } else { 0x001E_1E1E };
+        let text: u32 = if light { 0x0000_0000 } else { 0x00FF_FFFF };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35),
+            &caption as *const _ as _,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(36),
+            &text as *const _ as _,
+            4,
+        );
     }
 }
 

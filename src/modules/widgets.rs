@@ -242,9 +242,14 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     let lift_to = if ui.pressed(r) || since < 0.32 { 1.0 } else { 0.0 };
     let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.22, 1.0);
     // the track as it looks under the glass (its colour over the dark panel)
-    let under = Color::rgba(0.27, 0.27, 0.29, 1.0).lerp(on_col, t);
+    let under = crate::gfx::flipped(Color::rgba(0.27, 0.27, 0.29, 1.0)).lerp(on_col, t);
     // p576: a knob 22 tall, 2 in from the track (21 and 2.5 put its top and bottom edges on half pixels)
-    glass_knob(ui.p, track, pos, lift, under, (32.0 * k, track.h - 4.0 * k), 2.0 * k, PANEL_BEHIND);
+    // p590: the knob stays white in a window drawn light (its greys are turned round, the knob's must not be)
+    let flip = crate::gfx::grey_flip();
+    crate::gfx::set_grey_flip(false);
+    let behind = if flip { Color::white(1.0) } else { PANEL_BEHIND };
+    glass_knob(ui.p, track, pos, lift, under, (32.0 * k, track.h - 4.0 * k), 2.0 * k, behind);
+    crate::gfx::set_grey_flip(flip);
     ui.clicked(r)
 }
 
@@ -659,8 +664,16 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
     // the white highlight glides to the chosen option
     let pos = selected.map(|i| i as f32);
     let slide = ui.glide(rect_key(r, "segmented"), pos.unwrap_or(0.0));
+    // p590: in a window drawn light the chosen part is white with a soft shadow, as Apple's
+    let flip = crate::gfx::grey_flip();
     if pos.is_some() {
-        ui.p.fill_rounded(Rect::new(r.x + slide * w, r.y, w, r.h).inset(2.0), (r.h - 4.0) * 0.5, Color::white(0.95));
+        let pill = Rect::new(r.x + slide * w, r.y, w, r.h).inset(2.0);
+        crate::gfx::set_grey_flip(false);
+        if flip {
+            ui.p.fill_rounded(Rect::new(pill.x, pill.y + 0.8, pill.w, pill.h), pill.h * 0.5, Color::black(0.10));
+        }
+        ui.p.fill_rounded(pill, (r.h - 4.0) * 0.5, Color::white(if flip { 1.0 } else { 0.95 }));
+        crate::gfx::set_grey_flip(flip);
     }
     let mut hit = None;
     for (i, label) in labels.iter().enumerate() {
@@ -673,8 +686,10 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
         if hover && near < 0.5 {
             ui.p.fill_rounded(seg.inset(2.0), (r.h - 4.0) * 0.5, Color::white(0.08));
         }
-        let fg = palette::TEXT_DIM.lerp(palette::INK, near);
+        let fg = crate::gfx::flipped(palette::TEXT_DIM).lerp(palette::INK, near);
+        crate::gfx::set_grey_flip(false);
         ui.p.text(label, seg, &TextStyle::new(12.0, fg).medium().center());
+        crate::gfx::set_grey_flip(flip);
         if ui.clicked(seg) {
             hit = Some(i);
         }
@@ -707,7 +722,13 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
     }
     let lift = ui.spring(rect_key(r, "slider-lift"), if held { 1.0 } else { 0.0 }, 0.22, 1.0);
     knob_show(ui.spring(rect_key(r, "slider-show"), if held || ui.hovered(r) { 1.0 } else { 0.0 }, 0.2, 1.0));
-    glass_slider(ui.p, track, shown, lift, GLASS_BLUE, Color::white(0.15), (26.0, 18.0), PANEL_BEHIND);
+    // p590: the knob stays white in a window drawn light; the track is turned round by hand
+    let flip = crate::gfx::grey_flip();
+    let (rest, behind) =
+        if flip { (Color::black(0.12), Color::white(1.0)) } else { (Color::white(0.15), PANEL_BEHIND) };
+    crate::gfx::set_grey_flip(false);
+    glass_slider(ui.p, track, shown, lift, GLASS_BLUE, rest, (26.0, 18.0), behind);
+    crate::gfx::set_grey_flip(flip);
     if ui.clicked(r) {
         let v = ui.input.click.map(|(_, (ux, _))| at(ux));
         if let Some(v) = v {

@@ -2622,7 +2622,7 @@ fn uwp_apps() -> &'static Vec<(String, String)> {
 }
 
 /// A file picker for an icon image.
-fn pick_image(owner: HWND) -> Option<String> {
+pub(crate) fn pick_image(owner: HWND) -> Option<String> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let spec = [COMDLG_FILTERSPEC { pszName: w!("Images"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.ico") }];

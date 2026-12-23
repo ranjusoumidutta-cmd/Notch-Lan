@@ -49,6 +49,7 @@ mod ui;
 mod updater;
 mod util;
 mod window;
+mod winset;
 
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};

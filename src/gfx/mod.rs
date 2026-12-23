@@ -608,6 +608,15 @@ pub fn grey_flip() -> bool {
     GREY_FLIP.with(|c| c.get())
 }
 
+/// p590: a grey as it shows now (turned round while a window draws light), for drawing done with the turning off.
+pub fn flipped(c: Color) -> Color {
+    if grey_flip() {
+        flip_grey(c)
+    } else {
+        c
+    }
+}
+
 /// p565: the dark grey of a window drawn for dark mode (`DARK_BASE` in each channel), which turns into pure white.
 pub const DARK_BASE: f32 = 0.118;
 
