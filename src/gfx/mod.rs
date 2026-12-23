@@ -1391,6 +1391,8 @@ impl<'a> Painter<'a> {
                 sink: sink.clone(),
                 open: std::cell::Cell::new(false),
                 smoothing: self.smoothing.clamp(0.0, 1.0),
+                at: std::cell::Cell::new((0.0, 0.0)),
+                from: std::cell::Cell::new((0.0, 0.0)),
             };
             build(&b);
             b.finish();
@@ -2327,10 +2329,14 @@ impl<'a> Painter<'a> {
         piece(&pics[1].0, [xr, y0, x1, yt], [n - rw, 0.0, n, th]);
         piece(&pics[2].0, [x0, yb, xl, y1], [0.0, n - bh, lw, n]);
         piece(&pics[3].0, [xr, yb, x1, y1], [n - rw, n - bh, n, n]);
-        piece(&pics[0].0, [xl, y0, xr, yt], [c, 0.0, c + 1.0, th]);
-        piece(&pics[2].0, [xl, yb, xr, y1], [c, n - bh, c + 1.0, n]);
-        piece(&pics[0].0, [x0, yt, xl, yb], [0.0, c, lw, c + 1.0]);
-        piece(&pics[1].0, [xr, yt, x1, yb], [n - rw, c, n, c + 1.0]);
+        // p594: each edge from three of its middle columns (or rows), all the same (the picture reaches two px past
+        // the corner's curve), smoothed as the corners are: so the edge and the corners come out of the same filter and
+        // meet with no step in their light whether or not the glass lies on whole pixels (from one column, copied
+        // as it was, the edge kept its light at full strength where a corner drawn between pixels lost some)
+        piece(&pics[0].0, [xl, y0, xr, yt], [c - 1.0, 0.0, c + 2.0, th]);
+        piece(&pics[2].0, [xl, yb, xr, y1], [c - 1.0, n - bh, c + 2.0, n]);
+        piece(&pics[0].0, [x0, yt, xl, yb], [0.0, c - 1.0, lw, c + 2.0]);
+        piece(&pics[1].0, [xr, yt, x1, yb], [n - rw, c - 1.0, n, c + 2.0]);
     }
 
     /// p565: a round lens of clear glass over what is already drawn in the window, centred at (`cx`, `cy`), `rad` its
@@ -3578,9 +3584,30 @@ pub struct PathBuilder {
     open: std::cell::Cell<bool>,
     /// p592: the painter's smoothing for smooth corners.
     smoothing: f32,
+    /// p594: where the outline has got to (see `here`), and where it began (see `end`).
+    at: std::cell::Cell<(f32, f32)>,
+    from: std::cell::Cell<(f32, f32)>,
 }
 
 impl PathBuilder {
+    /// p594: (x, y) is where the outline already is. A piece that goes nowhere is left out: Direct2D works out the soft
+    /// edge from each piece's direction, and one of no length has none, so the edge came out bent where it sat (a
+    /// capsule's round ends a part of a pixel higher than its flat middle, and the bottom edge's softness sloping off).
+    fn here(&self, x: f32, y: f32) -> bool {
+        let (ax, ay) = self.at.get();
+        // (a hundredth of a dip: far too little to see, and more than the rounding of a far-off point)
+        self.open.get() && (x - ax).abs() < 0.01 && (y - ay).abs() < 0.01
+    }
+    /// p594: a piece's end, put exactly on the outline's start when it comes back there (rounding left it a hair off,
+    /// and the closing piece between was one of no length).
+    fn end(&self, x: f32, y: f32) -> (f32, f32) {
+        let (fx, fy) = self.from.get();
+        if self.open.get() && (x - fx).abs() < 0.01 && (y - fy).abs() < 0.01 {
+            (fx, fy)
+        } else {
+            (x, y)
+        }
+    }
     pub fn move_to(&self, x: f32, y: f32) {
         unsafe {
             if self.open.get() {
@@ -3589,12 +3616,24 @@ impl PathBuilder {
             self.sink.BeginFigure(v2(x, y), D2D1_FIGURE_BEGIN_FILLED);
         }
         self.open.set(true);
+        self.at.set((x, y));
+        self.from.set((x, y));
     }
     pub fn line_to(&self, x: f32, y: f32) {
+        let (x, y) = self.end(x, y);
+        if self.here(x, y) {
+            return;
+        }
         unsafe { self.sink.AddLine(v2(x, y)) }
+        self.at.set((x, y));
     }
     /// Circular arc to (x, y).
     pub fn arc_to(&self, x: f32, y: f32, radius: f32, clockwise: bool) {
+        let (x, y) = self.end(x, y);
+        if self.here(x, y) {
+            return;
+        }
+        self.at.set((x, y));
         unsafe {
             self.sink.AddArc(&D2D1_ARC_SEGMENT {
                 point: v2(x, y),
@@ -3610,6 +3649,11 @@ impl PathBuilder {
         }
     }
     pub fn arc_to_ex(&self, x: f32, y: f32, radius: f32, clockwise: bool, large: bool) {
+        let (x, y) = self.end(x, y);
+        if self.here(x, y) {
+            return;
+        }
+        self.at.set((x, y));
         unsafe {
             self.sink.AddArc(&D2D1_ARC_SEGMENT {
                 point: v2(x, y),
@@ -3796,12 +3840,23 @@ impl PathBuilder {
     }
 
     pub fn cubic_to(&self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        // (p594: a curve of no length (a capsule's smooth corner has two) is left out, as a line of none is)
+        let (x, y) = self.end(x, y);
+        if self.here(x, y) && self.here(x1, y1) && self.here(x2, y2) {
+            return;
+        }
         unsafe {
             self.sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(x1, y1), point2: v2(x2, y2), point3: v2(x, y) })
         }
+        self.at.set((x, y));
     }
     pub fn quad_to(&self, cx: f32, cy: f32, x: f32, y: f32) {
+        let (x, y) = self.end(x, y);
+        if self.here(x, y) && self.here(cx, cy) {
+            return;
+        }
         unsafe { self.sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: v2(cx, cy), point2: v2(x, y) }) }
+        self.at.set((x, y));
     }
     pub fn close(&self) {
         if self.open.get() {
@@ -3826,7 +3881,13 @@ pub fn smooth_rr_geometry(r: Rect, rad: f32, sm: f32) -> Option<ID2D1Geometry> {
         let path = f.as_ref()?.CreatePathGeometry().ok()?;
         let sink = path.Open().ok()?;
         sink.SetFillMode(D2D1_FILL_MODE_WINDING);
-        let b = PathBuilder { sink: sink.clone(), open: std::cell::Cell::new(false), smoothing: sm.clamp(0.0, 1.0) };
+        let b = PathBuilder {
+            sink: sink.clone(),
+            open: std::cell::Cell::new(false),
+            smoothing: sm.clamp(0.0, 1.0),
+            at: std::cell::Cell::new((0.0, 0.0)),
+            from: std::cell::Cell::new((0.0, 0.0)),
+        };
         b.smooth_rounded_rect(r, rad);
         b.finish();
         sink.Close().ok()?;
@@ -4225,6 +4286,9 @@ pub(crate) fn bevel_pixels(
     }
     cubic(&mut pts, e2, (0.0, p - a - b), (0.0, p - a), (0.0, p));
     pts.push((0.0, far));
+    // (p594: points that repeat (a capsule's corner curves have no length) are dropped: a piece of no length has no
+    // direction, and the light worked out from it went dark there)
+    pts.dedup_by(|q, k| (q.0 - k.0).abs() < 1e-4 && (q.1 - k.1).abs() < 1e-4);
     // -- the picture: the corner, plus one straight row and column, plus the other three corners mirrored
     // (the picture reaches `o` px outside the shape too, so the edge's line is smooth there)
     let o = (1.6 * px1).ceil() as usize;
@@ -4446,6 +4510,9 @@ pub(crate) fn bevel_pixels_icon(
     }
     cubic(&mut pts, e2, (0.0, p - a - b), (0.0, p - a), (0.0, p));
     pts.push((0.0, far));
+    // (p594: points that repeat (a capsule's corner curves have no length) are dropped: a piece of no length has no
+    // direction, and the light worked out from it went dark there)
+    pts.dedup_by(|q, k| (q.0 - k.0).abs() < 1e-4 && (q.1 - k.1).abs() < 1e-4);
     // -- the picture: the corner, plus one straight row and column, plus the other three corners mirrored
     // (the picture reaches `o` px outside the shape too, so the edge's line is smooth there)
     let o = (1.6 * px1).ceil() as usize;

@@ -7041,12 +7041,20 @@ fn tile_under(p: &mut Painter, r: Rect) -> Rect {
 }
 
 /// The icon in front of a result: the program's own icon (p593: on the user's dark tile, smaller, as on their reference
-/// icon), or a plain symbol on the same tile.
+/// icon; p594: an app's own picture whole, without it), or a plain symbol on the same tile.
 fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
     // (a picture's preview stays a picture: it is not an icon)
     if let (Some(i), true) = (img, h.kind == Kind::File && is_image(&h.path)) {
         p.image(i, r, r.w * 0.22, 1.0);
         return;
+    }
+    // p594: an app with a picture of its own (one in the dock-icons folder, or Siri's) brings its own background: it is
+    // drawn whole, as before 593, with no dark tile behind it; only Windows' plain icons sit on the tile
+    if h.kind == Kind::App {
+        if let Some(i) = img.filter(|i| !crate::dock::is_plain_icon(i.id)) {
+            p.image(i, r, 0.0, 1.0);
+            return;
+        }
     }
     let inner = tile_under(p, r);
     if h.kind == Kind::Folder {
@@ -10895,15 +10903,15 @@ impl Launcher {
                     let c = Rect::new(cx - 68.0, shape.bottom() + 8.0 - 8.0 * (1.0 - k), 136.0, 30.0);
                     p.alpha = base * a_find * k;
                     let lk = lens_at(c.cx(), c.cy());
-                    p.fill_rounded(
-                        grow(c, 0.94 + 0.06 * pop(self.sp.ck)),
-                        15.0,
-                        Color::rgba(0.10, 0.10, 0.11, 0.85 - 0.55 * lk),
-                    );
+                    // (p594: the rim goes on the button as it pops, not on where it ends up)
+                    let g = grow(c, 0.94 + 0.06 * pop(self.sp.ck));
+                    p.fill_rounded(g, 15.0, Color::rgba(0.10, 0.10, 0.11, 0.85 - 0.55 * lk));
                     if lk > 0.01 {
-                        lit_rim(&mut p, c, 15.0, lk);
+                        lit_rim(&mut p, g, 15.0, lk);
                     }
-                    rim(&mut p, c, 15.0, 1.0);
+                    // p594: a real rim, as the Control Center's glass has (a band of light along the top and the
+                    // bottom, a dark line down the ends, a breath of shadow outside), where it had only a hairline
+                    crate::menubar::thick_edge(&p, g, 15.0 * g.h / c.h);
                     let sw = (self.sp.chip_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
                     let ic = 18.0;
                     let slot = |i: usize| c.x + 9.0 + ic * 0.5 + i as f32 * ic * 0.62;

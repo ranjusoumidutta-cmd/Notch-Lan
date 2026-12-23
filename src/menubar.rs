@@ -486,6 +486,11 @@ pub(crate) fn thick_rim(p: &Painter, r: Rect, rad: f32) {
         tahoe_rim(p, r, rad);
         return;
     }
+    thick_edge(p, r, rad);
+}
+
+/// p594: that edge whichever look is set (the launcher's "Show Results" button has it: a real rim, not a hairline).
+pub(crate) fn thick_edge(p: &Painter, r: Rect, rad: f32) {
     for (d, a) in [(1.0f32, 0.06f32), (2.2, 0.03)] {
         p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
     }
