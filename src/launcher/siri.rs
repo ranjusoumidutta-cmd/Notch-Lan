@@ -43,7 +43,7 @@ const GROW_S: f32 = 0.42;
 /// The window, in dips.
 const WIN_W: f32 = 560.0;
 const WIN_H: f32 = 720.0;
-const RADIUS: f32 = 30.0;
+const RADIUS: f32 = 38.0;
 const HEAD: f32 = 58.0;
 const FOOT: f32 = 84.0;
 /// The row of file chips over the box, when there are files.
@@ -107,6 +107,9 @@ struct Hot {
     /// p566: the yellow and green window lights (the red one is `close`).
     min: Option<Rect>,
     zoom: Option<Rect>,
+    /// p591: Allow and Don't Allow, for a command Siri wants to run.
+    ask_yes: Option<Rect>,
+    ask_no: Option<Rect>,
 }
 
 struct Win {
@@ -572,6 +575,16 @@ impl Win {
                 if self.hot.close.is_some_and(|r| r.contains(x, y)) {
                     return (Some(LRESULT(0)), true);
                 }
+                // p591: a command Siri wants to run: allowed, or not
+                if let Some(yes) = [(self.hot.ask_yes, true), (self.hot.ask_no, false)]
+                    .iter()
+                    .find(|(r, _)| r.is_some_and(|r| r.contains(x, y)))
+                    .map(|(_, v)| *v)
+                {
+                    super::ask_answer(yes);
+                    self.draw(gfx);
+                    return (Some(LRESULT(0)), false);
+                }
                 // p566: the yellow light puts the window in the taskbar; the green one fills the screen with it, and back
                 if self.hot.min.is_some_and(|r| r.contains(x, y)) {
                     self.lights_on = false;
@@ -1036,7 +1049,9 @@ impl Win {
         let wiping = wiping
             || S_HOV.with(|h| h.borrow().moving())
             || self.copied.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 1.5)
-            || !self.dying.is_empty();
+            || !self.dying.is_empty()
+            // p591: and while a command waits for a yes (so its card shows as soon as Siri asks)
+            || super::ask_pending().is_some();
         let loading = self.turns.last().is_some_and(|t| super::pic_tags(&t.a).iter().any(|g| super::pic_loading(g)));
         wiping || loading
     }
@@ -1554,7 +1569,7 @@ impl Win {
             }
             _ => Rect::new(0.0, 0.0, w, h),
         };
-        let body_r = 30.0 + (RADIUS - 30.0) * gt;
+        let body_r = RADIUS;
         // p565: the Siri window is a real window: solid (dark grey, or white in light mode), with no glass or blur
         // behind it; its round buttons bend the window's own picture (see `glass_btn`)
         S_LENS.with(|l| l.borrow_mut().clear());
@@ -2133,6 +2148,43 @@ impl Win {
                     p.line(ax, ay - 6.5, ax - 5.5, ay - 1.0, 2.2, ink);
                     p.line(ax, ay - 6.5, ax + 5.5, ay - 1.0, 2.2, ink);
                     hot.send = Some(sbr.expand(4.0));
+                    // p591: a command Siri wants to run waits for a yes here too, as in the launcher: the command as it
+                    // will run, Don't Allow and Allow (nothing runs until Allow is pressed)
+                    if let Some(cmd) = super::ask_pending() {
+                        let ch = 150.0;
+                        let card = Rect::new(inp.x, inp.y - 12.0 - ch, inp.w, ch);
+                        glass_bar(&mut p, card, 22.0);
+                        p.text(
+                            "Siri wants to run this command",
+                            Rect::new(card.x + 18.0, card.y + 12.0, card.w - 36.0, 20.0),
+                            &TextStyle::new(14.0, Color::white(0.95)).semibold(),
+                        );
+                        let cb = Rect::new(card.x + 14.0, card.y + 40.0, card.w - 28.0, 54.0);
+                        p.fill_rounded(cb, 10.0, Color::white(0.07));
+                        p.push_clip(cb.inset(8.0));
+                        let shown: String = cmd.chars().take(400).collect();
+                        p.text(
+                            &shown,
+                            Rect::new(cb.x + 10.0, cb.y + 7.0, cb.w - 20.0, 200.0),
+                            &TextStyle::new(12.0, Color::white(0.88)).mono().top().wrap(),
+                        );
+                        p.pop_clip();
+                        let yes = Rect::new(card.right() - 14.0 - 96.0, card.bottom() - 14.0 - 32.0, 96.0, 32.0);
+                        let no = Rect::new(yes.x - 10.0 - 120.0, yes.y, 120.0, 32.0);
+                        p.fill_rounded(no, 16.0, Color::white(0.12 + 0.08 * shov(&p, no)));
+                        p.text("Don't Allow", no, &TextStyle::new(13.0, Color::white(0.92)).medium().center());
+                        let flip = crate::gfx::grey_flip();
+                        crate::gfx::set_grey_flip(false);
+                        p.fill_rounded(
+                            yes,
+                            16.0,
+                            Color::rgba(0.04, 0.47, 1.0, 1.0).lerp(Color::white(1.0), 0.12 * shov(&p, yes)),
+                        );
+                        p.text("Allow", yes, &TextStyle::new(13.0, Color::white(1.0)).semibold().center());
+                        crate::gfx::set_grey_flip(flip);
+                        hot.ask_yes = Some(yes);
+                        hot.ask_no = Some(no);
+                    }
                     // the screen button: pressed, the picture of the screen goes with the next question for sure
                     S_SCREEN_BTN.with(|b| b.set(None));
                     if self.cfg.see_screen {
@@ -2150,6 +2202,8 @@ impl Win {
                         p.reset_local();
                         let sh = |r: Rect| Rect::new(r.x + lay, r.y, r.w, r.h);
                         hot.send = hot.send.map(sh);
+                        hot.ask_yes = hot.ask_yes.map(sh);
+                        hot.ask_no = hot.ask_no.map(sh);
                         hot.plus = hot.plus.map(sh);
                         hot.chips = hot.chips.iter().map(|r| sh(*r)).collect();
                         for c in hot.copies.iter_mut() {

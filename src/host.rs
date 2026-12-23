@@ -48,12 +48,12 @@ pub struct Host {
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     backdrop: SpriteVisual,
-    backdrop_geom: CompositionRoundedRectangleGeometry,
+    backdrop_geom: RClip,
     backdrop_visible: bool,
     backdrop_last: [f32; 5],
     /// A second blur, for a second piece of glass.
     backdrop2: SpriteVisual,
-    backdrop2_geom: CompositionRoundedRectangleGeometry,
+    backdrop2_geom: RClip,
     backdrop2_visible: bool,
     backdrop2_last: [f32; 5],
     hb1: CompositionBackdropBrush,
@@ -88,6 +88,79 @@ pub struct Host {
 
 fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
+}
+
+/// p591: a rounded clip for a piece of glass with smooth (anti-aliased) edges. Windows' geometric clips have hard,
+/// stair-stepped edges, which showed as pixelated corners on the Siri panel and window; the rectangle clip with rounded
+/// corners (Windows 10 2004 and later) is smoothed. Older Windows keeps the geometric clip. It takes the same calls as
+/// the rounded rectangle it stands in for (offset, size, corner radius).
+pub(crate) struct RClip {
+    rc: Option<RectangleClip>,
+    geo: Option<CompositionRoundedRectangleGeometry>,
+    /// x, y, w, h, radius
+    st: std::cell::Cell<[f32; 5]>,
+}
+
+#[allow(non_snake_case)]
+impl RClip {
+    fn attach(c: &Compositor, v: &SpriteVisual) -> Result<RClip> {
+        if let Ok(rc) = c.CreateRectangleClip() {
+            if v.SetClip(&rc).is_ok() {
+                return Ok(RClip { rc: Some(rc), geo: None, st: std::cell::Cell::new([0.0; 5]) });
+            }
+        }
+        let g = c.CreateRoundedRectangleGeometry()?;
+        v.SetClip(&c.CreateGeometricClipWithGeometry(&g)?)?;
+        Ok(RClip { rc: None, geo: Some(g), st: std::cell::Cell::new([0.0; 5]) })
+    }
+
+    fn apply(&self) -> Result<()> {
+        let [x, y, w, h, r] = self.st.get();
+        if let Some(rc) = &self.rc {
+            rc.SetLeft(x)?;
+            rc.SetTop(y)?;
+            rc.SetRight(x + w.max(0.0))?;
+            rc.SetBottom(y + h.max(0.0))?;
+            let r = r.clamp(0.0, (w.min(h) * 0.5).max(0.0));
+            rc.SetTopLeftRadius(v2(r, r))?;
+            rc.SetTopRightRadius(v2(r, r))?;
+            rc.SetBottomRightRadius(v2(r, r))?;
+            rc.SetBottomLeftRadius(v2(r, r))?;
+        }
+        Ok(())
+    }
+
+    fn SetOffset(&self, o: Vector2) -> Result<()> {
+        if let Some(g) = &self.geo {
+            return g.SetOffset(o);
+        }
+        let mut st = self.st.get();
+        st[0] = o.X;
+        st[1] = o.Y;
+        self.st.set(st);
+        self.apply()
+    }
+
+    fn SetSize(&self, sz: Vector2) -> Result<()> {
+        if let Some(g) = &self.geo {
+            return g.SetSize(sz);
+        }
+        let mut st = self.st.get();
+        st[2] = sz.X;
+        st[3] = sz.Y;
+        self.st.set(st);
+        self.apply()
+    }
+
+    fn SetCornerRadius(&self, r: Vector2) -> Result<()> {
+        if let Some(g) = &self.geo {
+            return g.SetCornerRadius(r);
+        }
+        let mut st = self.st.get();
+        st[4] = r.X;
+        self.st.set(st);
+        self.apply()
+    }
 }
 
 impl Host {
@@ -125,18 +198,14 @@ impl Host {
             let brush = compositor.CreateHostBackdropBrush()?;
             backdrop.SetBrush(&brush)?;
             backdrop.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-            let backdrop_geom = compositor.CreateRoundedRectangleGeometry()?;
-            let clip = compositor.CreateGeometricClipWithGeometry(&backdrop_geom)?;
-            backdrop.SetClip(&clip)?;
+            let backdrop_geom = RClip::attach(&compositor, &backdrop)?;
             backdrop.SetIsVisible(false)?;
             root.Children()?.InsertAtTop(&backdrop)?;
             let backdrop2 = compositor.CreateSpriteVisual()?;
             let brush2 = compositor.CreateHostBackdropBrush()?;
             backdrop2.SetBrush(&brush2)?;
             backdrop2.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-            let backdrop2_geom = compositor.CreateRoundedRectangleGeometry()?;
-            let clip2 = compositor.CreateGeometricClipWithGeometry(&backdrop2_geom)?;
-            backdrop2.SetClip(&clip2)?;
+            let backdrop2_geom = RClip::attach(&compositor, &backdrop2)?;
             backdrop2.SetIsVisible(false)?;
             root.Children()?.InsertAtTop(&backdrop2)?;
 
@@ -661,7 +730,7 @@ impl Bars {
 /// One extra piece of blur (see `Host::set_glass`).
 struct Glass {
     sprite: SpriteVisual,
-    geom: CompositionRoundedRectangleGeometry,
+    geom: RClip,
     visible: bool,
     last: [f32; 5],
     op: f32,
@@ -683,8 +752,7 @@ impl Host {
             None => sprite.SetBrush(&hb)?,
         }
         sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-        let geom = c.CreateRoundedRectangleGeometry()?;
-        sprite.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
+        let geom = RClip::attach(c, &sprite)?;
         sprite.SetIsVisible(false)?;
         self._root.Children()?.InsertAtBottom(&sprite)?;
         GLASS_MADE.with(|c| c.set(c.get() + 1));
@@ -1158,8 +1226,7 @@ impl Host {
                     for i in 0..LENS_RINGS {
                         let v = c.CreateSpriteVisual()?;
                         v.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-                        let g = c.CreateRoundedRectangleGeometry()?;
-                        v.SetClip(&c.CreateGeometricClipWithGeometry(&g)?)?;
+                        let g = RClip::attach(&c, &v)?;
                         let b = if i + 1 < LENS_RINGS { Some(glasslens::lens_brush(&c, &host.cast()?)?) } else { None };
                         match &b {
                             Some(b) => v.SetBrush(b)?,
@@ -1272,7 +1339,7 @@ impl Host {
 }
 
 /// One ring of the edge bend: its visual, its shape, and the brush that magnifies (none for the middle).
-type LensRing = (SpriteVisual, CompositionRoundedRectangleGeometry, Option<CompositionEffectBrush>);
+type LensRing = (SpriteVisual, RClip, Option<CompositionEffectBrush>);
 
 /// How many thin bands the blur under the top bar fades out over.
 const FADE_STEPS: usize = 8;
@@ -1433,13 +1500,7 @@ impl Host {
 
 /// The live layer over a piece of glass, its shape and the picture it shows, and the glass's thin bright rim (a
 /// stroke round the same shape) with its shape.
-type CapLayer = (
-    SpriteVisual,
-    CompositionRoundedRectangleGeometry,
-    CompositionSurfaceBrush,
-    ShapeVisual,
-    CompositionRoundedRectangleGeometry,
-);
+type CapLayer = (SpriteVisual, RClip, CompositionSurfaceBrush, ShapeVisual, CompositionRoundedRectangleGeometry);
 
 fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     let surface = crate::glasscap::source(c).ok_or_else(crate::glasscap::fail)?;
@@ -1450,8 +1511,7 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     b.SetScale(v2(crate::glasscap::DOWN, crate::glasscap::DOWN))?;
     let v = c.CreateSpriteVisual()?;
     v.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-    let g = c.CreateRoundedRectangleGeometry()?;
-    v.SetClip(&c.CreateGeometricClipWithGeometry(&g)?)?;
+    let g = RClip::attach(c, &v)?;
     v.SetBrush(&b)?;
     v.SetIsVisible(false)?;
     let below: Visual = base.cast()?;

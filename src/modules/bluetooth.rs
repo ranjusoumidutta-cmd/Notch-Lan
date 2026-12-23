@@ -933,6 +933,28 @@ fn gatt_battery(id: &str) -> Option<u8> {
 // Page worker: scan, pair, connect, remove, radio
 // ---------------------------------------------------------------------------
 
+/// p591: for the Settings window's Bluetooth page: (id, name, paired, connected) of the paired and nearby devices
+/// (blocking: call it on a thread of its own).
+pub(crate) fn settings_list() -> Result<Vec<(String, String, bool, bool)>, String> {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    discover().map(|l| l.into_iter().map(|f| (f.id, f.name, f.paired, f.connected)).collect())
+}
+
+/// p591: pair (0), connect (1), disconnect (2) or remove (3) a device, for the Settings window (blocking).
+pub(crate) fn settings_act(what: u8, id: &str) -> (bool, String) {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    match what {
+        0 => pair(id),
+        1 => connect_paired(id),
+        2 => disconnect(id),
+        _ => remove(id),
+    }
+}
+
 fn es(e: windows::core::Error) -> String {
     e.to_string()
 }

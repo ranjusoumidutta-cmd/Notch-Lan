@@ -1107,6 +1107,9 @@ pub struct GeminiCfg {
     pub order: Vec<String>,
     /// OpenRouter's paid model (used with the OpenRouter key; it spends the account's credit).
     pub or_model: String,
+    /// p591: "Let Siri run commands": Siri may run PowerShell commands on the PC, each one only after the user
+    /// presses Allow on it (off until switched on).
+    pub run_commands: bool,
 }
 impl Default for GeminiCfg {
     fn default() -> Self {
@@ -1123,6 +1126,7 @@ impl Default for GeminiCfg {
             see_screen: false,
             order: Vec::new(),
             or_model: "anthropic/claude-haiku-5.5".into(),
+            run_commands: false,
         }
     }
 }

@@ -113,6 +113,9 @@ enum Focus {
     ComboFind,
     /// p590: the sidebar's search field.
     Find,
+    /// p591: the Windows pages' text box and password box.
+    SysText,
+    SysPw,
 }
 
 /// Where the "Check for updates" button stands.
@@ -181,6 +184,12 @@ pub struct Settings {
     sys_h: f32,
     /// p590: a page to open at the next drawing (Enter in the search field).
     pending_go: Option<usize>,
+    /// p591: the Windows pages' text box (a proxy, the PC's name, a search) and password box (Wi-Fi), whether
+    /// Enter was pressed in one, and what the next page opened is about (a network, an app, a display).
+    sysf: TextField,
+    syspw: TextField,
+    sys_enter: bool,
+    next_sel: String,
 }
 
 impl Settings {
@@ -231,6 +240,10 @@ impl Settings {
             sys: None,
             sys_h: 0.0,
             pending_go: None,
+            sysf: TextField::new(200),
+            syspw: TextField::new(64).masked(),
+            sys_enter: false,
+            next_sel: String::new(),
         }
     }
 
@@ -432,7 +445,7 @@ fn tab_rows(tab: usize) -> f32 {
         2 => 5.6,
         3 => 5.5,
         4 => 4.0,
-        5 => 20.0,
+        5 => 22.8,
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
@@ -447,8 +460,23 @@ fn tab_rows(tab: usize) -> f32 {
     }
 }
 
-fn row_rect(body: Rect, i: usize) -> Rect {
-    Rect::new(body.x, body.y + i as f32 * (ROW_H + ROW_GAP), body.w, ROW_H)
+/// p591: a row's place, a whole row or part of one (a gap of part of a row splits two groups).
+trait RowIndex {
+    fn at(self) -> f32;
+}
+impl RowIndex for usize {
+    fn at(self) -> f32 {
+        self as f32
+    }
+}
+impl RowIndex for f64 {
+    fn at(self) -> f32 {
+        self as f32
+    }
+}
+
+fn row_rect(body: Rect, i: impl RowIndex) -> Rect {
+    Rect::new(body.x, body.y + i.at() * (ROW_H + ROW_GAP), body.w, ROW_H)
 }
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
@@ -672,6 +700,16 @@ impl Module for Settings {
                 cx.fx.redraw = true;
                 e
             }
+            Focus::SysText => {
+                let e = self.sysf.key(key, self.hwnd);
+                cx.fx.redraw = true;
+                e
+            }
+            Focus::SysPw => {
+                let e = self.syspw.key(key, self.hwnd);
+                cx.fx.redraw = true;
+                e
+            }
             Focus::None => false,
         };
         if enter && self.focus == Focus::Find {
@@ -679,6 +717,14 @@ impl Module for Settings {
             if let Some(p) = self.find_enter() {
                 self.pending_go = Some(p);
             }
+            cx.fx.keyboard_focus = Some(false);
+            self.focus = Focus::None;
+            cx.fx.redraw = true;
+            return;
+        }
+        if enter && matches!(self.focus, Focus::SysText | Focus::SysPw) {
+            // p591: the page acts on it at its next drawing (joins the network, saves the name…)
+            self.sys_enter = true;
             cx.fx.keyboard_focus = Some(false);
             self.focus = Focus::None;
             cx.fx.redraw = true;
@@ -731,7 +777,7 @@ impl Module for Settings {
                         self.say("Groq model saved", true);
                     }
                 }
-                Focus::None | Focus::ComboTarget | Focus::ComboFind | Focus::Find => {}
+                Focus::None | Focus::ComboTarget | Focus::ComboFind | Focus::Find | Focus::SysText | Focus::SysPw => {}
             }
             cx.fx.keyboard_focus = Some(false);
             self.focus = Focus::None;
@@ -2945,6 +2991,22 @@ impl Settings {
         let row = row_rect(body, 19);
         ui.p.text(
             "OR free: Nemotron 3.5 Lightning ($0; 50 a day, 1,000 once you have bought $10 of credit). OR paid: spends your credit.",
+            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            &TextStyle::new(11.5, palette::TEXT_FAINT),
+        );
+
+        // p591: Siri may run commands on the PC, each one only after Allow is pressed on it
+        toggle_row(
+            ui,
+            row_rect(body, 20.6),
+            "Let Siri run commands",
+            self.cfg.gemini.run_commands,
+            "gemini",
+            "run_commands",
+        );
+        let row = row_rect(body, 21.6);
+        ui.p.text(
+            "Siri shows you each command first and runs it only when you press Allow.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
             &TextStyle::new(11.5, palette::TEXT_FAINT),
         );

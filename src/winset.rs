@@ -91,11 +91,6 @@ fn broadcast(what: PCWSTR) {
     }
 }
 
-/// Open a page of Windows' own Settings (`ms-settings:...`) or another Windows tool.
-pub fn open(uri: &str) {
-    crate::sys::shell_open(uri);
-}
-
 // -- the touchpad ---------------------------------------------------------------------------------------------------
 
 /// Windows 11's touchpad settings (TOUCHPAD_PARAMETERS, version 1: eleven 32-bit words). The user's choices are bits of

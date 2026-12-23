@@ -621,6 +621,45 @@ pub fn outputs() -> Vec<(String, String, bool, f32)> {
     }
 }
 
+/// p591: the recording devices (id, name, whether it is the default, volume), for the Settings window's Sound page.
+/// Call from a worker thread.
+pub fn inputs() -> Vec<(String, String, bool, f32)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return Vec::new();
+        };
+        let cur = en
+            .GetDefaultAudioEndpoint(windows::Win32::Media::Audio::eCapture, eConsole)
+            .ok()
+            .and_then(|d| device_id(&d));
+        let mut out = Vec::new();
+        if let Ok(list) = en.EnumAudioEndpoints(windows::Win32::Media::Audio::eCapture, DEVICE_STATE_ACTIVE) {
+            for i in 0..list.GetCount().unwrap_or(0) {
+                if let Ok(d) = list.Item(i) {
+                    if let Some(id) = device_id(&d) {
+                        let on = Some(&id) == cur.as_ref();
+                        let vol = d
+                            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                            .ok()
+                            .and_then(|v| v.GetMasterVolumeLevelScalar().ok())
+                            .unwrap_or(0.5);
+                        out.push((id, short_device(&device_name(&d)), on, vol));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// p591: makes `id` (a playback or a recording device) the default, on its own thread.
+pub fn use_device(id: String) {
+    let _ = std::thread::Builder::new().name("osd-use-device".into()).spawn(move || {
+        let _ = set_default_native(&id);
+    });
+}
+
 /// Sets the volume of the playback device `id` (the menu bar's floating mixer; call from a worker thread).
 pub fn set_output_volume(id: &str, v: f32) {
     unsafe {

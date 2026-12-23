@@ -7,13 +7,20 @@
 //! (see `crate::winset`), with a link to Windows' own page where there is more.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::HWND;
 
 use super::{Focus, Settings, ROW_GAP, ROW_H};
-use crate::gfx::{Icon, TextStyle};
+use crate::gfx::TextStyle;
 use crate::modules::widgets::{segmented, slider, switch};
 use crate::ui::Ui;
 use crate::util::{palette, Color, Rect};
+use crate::winnative::{self, job, ready, Entry, Job};
 use crate::winset::{self, About, Touchpad};
 
 /// The sidebar's width, the header's height, and the widest the page's rows get (as Apple's).
@@ -22,11 +29,48 @@ const HEAD_H: f32 = 46.0;
 const PAGE_MAX: f32 = 640.0;
 const ITEM_H: f32 = 30.0;
 
-/// A symbol for the sidebar: one of the app's icons, or a few drawn here.
-#[derive(Clone, Copy)]
+/// p591: a sidebar symbol, each drawn here as a filled glyph (as Apple's System Settings draws its own), not one of
+/// the app's line icons.
+#[derive(Clone, Copy, PartialEq)]
 enum G {
-    I(Icon),
+    Gear,
+    Palette,
+    Notch,
+    House,
+    Dots,
+    List,
+    Tiles,
+    Weather,
+    Orb,
+    Magnifier,
+    Toggles,
+    Dock,
+    Drop,
+    Circles,
+    Command,
+    Ring,
+    Wifi,
+    Rune,
+    Globe,
+    Battery,
+    HalfMoon,
+    Picture,
+    Monitor,
+    Speaker,
+    Bell,
+    Moon,
+    Padlock,
+    Hand,
+    People,
+    Arrows,
+    Keys,
+    Mouse,
     Pad,
+    Figure,
+    Drive,
+    Grid,
+    Clock,
+    Windows,
     Person,
 }
 
@@ -34,47 +78,53 @@ enum G {
 type Item = (usize, &'static str, G, u32, &'static str);
 
 const OURS: [Item; 16] = [
-    (0, "General", G::I(Icon::Settings), 0x8E8E93, "startup hover fullscreen update version config"),
-    (1, "Look & Feel", G::I(Icon::Sparkle), 0x5E5CE6, "appearance blur shadow opacity size font"),
-    (6, "Notch", G::I(Icon::Pulse), 0x2C2C2E, "closed notch clock battery"),
-    (2, "Home", G::I(Icon::Home), 0x0A84FF, "home page widgets"),
-    (3, "Modules", G::I(Icon::Package), 0x34C759, "features on off"),
-    (7, "Tabs", G::I(Icon::Copy), 0x30B0C7, "order"),
-    (12, "Widgets", G::I(Icon::Grid), 0x0A84FF, "desktop widgets"),
-    (4, "Weather", G::I(Icon::Cloud), 0x64D2FF, "city units forecast"),
-    (5, "Siri & AI", G::I(Icon::Chat), 0xBF5AF2, "gemini ai key model groq voice"),
-    (13, "Launcher", G::I(Icon::Globe), 0x8E8E93, "spotlight search ask"),
-    (14, "Control Center", G::I(Icon::Control), 0x8E8E93, "tiles"),
-    (8, "Desktop & Dock", G::I(Icon::Folder), 0x2C2C2E, "dock magnification icons"),
-    (9, "Liquid Glass", G::I(Icon::Sparkle), 0x64D2FF, "glass refraction rim blur"),
-    (15, "Tint", G::I(Icon::Edit), 0xFF9F0A, "colour color accent"),
-    (10, "Shortcuts", G::I(Icon::Keyboard), 0xFF375F, "combos hotkeys keys"),
-    (11, "Radial Menu", G::I(Icon::Refresh), 0xFF9F0A, "radial wheel"),
+    (0, "General", G::Gear, 0x8E8E93, "startup hover fullscreen update version config"),
+    (1, "Look & Feel", G::Palette, 0xFF9F0A, "appearance blur shadow opacity size font"),
+    (6, "Notch", G::Notch, 0x1C1C1E, "closed notch clock battery"),
+    (2, "Home", G::House, 0x0A84FF, "home page widgets"),
+    (3, "Modules", G::Dots, 0x34C759, "features on off"),
+    (7, "Tabs", G::List, 0x30B0C7, "order"),
+    (12, "Widgets", G::Tiles, 0x5E5CE6, "desktop widgets"),
+    (4, "Weather", G::Weather, 0x32ADE6, "city units forecast"),
+    (5, "Siri & AI", G::Orb, 0x1C1C1E, "gemini ai key model groq voice"),
+    (13, "Launcher", G::Magnifier, 0x8E8E93, "spotlight search ask"),
+    (14, "Control Center", G::Toggles, 0x8E8E93, "tiles"),
+    (8, "Desktop & Dock", G::Dock, 0x1C1C1E, "dock magnification icons"),
+    (9, "Liquid Glass", G::Drop, 0x64D2FF, "glass refraction rim blur"),
+    (15, "Tint", G::Circles, 0xFF375F, "colour color accent"),
+    (10, "Shortcuts", G::Command, 0x8E8E93, "combos hotkeys keys"),
+    (11, "Radial Menu", G::Ring, 0xAF52DE, "radial wheel"),
 ];
 
 const WINDOWS: [Item; 22] = [
-    (101, "Wi-Fi", G::I(Icon::Wifi), 0x0A84FF, "wireless internet network"),
-    (102, "Bluetooth", G::I(Icon::Bluetooth), 0x0A84FF, "devices headphones"),
-    (103, "Network", G::I(Icon::Globe), 0x0A84FF, "ethernet vpn proxy airplane hotspot"),
-    (104, "Battery", G::I(Icon::Bolt), 0x34C759, "power energy sleep saver mode"),
-    (105, "Appearance", G::I(Icon::Moon), 0x2C2C2E, "light dark mode theme transparency accent"),
-    (106, "Wallpaper", G::I(Icon::Image), 0x30B0C7, "background desktop picture"),
-    (107, "Displays", G::I(Icon::Brightness), 0x0A84FF, "brightness night light resolution scale"),
-    (108, "Sound", G::I(Icon::Volume), 0xFF375F, "volume output input speakers microphone"),
-    (109, "Notifications", G::I(Icon::Bell), 0xFF3B30, "alerts banners"),
-    (110, "Focus", G::I(Icon::Moon), 0x5E5CE6, "do not disturb quiet"),
-    (111, "Lock Screen", G::I(Icon::Unlock), 0x2C2C2E, "screen off sleep timeout"),
-    (112, "Privacy & Security", G::I(Icon::Lock), 0x0A84FF, "defender firewall camera microphone location virus"),
-    (113, "Users & Accounts", G::Person, 0x8E8E93, "account sign in password hello pin"),
-    (114, "Software Update", G::I(Icon::Download), 0x8E8E93, "windows update upgrade"),
-    (115, "Keyboard", G::I(Icon::Keyboard), 0x8E8E93, "repeat delay typing language caret"),
-    (116, "Mouse", G::I(Icon::Mouse), 0x8E8E93, "pointer speed wheel buttons"),
+    (101, "Wi-Fi", G::Wifi, 0x0A84FF, "wireless internet network join password"),
+    (102, "Bluetooth", G::Rune, 0x0A84FF, "devices headphones pair printers"),
+    (103, "Network", G::Globe, 0x0A84FF, "ethernet vpn proxy airplane adapters ip dns"),
+    (104, "Battery", G::Battery, 0x34C759, "power energy sleep saver mode"),
+    (105, "Appearance", G::HalfMoon, 0x1C1C1E, "light dark mode theme transparency accent taskbar fonts"),
+    (106, "Wallpaper", G::Picture, 0x30B0C7, "background desktop picture colour"),
+    (107, "Displays", G::Monitor, 0x0A84FF, "brightness resolution refresh scale"),
+    (108, "Sound", G::Speaker, 0xFF2D55, "volume output input speakers microphone mixer"),
+    (109, "Notifications", G::Bell, 0xFF3B30, "alerts banners"),
+    (110, "Focus", G::Moon, 0x5E5CE6, "do not disturb quiet"),
+    (111, "Lock Screen", G::Padlock, 0x1C1C1E, "screen off sleep timeout screen saver"),
+    (112, "Privacy & Security", G::Hand, 0x0A84FF, "defender firewall camera microphone location virus"),
+    (113, "Users & Accounts", G::People, 0x8E8E93, "account sign out lock users"),
+    (114, "Software Update", G::Arrows, 0x8E8E93, "windows update upgrade history"),
+    (115, "Keyboard", G::Keys, 0x8E8E93, "repeat delay typing language caret autocorrect"),
+    (116, "Mouse", G::Mouse, 0x8E8E93, "pointer speed wheel buttons double click size"),
     (117, "Trackpad", G::Pad, 0x8E8E93, "touchpad scroll direction natural tap click zoom gestures"),
-    (118, "Accessibility", G::Person, 0x0A84FF, "reduce motion transparency text size magnifier narrator"),
-    (119, "Storage", G::I(Icon::Ram), 0x8E8E93, "disk drive space"),
-    (120, "Apps", G::I(Icon::Grid), 0x5E5CE6, "default apps startup installed"),
-    (121, "Date & Time", G::I(Icon::Timer), 0x8E8E93, "clock time zone region language"),
-    (122, "About This PC", G::I(Icon::Info), 0x8E8E93, "system processor memory graphics windows version"),
+    (
+        118,
+        "Accessibility",
+        G::Figure,
+        0x0A84FF,
+        "reduce motion transparency text size magnifier narrator contrast sticky",
+    ),
+    (119, "Storage", G::Drive, 0x8E8E93, "disk drive space recycle bin temporary clean"),
+    (120, "Apps", G::Grid, 0x5E5CE6, "installed uninstall default apps startup login items"),
+    (121, "Date & Time", G::Clock, 0x8E8E93, "clock time zone 24 hour region"),
+    (122, "About This PC", G::Windows, 0x8E8E93, "system processor memory graphics windows version rename"),
 ];
 
 fn name_of(page: usize) -> &'static str {
@@ -151,12 +201,138 @@ pub(super) struct Sys {
     drives: Vec<(String, String, u64, u64)>,
     /// Wi-Fi and Bluetooth on or off (asked on a thread of its own: Windows can take a moment to say).
     radios: Arc<Mutex<[Option<bool>; 2]>>,
+    /// p591: what the page is about (a network, an app, a display), the page's lists (read on a thread), a slow
+    /// change being made, and when to look again (after Wi-Fi or Bluetooth is turned on).
+    sel: String,
+    list: Option<Job<Vec<Entry>>>,
+    list2: Option<Job<Vec<Entry>>>,
+    act: Option<Job<Result<String, String>>>,
+    later_read: Option<Instant>,
+    displays: Vec<winnative::Display>,
+    hw: (String, String, String),
+    /// Magnifier, Narrator and the on-screen keyboard running.
+    helpers: [bool; 3],
+    /// Apps' icons, loaded a few at a time.
+    icons: HashMap<String, Option<crate::gfx::ImageData>>,
+    icon_budget: (u64, u32),
+    born: Instant,
+}
+
+thread_local! {
+    /// The last thing each page was about (so back and forward land on the same network or app).
+    static LAST_SEL: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
 }
 
 impl Sys {
-    fn read(page: usize) -> Self {
+    /// Has Windows said whether Wi-Fi and Bluetooth are on (or had long enough to)?
+    fn radios_read(&self) -> bool {
+        self.radios.lock().ok().is_some_and(|g| g.iter().any(|v| v.is_some()))
+            || self.born.elapsed().as_secs_f32() > 4.0
+    }
+
+    /// An app's icon (None until it is loaded; at most three a frame are loaded).
+    fn icon(&mut self, path: &str, name: &str) -> Option<crate::gfx::ImageData> {
+        let k = format!("{path}|{name}");
+        if let Some(v) = self.icons.get(&k) {
+            return v.clone();
+        }
+        let frame = (self.born.elapsed().as_millis() / 16) as u64;
+        if self.icon_budget.0 != frame {
+            self.icon_budget = (frame, 0);
+        }
+        if self.icon_budget.1 >= 3 {
+            return None;
+        }
+        self.icon_budget.1 += 1;
+        let img = if path.is_empty() { None } else { crate::dock::icon_for_path(path, name) };
+        self.icons.insert(k, img.clone());
+        img
+    }
+
+    /// The page's list, read on a thread.
+    fn list_for(page: usize, sel: &str) -> Option<Job<Vec<Entry>>> {
+        let sel = sel.to_string();
+        let err = |e: String| vec![Entry { key: "!err".into(), name: e, ..Default::default() }];
+        Some(match page {
+            101 => job(move || winnative::wifi_scan().unwrap_or_else(err)),
+            301 => job(winnative::wifi_known),
+            102 => job(move || match crate::modules::bluetooth::settings_list() {
+                Ok(v) => v
+                    .into_iter()
+                    .map(|(id, name, paired, connected)| Entry {
+                        key: id,
+                        name,
+                        on: Some(connected),
+                        n: paired as i64,
+                        ..Default::default()
+                    })
+                    .collect(),
+                Err(e) => err(e),
+            }),
+            302 => job(winnative::printers),
+            103 | 303 => job(winnative::adapters),
+            304 => job(winnative::vpns),
+            104 => job(|| {
+                vec![Entry {
+                    key: "saver".into(),
+                    n: winnative::saver_level().unwrap_or(20) as i64,
+                    ..Default::default()
+                }]
+            }),
+            306 => job(winnative::fonts),
+            108 => job(|| devices(crate::modules::osd::outputs())),
+            308 => job(winnative::app_volumes),
+            109 => job(winnative::toast_apps),
+            309 => job(winnative::savers),
+            112 => job(winnative::security),
+            310 => job(move || winnative::consent_apps(&sel)),
+            319 => job(winnative::users),
+            114 => job(move || winnative::updates().unwrap_or_else(err)),
+            311 => job(winnative::update_history),
+            320 => job(winnative::languages),
+            313 => job(|| {
+                let (bytes, items) = winnative::bin();
+                vec![
+                    Entry {
+                        key: "bin".into(),
+                        name: "Recycle Bin".into(),
+                        detail: format!("{} · {items} items", winnative::size(bytes)),
+                        ..Default::default()
+                    },
+                    Entry {
+                        key: "temp".into(),
+                        name: "Temporary files".into(),
+                        detail: winnative::size(winnative::temp_size()),
+                        ..Default::default()
+                    },
+                    Entry {
+                        key: "down".into(),
+                        name: "Downloads".into(),
+                        detail: winnative::size(winnative::downloads_size()),
+                        ..Default::default()
+                    },
+                ]
+            }),
+            314 | 315 => job(winnative::installed),
+            316 => job(winnative::login_items),
+            317 => job(winnative::default_apps),
+            121 | 318 => job(winnative::time_zones),
+            _ => return None,
+        })
+    }
+
+    fn read(page: usize, sel: String) -> Self {
+        let sel = LAST_SEL.with(|m| {
+            let mut m = m.borrow_mut();
+            if sel.is_empty() {
+                m.get(&page).cloned().unwrap_or_default()
+            } else {
+                m.insert(page, sel.clone());
+                sel
+            }
+        });
         let radios = Arc::new(Mutex::new([None, None]));
-        if matches!(page, 101 | 102) {
+        if matches!(page, 101 | 102 | 103) {
             let r = radios.clone();
             std::thread::spawn(move || {
                 use crate::sys::radio::is_on;
@@ -199,8 +375,36 @@ impl Sys {
             about: if matches!(page, 122 | 200) { Some(winset::about()) } else { None },
             drives: if matches!(page, 119 | 122) { winset::drives() } else { Vec::new() },
             radios,
+            list: Sys::list_for(page, &sel),
+            list2: if page == 108 { Some(job(|| devices(crate::modules::osd::inputs()))) } else { None },
+            act: None,
+            later_read: None,
+            displays: if matches!(page, 107 | 307) { winnative::displays() } else { Vec::new() },
+            hw: if page == 122 { winnative::hardware() } else { Default::default() },
+            helpers: if page == 118 {
+                [winnative::running("Magnify.exe"), winnative::running("Narrator.exe"), winnative::running("osk.exe")]
+            } else {
+                [false; 3]
+            },
+            icons: HashMap::new(),
+            icon_budget: (0, 0),
+            born: Instant::now(),
+            sel,
         }
     }
+}
+
+/// Sound devices as rows: on = the one in use, n = its volume (0–100).
+fn devices(v: Vec<(String, String, bool, f32)>) -> Vec<Entry> {
+    v.into_iter()
+        .map(|(id, name, on, vol)| Entry {
+            key: id,
+            name,
+            on: Some(on),
+            n: (vol * 100.0).round() as i64,
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// Where the next row of a page goes (the Windows pages lay themselves out top to bottom).
@@ -386,7 +590,11 @@ impl Settings {
         self.focus = Focus::None;
         ui.fx.keyboard_focus = Some(false);
         ui.fx.layout_changed = true;
-        self.sys = (page >= 100).then(|| Sys::read(page));
+        let sel = std::mem::take(&mut self.next_sel);
+        self.sysf.clear();
+        self.syspw.clear();
+        self.sys_enter = false;
+        self.sys = (page >= 100).then(|| Sys::read(page, sel));
         ROWS_LAST.with(|v| v.borrow_mut().clear());
     }
 
@@ -397,7 +605,7 @@ impl Settings {
             self.hpos = 0;
         }
         if self.tab >= 100 && self.sys.as_ref().is_none_or(|s| s.page != self.tab) {
-            self.sys = Some(Sys::read(self.tab));
+            self.sys = Some(Sys::read(self.tab, String::new()));
         }
         let side = Rect::new(r.x, r.y, SIDE_W.min(r.w * 0.34), r.h);
         self.sidebar(ui, side);
@@ -425,8 +633,12 @@ impl Settings {
                 self.go(ui, to, false);
             }
         }
+        let title = match self.sys.as_ref().and_then(|s| sub_name(self.tab, &s.sel)) {
+            Some(t) => t,
+            None => name_of(self.tab).to_string(),
+        };
         ui.p.text(
-            name_of(self.tab),
+            &title,
             Rect::new(hb.right() + 14.0, main.y, main.w - 100.0, HEAD_H),
             &TextStyle::new(15.0, palette::TEXT).semibold(),
         );
@@ -454,6 +666,7 @@ impl Settings {
         ui.interactive = was_live && ui.input.mouse.is_some_and(|(x, y)| page.inset_xy(-20.0, 0.0).contains(x, y));
         let body = Rect::new(page.x, page.y - shown + 2.0, page.w, content_h.max(page.h));
         ORIGIN.with(|o| o.set((body.x, body.y)));
+        VIEW.with(|v| v.set((page.y, page.bottom())));
         draw_groups(ui, body.x, body.y);
         ROWS_NOW.with(|v| v.borrow_mut().clear());
         if self.tab >= 100 {
@@ -567,7 +780,7 @@ impl Settings {
                 }
                 Some((page, name, g, col)) => {
                     let it = Rect::new(side.x + 10.0, y + 1.0, side.w - 20.0, h - 2.0);
-                    let on = *page == self.tab;
+                    let on = *page == parent(self.tab);
                     if on {
                         ui.p.fill_rounded(it, 8.0, Color::hex(0x0A84FF));
                     } else if ui.hovered(it) {
@@ -640,93 +853,628 @@ impl Settings {
     pub(super) fn find_enter(&mut self) -> Option<usize> {
         self.find_first
     }
+}
+
+/// p591: a row that waits for something read on a thread (it asks to be drawn again until it comes).
+fn waiting(ui: &mut Ui, l: &mut Lay, text: &str) {
+    let row = l.row();
+    super::label(ui, row, text);
+    let t = WAIT_T0.with(|t0| ui.now.duration_since(*t0)).as_secs_f32();
+    for k in 0..3 {
+        let a = 0.25 + 0.5 * (((t * 3.0 - k as f32 * 0.5).sin() + 1.0) * 0.5);
+        ui.p.fill_circle(row.right() - 40.0 + k as f32 * 9.0, row.cy(), 2.4, palette::TEXT_DIM.with_a(a));
+    }
+    ui.animate_slow();
+}
+
+thread_local! {
+    static WAIT_T0: Instant = Instant::now();
+    /// The part of the page that shows (long lists skip drawing the rows outside it).
+    static VIEW: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, f32::MAX)) };
+}
+
+/// Is this row where it can be seen?
+fn seen(row: Rect) -> bool {
+    let (top, bottom) = VIEW.with(|v| v.get());
+    row.bottom() >= top - 40.0 && row.y <= bottom + 40.0
+}
+
+/// A blue tick at the end of a row (the one chosen).
+fn tick(ui: &mut Ui, row: Rect) {
+    let (x, y) = (row.right() - 24.0, row.cy());
+    let c = Color::hex(0x0A84FF);
+    ui.p.line(x - 5.0, y, x - 1.5, y + 3.8, 2.0, c);
+    ui.p.line(x - 1.5, y + 3.8, x + 5.5, y - 4.5, 2.0, c);
+}
+
+/// A row that can be clicked (no chevron): true when clicked.
+fn pick(ui: &mut Ui, row: Rect, text: &str, detail: &str, chosen: bool) -> bool {
+    if ui.hovered(row) {
+        ui.hot = true;
+        ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(0.04));
+    }
+    super::label(ui, row, text);
+    if !detail.is_empty() {
+        ui.p.text(
+            detail,
+            Rect::new(row.x + row.w * 0.45, row.y, row.w * 0.55 - 44.0, row.h),
+            &TextStyle::new(12.5, palette::TEXT_DIM).right(),
+        );
+    }
+    if chosen {
+        tick(ui, row);
+    }
+    ui.clicked(row)
+}
+
+/// A row with two or more push buttons at its end; which was clicked.
+fn btns(ui: &mut Ui, row: Rect, text: &str, labels: &[&str]) -> Option<usize> {
+    super::label(ui, row, text);
+    let st = TextStyle::new(13.0, palette::TEXT);
+    let mut x = row.right() - 12.0;
+    let mut hit = None;
+    for (i, lb) in labels.iter().enumerate().rev() {
+        let (tw, _) = ui.p.measure(lb, &st);
+        let w = tw + 26.0;
+        let r = Rect::new(x - w, row.y + 6.0, w, row.h - 12.0);
+        if button(ui, r, lb) {
+            hit = Some(i);
+        }
+        x -= w + 8.0;
+    }
+    hit
+}
+
+/// A row with an icon (an app's, from its file) at its start.
+fn icon_row(ui: &mut Ui, row: Rect, s: &mut Sys, path: &str, name: &str, detail: &str) -> Rect {
+    let ic = Rect::new(row.x + 10.0, row.cy() - 11.0, 22.0, 22.0);
+    let img = s.icon(path, name);
+    if img.is_none() && !path.is_empty() && !s.icons.contains_key(&format!("{path}|{name}")) {
+        // (not loaded yet: a few are loaded each drawing)
+        ui.animate();
+    }
+    match img {
+        Some(img) => ui.p.image(&img, ic, 5.0, 1.0),
+        None => {
+            ui.p.fill_rounded(ic, 5.0, Color::white(0.12));
+        }
+    }
+    let tx = ic.right() + 10.0;
+    let st = TextStyle::new(13.0, palette::TEXT);
+    if detail.is_empty() {
+        ui.p.text(name, Rect::new(tx, row.y, row.w * 0.6, row.h), &st);
+    } else {
+        ui.p.text(name, Rect::new(tx, row.y + 1.0, row.w * 0.6, row.h * 0.6), &st);
+        ui.p.text(
+            detail,
+            Rect::new(tx, row.y + row.h * 0.52, row.w * 0.6, row.h * 0.45),
+            &TextStyle::new(10.5, palette::TEXT_FAINT),
+        );
+    }
+    group_row(row);
+    ic
+}
+
+/// Ask a question (Yes or No) without stopping the window: on a thread of its own (in the app's macOS-style alert).
+fn confirm(title: &str, text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
+    let (t, m) = (HSTRING::from(title), HSTRING::from(text));
+    unsafe { MessageBoxW(None, &m, &t, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES }
+}
+
+/// Change a list that was read (so a switch shows its new state at once).
+fn edit(j: &Option<Job<Vec<Entry>>>, key: &str, f: impl FnOnce(&mut Entry)) {
+    if let Some(j) = j {
+        if let Ok(mut g) = j.lock() {
+            if let Some(e) = g.as_mut().and_then(|v| v.iter_mut().find(|e| e.key == key)) {
+                f(e);
+            }
+        }
+    }
+}
+
+fn got(j: &Option<Job<Vec<Entry>>>) -> Option<Vec<Entry>> {
+    j.as_ref().and_then(ready)
+}
+
+/// The privacy pages: (capability, its name).
+const CAPS: [(&str, &str); 4] = [
+    ("location", "Location"),
+    ("webcam", "Camera"),
+    ("microphone", "Microphone"),
+    ("graphicsCaptureProgrammatic", "Screenshots"),
+];
+
+/// The page a page belongs to (its sidebar item).
+fn parent(page: usize) -> usize {
+    match page {
+        301 => 101,
+        302 => 102,
+        303..=305 => 103,
+        306 => 105,
+        307 => 107,
+        308 => 108,
+        309 => 111,
+        310 => 112,
+        311 => 114,
+        312 => 117,
+        313 => 119,
+        314..=317 => 120,
+        318 => 121,
+        319 => 113,
+        320 => 115,
+        p => p,
+    }
+}
+
+fn sub_name(page: usize, sel: &str) -> Option<String> {
+    Some(
+        match page {
+            301 => "Known Networks",
+            302 => "Printers & Scanners",
+            303 => return Some(sel.to_string()),
+            304 => "VPN",
+            305 => "Proxy",
+            306 => "Fonts",
+            307 => "Resolution",
+            308 => "Volume Mixer",
+            309 => "Screen Saver",
+            310 => return CAPS.iter().find(|c| c.0 == sel).map(|c| c.1.to_string()),
+            311 => "Update History",
+            312 => "Gestures",
+            313 => "Clean Up",
+            314 => "Installed Apps",
+            315 => return Some(sel.to_string()),
+            316 => "Login Items",
+            317 => "Default Apps",
+            318 => "Time Zone",
+            319 => "Other Users",
+            320 => "Languages",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
+thread_local! {
+    /// A display change waiting to be kept (it goes back by itself after 15 seconds otherwise).
+    static REVERT: RefCell<Option<(Arc<AtomicBool>, Instant, String, u32, u32, u32)>> = const { RefCell::new(None) };
+}
+
+impl Settings {
+    /// Open a page about one thing (a network, an app, a display).
+    fn go_sel(&mut self, ui: &mut Ui, page: usize, sel: &str) {
+        self.next_sel = sel.to_string();
+        self.go(ui, page, true);
+    }
+
+    /// Run something slow on a thread; its word is shown when it is done, and the page is read again.
+    fn act(s: &mut Sys, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        s.act = Some(job(f));
+    }
+
+    /// A text box row: its label, the box and a button. True when the button is pressed (or Enter).
+    fn field_row(&mut self, ui: &mut Ui, row: Rect, text: &str, hint: &str, pw: bool, label: &str) -> bool {
+        super::label(ui, row, text);
+        let st = TextStyle::new(13.0, palette::TEXT);
+        let (tw, _) = ui.p.measure(label, &st);
+        let b = Rect::new(row.right() - 12.0 - (tw + 26.0), row.y + 6.0, tw + 26.0, row.h - 12.0);
+        let f = Rect::new(row.x + row.w * 0.36, row.y + 5.0, b.x - 10.0 - (row.x + row.w * 0.36), row.h - 10.0);
+        let focus = if pw { Focus::SysPw } else { Focus::SysText };
+        let on = self.focus == focus;
+        let accent = ui.accent;
+        let clicked = if pw {
+            self.syspw.draw_round(ui, f, hint, accent, on, 7.0)
+        } else {
+            self.sysf.draw_round(ui, f, hint, accent, on, 7.0)
+        };
+        if clicked {
+            self.focus = focus;
+            ui.fx.keyboard_focus = Some(true);
+        }
+        let pressed = button(ui, b, label);
+        let enter = std::mem::take(&mut self.sys_enter);
+        pressed || enter
+    }
 
     /// One of Windows' pages; returns how tall it came out.
     fn sys_page(&mut self, ui: &mut Ui, body: Rect) -> f32 {
         let mut l = Lay::new(body);
         let Some(mut s) = self.sys.take() else { return 0.0 };
         let mut reread = false;
+        // a slow change finished: say how it went, and read the page again
+        if let Some(a) = &s.act {
+            match ready(a) {
+                Some(r) => {
+                    match r {
+                        Ok(m) if !m.is_empty() => self.say(&m, true),
+                        Err(m) if !m.is_empty() => self.say(&m, false),
+                        _ => {}
+                    }
+                    s.act = None;
+                    reread = true;
+                }
+                None => ui.animate_slow(),
+            }
+        }
+        let owner = HWND(self.hwnd.0 as _);
         match self.tab {
             200 => {
                 let user = std::env::var("USERNAME").unwrap_or_default();
                 l.head(ui, "Account");
                 info(ui, l.row(), "Name", &user);
+                info(ui, l.row(), "Account type", if winnative::is_admin() { "Administrator" } else { "Standard" });
                 if let Some(a) = &s.about {
                     info(ui, l.row(), "This PC", &a.name);
                 }
-                if link(ui, l.row(), "Your info", "") {
-                    winset::open("ms-settings:yourinfo");
+                match btns(ui, l.row(), "This session", &["Lock", "Sign Out…"]) {
+                    Some(0) => winnative::lock(),
+                    Some(_) => Self::act(&mut s, || {
+                        if confirm("Sign out?", "Apps that are open will close. Save your work first.") {
+                            winnative::sign_out();
+                        }
+                        Ok(String::new())
+                    }),
+                    None => {}
                 }
-                if link(ui, l.row(), "Sign-in options", "Password, PIN, Windows Hello") {
-                    winset::open("ms-settings:signinoptions");
-                }
-                if link(ui, l.row(), "Email & accounts", "") {
-                    winset::open("ms-settings:emailandaccounts");
-                }
+                l.note(ui, "Windows keeps your password, PIN and Windows Hello behind its own secure screens.");
             }
-            101 | 102 => {
-                let k = (self.tab - 101) as usize;
-                let state = s.radios.lock().ok().and_then(|g| g[k]);
-                let name = if k == 0 { "Wi-Fi" } else { "Bluetooth" };
-                l.head(ui, name);
-                let row = l.row();
-                match state {
-                    Some(on) => {
-                        if sw(ui, row, name, on) {
-                            let r = s.radios.clone();
-                            if let Ok(mut g) = r.lock() {
-                                g[k] = Some(!on);
+            101 => {
+                let state = s.radios.lock().ok().and_then(|g| g[0]);
+                l.head(ui, "Wi-Fi");
+                self.radio_row(ui, &mut l, &mut s, 0, "Wi-Fi", state);
+                if state == Some(true) {
+                    match got(&s.list) {
+                        None => waiting(ui, &mut l, "Looking for networks"),
+                        Some(v) => {
+                            if let Some(e) = v.iter().find(|e| e.key == "!err") {
+                                info(ui, l.row(), "Networks", &e.name);
                             }
-                            std::thread::spawn(move || {
-                                use crate::sys::radio::{is_on, set_on};
-                                use windows::Devices::Radios::RadioKind;
-                                let kind = if k == 0 { RadioKind::WiFi } else { RadioKind::Bluetooth };
-                                set_on(kind, !on);
-                                let now = is_on(kind);
-                                if let Ok(mut g) = r.lock() {
-                                    g[k] = now;
+                            let nets: Vec<Entry> = v.into_iter().filter(|e| e.key != "!err").collect();
+                            if let Some(cur) = nets.iter().find(|e| e.on == Some(true)).cloned() {
+                                l.head(ui, "Connected");
+                                let row = l.row();
+                                wifi_bars(ui, row, cur.n);
+                                ui.p.text(
+                                    &cur.name,
+                                    Rect::new(row.x + 40.0, row.y, row.w * 0.5, row.h),
+                                    &TextStyle::new(13.0, palette::TEXT),
+                                );
+                                group_row(row);
+                                let b = Rect::new(row.right() - 112.0, row.y + 6.0, 100.0, row.h - 12.0);
+                                if button(ui, b, "Disconnect") {
+                                    Self::act(&mut s, || {
+                                        if winnative::wifi_disconnect() {
+                                            Ok("Disconnected".into())
+                                        } else {
+                                            Err("Windows didn't let go of the network".into())
+                                        }
+                                    });
                                 }
-                            });
-                            ui.animate_slow();
+                            }
+                            l.head(ui, "Other Networks");
+                            let others: Vec<&Entry> = nets.iter().filter(|e| e.on != Some(true)).collect();
+                            if others.is_empty() {
+                                info(ui, l.row(), "No networks found", "");
+                            }
+                            for e in others {
+                                let row = l.row();
+                                if ui.hovered(row) {
+                                    ui.hot = true;
+                                    ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(0.04));
+                                }
+                                wifi_bars(ui, row, e.n);
+                                ui.p.text(
+                                    &e.name,
+                                    Rect::new(row.x + 40.0, row.y, row.w * 0.6, row.h),
+                                    &TextStyle::new(13.0, palette::TEXT),
+                                );
+                                group_row(row);
+                                if !e.path.is_empty() {
+                                    lock_glyph(ui, row.right() - 22.0, row.cy());
+                                }
+                                if ui.clicked(row) {
+                                    if e.path.is_empty() {
+                                        let ssid = e.key.clone();
+                                        Self::act(&mut s, move || winnative::wifi_join(&ssid, None));
+                                    } else {
+                                        s.sel = e.key.clone();
+                                        self.syspw.clear();
+                                        self.focus = Focus::SysPw;
+                                        ui.fx.keyboard_focus = Some(true);
+                                    }
+                                }
+                                if s.sel == e.key {
+                                    let r2 = l.row();
+                                    if self.field_row(ui, r2, "Password", "Password", true, "Join") {
+                                        let (ssid, pw) = (e.key.clone(), self.syspw.text());
+                                        self.syspw.clear();
+                                        s.sel.clear();
+                                        self.focus = Focus::None;
+                                        ui.fx.keyboard_focus = Some(false);
+                                        Self::act(&mut s, move || winnative::wifi_join(&ssid, Some(&pw)));
+                                    }
+                                }
+                            }
+                            if btn(ui, l.row(), "Networks in reach", "Look Again") {
+                                reread = true;
+                            }
                         }
                     }
-                    None => {
-                        info(ui, row, name, "…");
-                        ui.animate_slow();
+                    if s.act.is_some() {
+                        waiting(ui, &mut l, "Working on it");
                     }
                 }
-                if k == 0 {
-                    if link(ui, l.row(), "Networks", "Choose a network") {
-                        winset::open("ms-settings:network-wifi");
+                l.head(ui, "More");
+                if link(ui, l.row(), "Known Networks", "") {
+                    self.sys = Some(s);
+                    self.go(ui, 301, true);
+                    return l.y - l.top;
+                }
+                l.note(
+                    ui,
+                    "No networks? Windows may need Location on for desktop apps (Privacy & Security › Location).",
+                );
+            }
+            301 => {
+                l.head(ui, "Known Networks");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) if v.is_empty() => info(ui, l.row(), "Windows remembers no networks", ""),
+                    Some(v) => {
+                        for e in v {
+                            if btn(ui, l.row(), &e.name, "Forget…") {
+                                let n = e.key.clone();
+                                Self::act(&mut s, move || {
+                                    if !confirm(
+                                        "Forget this network?",
+                                        &format!("Windows will forget \"{n}\" and its password."),
+                                    ) {
+                                        return Ok(String::new());
+                                    }
+                                    if winnative::wifi_forget(&n) {
+                                        Ok("Forgotten".into())
+                                    } else {
+                                        Err("Windows didn't forget it".into())
+                                    }
+                                });
+                            }
+                        }
                     }
-                    if link(ui, l.row(), "Known networks", "") {
-                        winset::open("ms-settings:network-wifisettings");
+                }
+            }
+            102 => {
+                let state = s.radios.lock().ok().and_then(|g| g[1]);
+                l.head(ui, "Bluetooth");
+                self.radio_row(ui, &mut l, &mut s, 1, "Bluetooth", state);
+                if state == Some(true) {
+                    match got(&s.list) {
+                        None => waiting(ui, &mut l, "Looking for devices"),
+                        Some(v) => {
+                            if let Some(e) = v.iter().find(|e| e.key == "!err") {
+                                info(ui, l.row(), "Devices", &e.name);
+                            }
+                            l.head(ui, "My Devices");
+                            let mine: Vec<&Entry> = v.iter().filter(|e| e.n == 1).collect();
+                            if mine.is_empty() {
+                                info(ui, l.row(), "No devices paired yet", "");
+                            }
+                            for e in mine {
+                                let connected = e.on == Some(true);
+                                let row = l.row();
+                                let first = if connected { "Disconnect" } else { "Connect" };
+                                let pressed = btns(ui, row, &e.name, &[first, "Remove…"]);
+                                ui.p.text(
+                                    if connected { "Connected" } else { "Not Connected" },
+                                    Rect::new(row.x + row.w * 0.3, row.y, row.w * 0.3, row.h),
+                                    &TextStyle::new(12.0, palette::TEXT_DIM),
+                                );
+                                if let Some(i) = pressed {
+                                    let (id, name) = (e.key.clone(), e.name.clone());
+                                    Self::act(&mut s, move || {
+                                        let what = match i {
+                                            0 if connected => 2,
+                                            0 => 1,
+                                            _ => {
+                                                if !confirm(
+                                                    "Remove this device?",
+                                                    &format!("\"{name}\" will need pairing again to be used."),
+                                                ) {
+                                                    return Ok(String::new());
+                                                }
+                                                3
+                                            }
+                                        };
+                                        let (ok, text) = crate::modules::bluetooth::settings_act(what, &id);
+                                        if ok {
+                                            Ok(text)
+                                        } else {
+                                            Err(text)
+                                        }
+                                    });
+                                }
+                            }
+                            l.head(ui, "Nearby Devices");
+                            let near: Vec<&Entry> = v.iter().filter(|e| e.n == 0 && e.key != "!err").collect();
+                            if near.is_empty() {
+                                info(ui, l.row(), "None in reach (put a device in pairing mode)", "");
+                            }
+                            for e in near {
+                                if btn(ui, l.row(), &e.name, "Connect") {
+                                    let id = e.key.clone();
+                                    Self::act(&mut s, move || {
+                                        let (ok, text) = crate::modules::bluetooth::settings_act(0, &id);
+                                        if ok {
+                                            Ok(text)
+                                        } else {
+                                            Err(text)
+                                        }
+                                    });
+                                }
+                            }
+                            if btn(ui, l.row(), "Devices in reach", "Look Again") {
+                                reread = true;
+                            }
+                        }
                     }
-                    if link(ui, l.row(), "Hardware properties", "") {
-                        winset::open("ms-settings:network-wifi");
+                    if s.act.is_some() {
+                        waiting(ui, &mut l, "Working on it");
                     }
-                } else {
-                    if link(ui, l.row(), "Devices", "Pair a new device") {
-                        winset::open("ms-settings:bluetooth");
-                    }
-                    if link(ui, l.row(), "Printers & scanners", "") {
-                        winset::open("ms-settings:printers");
+                }
+                l.head(ui, "More");
+                if link(ui, l.row(), "Printers & Scanners", "") {
+                    self.sys = Some(s);
+                    self.go(ui, 302, true);
+                    return l.y - l.top;
+                }
+            }
+            302 => {
+                l.head(ui, "Printers");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) if v.is_empty() => info(ui, l.row(), "No printers", ""),
+                    Some(v) => {
+                        for e in v {
+                            let def = e.on == Some(true);
+                            let detail = if def { "Default".to_string() } else { e.detail.clone() };
+                            if pick(ui, l.row(), &e.name, &detail, def) && !def {
+                                let n = e.key.clone();
+                                Self::act(&mut s, move || {
+                                    if winnative::set_default_printer(&n) {
+                                        Ok(format!("{n} is the default printer"))
+                                    } else {
+                                        Err("Windows didn't change the default printer".into())
+                                    }
+                                });
+                            }
+                        }
+                        l.note(ui, "Click a printer to make it the default.");
                     }
                 }
             }
             103 => {
                 l.head(ui, "Network");
-                for (t, u) in [
-                    ("Ethernet", "ms-settings:network-ethernet"),
-                    ("VPN", "ms-settings:network-vpn"),
-                    ("Mobile hotspot", "ms-settings:network-mobilehotspot"),
-                    ("Airplane mode", "ms-settings:network-airplanemode"),
-                    ("Proxy", "ms-settings:network-proxy"),
-                    ("Advanced network settings", "ms-settings:network-advancedsettings"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                let st = s.radios.lock().ok().map(|g| *g).unwrap_or([None, None]);
+                match (st[0], st[1]) {
+                    (None, None) if !s.radios_read() => waiting(ui, &mut l, "Airplane mode"),
+                    (w, b) => {
+                        let air = !w.unwrap_or(false) && !b.unwrap_or(false);
+                        if sw(ui, l.row(), "Airplane mode", air) {
+                            if let Ok(mut g) = s.radios.lock() {
+                                *g = [Some(air), Some(air)];
+                            }
+                            let r = s.radios.clone();
+                            std::thread::spawn(move || {
+                                winnative::set_airplane(!air);
+                                use windows::Devices::Radios::RadioKind;
+                                let v = [
+                                    crate::sys::radio::is_on(RadioKind::WiFi),
+                                    crate::sys::radio::is_on(RadioKind::Bluetooth),
+                                ];
+                                if let Ok(mut g) = r.lock() {
+                                    *g = v;
+                                }
+                            });
+                            ui.animate_slow();
+                        }
                     }
+                }
+                l.note(ui, "Airplane mode turns off Wi-Fi, Bluetooth and mobile data.");
+                l.head(ui, "Connections");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading the adapters"),
+                    Some(v) => {
+                        for e in v {
+                            let d = if e.on == Some(true) {
+                                format!("Connected · {}", e.detail)
+                            } else {
+                                e.detail.clone()
+                            };
+                            if link(ui, l.row(), &e.name, &d) {
+                                self.sys = Some(s);
+                                self.go_sel(ui, 303, &e.key);
+                                return l.y - l.top;
+                            }
+                        }
+                    }
+                }
+                l.head(ui, "More");
+                for (t, p) in [("VPN", 304usize), ("Proxy", 305)] {
+                    if link(ui, l.row(), t, "") {
+                        self.sys = Some(s);
+                        self.go(ui, p, true);
+                        return l.y - l.top;
+                    }
+                }
+            }
+            303 => match got(&s.list) {
+                None => waiting(ui, &mut l, "Reading"),
+                Some(v) => match v.iter().find(|e| e.key == s.sel) {
+                    None => info(ui, l.row(), "This adapter is gone", ""),
+                    Some(e) => {
+                        l.head(ui, &e.name);
+                        let parts: Vec<&str> = e.path.split('\t').collect();
+                        let up = e.on == Some(true);
+                        info(ui, l.row(), "Status", if up { "Connected" } else { "Not connected" });
+                        if up {
+                            info(ui, l.row(), "Speed", &e.detail);
+                        }
+                        for (i, t) in
+                            ["IP address", "Router", "DNS servers", "Hardware address", "Hardware"].iter().enumerate()
+                        {
+                            let v = parts.get(i).copied().unwrap_or("");
+                            if !v.is_empty() {
+                                info(ui, l.row(), t, v);
+                            }
+                        }
+                    }
+                },
+            },
+            304 => {
+                l.head(ui, "VPN");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) if v.is_empty() => {
+                        info(ui, l.row(), "No VPN connections", "");
+                        l.note(ui, "VPN apps put their connections here when you set them up.");
+                    }
+                    Some(v) => {
+                        for e in v {
+                            let on = e.on == Some(true);
+                            if sw(ui, l.row(), &e.name, on) {
+                                let n = e.key.clone();
+                                edit(&s.list, &n, |x| x.on = Some(!on));
+                                Self::act(&mut s, move || {
+                                    if winnative::vpn_set(&n, !on) {
+                                        Ok(if on { "Disconnected".into() } else { "Connected".into() })
+                                    } else {
+                                        Err("The VPN didn't connect (it may need its own sign-in)".into())
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            305 => {
+                let (on, server) = winnative::proxy();
+                l.head(ui, "Manual proxy");
+                if sw(ui, l.row(), "Use a proxy server", on) {
+                    winnative::set_proxy(!on, "");
+                }
+                let row = l.row();
+                if self.field_row(ui, row, "Address", "host:port", false, "Save") {
+                    let v = self.sysf.text().trim().to_string();
+                    if v.is_empty() {
+                        self.say("Type the proxy's address first (host:port)", false);
+                    } else if winnative::set_proxy(true, &v) {
+                        self.say("Proxy saved", true);
+                    } else {
+                        self.say("Windows didn't take the proxy", false);
+                    }
+                }
+                if !server.is_empty() {
+                    l.note(ui, &format!("Now: {server}"));
                 }
             }
             104 => {
@@ -735,7 +1483,26 @@ impl Settings {
                     Some((pct, ac, saver)) => {
                         let state = if ac { "Charging" } else { "On battery" };
                         info(ui, l.row(), "Battery level", &format!("{pct}%  ·  {state}"));
-                        info(ui, l.row(), "Battery saver", if saver { "On" } else { "Off" });
+                        if let Some(secs) = winnative::battery_left() {
+                            info(ui, l.row(), "Time left", &format!("{} h {:02} min", secs / 3600, secs / 60 % 60));
+                        }
+                        info(ui, l.row(), "Energy saver", if saver { "On" } else { "Off" });
+                        let levels = [0u32, 10, 20, 30, 100];
+                        let now = got(&s.list).and_then(|v| v.first().map(|e| e.n as u32));
+                        let sel = now.map(|n| levels.iter().position(|&x| x == n).unwrap_or(2));
+                        if let Some(i) =
+                            seg(ui, l.row(), "Energy saver turns on", &["Never", "10%", "20%", "30%", "Always"], sel)
+                        {
+                            let v = levels[i];
+                            edit(&s.list, "saver", |e| e.n = v as i64);
+                            Self::act(&mut s, move || {
+                                if winnative::set_saver_level(v) {
+                                    Ok("Energy saver changed".into())
+                                } else {
+                                    Err("Windows didn't take it".into())
+                                }
+                            });
+                        }
                     }
                     None => info(ui, l.row(), "Power source", "Plugged in (no battery)"),
                 }
@@ -749,12 +1516,6 @@ impl Settings {
                     }
                 }
                 self.sleep_rows(ui, &mut l, &mut s);
-                if link(ui, l.row(), "Battery saver", "") {
-                    winset::open("ms-settings:batterysaver");
-                }
-                if link(ui, l.row(), "Battery usage", "") {
-                    winset::open("ms-settings:batterysaver-usagedetails");
-                }
             }
             105 => {
                 l.head(ui, "Appearance");
@@ -782,19 +1543,53 @@ impl Settings {
                     winset::set_transparency(s.transp);
                 }
                 l.note(ui, "This window follows the Apps setting: light or dark.");
+                l.head(ui, "Accent colour");
+                let t = winnative::accent_on_titles();
+                if sw(ui, l.row(), "On title bars and window borders", t) {
+                    winnative::set_accent_on_titles(!t);
+                }
+                let k = winnative::accent_on_taskbar();
+                if sw(ui, l.row(), "On Start and the taskbar", k) {
+                    winnative::set_accent_on_taskbar(!k);
+                }
+                l.head(ui, "Taskbar");
+                let c = winnative::taskbar_centred();
+                if let Some(i) = seg(ui, l.row(), "Alignment", &["Left", "Centre"], Some(c as usize)) {
+                    winnative::set_taskbar_centred(i == 1);
+                }
+                let sm = winnative::taskbar_search();
+                let sel = Some(match sm {
+                    0 => 0,
+                    2 => 2,
+                    _ => 1,
+                });
+                if let Some(i) = seg(ui, l.row(), "Search", &["Hidden", "Icon", "Box"], sel) {
+                    winnative::set_taskbar_search(i as u32);
+                }
+                let tv = winnative::task_view_button();
+                if sw(ui, l.row(), "Task view button", tv) {
+                    winnative::set_task_view_button(!tv);
+                }
+                let ah = winnative::taskbar_autohide();
+                if sw(ui, l.row(), "Hide the taskbar automatically", ah) {
+                    winnative::set_taskbar_autohide(!ah);
+                }
                 l.head(ui, "More");
-                for (t, u) in [
-                    ("Accent colour", "ms-settings:colors"),
-                    ("Themes", "ms-settings:themes"),
-                    ("Fonts", "ms-settings:fonts"),
-                    ("Taskbar", "ms-settings:taskbar"),
-                    ("Start", "ms-settings:personalization-start"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
-                    }
+                if link(ui, l.row(), "Fonts", "") {
+                    self.sys = Some(s);
+                    self.go(ui, 306, true);
+                    return l.y - l.top;
                 }
             }
+            306 => match got(&s.list) {
+                None => waiting(ui, &mut l, "Reading the fonts"),
+                Some(v) => {
+                    l.head(ui, &format!("{} font families", v.len()));
+                    for e in v {
+                        info(ui, l.row(), &e.name, "");
+                    }
+                }
+            },
             106 => {
                 l.head(ui, "Wallpaper");
                 let file = std::path::Path::new(&s.wall)
@@ -803,7 +1598,6 @@ impl Settings {
                     .unwrap_or_else(|| "A plain colour".into());
                 info(ui, l.row(), "Now", &file);
                 if btn(ui, l.row(), "Picture", "Choose Picture…") {
-                    let owner = windows::Win32::Foundation::HWND(self.hwnd.0 as _);
                     if let Some(p) = winset::pick_picture(owner) {
                         if winset::set_wallpaper(&p, s.fit) {
                             s.wall = p;
@@ -820,12 +1614,29 @@ impl Settings {
                         winset::set_wallpaper(&s.wall.clone(), i);
                     }
                 }
-                if link(ui, l.row(), "More wallpaper settings", "Slideshow, Spotlight, colour") {
-                    winset::open("ms-settings:personalization-background");
+                l.head(ui, "Plain colour");
+                let row = l.row();
+                super::label(ui, row, "Colour");
+                const SW: [u32; 8] = [0x1C1C1E, 0x3A3A3C, 0x0A3D62, 0x1B4332, 0x5E2750, 0x7F1D1D, 0xB45309, 0x0E7490];
+                for (i, c) in SW.iter().enumerate() {
+                    let (cx, cy) = (row.right() - 20.0 - (SW.len() - 1 - i) as f32 * 26.0, row.cy());
+                    let r = Rect::centered(cx, cy, 20.0, 20.0);
+                    let flip = crate::gfx::grey_flip();
+                    crate::gfx::set_grey_flip(false);
+                    ui.p.fill_circle(cx, cy, 9.0, Color::hex(*c));
+                    ui.p.stroke_circle(cx, cy, 9.5, 1.0, Color::white(0.25));
+                    crate::gfx::set_grey_flip(flip);
+                    if ui.hovered(r) {
+                        ui.hot = true;
+                    }
+                    if ui.clicked(r) {
+                        if winnative::set_desktop_colour(*c) {
+                            s.wall.clear();
+                            self.say("Desktop colour changed", true);
+                        }
+                    }
                 }
-                if link(ui, l.row(), "Lock screen picture", "") {
-                    winset::open("ms-settings:lockscreen");
-                }
+                l.note(ui, "Windows keeps the lock screen's picture to itself: apps can't set it.");
             }
             107 => {
                 l.head(ui, "Brightness");
@@ -837,16 +1648,42 @@ impl Settings {
                     }
                     None => info(ui, l.row(), "Brightness", "Set on the display itself"),
                 }
-                l.head(ui, "Display");
-                for (t, d, u) in [
-                    ("Night light", "Warmer colours at night", "ms-settings:nightlight"),
-                    ("Scale & resolution", "", "ms-settings:display"),
-                    ("HDR", "", "ms-settings:display-hdr"),
-                    ("Graphics", "", "ms-settings:display-advancedgraphics"),
-                    ("Arrange displays", "", "ms-settings:display"),
-                ] {
-                    if link(ui, l.row(), t, d) {
-                        winset::open(u);
+                self.revert_row(ui, &mut l);
+                for (i, d) in s.displays.clone().iter().enumerate() {
+                    l.head(ui, &d.name);
+                    if link(ui, l.row(), "Resolution", &format!("{} × {}", d.w, d.h)) {
+                        self.sys = Some(s);
+                        self.go_sel(ui, 307, &i.to_string());
+                        return l.y - l.top;
+                    }
+                    if d.rates.len() > 1 {
+                        let labels: Vec<String> = d.rates.iter().take(5).map(|r| format!("{r} Hz")).collect();
+                        let lr: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+                        let sel = d.rates.iter().take(5).position(|&r| r == d.hz);
+                        if let Some(k) = seg(ui, l.row(), "Refresh rate", &lr, sel) {
+                            self.change_display(&mut s, i, d.w, d.h, d.rates[k]);
+                        }
+                    } else {
+                        info(ui, l.row(), "Refresh rate", &format!("{} Hz", d.hz));
+                    }
+                }
+                info(ui, l.row(), "Scale", &format!("{}%", winnative::scale_pct()));
+                l.note(ui, "Windows keeps scale, night light and HDR to its own screens: apps can't set them.");
+            }
+            307 => {
+                self.revert_row(ui, &mut l);
+                let i: usize = s.sel.parse().unwrap_or(0);
+                match s.displays.get(i).cloned() {
+                    None => info(ui, l.row(), "This display is gone", ""),
+                    Some(d) => {
+                        l.head(ui, &d.name);
+                        for (w, h) in d.sizes.iter().copied() {
+                            if pick(ui, l.row(), &format!("{w} × {h}"), "", (w, h) == (d.w, d.h))
+                                && (w, h) != (d.w, d.h)
+                            {
+                                self.change_display(&mut s, i, w, h, 0);
+                            }
+                        }
                     }
                 }
             }
@@ -860,104 +1697,313 @@ impl Settings {
                     }
                     None => info(ui, l.row(), "Output volume", "…"),
                 }
-                for (t, u) in [
-                    ("Output & input devices", "ms-settings:sound"),
-                    ("Volume mixer", "ms-settings:apps-volume"),
-                    ("All sound devices", "ms-settings:sound-devices"),
-                    ("Sound effects", "mmsys.cpl"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                self.device_rows(ui, &mut l, &mut s, false);
+                l.head(ui, "Input");
+                if let Some(v) = got(&s.list2) {
+                    if let Some(d) = v.iter().find(|e| e.on == Some(true)) {
+                        let f = d.n as f32 / 100.0;
+                        if let Some(nv) = sl(ui, l.row(), "Input volume", f, &format!("{:.0}%", f * 100.0)) {
+                            let key = d.key.clone();
+                            edit(&s.list2, &key, |e| e.n = (nv * 100.0).round() as i64);
+                            std::thread::spawn(move || {
+                                let _ = crate::sys::audio::endpoint_set(true, None, Some(nv));
+                            });
+                        }
+                    }
+                }
+                self.device_rows(ui, &mut l, &mut s, true);
+                l.head(ui, "Apps");
+                if link(ui, l.row(), "Volume Mixer", "The volume of each app") {
+                    self.sys = Some(s);
+                    self.go(ui, 308, true);
+                    return l.y - l.top;
+                }
+            }
+            308 => {
+                l.head(ui, "Apps playing sound");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) if v.is_empty() => info(ui, l.row(), "No app is playing sound", ""),
+                    Some(v) => {
+                        for e in v {
+                            let f = e.n as f32 / 100.0;
+                            if let Some(nv) = sl(ui, l.row(), &e.name, f, &format!("{:.0}%", f * 100.0)) {
+                                let key = e.key.clone();
+                                edit(&s.list, &key, |x| x.n = (nv * 100.0).round() as i64);
+                                let pid: u32 = key.parse().unwrap_or(0);
+                                std::thread::spawn(move || winnative::set_app_volume(pid, nv));
+                            }
+                        }
+                        if btn(ui, l.row(), "", "Refresh") {
+                            reread = true;
+                        }
                     }
                 }
             }
             109 => {
                 l.head(ui, "Notifications");
-                for (t, d, u) in [
-                    ("Notifications", "From apps and Windows", "ms-settings:notifications"),
-                    ("Do not disturb", "", "ms-settings:notifications"),
-                ] {
-                    if link(ui, l.row(), t, d) {
-                        winset::open(u);
-                    }
+                let on = winnative::toasts_on();
+                if sw(ui, l.row(), "Allow notifications", on) {
+                    winnative::set_toasts_on(!on);
+                }
+                let lk = winnative::toasts_on_lock();
+                if sw(ui, l.row(), "Show on the lock screen", lk) {
+                    winnative::set_toasts_on_lock(!lk);
+                }
+                let snd = winnative::toast_sound();
+                if sw(ui, l.row(), "Play a sound", snd) {
+                    winnative::set_toast_sound(!snd);
                 }
                 l.note(ui, "Dynamic Notch's own banners follow Modules › Notifications.");
+                l.head(ui, "Apps");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) => {
+                        for e in v {
+                            let a = e.on == Some(true);
+                            if sw(ui, l.row(), &e.name, a) {
+                                winnative::set_toast_app(&e.key, !a);
+                                edit(&s.list, &e.key, |x| x.on = Some(!a));
+                            }
+                        }
+                    }
+                }
             }
             110 => {
                 l.head(ui, "Focus");
-                if link(ui, l.row(), "Focus session", "Start, length, alarms") {
-                    winset::open("ms-settings:focus");
+                let dnd = !winnative::toasts_on();
+                if sw(ui, l.row(), "Do Not Disturb", dnd) {
+                    winnative::set_toasts_on(dnd);
                 }
-                if link(ui, l.row(), "Do not disturb", "Turn on automatically") {
-                    winset::open("ms-settings:notifications");
-                }
+                l.note(ui, "Do Not Disturb silences every banner until you turn it off.");
+                l.note(ui, "Windows keeps its Focus schedules to its own screens: apps can't set them.");
             }
             111 => {
                 l.head(ui, "Lock Screen");
+                if btn(ui, l.row(), "Lock the PC", "Lock Now") {
+                    winnative::lock();
+                }
                 self.sleep_rows(ui, &mut l, &mut s);
-                for (t, u) in
-                    [("Lock screen", "ms-settings:lockscreen"), ("Screen saver", "control desk.cpl,,@screensaver")]
+                l.head(ui, "Screen saver");
+                let file = winnative::saver_file();
+                let name = if file.is_empty() || !winnative::saver_on() {
+                    "None".to_string()
+                } else {
+                    std::path::Path::new(&file).file_stem().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+                };
+                if link(ui, l.row(), "Screen saver", &name) {
+                    self.sys = Some(s);
+                    self.go(ui, 309, true);
+                    return l.y - l.top;
+                }
+                let waits = [60u32, 300, 600, 900, 1800];
+                let now = winnative::saver_wait();
+                let sel = waits.iter().position(|&w| w == now);
+                if let Some(i) = seg(ui, l.row(), "Start after", &["1 min", "5 min", "10 min", "15 min", "30 min"], sel)
                 {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                    winnative::set_saver_wait(waits[i]);
+                }
+                let sec = winnative::saver_secure();
+                if sw(ui, l.row(), "Ask for the password when it ends", sec) {
+                    winnative::set_saver_secure(!sec);
+                }
+                l.note(ui, "Windows keeps the lock screen's picture to itself: apps can't set it.");
+            }
+            309 => {
+                l.head(ui, "Screen Saver");
+                let cur = if winnative::saver_on() { winnative::saver_file() } else { String::new() };
+                if pick(ui, l.row(), "None", "", cur.is_empty()) {
+                    winnative::set_saver_file("");
+                }
+                for e in got(&s.list).unwrap_or_default() {
+                    let chosen = cur.eq_ignore_ascii_case(&e.key);
+                    if pick(ui, l.row(), &e.name, "", chosen) {
+                        winnative::set_saver_file(&e.key);
                     }
+                }
+                if !cur.is_empty() && btn(ui, l.row(), "See it now", "Preview") {
+                    let _ = winnative::start(&cur, &["/s"]);
                 }
             }
             112 => {
-                l.head(ui, "Security");
-                for (t, d, u) in [
-                    ("Windows Security", "Virus, firewall, device health", "windowsdefender:"),
-                    ("Firewall & network protection", "", "windowsdefender://network"),
-                    ("Find my device", "", "ms-settings:findmydevice"),
-                    ("Device encryption", "", "ms-settings:deviceencryption"),
-                    ("For developers", "", "ms-settings:developers"),
-                ] {
-                    if link(ui, l.row(), t, d) {
-                        winset::open(u);
+                l.head(ui, "Windows Security");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Asking Windows Security"),
+                    Some(v) => {
+                        for e in v {
+                            if let Some(profile) = e.key.strip_prefix("fw:") {
+                                let on = e.on == Some(true);
+                                if sw(ui, l.row(), &e.name, on) {
+                                    let p = profile.to_string();
+                                    Self::act(&mut s, move || {
+                                        if winnative::set_firewall(&p, !on) {
+                                            Ok("Firewall changed".into())
+                                        } else {
+                                            Err("The firewall wasn't changed".into())
+                                        }
+                                    });
+                                }
+                            } else {
+                                info(ui, l.row(), &e.name, &e.detail);
+                            }
+                        }
                     }
                 }
+                match btns(ui, l.row(), "Microsoft Defender", &["Quick Scan", "Update"]) {
+                    Some(0) => {
+                        self.say("Scanning… this can take a few minutes", true);
+                        Self::act(&mut s, || {
+                            if winnative::quick_scan() {
+                                Ok("Quick scan finished: no threats found".into())
+                            } else {
+                                Err("The scan found something or couldn't run: open Windows Security to see".into())
+                            }
+                        })
+                    }
+                    Some(_) => Self::act(&mut s, || {
+                        if winnative::update_protection() {
+                            Ok("Protection is up to date".into())
+                        } else {
+                            Err("Defender couldn't update just now".into())
+                        }
+                    }),
+                    None => {}
+                }
+                if s.act.is_some() {
+                    waiting(ui, &mut l, "Working on it");
+                }
                 l.head(ui, "Privacy");
-                for (t, u) in [
-                    ("Location", "ms-settings:privacy-location"),
-                    ("Camera", "ms-settings:privacy-webcam"),
-                    ("Microphone", "ms-settings:privacy-microphone"),
-                    ("Screenshots", "ms-settings:privacy-graphicscaptureprogrammatic"),
-                    ("Diagnostics & feedback", "ms-settings:privacy-feedback"),
-                    ("All privacy settings", "ms-settings:privacy"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                for (cap, name) in CAPS {
+                    let d = if winnative::consent(cap) { "Allowed" } else { "Off" };
+                    if link(ui, l.row(), name, d) {
+                        self.sys = Some(s);
+                        self.go_sel(ui, 310, cap);
+                        return l.y - l.top;
+                    }
+                }
+                l.head(ui, "General");
+                for (i, (name, ..)) in winnative::PRIVACY.iter().enumerate() {
+                    let on = winnative::privacy_flag(i);
+                    if sw(ui, l.row(), name, on) {
+                        winnative::set_privacy_flag(i, !on);
+                    }
+                }
+                l.head(ui, "For developers");
+                let dm = winnative::developer_mode();
+                if sw(ui, l.row(), "Developer Mode", dm) {
+                    Self::act(&mut s, move || {
+                        if winnative::set_developer_mode(!dm) {
+                            Ok("Developer Mode changed".into())
+                        } else {
+                            Err("Developer Mode wasn't changed".into())
+                        }
+                    });
+                }
+                l.note(ui, "Firewall and Developer Mode changes ask for Windows' permission first.");
+            }
+            310 => {
+                let cap = s.sel.clone();
+                let name = CAPS.iter().find(|c| c.0 == cap).map_or("this", |c| c.1);
+                l.head(ui, name);
+                let on = winnative::consent(&cap);
+                if sw(ui, l.row(), &format!("Let apps use your {}", name.to_lowercase()), on) {
+                    winnative::set_consent(&cap, !on);
+                }
+                let dk = winnative::consent_desktop(&cap);
+                if sw(ui, l.row(), "Let desktop apps use it", dk) {
+                    winnative::set_consent_desktop(&cap, !dk);
+                }
+                l.head(ui, "Apps");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) if v.is_empty() => info(ui, l.row(), "No app has asked yet", ""),
+                    Some(v) => {
+                        for e in v {
+                            let a = e.on == Some(true);
+                            if sw(ui, l.row(), &e.name, a) {
+                                winnative::set_consent_app(&cap, &e.key, !a);
+                                edit(&s.list, &e.key, |x| x.on = Some(!a));
+                            }
+                        }
                     }
                 }
             }
             113 => {
                 l.head(ui, "Users & Accounts");
                 info(ui, l.row(), "Signed in as", &std::env::var("USERNAME").unwrap_or_default());
-                for (t, u) in [
-                    ("Your info", "ms-settings:yourinfo"),
-                    ("Sign-in options", "ms-settings:signinoptions"),
-                    ("Other users", "ms-settings:otherusers"),
-                    ("Family", "ms-settings:family-group"),
-                    ("Email & accounts", "ms-settings:emailandaccounts"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                info(ui, l.row(), "Account type", if winnative::is_admin() { "Administrator" } else { "Standard" });
+                match btns(ui, l.row(), "This session", &["Lock", "Sign Out…"]) {
+                    Some(0) => winnative::lock(),
+                    Some(_) => Self::act(&mut s, || {
+                        if confirm("Sign out?", "Apps that are open will close. Save your work first.") {
+                            winnative::sign_out();
+                        }
+                        Ok(String::new())
+                    }),
+                    None => {}
+                }
+                l.head(ui, "Everyone");
+                if link(ui, l.row(), "Other Users", "") {
+                    self.sys = Some(s);
+                    self.go(ui, 319, true);
+                    return l.y - l.top;
+                }
+                l.note(ui, "Windows keeps passwords, PINs and family settings behind its own secure screens.");
+            }
+            319 => {
+                l.head(ui, "Accounts on this PC");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) => {
+                        for e in v {
+                            info(ui, l.row(), &e.name, &e.detail);
+                        }
                     }
                 }
             }
             114 => {
                 l.head(ui, "Windows Update");
-                if btn(ui, l.row(), "Windows", "Check for Updates") {
-                    winset::open("ms-settings:windowsupdate-action");
+                if winnative::restart_pending() && btn(ui, l.row(), "A restart finishes updating", "Restart Now…") {
+                    Self::act(&mut s, || {
+                        if confirm("Restart now?", "Apps that are open will close. Save your work first.") {
+                            winnative::restart();
+                        }
+                        Ok(String::new())
+                    });
                 }
-                for (t, u) in [
-                    ("Update history", "ms-settings:windowsupdate-history"),
-                    ("Advanced options", "ms-settings:windowsupdate-options"),
-                    ("Optional updates", "ms-settings:windowsupdate-optionalupdates"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Checking for updates"),
+                    Some(v) => {
+                        if let Some(e) = v.iter().find(|e| e.key == "!err") {
+                            info(ui, l.row(), "Windows Update", &e.name);
+                        } else if v.is_empty() {
+                            info(ui, l.row(), "Your PC is up to date", "");
+                        } else {
+                            for e in &v {
+                                let sz = if e.n > 0 { winnative::size(e.n as u64) } else { String::new() };
+                                info(ui, l.row(), &e.name, &sz);
+                            }
+                            if btn(ui, l.row(), &format!("{} waiting", v.len()), "Install Now") {
+                                self.say("Installing… Windows asks for permission first", true);
+                                Self::act(&mut s, || match winnative::install_updates() {
+                                    Some(0) => Ok("Updates installed".into()),
+                                    Some(3010) => Ok("Updates installed: restart to finish".into()),
+                                    Some(_) => Err("Some updates didn't install".into()),
+                                    None => Err("Not installed (permission wasn't given)".into()),
+                                });
+                            }
+                        }
+                        if s.act.is_some() {
+                            waiting(ui, &mut l, "Installing");
+                        } else if btn(ui, l.row(), "", "Check Again") {
+                            reread = true;
+                        }
                     }
+                }
+                if link(ui, l.row(), "Update History", "") {
+                    self.sys = Some(s);
+                    self.go(ui, 311, true);
+                    return l.y - l.top;
                 }
                 l.head(ui, "Dynamic Notch");
                 info(ui, l.row(), "Version", crate::updater::VERSION);
@@ -965,6 +2011,20 @@ impl Settings {
                     self.sys = Some(s);
                     self.go(ui, 0, true);
                     return l.y - l.top;
+                }
+            }
+            311 => {
+                l.head(ui, "Installed lately");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) if v.is_empty() => info(ui, l.row(), "Nothing yet", ""),
+                    Some(v) => {
+                        for e in v {
+                            let d =
+                                if e.on == Some(true) { e.detail.clone() } else { format!("Failed · {}", e.detail) };
+                            info(ui, l.row(), &e.name, &d);
+                        }
+                    }
                 }
             }
             115 => {
@@ -1002,16 +2062,31 @@ impl Settings {
                     reread = true;
                 }
                 l.head(ui, "Typing");
-                for (t, u) in [
-                    ("Text suggestions & autocorrect", "ms-settings:typing"),
-                    ("Language & region", "ms-settings:regionlanguage"),
-                    ("Input methods", "ms-settings:keyboard"),
-                    ("Emoji & more", "ms-settings:typing"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                let ts = winnative::text_suggestions();
+                if sw(ui, l.row(), "Show text suggestions", ts) {
+                    winnative::set_text_suggestions(!ts);
+                }
+                let ac = winnative::autocorrect();
+                if sw(ui, l.row(), "Correct spelling automatically", ac) {
+                    winnative::set_autocorrect(!ac);
+                }
+                if link(ui, l.row(), "Languages", "") {
+                    self.sys = Some(s);
+                    self.go(ui, 320, true);
+                    return l.y - l.top;
+                }
+            }
+            320 => {
+                l.head(ui, "Input languages");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) => {
+                        for e in v {
+                            info(ui, l.row(), &e.name, &e.detail);
+                        }
                     }
                 }
+                l.note(ui, "Switch between them with Windows + Space.");
             }
             116 => {
                 l.head(ui, "Mouse");
@@ -1030,6 +2105,11 @@ impl Settings {
                     winset::set_wheel_lines(1 + (v * 19.0).round() as u32);
                     reread = true;
                 }
+                let dc = winnative::double_click_ms();
+                let fdc = 1.0 - (dc.clamp(200, 900) - 200) as f32 / 700.0;
+                if let Some(v) = sl(ui, l.row(), "Double-click speed", fdc, &format!("{dc} ms")) {
+                    winnative::set_double_click_ms(200 + ((1.0 - v) * 700.0).round() as u32);
+                }
                 if sw(ui, l.row(), "Pointer acceleration", s.accel) {
                     winset::set_mouse_accel(!s.accel);
                     reread = true;
@@ -1038,11 +2118,10 @@ impl Settings {
                     winset::set_buttons_swapped(i == 1);
                     reread = true;
                 }
-                if link(ui, l.row(), "Pointer size & colour", "") {
-                    winset::open("ms-settings:easeofaccess-mousepointer");
-                }
-                if link(ui, l.row(), "More mouse settings", "") {
-                    winset::open("ms-settings:mousetouchpad");
+                l.head(ui, "Pointer");
+                let ps = winnative::pointer_size();
+                if let Some(v) = sl(ui, l.row(), "Pointer size", (ps - 1) as f32 / 14.0, &ps.to_string()) {
+                    winnative::set_pointer_size(1 + (v * 14.0).round() as u32);
                 }
             }
             117 => {
@@ -1106,9 +2185,43 @@ impl Settings {
                         None => info(ui, l.row(), "Trackpad", "No precision touchpad found"),
                     },
                 }
-                if link(ui, l.row(), "Gestures", "Three- and four-finger swipes") {
-                    winset::open("ms-settings:devices-touchpad");
+                l.head(ui, "More Gestures");
+                if link(ui, l.row(), "Gestures", "Three- and four-finger swipes and taps") {
+                    self.sys = Some(s);
+                    self.go(ui, 312, true);
+                    return l.y - l.top;
                 }
+            }
+            312 => {
+                l.head(ui, "Three fingers");
+                let swipe = ["Nothing", "Apps", "Desktops", "Volume"];
+                let tap = ["Nothing", "Search", "Alerts", "Play", "Middle"];
+                for (name, key, labels, def) in [
+                    ("Swipe", "ThreeFingerSlideEnabled", &swipe[..], 1u32),
+                    ("Tap", "ThreeFingerTapEnabled", &tap[..], 1),
+                ] {
+                    let v = winnative::gesture(key, def) as usize;
+                    if let Some(i) = seg(ui, l.row(), name, labels, Some(v.min(labels.len() - 1))) {
+                        winnative::set_gesture(key, i as u32);
+                        self.say("Saved: it applies the next time you sign in", true);
+                    }
+                }
+                l.head(ui, "Four fingers");
+                for (name, key, labels, def) in [
+                    ("Swipe", "FourFingerSlideEnabled", &swipe[..], 2u32),
+                    ("Tap", "FourFingerTapEnabled", &tap[..], 2),
+                ] {
+                    let v = winnative::gesture(key, def) as usize;
+                    if let Some(i) = seg(ui, l.row(), name, labels, Some(v.min(labels.len() - 1))) {
+                        winnative::set_gesture(key, i as u32);
+                        self.say("Saved: it applies the next time you sign in", true);
+                    }
+                }
+                l.note(
+                    ui,
+                    "Apps: switch apps and show them all. Desktops: switch desktops. Alerts: notification centre.",
+                );
+                l.note(ui, "Windows reads these when you sign in.");
             }
             118 => {
                 l.head(ui, "Vision");
@@ -1120,30 +2233,40 @@ impl Settings {
                     winset::set_transparency(!s.transp);
                     reread = true;
                 }
-                for (t, u) in [
-                    ("Text size", "ms-settings:easeofaccess-display"),
-                    ("Mouse pointer & touch", "ms-settings:easeofaccess-mousepointer"),
-                    ("Text cursor", "ms-settings:easeofaccess-cursor"),
-                    ("Magnifier", "ms-settings:easeofaccess-magnifier"),
-                    ("Colour filters", "ms-settings:easeofaccess-colorfilter"),
-                    ("Contrast themes", "ms-settings:easeofaccess-highcontrast"),
-                    ("Narrator", "ms-settings:easeofaccess-narrator"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                let ts = winnative::text_scale();
+                if let Some(v) = sl(ui, l.row(), "Text size", (ts - 100) as f32 / 125.0, &format!("{ts}%")) {
+                    winnative::set_text_scale(100 + (v * 125.0 / 5.0).round() as u32 * 5);
+                    self.say("Text size saved: some apps show it after you sign in again", true);
+                }
+                let cw = winnative::caret_width();
+                if let Some(v) = sl(ui, l.row(), "Text cursor thickness", (cw - 1) as f32 / 9.0, &format!("{cw} px")) {
+                    winnative::set_caret_width(1 + (v * 9.0).round() as u32);
+                }
+                let hc = winnative::high_contrast();
+                if sw(ui, l.row(), "High contrast", hc) {
+                    winnative::set_high_contrast(!hc);
+                }
+                for (i, (name, exe)) in [("Magnifier", "Magnify.exe"), ("Narrator", "Narrator.exe")].iter().enumerate()
+                {
+                    let on = s.helpers[i];
+                    if sw(ui, l.row(), name, on) {
+                        winnative::set_helper(exe, !on);
+                        s.helpers[i] = !on;
                     }
                 }
-                l.head(ui, "Hearing & Interaction");
-                for (t, u) in [
-                    ("Captions", "ms-settings:easeofaccess-closedcaptioning"),
-                    ("Audio", "ms-settings:easeofaccess-audio"),
-                    ("Speech", "ms-settings:easeofaccess-speechrecognition"),
-                    ("Keyboard", "ms-settings:easeofaccess-keyboard"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                l.head(ui, "Keyboard");
+                for (k, name) in [(0u8, "Sticky keys"), (1, "Filter keys"), (2, "Toggle keys")] {
+                    let on = winnative::keys_help(k);
+                    if sw(ui, l.row(), name, on) {
+                        winnative::set_keys_help(k, !on);
                     }
                 }
+                let osk = s.helpers[2];
+                if sw(ui, l.row(), "On-screen keyboard", osk) {
+                    winnative::set_helper("osk.exe", !osk);
+                    s.helpers[2] = !osk;
+                }
+                l.note(ui, "Sticky keys: press shortcuts one key at a time. Toggle keys: a sound for Caps Lock.");
             }
             119 => {
                 l.head(ui, "Drives");
@@ -1163,39 +2286,265 @@ impl Settings {
                     );
                 }
                 l.note(ui, "Free of the whole drive.");
-                for (t, u) in [
-                    ("Storage Sense", "ms-settings:storagesense"),
-                    ("Cleanup recommendations", "ms-settings:storagerecommendations"),
-                    ("Advanced storage settings", "ms-settings:storagesense"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                l.head(ui, "Storage");
+                let sense = winnative::storage_sense();
+                if sw(ui, l.row(), "Storage Sense", sense) {
+                    winnative::set_storage_sense(!sense);
+                }
+                l.note(ui, "Storage Sense clears temporary files and the Recycle Bin when space runs low.");
+                if link(ui, l.row(), "Clean Up", "Recycle Bin, temporary files") {
+                    self.sys = Some(s);
+                    self.go(ui, 313, true);
+                    return l.y - l.top;
+                }
+            }
+            313 => {
+                l.head(ui, "Clean Up");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Measuring"),
+                    Some(v) => {
+                        for e in v {
+                            let label = match e.key.as_str() {
+                                "bin" => "Empty…",
+                                "temp" => "Delete",
+                                _ => "Show",
+                            };
+                            let row = l.row();
+                            let hit = btns(ui, row, &e.name, &[label]);
+                            ui.p.text(
+                                &e.detail,
+                                Rect::new(row.x + row.w * 0.4, row.y, row.w * 0.3, row.h),
+                                &TextStyle::new(12.0, palette::TEXT_DIM),
+                            );
+                            if hit.is_some() {
+                                match e.key.as_str() {
+                                    "bin" => {
+                                        let o = self.hwnd.0;
+                                        Self::act(&mut s, move || {
+                                            if !confirm(
+                                                "Empty the Recycle Bin?",
+                                                "Everything in it will be deleted for good.",
+                                            ) {
+                                                return Ok(String::new());
+                                            }
+                                            if winnative::empty_bin(HWND(o as _)) {
+                                                Ok("Recycle Bin emptied".into())
+                                            } else {
+                                                Err("The Recycle Bin wasn't emptied".into())
+                                            }
+                                        });
+                                    }
+                                    "temp" => Self::act(&mut s, || {
+                                        let freed = winnative::clean_temp();
+                                        Ok(format!("{} freed (files in use were left)", winnative::size(freed)))
+                                    }),
+                                    _ => {
+                                        if let Ok(h) = std::env::var("USERPROFILE") {
+                                            let _ = winnative::shell(&format!(r"{h}\Downloads"), "");
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+                if s.act.is_some() {
+                    waiting(ui, &mut l, "Cleaning");
                 }
             }
             120 => {
                 l.head(ui, "Apps");
-                for (t, u) in [
-                    ("Installed apps", "ms-settings:appsfeatures"),
-                    ("Default apps", "ms-settings:defaultapps"),
-                    ("Startup apps", "ms-settings:startupapps"),
-                    ("Optional features", "ms-settings:optionalfeatures"),
-                    ("Apps for websites", "ms-settings:appsforwebsites"),
+                for (t, d, p) in [
+                    ("Installed Apps", "See, and remove, the apps on this PC", 314usize),
+                    ("Login Items", "Apps that open when you sign in", 316),
+                    ("Default Apps", "What opens links and files", 317),
                 ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                    if link(ui, l.row(), t, d) {
+                        self.sys = Some(s);
+                        self.go(ui, p, true);
+                        return l.y - l.top;
                     }
                 }
             }
+            314 => {
+                let row = l.row();
+                if self.field_row(ui, row, "Search", "Name or maker", false, "Clear") {
+                    self.sysf.clear();
+                }
+                let q = self.sysf.text().trim().to_lowercase();
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading the apps"),
+                    Some(v) => {
+                        let shown: Vec<&Entry> = v
+                            .iter()
+                            .filter(|e| {
+                                q.is_empty()
+                                    || e.name.to_lowercase().contains(&q)
+                                    || e.detail.to_lowercase().contains(&q)
+                            })
+                            .collect();
+                        l.head(ui, &format!("{} apps", shown.len()));
+                        for e in shown {
+                            let row = l.row();
+                            if !seen(row) {
+                                continue;
+                            }
+                            if ui.hovered(row) {
+                                ui.hot = true;
+                                ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(0.04));
+                            }
+                            icon_row(ui, row, &mut s, &e.path, &e.name, &e.detail);
+                            if e.n > 0 {
+                                ui.p.text(
+                                    &winnative::size(e.n as u64),
+                                    Rect::new(row.right() - 130.0, row.y, 96.0, row.h),
+                                    &TextStyle::new(12.0, palette::TEXT_DIM).right(),
+                                );
+                            }
+                            chevron(ui, row);
+                            if ui.clicked(row) {
+                                let n = e.name.clone();
+                                self.sys = Some(s);
+                                self.go_sel(ui, 315, &n);
+                                return l.y - l.top;
+                            }
+                        }
+                    }
+                }
+            }
+            315 => match got(&s.list) {
+                None => waiting(ui, &mut l, "Reading"),
+                Some(v) => match v.iter().find(|e| e.name == s.sel).cloned() {
+                    None => info(ui, l.row(), "This app is gone", ""),
+                    Some(e) => {
+                        l.head(ui, &e.name);
+                        let row = l.row();
+                        icon_row(ui, row, &mut s, &e.path, &e.name, &e.detail);
+                        if e.n > 0 {
+                            info(ui, l.row(), "Size", &winnative::size(e.n as u64));
+                        }
+                        if btn(ui, l.row(), "Remove this app", "Uninstall…") {
+                            let (name, cmd) = (e.name.clone(), e.key.clone());
+                            Self::act(&mut s, move || {
+                                if !confirm("Uninstall?", &format!("\"{name}\" and its files will be removed.")) {
+                                    return Ok(String::new());
+                                }
+                                if winnative::uninstall(&cmd) {
+                                    Ok(format!("{name}'s uninstaller has opened"))
+                                } else {
+                                    Err("The uninstaller didn't start".into())
+                                }
+                            });
+                        }
+                        l.note(ui, "The app's own uninstaller finishes the job (it may ask a question or two).");
+                    }
+                },
+            },
+            316 => {
+                l.head(ui, "Open at Login");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) if v.is_empty() => info(ui, l.row(), "Nothing opens when you sign in", ""),
+                    Some(v) => {
+                        for e in v {
+                            let row = l.row();
+                            icon_row(ui, row, &mut s, &e.path, &e.name, &e.detail);
+                            let on = e.on == Some(true);
+                            let r = Rect::new(row.right() - 58.0, row.y, 48.0, row.h);
+                            let accent = ui.accent;
+                            if switch(ui, r, on, accent) {
+                                let k = e.key.clone();
+                                if k.starts_with("hklm:") {
+                                    edit(&s.list, &k, |x| x.on = Some(!on));
+                                    Self::act(&mut s, move || {
+                                        if winnative::set_login_item(&k, !on) {
+                                            Ok("Changed".into())
+                                        } else {
+                                            Err("Not changed (permission wasn't given)".into())
+                                        }
+                                    });
+                                } else if winnative::set_login_item(&k, !on) {
+                                    edit(&s.list, &k, |x| x.on = Some(!on));
+                                }
+                            }
+                        }
+                    }
+                }
+                l.note(ui, "Items for everyone on this PC ask for Windows' permission to change.");
+            }
+            317 => {
+                l.head(ui, "Default Apps");
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) => {
+                        for e in v {
+                            if link(ui, l.row(), &e.name, &e.detail) {
+                                let (k, o) = (e.key.clone(), self.hwnd.0);
+                                Self::act(&mut s, move || {
+                                    unsafe {
+                                        let _ = windows::Win32::System::Com::CoInitializeEx(
+                                            None,
+                                            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                                        );
+                                    }
+                                    winnative::choose_default(HWND(o as _), &k);
+                                    Ok(String::new())
+                                });
+                            }
+                        }
+                    }
+                }
+                l.note(ui, "Windows protects these choices: it asks you itself, so no app can take them over.");
+            }
             121 => {
                 l.head(ui, "Date & Time");
-                for (t, u) in [
-                    ("Date, time & time zone", "ms-settings:dateandtime"),
-                    ("Region & format", "ms-settings:regionformatting"),
-                    ("Language", "ms-settings:regionlanguage"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                info(ui, l.row(), "Now", &now_text());
+                let tz = winnative::time_zone();
+                let tzn = got(&s.list)
+                    .and_then(|v| v.into_iter().find(|e| e.key == tz).map(|e| e.name))
+                    .unwrap_or(tz.clone());
+                if link(ui, l.row(), "Time zone", &tzn) {
+                    self.sys = Some(s);
+                    self.go(ui, 318, true);
+                    return l.y - l.top;
+                }
+                let h24 = winnative::clock_24h();
+                if sw(ui, l.row(), "24-hour time", h24) {
+                    winnative::set_clock_24h(!h24);
+                }
+                if btn(ui, l.row(), "Set the time from the internet", "Sync Now") {
+                    Self::act(&mut s, || {
+                        if winnative::sync_time() {
+                            Ok("The time is right".into())
+                        } else {
+                            Err("The time server didn't answer".into())
+                        }
+                    });
+                }
+                info(ui, l.row(), "Region", &winnative::region());
+            }
+            318 => {
+                l.head(ui, "Time Zone");
+                let tz = winnative::time_zone();
+                match got(&s.list) {
+                    None => waiting(ui, &mut l, "Reading"),
+                    Some(v) => {
+                        for e in v {
+                            let row = l.row();
+                            if !seen(row) {
+                                continue;
+                            }
+                            if pick(ui, row, &e.name, "", e.key == tz) && e.key != tz {
+                                let id = e.key.clone();
+                                Self::act(&mut s, move || {
+                                    if winnative::set_time_zone(&id) {
+                                        Ok("Time zone changed".into())
+                                    } else {
+                                        Err("Windows didn't change the time zone".into())
+                                    }
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1203,6 +2552,13 @@ impl Settings {
                 // About This PC
                 if let Some(a) = s.about.clone() {
                     l.head(ui, &a.name);
+                    let (maker, model, bios) = s.hw.clone();
+                    if !maker.is_empty() {
+                        info(ui, l.row(), "Made by", &maker);
+                    }
+                    if !model.is_empty() {
+                        info(ui, l.row(), "Model", &model);
+                    }
                     info(ui, l.row(), "Windows", &a.windows);
                     info(ui, l.row(), "Version", &a.version);
                     info(ui, l.row(), "Processor", &a.cpu);
@@ -1217,25 +2573,157 @@ impl Settings {
                             &format!("{} free of {}", gb(total - used), gb(*total)),
                         );
                     }
+                    if !bios.is_empty() {
+                        info(ui, l.row(), "Firmware", &bios);
+                    }
                 }
-                l.head(ui, "More");
-                for (t, u) in [
-                    ("About", "ms-settings:about"),
-                    ("Rename this PC", "ms-settings:about"),
-                    ("System information", "msinfo32"),
-                    ("Device Manager", "devmgmt.msc"),
-                ] {
-                    if link(ui, l.row(), t, "") {
-                        winset::open(u);
+                l.head(ui, "Name");
+                let row = l.row();
+                if self.field_row(ui, row, "PC name", "A new name", false, "Rename…") {
+                    let n = self.sysf.text().trim().to_string();
+                    if n.is_empty() || n.len() > 15 || n.contains(' ') {
+                        self.say("Use up to 15 letters, numbers or hyphens, with no spaces", false);
+                    } else {
+                        Self::act(&mut s, move || {
+                            if winnative::rename_pc(&n) {
+                                Ok(format!("Renamed to {n}: restart to finish"))
+                            } else {
+                                Err("Not renamed (permission wasn't given, or the name isn't allowed)".into())
+                            }
+                        });
+                    }
+                }
+                l.note(ui, "Renaming asks for Windows' permission, and finishes after a restart.");
+            }
+        }
+        if reread {
+            let sel = std::mem::take(&mut s.sel);
+            s = Sys::read(self.tab, sel);
+        }
+        self.sys = Some(s);
+        l.y - l.top + 8.0
+    }
+
+    /// The Wi-Fi or Bluetooth switch (its state is asked on a thread).
+    fn radio_row(&mut self, ui: &mut Ui, l: &mut Lay, s: &mut Sys, k: usize, name: &str, state: Option<bool>) {
+        let row = l.row();
+        match state {
+            Some(on) => {
+                if sw(ui, row, name, on) {
+                    let r = s.radios.clone();
+                    if let Ok(mut g) = r.lock() {
+                        g[k] = Some(!on);
+                    }
+                    std::thread::spawn(move || {
+                        use crate::sys::radio::{is_on, set_on};
+                        use windows::Devices::Radios::RadioKind;
+                        let kind = if k == 0 { RadioKind::WiFi } else { RadioKind::Bluetooth };
+                        set_on(kind, !on);
+                        let now = is_on(kind);
+                        if let Ok(mut g) = r.lock() {
+                            g[k] = now;
+                        }
+                    });
+                    if !on {
+                        // switched on: look for networks or devices once it is up
+                        s.later_read = Some(Instant::now());
+                    }
+                    ui.animate_slow();
+                }
+            }
+            None => {
+                if s.radios_read() {
+                    info(ui, row, name, "Not found");
+                } else {
+                    info(ui, row, name, "…");
+                    ui.animate_slow();
+                }
+            }
+        }
+        if s.later_read.is_some_and(|t| t.elapsed().as_secs_f32() > 2.5) {
+            s.later_read = None;
+            s.list = Sys::list_for(self.tab, &s.sel);
+        } else if s.later_read.is_some() {
+            ui.animate_slow();
+        }
+    }
+
+    /// The playback (or recording) devices, the one in use ticked; a click makes another the one in use.
+    fn device_rows(&mut self, ui: &mut Ui, l: &mut Lay, s: &mut Sys, input: bool) {
+        let j = if input { &s.list2 } else { &s.list };
+        match got(j) {
+            None => waiting(ui, l, "Reading the devices"),
+            Some(v) if v.is_empty() => info(ui, l.row(), "No devices", ""),
+            Some(v) => {
+                for e in v {
+                    let on = e.on == Some(true);
+                    if pick(ui, l.row(), &e.name, "", on) && !on {
+                        crate::modules::osd::use_device(e.key.clone());
+                        if let Some(j) = j {
+                            if let Ok(mut g) = j.lock() {
+                                if let Some(list) = g.as_mut() {
+                                    for x in list.iter_mut() {
+                                        x.on = Some(x.key == e.key);
+                                    }
+                                }
+                            }
+                        }
+                        self.say(&format!("Now using {}", e.name), true);
                     }
                 }
             }
         }
-        if reread {
-            s = Sys::read(self.tab);
+    }
+
+    /// Show a display another way; it goes back by itself in 15 seconds unless it is kept.
+    fn change_display(&mut self, s: &mut Sys, i: usize, w: u32, h: u32, hz: u32) {
+        let Some(d) = s.displays.get(i).cloned() else { return };
+        if !winnative::set_display(&d.device, w, h, hz) {
+            self.say("The display can't show that", false);
+            return;
         }
-        self.sys = Some(s);
-        l.y - l.top + 8.0
+        let kept = Arc::new(AtomicBool::new(false));
+        let k2 = kept.clone();
+        let (dev, ow, oh, ohz) = (d.device.clone(), d.w, d.h, d.hz);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            if !k2.load(Ordering::Relaxed) {
+                winnative::set_display(&dev, ow, oh, ohz);
+            }
+        });
+        REVERT.with(|r| *r.borrow_mut() = Some((kept, Instant::now(), d.device.clone(), d.w, d.h, d.hz)));
+        s.displays = winnative::displays();
+    }
+
+    /// "Keep these settings?" while a display change waits to be kept.
+    fn revert_row(&mut self, ui: &mut Ui, l: &mut Lay) {
+        let Some((kept, at, dev, ow, oh, ohz)) = REVERT.with(|r| r.borrow().clone()) else { return };
+        let left = 15.0 - at.elapsed().as_secs_f32();
+        if left <= 0.0 || kept.load(Ordering::Relaxed) {
+            REVERT.with(|r| *r.borrow_mut() = None);
+            if let Some(s) = self.sys.as_mut() {
+                s.displays = winnative::displays();
+            }
+            return;
+        }
+        l.head(ui, "Keep these display settings?");
+        match btns(ui, l.row(), &format!("Going back in {} s", left.ceil() as u32), &["Go Back", "Keep"]) {
+            Some(1) => {
+                kept.store(true, Ordering::Relaxed);
+                REVERT.with(|r| *r.borrow_mut() = None);
+            }
+            Some(_) => {
+                // put it back now (and the thread then has nothing to do)
+                kept.store(true, Ordering::Relaxed);
+                REVERT.with(|r| *r.borrow_mut() = None);
+                winnative::set_display(&dev, ow, oh, ohz);
+                if let Some(s) = self.sys.as_mut() {
+                    s.displays = winnative::displays();
+                }
+            }
+            None => {}
+        }
+        ui.animate_slow();
     }
 
     /// Screen off and sleep, plugged in and on battery (Battery and Lock Screen).
@@ -1263,30 +2751,540 @@ impl Settings {
     }
 }
 
-/// A sidebar symbol: a rounded square in its colour (a soft light from the top) with a white symbol on it.
+/// The date and time now, as Windows writes them for this region.
+fn now_text() -> String {
+    use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_LONGDATE, TIME_NOSECONDS};
+    unsafe {
+        let mut d = [0u16; 80];
+        let mut t = [0u16; 40];
+        let nd = GetDateFormatEx(PCWSTR::null(), DATE_LONGDATE, None, PCWSTR::null(), Some(&mut d), PCWSTR::null());
+        let nt = GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut t));
+        let ds = String::from_utf16_lossy(&d[..(nd.max(1) - 1) as usize]);
+        let ts = String::from_utf16_lossy(&t[..(nt.max(1) - 1) as usize]);
+        format!("{ds}  {ts}")
+    }
+}
+
+/// The signal of a Wi-Fi network: Apple's fan of arcs, the bars it has in white, the rest faint.
+fn wifi_bars(ui: &mut Ui, row: Rect, bars: i64) {
+    let (cx, cy) = (row.x + 22.0, row.cy() + 5.0);
+    let lit = (bars.clamp(0, 4) as f32 / 4.0 * 3.0).ceil() as i32;
+    for (k, rad) in [(1, 0.0f32), (2, 6.0), (3, 11.0)] {
+        let c = if k <= lit.max(1) { palette::TEXT } else { palette::TEXT.with_a(0.22) };
+        if rad == 0.0 {
+            ui.p.fill_circle(cx, cy - 1.0, 1.9, c);
+        } else if let Some(g) = ui.p.path(|b| {
+            b.arc_stroke(cx, cy, rad, (-45.0f32).to_radians(), 90.0f32.to_radians(), 2.2);
+        }) {
+            ui.p.fill_geometry(&g, c);
+        }
+    }
+}
+
+fn lock_glyph(ui: &mut Ui, cx: f32, cy: f32) {
+    let c = palette::TEXT_DIM;
+    if let Some(g) = ui.p.path(|b| b.arc_stroke(cx, cy - 2.0, 3.2, (-90.0f32).to_radians(), 180.0f32.to_radians(), 1.6))
+    {
+        ui.p.fill_geometry(&g, c);
+    }
+    ui.p.fill_rounded(Rect::new(cx - 4.6, cy - 1.8, 9.2, 7.0), 1.6, c);
+}
+
+fn chevron(ui: &mut Ui, row: Rect) {
+    let (cx, cy) = (row.right() - 18.0, row.cy());
+    let c = palette::TEXT_FAINT;
+    ui.p.line(cx - 3.0, cy - 5.0, cx + 2.0, cy, 1.6, c);
+    ui.p.line(cx + 2.0, cy, cx - 3.0, cy + 5.0, 1.6, c);
+}
+
+/// p591: a sidebar symbol as Apple draws them: a squircle (smooth corners) in its colour, lit a little from the top,
+/// with a filled white glyph drawn for it. Holes in a glyph are painted with the squircle's own gradient, so they
+/// show the colour under them exactly.
 fn symbol(ui: &mut Ui, r: Rect, g: G, col: Color) {
     let flip = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
-    if let Some(geo) = ui.p.path(|b| b.rounded_rect(r, 5.5, false)) {
-        let top = col.lerp(Color::white(1.0), 0.16);
-        ui.p.fill_geometry_vgrad(&geo, r.y, r.bottom(), &[(0.0, top), (1.0, col)]);
+    let stops = [(0.0, col.lerp(Color::white(1.0), 0.20)), (1.0, col.lerp(Color::black(1.0), 0.06))];
+    if let Some(geo) = ui.p.path(|b| b.smooth_rounded_rect(r, r.w * 0.235)) {
+        ui.p.fill_geometry_vgrad(&geo, r.y, r.bottom(), &stops);
     }
-    ui.p.stroke_rounded(r.inset(0.5), 5.0, 1.0, Color::white(0.10));
-    let w = Color::white(1.0);
-    match g {
-        G::I(icon) => ui.p.icon_keep(icon, r.inset(4.5), w),
-        G::Pad => {
-            let p = Rect::new(r.x + 4.5, r.y + 5.5, r.w - 9.0, r.h - 11.0);
-            ui.p.stroke_rounded(p, 2.5, 1.4, w);
-            ui.p.line(p.cx(), p.bottom() - 3.4, p.cx(), p.bottom() - 0.8, 1.2, w);
+    let gl = Glyph { r, stops };
+    gl.draw(ui, g);
+    crate::gfx::set_grey_flip(flip);
+}
+
+struct Glyph {
+    r: Rect,
+    stops: [(f32, Color); 2],
+}
+
+const W: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+
+impl Glyph {
+    /// A point in the symbol's square (0–1 across and down).
+    fn p(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.r.x + x * self.r.w, self.r.y + y * self.r.h)
+    }
+    fn s(&self, v: f32) -> f32 {
+        v * self.r.w
+    }
+    fn rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+        let (a, b) = self.p(x0, y0);
+        let (c, d) = self.p(x1, y1);
+        Rect::new(a, b, c - a, d - b)
+    }
+    fn fill(&self, ui: &mut Ui, build: impl FnOnce(&crate::gfx::PathBuilder)) {
+        if let Some(geo) = ui.p.path(build) {
+            ui.p.fill_geometry(&geo, W);
         }
-        G::Person => {
-            let (cx, cy) = (r.cx(), r.cy());
-            ui.p.fill_circle(cx, cy - 3.2, 2.9, w);
-            if let Some(geo) = ui.p.path(|b| b.rounded_rect(Rect::new(cx - 5.6, cy + 1.2, 11.2, 6.2), 3.1, false)) {
-                ui.p.fill_geometry_vgrad(&geo, cy, cy + 8.0, &[(0.0, w), (1.0, w)]);
+    }
+    fn fill_c(&self, ui: &mut Ui, c: Color, build: impl FnOnce(&crate::gfx::PathBuilder)) {
+        if let Some(geo) = ui.p.path(build) {
+            ui.p.fill_geometry(&geo, c);
+        }
+    }
+    /// Cut a hole: paint the squircle's colour back.
+    fn hole(&self, ui: &mut Ui, build: impl FnOnce(&crate::gfx::PathBuilder)) {
+        if let Some(geo) = ui.p.path(build) {
+            ui.p.fill_geometry_vgrad(&geo, self.r.y, self.r.bottom(), &self.stops);
+        }
+    }
+    fn rr(&self, ui: &mut Ui, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32) {
+        let r = self.rect(x0, y0, x1, y1);
+        let rad = self.s(rad);
+        self.fill(ui, |b| b.rounded_rect(r, rad, true));
+    }
+    fn rr_hole(&self, ui: &mut Ui, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32) {
+        let r = self.rect(x0, y0, x1, y1);
+        let rad = self.s(rad);
+        self.hole(ui, |b| b.rounded_rect(r, rad, true));
+    }
+    fn dot(&self, ui: &mut Ui, x: f32, y: f32, rad: f32) {
+        let (cx, cy) = self.p(x, y);
+        let rad = self.s(rad);
+        self.fill(ui, |b| b.circle(cx, cy, rad, true));
+    }
+    fn dot_hole(&self, ui: &mut Ui, x: f32, y: f32, rad: f32) {
+        let (cx, cy) = self.p(x, y);
+        let rad = self.s(rad);
+        self.hole(ui, |b| b.circle(cx, cy, rad, true));
+    }
+    /// A thick line with round ends.
+    fn bar(&self, ui: &mut Ui, x0: f32, y0: f32, x1: f32, y1: f32, w: f32) {
+        let (a, b) = self.p(x0, y0);
+        let (c, d) = self.p(x1, y1);
+        let w = self.s(w);
+        ui.p.line(a, b, c, d, w, W);
+        ui.p.fill_circle(a, b, w * 0.5, W);
+        ui.p.fill_circle(c, d, w * 0.5, W);
+    }
+    fn bar_hole(&self, ui: &mut Ui, x0: f32, y0: f32, x1: f32, y1: f32, w: f32) {
+        let (a, b) = self.p(x0, y0);
+        let (c, d) = self.p(x1, y1);
+        let h = self.s(w) * 0.5;
+        let len = ((c - a).powi(2) + (d - b).powi(2)).sqrt().max(0.001);
+        let (nx, ny) = (-(d - b) / len * h, (c - a) / len * h);
+        self.hole(ui, |pb| {
+            pb.move_to(a + nx, b + ny);
+            pb.line_to(c + nx, d + ny);
+            pb.line_to(c - nx, d - ny);
+            pb.line_to(a - nx, b - ny);
+            pb.close();
+            pb.circle(a, b, h, true);
+            pb.circle(c, d, h, true);
+        });
+    }
+    /// A thick arc (angles clockwise from twelve o'clock, in degrees).
+    fn arc(&self, ui: &mut Ui, x: f32, y: f32, rad: f32, from: f32, sweep: f32, w: f32) {
+        let (cx, cy) = self.p(x, y);
+        let (rad, w) = (self.s(rad), self.s(w));
+        self.fill(ui, |b| b.arc_stroke(cx, cy, rad, from.to_radians(), sweep.to_radians(), w));
+    }
+    fn poly(&self, ui: &mut Ui, pts: &[(f32, f32)], round: f32) {
+        let pts: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| self.p(x, y)).collect();
+        let round = self.s(round);
+        self.fill(ui, |b| b.rounded_poly(&pts, round));
+    }
+
+    fn draw(&self, ui: &mut Ui, g: G) {
+        match g {
+            G::Gear => {
+                let (cx, cy) = self.p(0.5, 0.5);
+                let (ri, ro) = (self.s(0.27), self.s(0.37));
+                let mut pts = Vec::new();
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                    for (da, rr) in [(-0.30f32, ri), (-0.17, ro), (0.17, ro), (0.30, ri)] {
+                        pts.push((cx + rr * (a + da).sin(), cy - rr * (a + da).cos()));
+                    }
+                }
+                let round = self.s(0.03);
+                self.fill(ui, |b| b.rounded_poly(&pts, round));
+                self.dot_hole(ui, 0.5, 0.5, 0.11);
+            }
+            G::Arrows => {
+                // two arrows chasing round a circle
+                self.arc(ui, 0.5, 0.5, 0.25, 20.0, 140.0, 0.085);
+                self.arc(ui, 0.5, 0.5, 0.25, 200.0, 140.0, 0.085);
+                let (c, s) = (0.5, 0.25);
+                // heads at the ends of the arcs (160° and 340°)
+                for (deg, dir) in [(160.0f32, 1.0f32), (340.0, 1.0)] {
+                    let a = deg.to_radians();
+                    let (x, y) = (c + s * a.sin(), c - s * a.cos());
+                    let (tx, ty) = (a.cos() * dir, a.sin() * dir);
+                    let (nx, ny) = (a.sin(), -a.cos());
+                    self.poly(
+                        ui,
+                        &[
+                            (x + tx * 0.13, y + ty * 0.13),
+                            (x + nx * 0.09, y + ny * 0.09),
+                            (x - nx * 0.09, y - ny * 0.09),
+                        ],
+                        0.015,
+                    );
+                }
+            }
+            G::Palette => {
+                let (cx, cy) = self.p(0.5, 0.5);
+                let rad = self.s(0.32);
+                self.fill(ui, |b| b.circle(cx, cy, rad, true));
+                self.dot_hole(ui, 0.66, 0.66, 0.08);
+                for (x, y) in [(0.36, 0.40), (0.50, 0.32), (0.64, 0.40), (0.34, 0.56)] {
+                    self.dot_hole(ui, x, y, 0.052);
+                }
+            }
+            G::Notch => {
+                self.rr(ui, 0.14, 0.24, 0.86, 0.76, 0.08);
+                self.rr_hole(ui, 0.39, 0.24, 0.61, 0.33, 0.045);
+                self.rr_hole(ui, 0.39, 0.24, 0.61, 0.29, 0.0);
+            }
+            G::House => {
+                self.poly(
+                    ui,
+                    &[(0.5, 0.18), (0.84, 0.48), (0.74, 0.48), (0.74, 0.8), (0.26, 0.8), (0.26, 0.48), (0.16, 0.48)],
+                    0.03,
+                );
+                self.rr_hole(ui, 0.44, 0.58, 0.56, 0.8, 0.03);
+            }
+            G::Dots => {
+                for (x, y) in [(0.34, 0.34), (0.66, 0.34), (0.34, 0.66), (0.66, 0.66)] {
+                    self.dot(ui, x, y, 0.12);
+                }
+            }
+            G::List => {
+                for y in [0.31, 0.5, 0.69] {
+                    self.dot(ui, 0.27, y, 0.055);
+                    self.bar(ui, 0.41, y, 0.76, y, 0.085);
+                }
+            }
+            G::Tiles => {
+                self.rr(ui, 0.18, 0.2, 0.47, 0.8, 0.07);
+                self.rr(ui, 0.53, 0.2, 0.82, 0.47, 0.07);
+                self.rr(ui, 0.53, 0.53, 0.82, 0.8, 0.07);
+            }
+            G::Weather => {
+                // a sun behind a cloud
+                for k in 0..8 {
+                    let a = (k as f32 * 45.0).to_radians();
+                    let (x, y) = (0.6 + 0.2 * a.sin(), 0.38 - 0.2 * a.cos());
+                    let (x1, y1) = (0.6 + 0.26 * a.sin(), 0.38 - 0.26 * a.cos());
+                    self.bar(ui, x, y, x1, y1, 0.05);
+                }
+                self.dot(ui, 0.6, 0.38, 0.13);
+                let cloud = Color::white(1.0);
+                let (a, b) = self.p(0.36, 0.6);
+                let (c, d) = self.p(0.54, 0.54);
+                let (e, f) = self.p(0.68, 0.63);
+                let base = self.rect(0.2, 0.6, 0.8, 0.76);
+                let (r1, r2, r3, rb) = (self.s(0.15), self.s(0.17), self.s(0.12), self.s(0.08));
+                // the cloud's edge, then the cloud
+                self.hole(ui, |p| {
+                    p.circle(a, b, r1 + self.s(0.04), true);
+                    p.circle(c, d, r2 + self.s(0.04), true);
+                    p.circle(e, f, r3 + self.s(0.04), true);
+                });
+                self.fill_c(ui, cloud, |p| {
+                    p.circle(a, b, r1, true);
+                    p.circle(c, d, r2, true);
+                    p.circle(e, f, r3, true);
+                    p.rounded_rect(base, rb, true);
+                });
+            }
+            G::Orb => {
+                let (cx, cy) = self.p(0.5, 0.5);
+                let rad = self.s(0.32);
+                if let Some(geo) = ui.p.path(|b| b.circle(cx, cy, rad, true)) {
+                    ui.p.fill_geometry_hgrad(
+                        &geo,
+                        cx - rad,
+                        cx + rad,
+                        &[
+                            (0.0, Color::hex(0xFF375F)),
+                            (0.35, Color::hex(0xBF5AF2)),
+                            (0.7, Color::hex(0x0A84FF)),
+                            (1.0, Color::hex(0x5AC8FA)),
+                        ],
+                    );
+                    ui.p.fill_geometry_vgrad(
+                        &geo,
+                        cy - rad,
+                        cy + rad,
+                        &[(0.0, Color::white(0.45)), (0.45, Color::white(0.0)), (1.0, Color::black(0.15))],
+                    );
+                }
+            }
+            G::Magnifier => {
+                self.arc(ui, 0.44, 0.44, 0.19, 0.0, 359.9, 0.09);
+                self.bar(ui, 0.58, 0.58, 0.77, 0.77, 0.11);
+            }
+            G::Toggles => {
+                self.rr(ui, 0.16, 0.24, 0.84, 0.46, 0.11);
+                self.dot_hole(ui, 0.73, 0.35, 0.075);
+                self.rr(ui, 0.16, 0.54, 0.84, 0.76, 0.11);
+                self.rr_hole(ui, 0.19, 0.57, 0.81, 0.73, 0.08);
+                self.dot(ui, 0.27, 0.65, 0.075);
+            }
+            G::Dock => {
+                self.rr(ui, 0.14, 0.22, 0.86, 0.78, 0.07);
+                self.rr_hole(ui, 0.28, 0.63, 0.72, 0.72, 0.035);
+                for x in [0.36, 0.46, 0.56, 0.64] {
+                    self.dot(ui, x, 0.675, 0.025);
+                }
+            }
+            G::Drop => {
+                let s: f32 = 0.2;
+                let (top, c): ((f32, f32), (f32, f32)) = ((0.5, 0.17), (0.5, 0.6));
+                let d = c.1 - top.1;
+                let phi = (s / d).acos();
+                let (lx, ly) = (c.0 - s * phi.sin(), c.1 - s * phi.cos());
+                let (rx, _) = (c.0 + s * phi.sin(), ly);
+                let (a, b) = self.p(top.0, top.1);
+                let (l0, l1) = self.p(lx, ly);
+                let (r0, r1) = self.p(rx, ly);
+                let rad = self.s(s);
+                self.fill(ui, |p| {
+                    p.move_to(a, b);
+                    p.line_to(l0, l1);
+                    p.arc_to_ex(r0, r1, rad, false, true);
+                    p.close();
+                });
+                // a highlight inside
+                self.arc(ui, 0.5, 0.6, 0.12, 215.0, 55.0, 0.04);
+            }
+            G::Circles => {
+                for (x, y) in [(0.5, 0.37), (0.38, 0.6), (0.62, 0.6)] {
+                    let (cx, cy) = self.p(x, y);
+                    let rad = self.s(0.18);
+                    self.fill_c(ui, Color::white(0.62), |b| b.circle(cx, cy, rad, true));
+                }
+            }
+            G::Command => {
+                let st = TextStyle::new(self.s(0.62), W).semibold().center();
+                let r = self.rect(0.0, -0.04, 1.0, 1.0);
+                ui.p.text("\u{2318}", r, &st);
+            }
+            G::Ring => {
+                for k in 0..4 {
+                    self.arc(ui, 0.5, 0.5, 0.25, k as f32 * 90.0 + 12.0, 66.0, 0.11);
+                }
+                self.dot(ui, 0.5, 0.5, 0.07);
+            }
+            G::Wifi => {
+                self.arc(ui, 0.5, 0.74, 0.43, -45.0, 90.0, 0.095);
+                self.arc(ui, 0.5, 0.74, 0.27, -45.0, 90.0, 0.095);
+                let (cx, cy) = self.p(0.5, 0.74);
+                let rr = self.s(0.13);
+                // the small wedge at the bottom
+                self.fill(ui, |b| {
+                    b.move_to(cx, cy);
+                    let a = (-45.0f32).to_radians();
+                    b.line_to(cx + rr * a.sin(), cy - rr * a.cos());
+                    let a2 = 45.0f32.to_radians();
+                    b.arc_to(cx + rr * a2.sin(), cy - rr * a2.cos(), rr, true);
+                    b.close();
+                });
+            }
+            G::Rune => {
+                let w = 0.075;
+                self.bar(ui, 0.5, 0.17, 0.5, 0.83, w);
+                self.bar(ui, 0.5, 0.17, 0.69, 0.34, w);
+                self.bar(ui, 0.69, 0.34, 0.31, 0.66, w);
+                self.bar(ui, 0.5, 0.83, 0.69, 0.66, w);
+                self.bar(ui, 0.69, 0.66, 0.31, 0.34, w);
+            }
+            G::Globe => {
+                self.arc(ui, 0.5, 0.5, 0.29, 0.0, 359.9, 0.07);
+                // the meridian: an ellipse's outline
+                let (cx, cy) = self.p(0.5, 0.5);
+                let (rx, ry, t) = (self.s(0.13), self.s(0.29), self.s(0.07));
+                let k = 0.5523;
+                let ell = |b: &crate::gfx::PathBuilder, rx: f32, ry: f32| {
+                    b.move_to(cx, cy - ry);
+                    b.cubic_to(cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy);
+                    b.cubic_to(cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry);
+                    b.cubic_to(cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy);
+                    b.cubic_to(cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry);
+                    b.close();
+                };
+                self.fill(ui, |b| ell(b, rx + t * 0.5, ry));
+                self.hole(ui, |b| ell(b, (rx - t * 0.5).max(0.5), ry - t));
+                self.bar(ui, 0.22, 0.5, 0.78, 0.5, 0.06);
+                self.bar(ui, 0.27, 0.36, 0.73, 0.36, 0.05);
+                self.bar(ui, 0.27, 0.64, 0.73, 0.64, 0.05);
+            }
+            G::Battery => {
+                self.rr(ui, 0.14, 0.33, 0.78, 0.67, 0.09);
+                self.rr_hole(ui, 0.19, 0.38, 0.73, 0.62, 0.055);
+                self.rr(ui, 0.23, 0.42, 0.56, 0.58, 0.035);
+                self.rr(ui, 0.8, 0.43, 0.86, 0.57, 0.025);
+            }
+            G::HalfMoon => {
+                self.arc(ui, 0.5, 0.5, 0.27, 0.0, 359.9, 0.07);
+                let (cx, cy) = self.p(0.5, 0.5);
+                let rad = self.s(0.27);
+                self.fill(ui, |b| {
+                    b.move_to(cx, cy - rad);
+                    b.arc_to(cx, cy + rad, rad, false);
+                    b.close();
+                });
+            }
+            G::Picture => {
+                self.rr(ui, 0.14, 0.22, 0.86, 0.78, 0.08);
+                self.rr_hole(ui, 0.2, 0.28, 0.8, 0.72, 0.04);
+                self.poly(ui, &[(0.2, 0.72), (0.43, 0.44), (0.58, 0.62), (0.66, 0.53), (0.8, 0.72)], 0.02);
+                self.dot(ui, 0.66, 0.39, 0.06);
+            }
+            G::Monitor => {
+                self.rr(ui, 0.14, 0.2, 0.86, 0.64, 0.06);
+                self.rr(ui, 0.45, 0.62, 0.55, 0.75, 0.0);
+                self.rr(ui, 0.32, 0.74, 0.68, 0.8, 0.03);
+            }
+            G::Speaker => {
+                self.poly(ui, &[(0.16, 0.4), (0.3, 0.4), (0.48, 0.24), (0.48, 0.76), (0.3, 0.6), (0.16, 0.6)], 0.035);
+                self.arc(ui, 0.48, 0.5, 0.13, 50.0, 80.0, 0.075);
+                self.arc(ui, 0.48, 0.5, 0.26, 45.0, 90.0, 0.075);
+            }
+            G::Bell => {
+                let (l, t) = self.p(0.27, 0.66);
+                let (rx, _) = self.p(0.73, 0.66);
+                let (dl, dt) = self.p(0.33, 0.42);
+                let (dr, _) = self.p(0.67, 0.42);
+                let rad = self.s(0.17);
+                let (fl, fb) = self.p(0.2, 0.71);
+                let (fr, _) = self.p(0.8, 0.71);
+                self.fill(ui, |b| {
+                    b.move_to(fl, fb);
+                    b.line_to(l, t);
+                    b.line_to(dl, dt);
+                    b.arc_to(dr, dt, rad, true);
+                    b.line_to(rx, t);
+                    b.line_to(fr, fb);
+                    b.close();
+                });
+                self.dot(ui, 0.5, 0.78, 0.07);
+                self.dot(ui, 0.5, 0.22, 0.04);
+            }
+            G::Moon => {
+                let (cx, cy) = self.p(0.5, 0.5);
+                let rad = self.s(0.29);
+                self.fill(ui, |b| b.circle(cx, cy, rad, true));
+                self.dot_hole(ui, 0.63, 0.38, 0.25);
+            }
+            G::Padlock => {
+                self.arc(ui, 0.5, 0.45, 0.14, -90.0, 180.0, 0.085);
+                self.bar(ui, 0.36, 0.45, 0.36, 0.5, 0.085);
+                self.bar(ui, 0.64, 0.45, 0.64, 0.5, 0.085);
+                self.rr(ui, 0.26, 0.47, 0.74, 0.8, 0.07);
+            }
+            G::Hand => {
+                for (x, top) in [(0.355, 0.27), (0.455, 0.19), (0.555, 0.21), (0.655, 0.3)] {
+                    self.rr(ui, x - 0.045, top, x + 0.045, 0.6, 0.045);
+                }
+                self.rr(ui, 0.31, 0.46, 0.7, 0.82, 0.14);
+                self.bar(ui, 0.21, 0.5, 0.35, 0.66, 0.09);
+            }
+            G::People | G::Person => {
+                if g == G::People {
+                    // the one behind
+                    let back = Color::white(0.62);
+                    let (cx, cy) = self.p(0.64, 0.36);
+                    let rh = self.s(0.1);
+                    self.fill_c(ui, back, |b| b.circle(cx, cy, rh, true));
+                    let (a, b0) = self.p(0.45, 0.72);
+                    let (c, _) = self.p(0.85, 0.72);
+                    let rad = self.s(0.2);
+                    self.fill_c(ui, back, |b| {
+                        b.move_to(a, b0);
+                        b.arc_to(c, b0, rad, true);
+                        b.close();
+                    });
+                }
+                let ox = if g == G::People { -0.08 } else { 0.0 };
+                let (cx, cy) = self.p(0.5 + ox, 0.37);
+                let rh = self.s(0.12);
+                self.fill(ui, |b| b.circle(cx, cy, rh, true));
+                let (a, b0) = self.p(0.26 + ox, 0.78);
+                let (c, _) = self.p(0.74 + ox, 0.78);
+                let rad = self.s(0.24);
+                self.fill(ui, |b| {
+                    b.move_to(a, b0);
+                    b.arc_to(c, b0, rad, true);
+                    b.close();
+                });
+            }
+            G::Keys => {
+                self.rr(ui, 0.12, 0.3, 0.88, 0.7, 0.07);
+                for (row, y) in [0.39, 0.49].iter().enumerate() {
+                    for k in 0..6 {
+                        let x = 0.2 + k as f32 * 0.11 + if row == 1 { 0.03 } else { 0.0 };
+                        if row == 1 && k == 5 {
+                            continue;
+                        }
+                        self.rr_hole(ui, x, *y, x + 0.07, y + 0.06, 0.015);
+                    }
+                }
+                self.rr_hole(ui, 0.3, 0.59, 0.7, 0.64, 0.02);
+            }
+            G::Mouse => {
+                self.rr(ui, 0.33, 0.18, 0.67, 0.82, 0.17);
+                self.rr_hole(ui, 0.49, 0.18, 0.51, 0.42, 0.0);
+                self.rr_hole(ui, 0.33, 0.41, 0.67, 0.43, 0.0);
+            }
+            G::Pad => {
+                self.rr(ui, 0.16, 0.24, 0.84, 0.76, 0.08);
+                self.rr_hole(ui, 0.16, 0.62, 0.84, 0.64, 0.0);
+                self.rr_hole(ui, 0.49, 0.63, 0.51, 0.76, 0.0);
+            }
+            G::Figure => {
+                self.dot(ui, 0.5, 0.22, 0.075);
+                self.bar(ui, 0.22, 0.36, 0.78, 0.36, 0.08);
+                self.rr(ui, 0.44, 0.34, 0.56, 0.58, 0.03);
+                self.bar(ui, 0.47, 0.56, 0.38, 0.8, 0.085);
+                self.bar(ui, 0.53, 0.56, 0.62, 0.8, 0.085);
+            }
+            G::Drive => {
+                self.rr(ui, 0.14, 0.32, 0.86, 0.68, 0.08);
+                self.rr_hole(ui, 0.14, 0.53, 0.86, 0.55, 0.0);
+                self.dot_hole(ui, 0.74, 0.61, 0.03);
+                self.dot_hole(ui, 0.65, 0.61, 0.03);
+            }
+            G::Grid => {
+                for (x, y) in [(0.2, 0.2), (0.53, 0.2), (0.2, 0.53), (0.53, 0.53)] {
+                    self.rr(ui, x, y, x + 0.27, y + 0.27, 0.075);
+                }
+            }
+            G::Clock => {
+                let (cx, cy) = self.p(0.5, 0.5);
+                let rad = self.s(0.32);
+                self.fill(ui, |b| b.circle(cx, cy, rad, true));
+                self.bar_hole(ui, 0.5, 0.5, 0.5, 0.29, 0.065);
+                self.bar_hole(ui, 0.5, 0.5, 0.65, 0.58, 0.065);
+            }
+            G::Windows => {
+                let g = 0.035;
+                for (x, y) in [(0.2, 0.2), (0.5 + g * 0.5, 0.2), (0.2, 0.5 + g * 0.5), (0.5 + g * 0.5, 0.5 + g * 0.5)] {
+                    self.rr(ui, x, y, x + 0.3 - g * 0.5, y + 0.3 - g * 0.5, 0.02);
+                }
             }
         }
     }
-    crate::gfx::set_grey_flip(flip);
 }
