@@ -2817,7 +2817,13 @@ impl Launcher {
             WM_ACTIVATE => {
                 // losing the focus alone no longer closes it (a pop-up or a notification may take it for a
                 // moment); only a click does: this catches the click on a window the watcher cannot see
-                if (wp.0 & 0xFFFF) == 0 && self.open && self.pick.is_none() && !self.sp.dlg_recent() && mouse_down() {
+                if (wp.0 & 0xFFFF) == 0
+                    && self.open
+                    && self.pick.is_none()
+                    && !self.sp.dlg_recent()
+                    && mouse_down()
+                    && !mac27::siri_driving()
+                {
                     self.hide();
                 }
                 Some(LRESULT(0))
@@ -4145,7 +4151,9 @@ unsafe extern "system" fn click_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         if me != 0 {
             let hwnd = HWND(me as *mut _);
             let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
-            if WindowFromPoint(info.pt) != hwnd {
+            // (p603: a click Siri made itself, while it is using an app for the user, is not the user's)
+            let siri = info.flags & 1 != 0 && mac27::siri_driving();
+            if WindowFromPoint(info.pt) != hwnd && !siri {
                 let _ = PostMessageW(Some(hwnd), WM_OUTSIDE, WPARAM(0), LPARAM(0));
             }
         }
