@@ -1611,6 +1611,8 @@ impl Win {
         {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             p.smooth = true;
+            // p592: corners half as smoothed as the rest of the app (they looked too soft at full smoothing)
+            p.smoothing = super::SIRI_SMOOTHING;
             p.clear();
             let light = apps_light();
             // (p565: the window's dark grey: the fades and the cards on it are worked out from it)

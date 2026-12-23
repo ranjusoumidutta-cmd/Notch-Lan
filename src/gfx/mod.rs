@@ -691,6 +691,9 @@ pub struct Painter<'a> {
     /// Rounded shapes get smooth corners (Apple's continuous corners: the curve starts earlier along the edge and
     /// eases into the corner, instead of a round arc that starts all at once). Off unless a window turns it on.
     pub smooth: bool,
+    /// p592: how much smoothing those corners get (1 = full, as before; 0 = a plain round corner). A window can draw
+    /// with less (Siri's panel and window: half).
+    pub smoothing: f32,
     /// p565: the clips in force, oldest first.
     clips: std::cell::RefCell<Vec<ClipRec>>,
 }
@@ -729,6 +732,7 @@ impl<'a> Painter<'a> {
             local: Matrix3x2::identity(),
             dc1,
             smooth: false,
+            smoothing: 1.0,
             clips: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -1031,6 +1035,17 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// p592: a kept shape's kind with its smoothing in it (full smoothing keeps the kind as it was), so shapes with
+    /// less smoothing are kept apart from the others.
+    fn smooth_kind(&self, base: u8) -> u8 {
+        let s8 = (self.smoothing.clamp(0.0, 1.0) * 8.0).round() as u8;
+        if s8 >= 8 {
+            base
+        } else {
+            160 + s8 * 10 + (base - 10)
+        }
+    }
+
     pub fn fill_rounded(&self, r: Rect, radius: f32, c: Color) {
         if c.a * self.alpha <= 0.001 || r.w <= 0.0 || r.h <= 0.0 {
             return;
@@ -1040,7 +1055,7 @@ impl<'a> Painter<'a> {
             self.fill_rect(r, c);
             return;
         }
-        let key = (if self.smooth { 11 } else { 1 }, q(r.w), q(r.h), q(rad), 0);
+        let key = (if self.smooth { self.smooth_kind(11) } else { 1 }, q(r.w), q(r.h), q(rad), 0);
         let smooth = self.smooth;
         self.fill_cached(key, r.x, r.y, c, |b| {
             let local = Rect::new(0.0, 0.0, uq(key.1), uq(key.2));
@@ -1102,7 +1117,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
-        let key = (if self.smooth { 12 } else { 2 }, q(r.w), q(r.h), q(rad), q(width));
+        let key = (if self.smooth { self.smooth_kind(12) } else { 2 }, q(r.w), q(r.h), q(rad), q(width));
         let smooth = self.smooth;
         self.fill_cached(key, r.x, r.y, c, |b| {
             let (w, ht, rad, h) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
@@ -1237,7 +1252,11 @@ impl<'a> Painter<'a> {
             let path = self.gfx.d2d_factory.CreatePathGeometry().ok()?;
             let sink = path.Open().ok()?;
             sink.SetFillMode(D2D1_FILL_MODE_WINDING);
-            let b = PathBuilder { sink: sink.clone(), open: std::cell::Cell::new(false) };
+            let b = PathBuilder {
+                sink: sink.clone(),
+                open: std::cell::Cell::new(false),
+                smoothing: self.smoothing.clamp(0.0, 1.0),
+            };
             build(&b);
             b.finish();
             sink.Close().ok()?;
@@ -2003,8 +2022,11 @@ impl<'a> Painter<'a> {
         // (kept by the corner's size in whole device px, its smoothing in eighths, the glow's width, the light's
         // direction in 32 steps and the screen's scale: a shape that changes size as it moves reuses a few pictures, not a new one a frame)
         let rad_px = (rad * sc).round();
-        let sm =
-            if self.smooth && rad > 0.01 { ((budget / rad - 1.0).clamp(0.0, 1.0) * 8.0).round() / 8.0 } else { 0.0 };
+        let sm = if self.smooth && rad > 0.01 {
+            ((budget / rad - 1.0).clamp(0.0, self.smoothing.clamp(0.0, 1.0)) * 8.0).round() / 8.0
+        } else {
+            0.0
+        };
         let reach_px = ((1.0 + sm) * rad_px).min((budget * sc).ceil());
         // p583: a circle keeps its rim as it was; on every other shape the light fades out sooner round the corners
         let round = (r.w - r.h).abs() * sc < 1.0 && reach_px >= budget * sc - 1.0;
@@ -3362,6 +3384,8 @@ fn notch_outline(
 pub struct PathBuilder {
     sink: ID2D1GeometrySink,
     open: std::cell::Cell<bool>,
+    /// p592: the painter's smoothing for smooth corners.
+    smoothing: f32,
 }
 
 impl PathBuilder {
@@ -3443,7 +3467,6 @@ impl PathBuilder {
     }
 
     fn smooth_outline(&self, r: Rect, radius: f32, ccw: bool) {
-        const SMOOTH: f32 = 1.0;
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
         if rad <= 0.01 {
             self.rounded_rect(r, 0.0, !ccw);
@@ -3451,7 +3474,7 @@ impl PathBuilder {
         }
         // how far along each edge the corner reaches, and its smoothing, within the room there is
         let budget = r.w.min(r.h) * 0.5;
-        let s = SMOOTH.min((budget / rad - 1.0).max(0.0));
+        let s = self.smoothing.min((budget / rad - 1.0).max(0.0));
         let p = ((1.0 + s) * rad).min(budget);
         let arc = 90.0 * (1.0 - s);
         let arc_len = (arc * 0.5).to_radians().sin() * rad * std::f32::consts::SQRT_2;
@@ -3782,7 +3805,7 @@ impl<'a> Painter<'a> {
         let (r, radius, width) = (r.expand(d), radius + d, nw);
         let Some(dc1) = &self.dc1 else { return };
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
-        let key: RKey = (if self.smooth { 19 } else { 9 }, q(r.w), q(r.h), q(rad), q(width));
+        let key: RKey = (if self.smooth { self.smooth_kind(19) } else { 9 }, q(r.w), q(r.h), q(rad), q(width));
         // p571: the light fades out sooner along each side (Apple's): the lit ends of the outline are drawn about a
         // quarter shorter, the dim middle longer, the corners as bright as before
         // (p573: the light on the rims ends sooner: the lit ends are about half as long again)
@@ -3842,14 +3865,14 @@ impl<'a> Painter<'a> {
                 let (w, ht, rd, h) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
                 let local = Rect::new(0.0, 0.0, w, ht);
                 // (Apple's smooth corners when the painter draws them, so the light lies exactly on the glass's edge)
-                if key.0 == 19 {
+                if key.0 != 9 {
                     b.smooth_rounded_rect(local.expand(h), rd + h);
                 } else {
                     b.rounded_rect(local.expand(h), rd + h, true);
                 }
                 let inner = local.inset(h);
                 if inner.w > 0.0 && inner.h > 0.0 {
-                    if key.0 == 19 {
+                    if key.0 != 9 {
                         b.smooth_rounded_rect_ccw(inner, (rd - h).max(0.0));
                     } else {
                         b.rounded_rect(inner, (rd - h).max(0.0), false);

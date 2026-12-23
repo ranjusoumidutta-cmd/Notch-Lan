@@ -4872,6 +4872,9 @@ fn fade8(top: f32, bot: f32, hold: f32) -> [(f32, Color); 8] {
     out
 }
 
+/// p592: how much of Apple's corner smoothing Siri's panel and window get (1 = full, as the rest of the app).
+pub(super) const SIRI_SMOOTHING: f32 = 0.5;
+
 /// A rounded rectangle as a path.
 fn rr(b: &crate::gfx::PathBuilder, r: Rect, rad: f32) {
     // Apple's smooth corners (they ease in; a circle or a capsule stays round)
@@ -10207,6 +10210,8 @@ impl Launcher {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, ex() * sc, 0.0);
             // the launcher's panels (the results, Siri's card) get Apple's smooth corners
             p.smooth = true;
+            // p592: Siri's card with half the smoothing (it eases in as the card grows from the bar)
+            p.smoothing = 1.0 - (1.0 - SIRI_SMOOTHING) * card_t;
             p.clear();
             p.alpha = e;
             {
