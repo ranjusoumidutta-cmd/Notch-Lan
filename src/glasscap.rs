@@ -98,6 +98,8 @@ struct Maps {
     size: (f32, f32),
     crop: ID2D1Bitmap1,
     crop_img: ID2D1Image,
+    /// p604: how many times smaller than the screen it is (`DOWN`; 1 for the glass wave orb's ball)
+    down: f32,
     /// How much the picture under it is blurred (its small pixels).
     blur: f32,
     /// How much richer its colours are made after the blur (1.3; 1.8 with the light blur).
@@ -1146,7 +1148,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: small.0 as u32,
-            Height: small.1 as u32,
+            Height: ball_patch(small.1) as u32,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -1522,10 +1524,11 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
     // (0x40: the bottom edge stretches what leaves; 0x80: a light blur with a big saturation boost)
     let flags = (if style & 0x40 != 0 { 1 << 21 } else { 0 }) + (if style & 0x80 != 0 { 1 << 22 } else { 0 });
     let style = style & 15;
+    let down = if style == 11 { ball_down() } else { DOWN };
     [
-        (sh[2] / DOWN).round() as i32,
-        (sh[3] / DOWN).round() as i32,
-        (sh[4] / DOWN).round() as i32,
+        (sh[2] / down).round() as i32,
+        (sh[3] / down).round() as i32,
+        (sh[4] / down).round() as i32,
         (sh[5] * 50.0).round() as i32,
         // 0 / 1 the usual way (inside / Apple's), 2 Control Center, 3 the orb, 4 / 5 the launcher's own blur;
         // above that, 16 / 32 the results fading down (gently / to a light blur)
@@ -1542,6 +1545,8 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
                 4 => 4 + out,
                 // a button's lens: its own blur, bent inside the edge
                 6 => 6,
+                // p604: the glass wave orb's clear ball
+                11 => 11,
                 // the launcher's own blur, bent like the Control Center (its results and Siri's card)
                 7 if out == 0 => 4,
                 7 => 7,
@@ -1856,6 +1861,8 @@ struct Geo {
     to: D2D_RECT_F,
     /// where it is drawn (small pixels: left, top, right, bottom)
     at: [f32; 4],
+    /// p604: how many times smaller than the screen it is drawn
+    d: f32,
     crop: usize,
     nums: [f32; 8],
     hwnd: isize,
@@ -2001,8 +2008,20 @@ fn draw_in(
             let cx = (wl as f32 + p.shape[0] + p.shape[2] * 0.5 - gpu.origin.0 as f32) / DOWN;
             let cy = (wt as f32 + p.shape[1] + p.shape[3] * 0.5 - gpu.origin.1 as f32) / DOWN;
             let (x, y) = (cx - mw * 0.5, cy - mh * 0.5);
+            // p604: the glass wave orb's ball: full size, in its patch, whole pixels on whole pixels so it stays sharp
+            let d = m.down;
+            let patch = if d == 1.0 { ball_mid() } else { None };
+            let (x, y, at) = match patch {
+                Some((bx, by)) => {
+                    let (ax, ay) = ((bx - mw * 0.5).floor(), (by - mh * 0.5).floor());
+                    let mx = (p.shape[0] + p.shape[2] * 0.5).round() + (wl - gpu.origin.0) as f32;
+                    let my = (p.shape[1] + p.shape[3] * 0.5).round() + (wt - gpu.origin.1) as f32;
+                    (mx - bx + ax, my - by + ay, [ax, ay, ax + mw, ay + mh])
+                }
+                None => (x, y, [x, y, x + mw, y + mh]),
+            };
             // the part of the screen it covers, kept inside the frame (what lies past the screen's edge stays clear)
-            let s0 = (x * DOWN, y * DOWN, (x + mw) * DOWN, (y + mh) * DOWN);
+            let s0 = (x * d, y * d, (x + mw) * d, (y + mh) * d);
             let s1 = (s0.0.max(0.0), s0.1.max(0.0), s0.2.min(fw), s0.3.min(fh));
             if s1.2 <= s1.0 || s1.3 <= s1.1 {
                 continue;
@@ -2010,10 +2029,10 @@ fn draw_in(
             areas.push(s1);
             let from = D2D_RECT_F { left: s1.0, top: s1.1, right: s1.2, bottom: s1.3 };
             let to = D2D_RECT_F {
-                left: (s1.0 - s0.0) / (DOWN * z.0),
-                top: (s1.1 - s0.1) / (DOWN * z.1),
-                right: (s1.2 - s0.0) / (DOWN * z.0),
-                bottom: (s1.3 - s0.1) / (DOWN * z.1),
+                left: (s1.0 - s0.0) / (d * z.0),
+                top: (s1.1 - s0.1) / (d * z.1),
+                right: (s1.2 - s0.0) / (d * z.0),
+                bottom: (s1.3 - s0.1) / (d * z.1),
             };
             let frost = f32::from(u8::from(frost_on(p.style)));
             // (a piece with a look of its own: its tint and saturation; else the settings')
@@ -2035,7 +2054,8 @@ fn draw_in(
                 s1,
                 from,
                 to,
-                at: [x, y, x + mw, y + mh],
+                at,
+                d,
                 z,
                 crop: m.crop.as_raw() as usize,
                 nums: [m.blur * group_blur(p.hwnd), t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
@@ -2092,7 +2112,14 @@ fn draw_in(
             let seen = seen.as_deref().unwrap_or(&[]);
             for (i, g) in geo.iter().enumerate() {
                 let before = l.pieces.iter().find(|e| e.0 == g.pk);
-                let same = before.is_some_and(|e| e.1 == g.at && e.2 == g.crop && e.3 == g.nums && e.4 == g.gen);
+                // (p604: the ball's patch stays where it is: whether the ball moved is asked of the screen it covers)
+                let still = g.d == DOWN
+                    || pieces
+                        .get(&g.pk)
+                        .and_then(|p| p.maps.as_ref())
+                        .is_some_and(|m| m.wall_at.get() == [g.s0.0, g.s0.1, g.s0.2, g.s0.3]);
+                let same =
+                    still && before.is_some_and(|e| e.1 == g.at && e.2 == g.crop && e.3 == g.nums && e.4 == g.gen);
                 // (a few pixels to spare all round)
                 let behind = seen
                     .iter()
@@ -2169,12 +2196,12 @@ fn draw_in(
                 }
                 if let Some((_, brush)) = edge.clone() {
                     brush.SetTransform(&windows_numerics::Matrix3x2 {
-                        M11: 1.0 / (DOWN * g.z.0),
+                        M11: 1.0 / (g.d * g.z.0),
                         M12: 0.0,
                         M21: 0.0,
-                        M22: 1.0 / (DOWN * g.z.1),
-                        M31: -g.s0.0 / (DOWN * g.z.0),
-                        M32: -g.s0.1 / (DOWN * g.z.1),
+                        M22: 1.0 / (g.d * g.z.1),
+                        M31: -g.s0.0 / (g.d * g.z.0),
+                        M32: -g.s0.1 / (g.d * g.z.1),
                     });
                     dc.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: m.size.0, bottom: m.size.1 }, &brush);
                 }
@@ -2404,13 +2431,15 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // (the clear look: Wacos's refraction on the Control Center's glass)
     // (the clear look: the launcher too, its own blur and bottom stretch kept)
     // (the clear look on every piece of live glass, only the Siri orb keeps its glass ball)
-    let clear = k4 != 3 && k4 != 10 && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed);
+    let clear = k4 != 3 && k4 != 10 && k4 != 11 && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed);
     // (the clear look: what lies inside is squeezed in toward the edge, the bend following the glass's curve, so lines lean
     // toward the nearest corner; no twist)
     let way = if clear { -1.0 } else { way };
     let twist = twist && !clear;
     // the Siri orb: a glass ball; the whole disc shows what is behind it upside down
-    let orb = k4 == 3;
+    let orb = k4 == 3 || k4 == 11;
+    // p604: the glass wave orb: a clear ball, everything in it upright and hardly blurred
+    let ball = k4 == 11;
     // (the rim's curve: Snell's law, from the Glass settings; the old rounded curve until they have been read)
     let lut = *SNELL.lock().unwrap_or_else(|p| p.into_inner());
     let bend = |k: f32| match &lut {
@@ -2447,7 +2476,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     let q = if bottom || cc { 1.0 + (q - 1.0) * 1.1 } else { q };
     // (the clear look: squeezed hard toward the edge, so lines curve until they run along it)
     let q = if clear { q.max(4.0).min(4.0) } else { q };
-    let reach = if orb {
+    let reach = if ball {
+        (w.min(h) * 0.5 * BALL_REACH).max(0.5)
+    } else if orb {
         (w.min(h) * 0.5 * 1.9).max(0.5)
     } else if way > 0.0 {
         (amt * band * pull_k).max(0.5)
@@ -2477,6 +2508,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
         GAP_BLUR
     } else if light && !matches!(k4, 4 | 5 | 7) {
         2.0
+    } else if ball {
+        BALL_BLUR / ball_down() * DOWN
     } else if cc {
         f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed))
     } else if orb {
@@ -2502,6 +2535,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // (the clear look only looks inward: no room needed round the piece but for its blur)
     let margin = if clear && !bottom { 2.0 } else { (rng * (1.0 + 2.0 * 0.08) + 2.0).ceil() };
     // a strong blur needs picture round the piece too, or its edges would fade
+    // (p604: the glass wave orb's ball looks only inside itself)
+    let margin = if ball { 0.0 } else { margin };
     let margin = margin.max((4.5 * blur_small + 2.0).ceil());
     let (cw, ch) = ((w + 2.0 * margin).ceil() as u32, (h + 2.0 * margin).ceil() as u32);
     let n = (cw * ch * 4) as usize;
@@ -2574,6 +2609,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 // p553: the gaps' blur fades out softly toward its edge (no hard square edge)
                 let f = ((0.5 - d) / (32.0 / DOWN)).clamp(0.0, 1.0);
                 f * f * (3.0 - 2.0 * f)
+            } else if ball {
+                // (all of the ball is this glass)
+                (0.5 - d).clamp(0.0, 1.0)
             } else if orb {
                 // p579: the Siri orb's glass bends only in its lower half (as Apple's listening orb: the top is its dark
                 // glass), coming in softly just under its middle
@@ -2602,7 +2640,11 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 (a, 255)
             };
             let a8 = (a * 255.0 + 0.5) as u8;
-            let (vx, vy) = if orb {
+            let (vx, vy) = if ball {
+                let big_r = hx.min(hy).max(1.0);
+                let (x, y) = ball_look(px / big_r, py / big_r);
+                (x * big_r, y * big_r)
+            } else if orb {
                 // a glass ball turns what is behind it upside down: each point looks through the middle to the
                 // other side, nearer the middle in the centre and farther out toward the rim
                 let big_r = hx.min(hy).max(1.0);
@@ -2721,10 +2763,13 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             made: Instant::now(),
             size: (cw as f32, ch as f32),
             crop_img: crop.cast()?,
+            down: if ball { ball_down() } else { DOWN },
             blur: blur_small,
             // (the clear look: the rich colour of the recording)
             sat: if gap {
                 GAP_SAT
+            } else if ball {
+                1.0
             } else if light || clear {
                 1.8
             } else {
@@ -2735,12 +2780,79 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             mask: mask_b.cast()?,
             grad: grad_b.cast()?,
             scale: 2.0 * rng,
-            rainbow: if clear { CLEAR_RAINBOW } else { 1.0 },
+            rainbow: if ball {
+                BALL_RAINBOW
+            } else if clear {
+                CLEAR_RAINBOW
+            } else {
+                1.0
+            },
             wall_at: Cell::new([f32::NAN; 4]),
             zoom: Cell::new((1.0, 1.0)),
             seen: Cell::new((key, Instant::now())),
         })
     }
+}
+
+/// p604: the glass wave orb's ball: how far it looks at most (in its radius), its blur (in screen pixels, less
+/// than one) and how much its colours part at the edge.
+const BALL_REACH: f32 = 0.45;
+const BALL_BLUR: f32 = 0.35;
+const BALL_RAINBOW: f32 = 0.0;
+
+/// p604: words are to be read through the glass wave orb's ball, and at half size they cannot be. So the ball is drawn at
+/// full size, in a small patch of its own at the end of the live picture (below what the screen needs). Only made while that
+/// orb is the chosen one: how wide and tall the patch is (0: none), and where it starts.
+static BALL_WANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BALL_PATCH: [std::sync::atomic::AtomicU32; 2] =
+    [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+
+/// p604: whether the glass wave orb is the chosen one (from the settings).
+pub fn want_ball(on: bool) {
+    if BALL_WANT.swap(on, std::sync::atomic::Ordering::Relaxed) != on && running() {
+        // (the live picture is made again, with the patch or without it)
+        display_changed();
+    }
+}
+
+/// The patch for a live picture `h` tall: how tall the picture is with it.
+fn ball_patch(h: f32) -> f32 {
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }.max(96) as f32 / 96.0;
+    let side = if BALL_WANT.load(std::sync::atomic::Ordering::Relaxed) { (52.0 * dpi).ceil() * 2.0 } else { 0.0 };
+    BALL_PATCH[0].store(side as u32, std::sync::atomic::Ordering::Relaxed);
+    BALL_PATCH[1].store(h as u32, std::sync::atomic::Ordering::Relaxed);
+    h + side
+}
+
+/// The middle of the patch in the live picture, when there is one.
+pub fn ball_mid() -> Option<(f32, f32)> {
+    let [side, top] = [&BALL_PATCH[0], &BALL_PATCH[1]].map(|v| v.load(std::sync::atomic::Ordering::Relaxed) as f32);
+    (side > 0.0).then_some((side * 0.5, top + side * 0.5))
+}
+
+fn ball_down() -> f32 {
+    if ball_mid().is_some() {
+        1.0
+    } else {
+        DOWN
+    }
+}
+
+/// p604: where the glass wave orb's ball looks, as a step from the place itself (both in the ball's radius, down is more).
+/// What is behind stays upright: large and nearly flat in the middle, stretched outward into a fan from half way out, and
+/// folded over once more in the last fifth.
+fn ball_look(u: f32, v: f32) -> (f32, f32) {
+    // how far out it looks, at these places from the middle out
+    const AT: [(f32, f32); 6] = [(0.0, 0.0), (0.40, 0.38), (0.54, 0.54), (0.75, 0.65), (0.88, 0.70), (0.98, 0.60)];
+    // (beside the light, in the middle's height, it bends less from side to side)
+    let t = ((v - 0.10) / 0.35).clamp(0.0, 1.0);
+    let flat = 0.30 + 0.70 * t * t * (3.0 - 2.0 * t);
+    let e = (u * u * flat + v * v).sqrt();
+    let i = AT.iter().rposition(|p| p.0 <= e).unwrap_or(0).min(AT.len() - 2);
+    let (a, b) = (AT[i], AT[i + 1]);
+    let to = a.1 + (b.1 - a.1) * ((e - a.0) / (b.0 - a.0)).min(1.0);
+    let k = to / e.max(0.001) - 1.0;
+    (u * k, v * k)
 }
 
 /// The rim's curve, 0 where the band starts to 1 at the edge: the drop of a quarter circle, eased just short of the
@@ -2848,7 +2960,7 @@ fn rebuild_capture() -> Result<()> {
             gpu.swapchain.ResizeBuffers(
                 0,
                 small.0 as u32,
-                small.1 as u32,
+                ball_patch(small.1) as u32,
                 DXGI_FORMAT_UNKNOWN,
                 windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
             )?;

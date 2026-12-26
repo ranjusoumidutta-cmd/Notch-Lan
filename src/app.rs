@@ -1003,6 +1003,7 @@ impl App {
         crate::glasscap::set_outward(self.cfg.launcher.glass_out);
         crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
         crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);
+        crate::glasscap::want_ball(self.cfg.launcher.siri_orb_alt);
         crate::glasscap::set_stretch_fringe(self.cfg.launcher.glass_stretch, self.cfg.launcher.glass_fringe);
         crate::glasscap::set_liquid(
             self.cfg.launcher.glass_blur_k,
@@ -2518,6 +2519,7 @@ impl App {
                 crate::glasscap::set_outward(self.cfg.launcher.glass_out);
                 crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
                 crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);
+                crate::glasscap::want_ball(self.cfg.launcher.siri_orb_alt);
                 crate::glasscap::set_stretch_fringe(self.cfg.launcher.glass_stretch, self.cfg.launcher.glass_fringe);
                 crate::glasscap::set_liquid(
                     self.cfg.launcher.glass_blur_k,

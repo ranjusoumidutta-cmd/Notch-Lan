@@ -445,7 +445,7 @@ fn tab_rows(tab: usize) -> f32 {
         2 => 5.6,
         3 => 5.5,
         4 => 4.0,
-        5 => 22.8,
+        5 => 25.4,
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
@@ -3007,6 +3007,22 @@ impl Settings {
         let row = row_rect(body, 21.6);
         ui.p.text(
             "Siri shows you each command first and runs it only when you press Allow.",
+            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            &TextStyle::new(11.5, palette::TEXT_FAINT),
+        );
+
+        // p604: which orb Siri listens with
+        toggle_row(
+            ui,
+            row_rect(body, 23.2),
+            "Siri orb style: glass wave",
+            self.cfg.launcher.siri_orb_alt,
+            "launcher",
+            "siri_orb_alt",
+        );
+        let row = row_rect(body, 24.2);
+        ui.p.text(
+            "A glass ball half full of light; as you talk its surface rolls into a rainbow wave. Off: the classic orb.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
             &TextStyle::new(11.5, palette::TEXT_FAINT),
         );

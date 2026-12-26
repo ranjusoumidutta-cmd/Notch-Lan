@@ -24,6 +24,10 @@ pub(crate) mod siri;
 #[path = "web.rs"]
 mod web;
 
+// p604: the glass wave Siri orb (Settings › Siri & AI › "Siri orb style")
+#[path = "siri_orb.rs"]
+mod siri_orb;
+
 /// The listening orb (what the pill turns into while the microphone is on), its width and height.
 const ORB: f32 = 74.0;
 /// The "Siri orb size" setting (1 = 74 dips) and how far down the orb sits from the bar (dips).
@@ -8290,7 +8294,13 @@ fn orb(p: &mut Painter, c: Rect, k: f32, light: f32, t: f32, live: f32, heard: O
             let mut px = cell.borrow_mut();
             px.clear();
             px.resize(n * n, 0);
-            orb_pixels(&mut px, n, lvl, ph, exc, s, voice);
+            if siri_orb::on() {
+                // (it follows the voice itself, soft voices already lifted: `lvl` is eased for the other orb)
+                let m = siri_orb::motion(t, heard.unwrap_or(lvl));
+                siri_orb::pixels(&mut px, n, ORB_EXT, &m, s);
+            } else {
+                orb_pixels(&mut px, n, lvl, ph, exc, s, voice);
+            }
             p.draw_pixels(Rect::centered(cx, cy, e * 2.0, e * 2.0), n, n, &px, 1.0);
         });
     }
@@ -10176,6 +10186,7 @@ impl Launcher {
     }
 
     pub(super) fn sp_tick(&mut self, dt: f32, snap: bool) {
+        siri_orb::set_on(self.cfg.siri_orb_alt);
         self.sp_sounds();
         // the bead dock opens and closes softly, and the swell glides to the chosen bead
         {
@@ -12798,7 +12809,8 @@ impl Launcher {
                 let br = shape.w.min(shape.h) * 0.5 - 0.5;
                 let ball = scale_about(Rect::centered(shape.cx(), shape.cy(), br * 2.0, br * 2.0), os, ox, oy);
                 glass.push((map(ball), br * os * sc, e * ball_k));
-                styles.push(3);
+                // (p604: the glass wave orb is a clear ball: what is behind it stays upright)
+                styles.push(if siri_orb::on() { 11 } else { 3 });
             }
             // (p554: no bright rim on the bar and the results, as in macOS 27)
             // p595: the thin line Windows draws under the glass, as the Control Center has it

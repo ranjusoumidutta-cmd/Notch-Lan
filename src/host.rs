@@ -826,7 +826,7 @@ impl Host {
             // p552: the gaps' blur has no Windows blur under it (strong and grey: it would look milky)
             // (p579: nor the Siri orb's glass ball: it lies over the launcher's own glass, which blurs already)
             let base_on = on
-                && self.styles.get(i).map_or(true, |s| s & 15 != 10 && s & 15 != 3)
+                && self.styles.get(i).map_or(true, |s| !matches!(s & 15, 3 | 10 | 11))
                 && BASE_HOLD.with(|h| h.get()) != key;
             if base_on != g.visible {
                 let _ = g.sprite.SetIsVisible(base_on);
@@ -855,7 +855,7 @@ impl Host {
             // (a light-glass piece shows its own blur even with the edge bend off)
             let amt = if style & 0x80 != 0 { amt.max(0.002) } else { amt };
             let amt = match style & 15 {
-                3 => amt.max(0.6),
+                3 | 11 => amt.max(0.6),
                 // the launcher's own blur shows even with the edge bend off (it then bends nothing)
                 4 | 7 | 8 => amt.max(0.002), // the launcher's buttons are lenses: they always bend a little
                 6 => amt.max(0.45),
@@ -905,10 +905,11 @@ impl Host {
     /// The window moved (a widget being dragged): its live glass looks at the screen where the window is now.
     pub fn glass_follow(&mut self) {
         let key = self._root.as_raw() as usize;
-        let Some((ox, oy)) = crate::glasscap::offset(key) else { return };
+        let Some(at) = crate::glasscap::offset(key) else { return };
         for g in &self.glass {
             if let Some((_, _, b, _, _, _, _)) = g.cap.as_ref() {
-                let _ = b.SetOffset(v2(ox, oy));
+                let l = g.rlast;
+                cap_look(b, Rect::new(l[0], l[1], l[2], l[3]), if l[7] > 0.0 { l[7] as u8 } else { 0 }, at);
             }
         }
         crate::glasscap::moved();
@@ -1584,6 +1585,17 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     Ok((v, g, b, sv, rg, shape, std::cell::Cell::new([f32::NAN; 5])))
 }
 
+/// Where the live picture lies under a piece, and how much it is stretched. p604: the glass wave orb's ball (style 11) has a
+/// full-size patch of its own in it, put with its middle on the ball's.
+fn cap_look(b: &CompositionSurfaceBrush, r: Rect, style: u8, at: (f32, f32)) {
+    let (scale, (x, y)) = match crate::glasscap::ball_mid() {
+        Some((mx, my)) if style & 15 == 11 => (1.0, (r.cx().round() - mx, r.cy().round() - my)),
+        _ => (crate::glasscap::DOWN, at),
+    };
+    let _ = b.SetScale(v2(scale, scale));
+    let _ = b.SetOffset(v2(x, y));
+}
+
 /// Puts piece `idx`'s live layer on its shape (`op` 0 or `amt` 0: hidden), bent the way `style` says (0 the usual
 /// way, 2 like Apple's Control Center buttons). Made the first time it is needed; only touched when the shape, the
 /// opacity, the strength or the style changed (or the capture has to start again).
@@ -1616,8 +1628,8 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     let restart = want && !crate::glasscap::running();
     // (the window may have moved since: the live picture is looked up where it is now)
     if want {
-        if let (Some((_, _, b, _, _, _, _)), Some((ox, oy))) = (g.cap.as_ref(), crate::glasscap::offset(key)) {
-            let _ = b.SetOffset(v2(ox, oy));
+        if let (Some((_, _, b, _, _, _, _)), Some(at)) = (g.cap.as_ref(), crate::glasscap::offset(key)) {
+            cap_look(b, r, style, at);
         }
     }
     let now = if want { [r.x, r.y, r.w, r.h, rad, op, amt, f32::from(style)] } else { [-1.0; 8] };
@@ -1641,8 +1653,8 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
             let _ = b.SetSurface(&s);
         }
     }
-    if let Some((ox, oy)) = crate::glasscap::offset(key) {
-        let _ = b.SetOffset(v2(ox, oy));
+    if let Some(at) = crate::glasscap::offset(key) {
+        cap_look(b, r, style, at);
     }
     let _ = geo.SetOffset(v2(r.x, r.y));
     let _ = geo.SetSize(v2(r.w, r.h));
@@ -1671,7 +1683,8 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     let _ = sv.SetOpacity(op);
     crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op);
     // (the gaps' blur has no bright rim: only the buttons have one)
-    let rim_on = style & 15 != 10
+    // (p604: nor the glass wave orb's ball: it draws its own edge)
+    let rim_on = !matches!(style & 15, 10 | 11)
         && !(matches!(style & 15, 0 | 2 | 4 | 5 | 7)
             && NO_RIM.lock().unwrap_or_else(|p| p.into_inner()).contains(&key));
     if !rim_on {

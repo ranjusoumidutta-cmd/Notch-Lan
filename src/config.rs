@@ -681,6 +681,9 @@ pub struct LauncherCfg {
     pub lit_width: f32,
     pub lit_bright: f32,
     pub lit_fade: f32,
+    /// p604: Mac 27: Siri's orb is the glass wave style (a ball half full of light whose surface rolls into a
+    /// rainbow wave as Siri listens) instead of the classic one.
+    pub siri_orb_alt: bool,
     /// Handed over by the app, not stored here: the Gemini settings, whether media is playing, and
     /// the dock's rim (the launcher's rim follows it).
     #[serde(skip)]
@@ -747,6 +750,7 @@ impl Default for LauncherCfg {
             lit_width: 0.95,
             lit_bright: 1.0,
             lit_fade: 0.26,
+            siri_orb_alt: false,
             search_url: "https://www.google.com/search?q=".to_string(),
             gemini: GeminiCfg::default(),
             media_playing: false,
@@ -1834,6 +1838,8 @@ bar_width = 1.0
 lit_width = 0.95
 lit_bright = 1.0
 lit_fade = 0.26
+# Mac 27: Siri's orb in the glass wave style (its light rolls into a rainbow wave as you talk); false: the classic orb
+siri_orb_alt = false
 # How big the launcher is (0.5 = half, 1.0 = the original size)
 size = 0.8
 # Where a web search goes; what you typed is added at the end
