@@ -4472,7 +4472,7 @@ fn draw_ai(p: &mut Painter, sub: Rect, act: Rect, v: &AiView) -> f32 {
             let track = view.h - 8.0;
             let bar = (track * view.h / h).max(18.0);
             let y = view.y + 4.0 + (track - bar) * off / max;
-            p.fill_rounded(Rect::new(act.right() - 10.0, y, 3.0, bar), 1.5, white(0.35));
+            p.fill_rounded(Rect::new(act.right() - 11.0, y, 5.0, bar), 2.5, white(0.50));
         }
     }
     p.alpha = a0;

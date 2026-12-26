@@ -550,7 +550,7 @@ fn scroll_bar(p: &mut Painter, track: Rect, pos: f32, view: f32, all: f32, age: 
     let y = track.y + (track.h - h) * (pos / (all - view)).clamp(0.0, 1.0);
     let a0 = p.alpha;
     p.alpha = a0 * a;
-    p.fill_rounded(Rect::new(track.right() - 5.0, y, 5.0, h), 2.5, Color::white(0.38));
+    p.fill_rounded(Rect::new(track.right() - 5.0, y, 5.0, h), 2.5, Color::white(0.50));
     p.alpha = a0;
 }
 

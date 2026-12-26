@@ -6,19 +6,22 @@ use crate::util::Rect;
 pub const WIDTHS: [f32; 4] = [260.0, 320.0, 380.0, 440.0];
 /// The buttons' distance from the card's edge, and their height. The card's corner is the button's own corner plus that
 /// distance, so the two curves run side by side.
-pub const EDGE: f32 = 12.0;
+/// p606: Apple's own sizes: buttons one over the other are 28 tall and 6 apart, two side by side 32 tall and 8 apart.
+pub const EDGE: f32 = 16.0;
 pub const BTN_H: f32 = 32.0;
 pub const BTN_GAP: f32 = 8.0;
-pub const CARD_R: f32 = BTN_H * 0.5 + EDGE;
+const STACK_H: f32 = 28.0;
+const STACK_GAP: f32 = 6.0;
+pub const CARD_R: f32 = 26.0;
 /// The words' and the picture's distance from the card's edge.
-pub const TEXT_IN: f32 = 20.0;
+pub const TEXT_IN: f32 = 22.0;
 pub const TOP: f32 = 20.0;
 pub const ICON: f32 = 56.0;
 /// Between the picture and the words, the head and the title, the title and the message, the words and the buttons.
 const ICON_GAP: f32 = 12.0;
 const HEAD_GAP: f32 = 2.0;
-const BODY_GAP: f32 = 6.0;
-const BTN_TOP: f32 = 20.0;
+const BODY_GAP: f32 = 9.0;
+const BTN_TOP: f32 = 17.0;
 /// The room a button keeps on each side of its name.
 const NAME_IN: f32 = 14.0;
 
@@ -85,20 +88,21 @@ pub fn plan(s: Sizes) -> Plan {
     let half = (inner - BTN_GAP) * 0.5;
     let row = n == 1 || (n == 2 && widest + 2.0 * NAME_IN <= half);
     let bw = if row && n == 2 { half } else { inner };
+    let (one_h, gap) = if row { (BTN_H, BTN_GAP) } else { (STACK_H, STACK_GAP) };
     let mut wrap = false;
     let heights: Vec<f32> = (0..n)
         .map(|i| {
             if s.names[i] + 2.0 * NAME_IN <= bw + 0.5 {
-                return BTN_H;
+                return one_h;
             }
             wrap = true;
-            ((s.name_h)(i, bw - 2.0 * NAME_IN) + 14.0).max(BTN_H).ceil()
+            ((s.name_h)(i, bw - 2.0 * NAME_IN) + 14.0).max(one_h).ceil()
         })
         .collect();
     let btn_h = if row {
         heights.iter().fold(0.0f32, |a, b| a.max(*b))
     } else {
-        heights.iter().sum::<f32>() + BTN_GAP * (n.max(1) - 1) as f32
+        heights.iter().sum::<f32>() + gap * (n.max(1) - 1) as f32
     };
     let around = TOP + icon_h + BTN_TOP + btn_h + EDGE;
     let view_h = text_h.min((s.max_h - around).max(48.0));
@@ -117,7 +121,7 @@ pub fn plan(s: Sizes) -> Plan {
                 Rect::new(EDGE + at as f32 * (bw + BTN_GAP), by, bw, btn_h)
             } else {
                 let r = Rect::new(EDGE, y, bw, heights[i]);
-                y += heights[i] + BTN_GAP;
+                y += heights[i] + gap;
                 r
             }
         })

@@ -175,7 +175,7 @@ pub mod palette {
     pub const ORANGE: Color = Color::hex(0xFF9F0A);
     pub const RED: Color = Color::hex(0xFF453A);
     pub const YELLOW: Color = Color::hex(0xFFD60A);
-    pub const BLUE: Color = Color::hex(0x007AFF);
+    pub const BLUE: Color = Color::hex(0x0088FF);
     /// The blue and the red of small words: the ones above are for fills and icons and too dark to read small.
     pub const BLUE_TEXT: Color = Color::hex(0x6CB4FF);
     pub const RED_TEXT: Color = Color::hex(0xFF7A72);

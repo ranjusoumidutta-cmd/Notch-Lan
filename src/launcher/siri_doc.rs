@@ -14,7 +14,7 @@ use crate::gfx::{Gfx, Painter, TextLayout, TextStyle};
 use crate::util::{utf16, Color, Rect};
 
 /// The blue of a chosen row, and of the words selected in the window in front.
-pub const BLUE: Color = Color::rgba(0.04, 0.47, 1.0, 1.0);
+pub const BLUE: Color = Color::rgba(0.0, 0.533, 1.0, 1.0);
 
 /// An answer's words: their size, and from one line to the next.
 pub const BODY: f32 = 15.0;

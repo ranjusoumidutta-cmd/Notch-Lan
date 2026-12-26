@@ -91,7 +91,7 @@ const RTL: isize = (WS_EX_RTLREADING.0 | WS_EX_LAYOUTRTL.0) as isize;
 /// The room round the card for its shadow (dips).
 const MARGIN: f32 = 28.0;
 /// The words: the title, the message under it, the caption over them.
-const TITLE_PT: f32 = 13.5;
+const TITLE_PT: f32 = 13.0;
 const BODY_PT: f32 = 12.0;
 const HEAD_PT: f32 = 11.0;
 
@@ -274,7 +274,8 @@ pub(crate) fn draw_card(p: &mut Painter, card: Rect, rad: f32, dark: bool) {
     p.fill_rounded(
         card,
         rad,
-        if dark { Color::rgba(0.12, 0.12, 0.13, 0.86) } else { Color::rgba(0.98, 0.98, 0.99, 0.76) },
+        // (p606: Apple's two card colours, as measured)
+        if dark { Color::rgba(0.10, 0.10, 0.10, 0.90) } else { Color::rgba(0.97, 0.97, 0.97, 0.76) },
     );
     // a breath of light at the top of the glass, and a fine edge
     if let Some(g) = p.path(|b| b.smooth_rounded_rect(card, rad)) {
@@ -282,14 +283,24 @@ pub(crate) fn draw_card(p: &mut Painter, card: Rect, rad: f32, dark: bool) {
             &g,
             card.y,
             card.bottom(),
-            &[(0.0, Color::white(if dark { 0.06 } else { 0.25 })), (0.35, Color::white(0.0)), (1.0, Color::white(0.0))],
+            &[
+                (0.0, Color::white(if dark { 0.025 } else { 0.12 })),
+                (0.35, Color::white(0.0)),
+                (1.0, Color::white(0.0)),
+            ],
         );
     }
-    // p595: dark, the Control Center's rim (its light would not show on a light card)
+    // p595: dark, the Control Center's rim; p606: light, the same rim, softer
     if dark {
         crate::menubar::cc_rim(p, card, rad);
     } else {
-        p.stroke_rounded(card.inset(0.5), rad - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.10));
+        // (p606: Apple's light card darkens softly toward its edge, inside its line of light)
+        for i in 0..5 {
+            let d = 1.5 + i as f32;
+            let a = 0.085 * (1.0 - i as f32 / 5.0);
+            p.stroke_rounded(card.inset(d), (rad - d).max(0.0), 1.0, Color::black(a));
+        }
+        p.pale_rim(card, rad);
     }
 }
 
@@ -311,25 +322,26 @@ pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bo
     }
     let rad = (r.h * 0.5).min(plan::BTN_H * 0.5);
     let plain = |a: f32| if dark { Color::white(a) } else { Color::black(a) };
-    let (rest, lit, held) = if dark { (0.14, 0.05, 0.06) } else { (0.07, 0.04, 0.05) };
-    // (white on each of these blues is 4.5 to 1 or better)
+    let (rest, lit, held) = if dark { (0.09, 0.04, 0.05) } else { (0.08, 0.04, 0.05) };
+    // p606: one that loses something is a wash of red, as Apple's
+    let red = if dark { Color::rgba(1.0, 0.259, 0.271, 1.0) } else { Color::rgba(1.0, 0.22, 0.235, 1.0) };
     let blue = WORDS_BLUE.lerp(WORDS_BLUE_LIT, k.lit).lerp(WORDS_BLUE_HELD, k.held);
-    p.fill_rounded(r, rad, plain(rest + lit * k.lit + held * k.held).lerp(blue, k.main));
-    if dark {
-        // p595: the Control Center's rim on every button
-        crate::menubar::cc_rim(p, r, rad);
-    } else if k.main > 0.01 {
-        // (the glass's own light along the top of the blue)
-        p.stroke_rounded(r.inset(0.5), rad - 0.5, 1.0, Color::white(0.18 * k.main));
-    }
+    let own = if danger {
+        red.with_a(if dark { 0.25 } else { 0.21 } + 0.07 * k.lit + 0.08 * k.held)
+    } else {
+        plain(rest + lit * k.lit + held * k.held)
+    };
+    // (p606: flat, with no rim of its own: only the card is glass)
+    p.fill_rounded(r, rad, own.lerp(blue, k.main));
     if k.ring > 0.01 {
         // (it closes in on the button as it comes)
         let d = 2.5 + 2.0 * (1.0 - k.ring);
         p.stroke_rounded(r.expand(d), rad + d, 3.0, Color::rgba(0.16, 0.56, 1.0, 0.75 * k.ring));
     }
     let ink = match (danger, dark) {
-        (true, true) => Color::rgba(1.0, 0.82, 0.80, 1.0),
-        (true, false) => Color::rgba(0.60, 0.0, 0.05, 1.0),
+        // (a touch lighter dark, a touch deeper light than Apple's red, so the small word is easy to read)
+        (true, true) => Color::rgba(1.0, 0.45, 0.45, 1.0),
+        (true, false) => Color::rgba(0.80, 0.06, 0.09, 1.0),
         (false, true) => Color::white(0.95),
         (false, false) => Color::black(0.86),
     };
@@ -1638,8 +1650,8 @@ impl Alert {
                 p.fill_rect(Rect::new(card.x, view.y - 0.5, card.w, 1.0), more(*scroll));
                 p.fill_rect(Rect::new(card.x, view.bottom() - 0.5, card.w, 1.0), more(room - *scroll));
                 let bh = (view.h * view.h / plan.text_h).max(28.0);
-                let bar = Rect::new(card.right() - 8.0, view.y + (view.h - bh) * (*scroll / room), 4.0, bh);
-                p.fill_rounded(bar, 2.0, if dark { Color::white(0.34) } else { Color::black(0.30) });
+                let bar = Rect::new(card.right() - 9.0, view.y + (view.h - bh) * (*scroll / room), 5.0, bh);
+                p.fill_rounded(bar, bar.w * 0.5, if dark { Color::white(0.50) } else { Color::black(0.50) });
             }
             for (i, b) in btns.iter().enumerate() {
                 let Some(r) = plan.btns.get(i).map(|r| r.translate(card.x, card.y)) else { continue };

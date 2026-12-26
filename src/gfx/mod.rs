@@ -2180,6 +2180,11 @@ pub fn full_rims() -> bool {
 }
 
 thread_local! {
+    /// p606: rims for light glass (Apple's have a much fainter dark line there): on only while a light card draws.
+    static PALE_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
     /// p583: rims drawn as 582 drew them (as Apple's icons are lit): on only while the Siri window's chat cards draw.
     static ICON_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2277,6 +2282,13 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// p606: the rim of a piece of light glass, lit from straight above (see `glass_rim`).
+    pub fn pale_rim(&self, r: Rect, radius: f32) {
+        PALE_RIMS.with(|c| c.set(true));
+        self.glass_rim(r, radius, 1.0, (0.0, -1.0));
+        PALE_RIMS.with(|c| c.set(false));
+    }
+
     /// Apple's Liquid Glass rim on a rounded shape (`r`, `radius`; smooth corners when `smooth` is on), as measured from
     /// Apple's Control Center: a line of light about one px wide at the edge, bright where it faces the light and on
     /// the far side, mostly added to what is behind so it takes on its colour; a soft glow inside it, strongest on the
@@ -2341,7 +2353,8 @@ impl<'a> Painter<'a> {
                 + 32 * (sc * 8.0).round() as u32
                 + if full { 1 << 20 } else { 0 }
                 + if round { 1 << 21 } else { 0 }
-                + if icon { 1 << 22 } else { 0 },
+                + if icon { 1 << 22 } else { 0 }
+                + if PALE_RIMS.with(|c| c.get()) { 1 << 27 } else { 0 },
         );
         // p593: the rim lies exactly on the glass's edge wherever that falls: each corner's picture is worked out for
         // where its two edges fall between device pixels (to a quarter px) and drawn on whole pixels, crisp, never
@@ -3584,9 +3597,10 @@ fn lens_map(w: u32, h: u32, ox: f32, oy: f32, dr: f32) -> Vec<u8> {
 
 /// The app's one blue for a surface that carries white words (a main button, a chosen row): at rest, under the pointer and held
 /// down. White on them is 4.6, 5.4 and 6.9 to 1; it only ever gets darker, so the words never get harder to read.
-pub const WORDS_BLUE: Color = Color::rgba(0.0, 0.443, 0.925, 1.0);
-pub const WORDS_BLUE_LIT: Color = Color::rgba(0.0, 0.40, 0.85, 1.0);
-pub const WORDS_BLUE_HELD: Color = Color::rgba(0.0, 0.34, 0.73, 1.0);
+// p606: the blue of Apple's own kit (0088FF)
+pub const WORDS_BLUE: Color = Color::rgba(0.0, 0.533, 1.0, 1.0);
+pub const WORDS_BLUE_LIT: Color = Color::rgba(0.0, 0.508, 0.95, 1.0);
+pub const WORDS_BLUE_HELD: Color = Color::rgba(0.0, 0.482, 0.902, 1.0);
 
 /// How dark the shade behind small words on clear glass is: over a white page it brings them from about 3.8:1 to 4.5:1.
 pub const TEXT_SHADE: f32 = 0.14;
@@ -4407,8 +4421,8 @@ type BevelCache = HashMap<(u32, u32, u32, u32, u32), (ID2D1Bitmap1, usize, usize
 /// straight edges, `n` x `n` premultiplied BGRA, made to be stretched over any size (nine pieces: the corners as they
 /// are, the middle row and column stretched). The edge is lit as Apple's is (measured from its Control Center): a line
 /// of light about one px wide right at the edge, bright where it faces the light (`lx`, `ly`: toward it) and where it
-/// faces away, a soft glow inside it, and a faint dark line where the light does not reach. The light is mostly added to what is
-/// behind rather than laid over it, so it takes on its colour. It reaches `o` px outside the shape (returned).
+/// faces away, a soft glow inside it, and a thin dark line just outside it, strongest down the sides (p606). The light is mostly
+/// added to what is behind rather than laid over it, so it takes on its colour. It reaches `o` px outside the shape (returned).
 /// `rad` the corner's radius, `p` how far along each edge the corner's curve reaches and `sm` its smoothing (Apple's
 /// continuous corners, as `smooth_rounded_rect` makes them; 0 a plain round corner), all in device px; `px1` one
 /// logical px in device px.
@@ -4420,12 +4434,14 @@ pub(crate) fn bevel_pixels(
     px1: f32,
     lx: f32,
     ly: f32,
-    round: bool,
+    _round: bool,
     fx: f32,
     fy: f32,
 ) -> (usize, usize, usize, Vec<u32>) {
     // (p568: the Control Center's rim as it was before 564)
     let full = full_rims();
+    // (p606: light glass, as a light alert's card)
+    let pale = PALE_RIMS.with(|c| c.get());
     // -- the corner's outline, as smooth_rounded_rect draws it, in the corner's own frame: the corner at (0, 0), the
     // top edge along +x and the left edge along +y; the glass is at +x, +y
     let s = sm.clamp(0.0, 1.0);
@@ -4485,7 +4501,6 @@ pub(crate) fn bevel_pixels(
     let n = 2 * cpx + 1;
     let ln = (lx * lx + ly * ly).sqrt().max(1e-4);
     let (lx, ly) = (lx / ln, ly / ln);
-    let line_w = 0.90 * px1;
     let dark_at = band + 1.5 * px1;
     let dark_w = 2.4 * px1;
     // the distance to the outline and its outward direction are worked out for one corner only (the others are
@@ -4570,53 +4585,65 @@ pub(crate) fn bevel_pixels(
             // (turned back for a mirrored corner)
             let (nx, ny) = (nx * fx, ny * fy);
             let f = nx * lx + ny * ly;
-            // p561: one unbroken hairline: a soft line about half a px wide, each pixel taking the share of it that
-            // it covers across the edge (so on a curve it never breaks up into dots), lit all the way round and
-            // brightest where the edge faces the light (the top left) and on the far side (the bottom right), as on
-            // Apple's glass; no dark line
-            // (p564: finer, and closer to the very edge; p568: the Control Center's as it was before)
-            let (w, c0) = if full { (line_w * 0.47, 0.55 * px1) } else { (line_w * 0.34, 0.40 * px1) };
-            // p579: how much of the line falls in this pixel, measured over the whole square pixel (8 x 8 points):
-            // a straight edge comes out exactly as before (as thin, as bright), while on a curve the pixels on its
-            // diagonal no longer miss the line (taken straight across, it broke into beads round the corners)
-            let line = if (sd - c0).abs() > 1.2 + 3.0 * w {
-                0.0
-            } else {
-                let mut acc = 0.0f32;
+            // p606: Apple's rim, measured from its own kit: two hairlines side by side, one dip wide each. Just inside the
+            // edge a line of light, full along the top and the bottom, still full about 25 degrees round a corner and
+            // gone by about 50, so the sides have none; just outside the edge a separate thin dark line all the way
+            // round, twice as strong down the sides as along the top and the bottom. Each pixel takes the share of
+            // each line it covers (8 x 8 points), so neither breaks up into beads on a curve
+            // (a little finer where the thinner rims are asked for)
+            let w = if full { px1 } else { 0.8 * px1 };
+            let (mut line, mut dark) = (0.0f32, 0.0f32);
+            if sd < w + 1.5 {
                 for sy in 0..8 {
                     let oy = (sy as f32 + 0.5) / 8.0 - 0.5;
                     for sx in 0..8 {
                         let ox = (sx as f32 + 0.5) / 8.0 - 0.5;
-                        let t = (sd - (ox * nx + oy * ny) - c0) / w;
-                        acc += (-t * t).exp();
+                        let t = sd - (ox * nx + oy * ny);
+                        if t >= 0.0 && t < w {
+                            line += 1.0 / 64.0;
+                        } else if t < 0.0 && t >= -w {
+                            dark += 1.0 / 64.0;
+                        }
                     }
                 }
-                // (each point stands for an eighth of the pixel each way, across a line `w` wide)
-                (acc / 64.0).min(1.0)
+            }
+            // (how squarely the edge faces the light: 1 along the top, 0 on the sides; a circle is lit the same way)
+            let ease = |t: f32| {
+                let t = t.clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
             };
-            // p571: the light fades out sooner along the sides (Apple's): it hugs the corners that face the light
-            // p573: the light on the rims ends sooner, as on Apple's glass: it stays on the corners (as bright as
-            // before) and the long sides keep only a faint line
-            // p583: the light fades out sooner as it goes round a corner (half as bright about 11 degrees round it,
-            // where it was 17); a circle keeps its light as it was
-            let pw = if round { 16 } else { 40 };
-            let fs = f.max(0.0).powi(pw);
-            let bs = (-f).max(0.0).powi(pw);
-            let din = sd.max(0.0);
-            let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
-            // (p574: a little more soft glow just inside the lit top and bottom on the smaller glass, as Apple's widgets)
-            let gk = if full { 0.015 + 0.05 * fs + 0.07 * bs } else { 0.012 + 0.05 * fs + 0.065 * bs };
-            let lit = line * (if full { 0.18 } else { 0.15 } + 0.75 * fs + 0.55 * bs) + glow * gk;
-            // colour: a touch cool where it faces the light, a touch warm on the far side
-            let wsum = fs + bs + 1e-4;
-            let tw = (fs + bs).min(1.0);
-            let tint = [(0.95 * fs + 1.0 * bs) / wsum, (0.98 * fs + 0.97 * bs) / wsum, (1.0 * fs + 0.93 * bs) / wsum];
-            let col = [1.0 - tw + tw * tint[0], 1.0 - tw + tw * tint[1], 1.0 - tw + tw * tint[2]];
+            let fs = ease((f - 0.57) / 0.35);
+            let bs = ease((-f - 0.57) / 0.35);
+            // the light coming off the line into the glass: tight under the top one (gone in about 3 dips), softer and
+            // much longer over the bottom one, as light gathers at the foot of real glass
+            let din = (sd - w * 0.5).max(0.0);
+            let near = |reach: f32| (-(din / (reach * px1)).powi(2)).exp() * cov;
+            let tail = if sd > 0.0 && sd < band { (1.0 - sd / band).powi(2) * cov } else { 0.0 };
+            let (glow, line_k, shade_k) = if pale {
+                // (light glass: hardly any dark line along the top and the bottom, a third as strong down the sides)
+                let side = (1.0 - f * f).max(0.0);
+                (
+                    fs * (0.075 * near(1.1) + 0.03 * tail) + bs * (0.09 * near(1.8) + 0.10 * tail),
+                    0.125 * fs,
+                    0.29 * side + 0.10 * bs,
+                )
+            } else {
+                (
+                    fs * (0.055 * near(1.2) + 0.03 * tail) + bs * (0.055 * near(1.8) + 0.10 * tail),
+                    0.165 * fs + 0.01 * bs,
+                    1.0 - 0.5 * (f * f).min(1.0),
+                )
+            };
+            let lit = line * line_k + glow;
+            let shade = dark * shade_k;
             // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it
             let aw = lit.clamp(0.0, 1.0);
             let at = (aw * 0.38).clamp(0.0, 1.0);
+            // (the dark line under the light: only its black shows)
+            let at = at + shade * (1.0 - at);
             let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-            out[yy * n + xx] = (to8(at) << 24) | (to8(col[0] * aw) << 16) | (to8(col[1] * aw) << 8) | to8(col[2] * aw);
+            // (plain white light, as Apple's)
+            out[yy * n + xx] = (to8(at) << 24) | (to8(aw) * 0x01_01_01);
         }
     }
     (n, cpx, o, out)

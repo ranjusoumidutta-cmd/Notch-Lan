@@ -819,10 +819,8 @@ fn field_box(ui: &mut Ui, f: &mut TextField, r: Rect, hint: &str, focused: bool)
     let b = Rect::new(r.x, r.cy() - 13.0, r.w, 26.0);
     // (no caret, and nothing to draw for it, while the window is behind others)
     let focused = focused && ACTIVE.with(|a| a.get());
-    if focused {
-        ui.p.stroke_rounded(b.inset(-1.5), 8.5, 3.0, RING);
-    }
-    f.draw_round(ui, b, hint, RING, focused, 7.0)
+    // (p606: the ring round it is the field's own now)
+    f.draw_round(ui, b, hint, RING, focused, 6.0)
 }
 
 fn label_row(ui: &mut Ui, row: Rect, text: &str) {

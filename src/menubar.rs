@@ -477,8 +477,8 @@ pub(crate) fn tahoe_glass() -> bool {
 /// The macOS 26 rim, as real glass: a fine line of light at the edge, brightest where it faces the light (the top left)
 /// and again on the far side, a soft glow inside it where the glass curves down, and only a breath of shadow outside.
 /// How bright the clear glass's rim is over a dark screen and over a light one (Apple's, as measured).
-const RIM_DARK: f32 = 0.6;
-const RIM_BRIGHT: f32 = 0.95;
+const RIM_DARK: f32 = 0.75;
+const RIM_BRIGHT: f32 = 0.85;
 
 /// Apple's soft light just inside the top edge of its glass: about 8 px, fading down.
 fn top_glow(p: &Painter, r: Rect, rad: f32) {
@@ -566,10 +566,8 @@ fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
         top_glow(p, r, rad);
         return;
     }
-    for (d, a) in [(1.0f32, 0.05f32), (2.2, 0.025)] {
-        p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
-    }
-    p.glass_rim(r, rad, 1.0, cc_light_dir(r));
+    // (p606: the rim has its own thin dark line outside the edge now)
+    p.glass_rim(r, rad, 0.8, cc_light_dir(r));
 }
 
 /// Where the light on the glass comes from: the pointer (the setting), else from above, a touch from the left (as on
@@ -2107,7 +2105,7 @@ const CC_COLW: f32 = 77.5;
 const CC_COLG: f32 = 17.5;
 const CC_ROWH: f32 = 78.0;
 const CC_ROWG: f32 = 17.0;
-const BLUE: Color = Color::rgba(0.04, 0.52, 1.0, 1.0);
+const BLUE: Color = Color::rgba(0.0, 0.569, 1.0, 1.0);
 
 /// Where each thing goes: the first free spot, reading left to right and top to bottom (None: no room).
 fn pack(sizes: &[(usize, usize)], cols: usize, rows: usize) -> Vec<Option<(usize, usize)>> {
@@ -6810,9 +6808,9 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
                 p.scale,
             );
             let mix = |a: f32, b: f32| a + (b - a) * kc;
-            p.fill_rounded(tr, tr.h * 0.5, Color::rgba(mix(1.0, 0.0), mix(1.0, 0.43), 1.0, mix(0.20, 1.0)));
+            p.fill_rounded(tr, tr.h * 0.5, Color::rgba(mix(1.0, 0.0), mix(1.0, 0.569), 1.0, mix(0.20, 1.0)));
             // Liquid Glass: the knob lifts into a glass lens as it springs across, then settles back
-            let under = Color::rgba(0.27, 0.27, 0.29, 1.0).lerp(Color::rgba(0.0, 0.43, 1.0, 1.0), kc);
+            let under = Color::rgba(0.27, 0.27, 0.29, 1.0).lerp(crate::modules::widgets::GLASS_BLUE, kc);
             crate::modules::widgets::glass_knob(
                 p,
                 tr,
@@ -7007,7 +7005,7 @@ fn dropdown(
         }
         let r = Rect::new(x + PANEL_PAD, ry, w - 2.0 * PANEL_PAD, rh);
         let on = hot == Some(Hit::Row(k));
-        menu_row(p, &st, x, r, m, k, on, armed, Color::rgba(0.03, 0.39, 0.85, 1.0), ROW_R, checks);
+        menu_row(p, &st, x, r, m, k, on, armed, Color::rgba(0.0, 0.533, 1.0, 1.0), ROW_R, checks);
         if !m.dim {
             // (only the part in view can be clicked)
             let (a, b) = (r.y.max(panel.y), r.bottom().min(panel.bottom()));

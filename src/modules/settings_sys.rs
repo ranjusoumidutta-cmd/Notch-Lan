@@ -463,8 +463,8 @@ impl Lay {
     }
 }
 
-/// The blue of the page that is open: white words on it are easy to read (5.3:1).
-const BLUE: u32 = 0x0064E1;
+/// The blue of the page that is open and of the main button (p606: Apple's own).
+const BLUE: u32 = 0x0088FF;
 
 fn hex(c: u32) -> Color {
     Color::hex(c)
@@ -575,21 +575,16 @@ pub(super) fn button_of(
         palette::TEXT.with_a(0.36)
     };
     if main {
-        ui.p.fill_rounded(r, 7.0, if down { hex(0x0050B4) } else { hex(BLUE) });
+        ui.p.fill_rounded(r, 6.0, if down { hex(0x007BE6) } else { hex(BLUE) });
     } else {
         let a = match (on, down, hov) {
-            (false, ..) => 0.07,
-            (_, true, _) => 0.26,
-            (_, _, true) => 0.21,
-            _ => 0.17,
+            // (p606: Apple's flat push button: at rest, held and off as its kit has them)
+            (false, ..) => 0.045,
+            (_, true, _) => 0.16,
+            (_, _, true) => 0.11,
+            _ => 0.08,
         };
-        ui.p.fill_rounded(r, 7.0, Color::white(a));
-        if on {
-            if let Some(g) = ui.p.path(|b| b.rounded_rect(r, 7.0, false)) {
-                ui.p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.07)), (0.5, Color::white(0.0))]);
-            }
-        }
-        ui.p.stroke_rounded(r.inset(0.5), 6.5, 1.0, Color::white(0.06));
+        ui.p.fill_rounded(r, 6.0, Color::white(a));
     }
     let st = TextStyle::new(13.0, ink);
     match icon {

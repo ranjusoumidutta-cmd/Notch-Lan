@@ -746,7 +746,8 @@ impl Dock {
 
     fn sizes(&self) -> (f32, f32, f32, f32) {
         let base = self.cfg.icon_size.min(self.fit);
-        (base, self.cfg.magnify, (base * 0.16).round(), (base * 0.22).round())
+        // (p606: the room between and round the icons as in Apple's dock)
+        (base, self.cfg.magnify, (base * GAP).round(), (base * PAD).round())
     }
 
     /// The window reaches down to the edge of the screen (with auto-hide, and whenever the gap there is small).
@@ -784,7 +785,7 @@ impl Dock {
             let n = self.cells.len() as f32;
             // more apps than fit at the size that was set: every icon gets a little smaller, so none is cut off
             let wide = (work.right - work.left) as f32 / scale - 8.0;
-            let units = n + (n - 1.0).max(0.0) * 0.16 + 0.94 + (self.cfg.magnify - 1.0);
+            let units = n + (n - 1.0).max(0.0) * GAP + 2.0 * END + 0.16 + (self.cfg.magnify - 1.0);
             let fit = ((wide - 24.0) / units).floor().max(20.0);
             if fit.min(self.cfg.icon_size) != self.fit.min(self.cfg.icon_size) {
                 self.region_full = None;
@@ -1138,7 +1139,7 @@ impl Dock {
             let mut label: Option<(f32, f32, String, f32)> = None;
             for (k, &(x, wd)) in lay.iter().enumerate() {
                 let Some(i) = self.cells[k] else {
-                    p.fill_rect(Rect::new(x + 0.5, bar.y + pad * 0.9, 1.0, base * 0.95), Color::white(0.22));
+                    p.fill_rect(Rect::new(x + 0.5, bar.y + pad * 0.72, 1.0, base * 1.12), Color::white(0.22));
                     continue;
                 };
                 let it = &self.items[i];
@@ -1163,7 +1164,8 @@ impl Dock {
                     draw_shade(&mut p, &self.cfg, img, r, PRESSED * self.press_s.value * seen);
                 }
                 if it.hwnd != 0 {
-                    p.fill_circle(r.cx(), bar.bottom() - pad * 0.38, 2.0 * seen, Color::white(0.85 * seen));
+                    let dot = (base * 0.052).clamp(2.0, 4.0);
+                    p.fill_circle(r.cx(), bar.bottom() - pad * 0.48, dot * seen, Color::white(0.60 * seen));
                 }
                 if self.tip_s.value > 0.01 && it.key == self.tip_key {
                     label = Some((r.cx(), r.y, crate::util::truncate_chars(&it.label, 48), self.tip_s.value));
@@ -2705,7 +2707,7 @@ fn list_bar(pw: Rect, l: &AppList) -> Option<Rect> {
     let way = high - LIST_END;
     let h = (way * high / all).max(28.0);
     let y = pw.y + LIST_TOP + (way - h) * (l.scroll / (all - high)).clamp(0.0, 1.0);
-    Some(Rect::new(pw.right() - 9.0, y, 4.0, h))
+    Some(Rect::new(pw.right() - 10.0, y, 5.0, h))
 }
 
 /// What is on the glass of the list of apps.
@@ -2947,9 +2949,14 @@ fn bounce_lift(key: &str, has_window: bool) -> f32 {
 
 /// The room between the first (or last) icon and the end of the bar, for icons of size `base`.
 fn end_pad(base: f32) -> f32 {
-    let pad = (base * 0.22).round();
-    pad + (base + 2.0 * pad) * 0.12
+    (base * END).round()
 }
+
+/// p606: Apple's dock, measured, in icon sizes: the gap between two icons, the room over and under them, and the room at
+/// each end (each a little less than there: Windows' icons have a thin clear edge of their own, which adds to it).
+const GAP: f32 = 0.20;
+const PAD: f32 = 0.27;
+const END: f32 = 0.27;
 
 /// How far the magnification reaches to each side of the pointer, in icon sizes.
 const REACH: f32 = 1.7;
@@ -2974,7 +2981,7 @@ fn layout(divider: &[bool], win_w: f32, base: f32, mag: f32, gap: f32, mx: f32, 
         amp * 0.5 * (u + reach / PI * (PI * u / reach).sin())
     };
     // the bar keeps its size, so the grown row draws its gaps in just enough to stay on it (the icons keep theirs)
-    let room = half + end_pad(base) - base * 0.12;
+    let room = half + end_pad(base) - base * 0.06;
     let snug = (room / (half + amp * reach * 0.5)).min(1.0).max((base + 0.3 * gap) / (base + gap));
     // (the place in the resting row that ends up under the pointer)
     let at = mid + (mx - mid) / snug;

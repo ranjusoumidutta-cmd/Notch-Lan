@@ -889,9 +889,9 @@ impl Picker {
                 let bh = (list_h * list_h / total).max(24.0);
                 let by = rows_box.y + (list_h - bh) * (*scroll / max_scroll);
                 p.fill_rounded(
-                    Rect::new(list_r.right() - 7.0, by, 3.5, bh),
-                    1.75,
-                    if dark { Color::white(0.28) } else { Color::rgba(0.0, 0.0, 0.0, 0.25) },
+                    Rect::new(list_r.right() - 8.0, by, 5.0, bh),
+                    2.5,
+                    if dark { Color::white(0.50) } else { Color::rgba(0.0, 0.0, 0.0, 0.50) },
                 );
             }
             y = list_r.bottom() + 12.0;

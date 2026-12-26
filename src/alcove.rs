@@ -547,7 +547,8 @@ fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     // avatar: a round tile with the sender's first letter and a small app badge
     let d = 46.0;
     let av = Rect::new(inner.x, inner.cy() - d * 0.5, d, d);
-    ui.p.fill_circle(av.cx(), av.cy(), d * 0.5, Color::white(0.13));
+    // (p606: a rounded tile, as the app's picture on Apple's notifications)
+    ui.p.fill_rounded(av, d * 0.26, Color::white(0.13));
     let letter: String = pk.title.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
     ui.p.text(&letter, av, &TextStyle::new(20.0, Color::white(0.95)).semibold().center());
     let (bx, by) = (av.right() - 5.0, av.bottom() - 5.0);

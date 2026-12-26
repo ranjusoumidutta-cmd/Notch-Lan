@@ -1477,6 +1477,15 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     /// Progress bar, drawn as ticks (the rect's height only sets how tall they are).
     pub fn progress(&mut self, r: Rect, frac: f32, color: Color) {
+        if !look_nothing() && !look_tuna() {
+            // p606: Apple's: one round-ended line, blue over a faint one
+            let frac = self.glide2(rect_key(r, "progress"), frac.clamp(0.0, 1.0));
+            let t = r.h.clamp(4.0, 6.0);
+            let track = Rect::new(r.x, r.cy() - t * 0.5, r.w, t);
+            self.p.fill_rounded_live(track, t * 0.5, Color::white(0.10));
+            self.p.fill_rounded_live(Rect::new(r.x, track.y, (r.w * frac).max(t.min(r.w)), t), t * 0.5, color);
+            return;
+        }
         let h = (r.h * 2.6).clamp(8.0, 14.0);
         self.ticks(Rect::new(r.x, r.cy() - h * 0.5, r.w, h), frac, color);
     }
@@ -1489,7 +1498,21 @@ impl<'p, 'a> Ui<'p, 'a> {
         if look_tuna() {
             return self.tube_sweep(Rect::new(r.x, r.cy() - 3.0, r.w, 6.0));
         }
-        self.bloom_sweep(Rect::new(r.x, r.cy() - 3.0, r.w, 6.0));
+        // p606: Apple's: a blue light with a long soft tail runs along the line, again and again
+        let t = r.h.clamp(4.0, 6.0);
+        let track = Rect::new(r.x, r.cy() - t * 0.5, r.w, t);
+        self.p.fill_rounded_live(track, t * 0.5, Color::white(0.10));
+        let blue = palette::BLUE;
+        let len = r.w * 0.45;
+        let head = r.x + (epoch_secs() % 1.4) as f32 / 1.4 * (r.w + len);
+        let (x0, x1) = ((head - len).max(r.x), head.min(r.right()));
+        if x1 - x0 > 0.5 {
+            let part = Rect::new(x0, track.y, x1 - x0, t);
+            if let Some(g) = self.p.path(|b| b.rounded_rect(part, (t * 0.5).min(part.w * 0.5), false)) {
+                self.p.fill_geometry_hgrad(&g, head - len, head, &[(0.0, blue.with_a(0.0)), (1.0, blue)]);
+            }
+        }
+        self.fx.animate = true;
     }
 
     /// A record: dark disc, faint grooves, two sheen arcs that turn with it

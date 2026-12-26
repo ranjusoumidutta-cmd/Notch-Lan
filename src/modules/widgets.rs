@@ -181,7 +181,7 @@ impl TextField {
         }
         if focused {
             let a = caret_light(&before, &shown);
-            ui.p.fill_rect(Rect::new(r.x + cx - shift, r.cy() - size * 0.6, 1.6, size * 1.2), Color::white(0.95 * a));
+            ui.p.fill_rect(Rect::new(r.x + cx - shift, r.cy() - size * 0.6, 2.0, size * 1.2), GLASS_BLUE.with_a(a));
         }
         ui.p.pop_clip();
         clicked
@@ -189,9 +189,15 @@ impl TextField {
 
     /// Same, with a custom corner radius (pass half the height for a pill).
     pub fn draw_round(&mut self, ui: &mut Ui, r: Rect, hint: &str, _accent: Color, focused: bool, radius: f32) -> bool {
-        ui.p.fill_rounded(r, radius, Color::white(0.08));
+        // p606: Apple's field: hardly a fill, a hairline, and a soft blue ring outside it that comes and goes with the
+        // keyboard
+        ui.p.fill_rounded(r, radius, Color::white(0.05));
         if self.outline {
-            ui.p.stroke_rounded(r.inset(0.5), radius, 1.0, Color::white(if focused { 0.35 } else { 0.10 }));
+            ui.p.stroke_rounded(r.inset(0.5), radius, 1.0, Color::white(0.08));
+            let ring = ui.glide(rect_key(r, "field-ring"), if focused { 1.0 } else { 0.0 });
+            if ring > 0.01 {
+                ui.p.stroke_rounded(r.expand(1.5), radius + 1.5, 3.0, GLASS_BLUE.with_a(0.5 * ring));
+            }
         }
         if ui.hovered(r) {
             ui.hot = true;
@@ -218,7 +224,7 @@ impl TextField {
         }
         if focused {
             let a = caret_light(&before, &shown);
-            ui.p.fill_rect(Rect::new(tr.x + cx - shift, r.cy() - 8.0, 1.6, 16.0), Color::white(0.95 * a));
+            ui.p.fill_rect(Rect::new(tr.x + cx - shift, r.cy() - 8.0, 2.0, 16.0), GLASS_BLUE.with_a(a));
         }
         ui.p.pop_clip();
         clicked
@@ -511,12 +517,15 @@ struct GlassLook {
     widen: f32,
     mag_y: f32,
     rim: f32,
+    /// p606: Apple's clear glass (the sliders' knob): see `clear_lens`.
+    clear: bool,
 }
 
 /// The switches' knob: a round-ish knob that becomes a wide, clear lens; the track shows a little smaller inside.
-const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.28, widen: 0.32, mag_y: 1.6, rim: 0.075 };
-/// The sliders' knob: it only swells a little; the line runs straight through its clear middle.
-const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.16, widen: 0.22, mag_y: 1.0, rim: 0.075 };
+const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.28, widen: 0.32, mag_y: 1.6, rim: 0.075, clear: false };
+/// The sliders' knob: it swells by a quarter (p606: as Apple's kit has it held); the line runs straight through its clear
+/// middle.
+const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.26, widen: 0.0, mag_y: 1.0, rim: 0.06, clear: true };
 
 /// A knob centred at (`cx`, `cy`), `base` big at rest: a white capsule that grows (more so across) and turns into
 /// glass as `lift` goes up, over what `scene` says lies under it (premultiplied colour at a point) on `behind`,
@@ -552,7 +561,12 @@ fn knob_at(
         p.fill_rounded(k.translate(0.0, 1.0).inset(-1.0), rad + 1.0, Color::black(0.06 * a));
         p.fill_rounded(k.translate(0.0, 0.5).inset(-0.5), rad + 0.5, Color::black(0.06 * a));
     }
-    if e > 0.01 {
+    if e > 0.01 && look.clear {
+        // (over real glass: clear, only the line, the rim and the light are drawn)
+        let behind = if live_knob(k, rad, e) { Color::rgba(0.0, 0.0, 0.0, 0.0) } else { behind };
+        let (pic, pw, ph, px) = clear_lens(k, rad, p.scale.max(0.5), behind, scene);
+        p.draw_pixels(pic, pw, ph, &px, e);
+    } else if e > 0.01 {
         // the track's colour glows softly round the lifted glass (faint rings, wider and fainter outward)
         for i in 1..=5 {
             let s = 3.0 * i as f32;
@@ -566,6 +580,80 @@ fn knob_at(
     if e < 0.99 {
         p.fill_rounded(k, rad, Color::white(0.99 * (1.0 - e)));
     }
+}
+
+/// p606: the held knob of a slider, worked out per pixel as Apple's kit shows it: clear glass. The line runs straight
+/// through it at its own size and only flares a little right where it goes in and out at the sides (the edge bends what
+/// is under it). The glass is a breath lighter than what is behind, more so toward its foot, and has the rim every piece
+/// of glass has (see `bevel_pixels`): a line of light along the top and the bottom, a thin dark line just outside it.
+/// Returns the place of the picture, its size and its pixels.
+fn clear_lens(
+    k: Rect,
+    rad: f32,
+    sc: f32,
+    behind: Color,
+    scene: &dyn Fn(f32, f32) -> [f32; 4],
+) -> (Rect, usize, usize, Vec<u32>) {
+    // (room for the dark line outside the edge)
+    let (pw, ph) = (((k.w * sc).ceil() as usize + 7).min(400), ((k.h * sc).ceil() as usize + 7).min(400));
+    // (on whole screen pixels, so the fine lines stay crisp while it moves)
+    let (ox, oy) = (((k.x * sc).floor() - 3.0) / sc, ((k.y * sc).floor() - 3.0) / sc);
+    let (cx, cy) = (k.cx(), k.cy());
+    let straight = (k.w * 0.5 - rad).max(0.0);
+    let bk = [behind.r * behind.a, behind.g * behind.a, behind.b * behind.a, behind.a];
+    // (over a bright panel a third of dark, so the clear knob still reads, as before)
+    let lum = 0.2126 * behind.r + 0.7152 * behind.g + 0.0722 * behind.b;
+    let dim = 0.35 * ((lum - 0.55) / 0.25).clamp(0.0, 1.0) * behind.a;
+    let ease = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut px = vec![0u32; pw * ph];
+    for j in 0..ph {
+        let y = oy + (j as f32 + 0.5) / sc;
+        for i in 0..pw {
+            let x = ox + (i as f32 + 0.5) / sc;
+            // how deep inside the edge (dips; below 0 outside), and which way the edge faces there
+            let deep = -rr_sdf(x, y, k, rad);
+            if deep < -1.0 - 0.5 / sc {
+                continue;
+            }
+            let ex = ((x - cx).abs() - straight).max(0.0) * (x - cx).signum();
+            let l = (ex * ex + (y - cy) * (y - cy)).sqrt().max(1e-4);
+            let (nx, ny) = (ex / l, (y - cy) / l);
+            // how much of this pixel lies between two depths
+            let part = |a: f32, b: f32| ((deep * sc + 0.5).min(b * sc) - (deep * sc - 0.5).max(a * sc)).clamp(0.0, 1.0);
+            let cover = (deep * sc + 0.5).clamp(0.0, 1.0);
+            let mut c = [0f32; 4];
+            if cover > 0.0 {
+                // (at the sides' very edge it looks a little further in toward the line: the line flares there)
+                let bend = 0.35 * nx.abs() * (1.0 - deep.max(0.0) / 2.5).clamp(0.0, 1.0);
+                let q = scene(x, cy + (y - cy) * (1.0 - bend));
+                for n in 0..4 {
+                    c[n] = q[n] + bk[n] * (1.0 - q[3]);
+                }
+                for v in c.iter_mut().take(3) {
+                    *v *= 1.0 - dim;
+                }
+                c[3] = c[3] * (1.0 - dim) + dim;
+                let foot = ((y - cy) / (k.h * 0.5)).clamp(-1.0, 1.0);
+                let (top, bottom) = (ease((-ny - 0.57) / 0.35), ease((ny - 0.57) / 0.35));
+                let lift = 0.045 + 0.075 * foot.max(0.0) + 0.03 * (-foot).max(0.0).powi(4);
+                let glow = 0.05 * (-(deep.max(0.0) / 1.5).powi(2)).exp() * (top + bottom);
+                let lit = lift + glow + part(0.0, 1.0) * (0.10 * top + 0.12 * bottom);
+                // (light: laid over what shows through)
+                for v in c.iter_mut() {
+                    *v = (*v + lit * (1.0 - *v)) * cover;
+                }
+            }
+            // the thin dark line just outside, strongest at the sides
+            let shade = part(-1.0, 0.0) * (0.70 - 0.33 * ny * ny) * (1.0 - cover);
+            c[3] += shade * (1.0 - c[3]);
+            let to8 = |v: f32| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+            px[j * pw + i] = (to8(c[3]) << 24) | (to8(c[0]) << 16) | (to8(c[1]) << 8) | to8(c[2]);
+        }
+    }
+    (Rect::new(ox, oy, pw as f32 / sc, ph as f32 / sc), pw, ph, px)
 }
 
 /// The lifted knob as Apple's Liquid Glass, worked out per pixel. It is clear: what lies under it (`scene`, over the
@@ -678,28 +766,33 @@ pub fn held_value(key: u64, real: f32) -> f32 {
 pub const GLASS_GREY: Color = Color::rgba(0.84, 0.84, 0.86, 0.95);
 
 /// The blue of the switches and sliders when on / filled.
-pub const GLASS_BLUE: Color = Color::rgba(0.0, 0.43, 1.0, 1.0);
+/// (p606: 0091FF, the blue of Apple's own kit)
+pub const GLASS_BLUE: Color = Color::rgba(0.0, 0.569, 1.0, 1.0);
 /// Roughly what the notch's and the settings' dark panels look like behind a switch or a slider.
 pub const PANEL_BEHIND: Color = Color::rgba(0.07, 0.07, 0.08, 1.0);
 
 /// Row of mutually exclusive options. Returns the index that was clicked.
 pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>, _accent: Color) -> Option<usize> {
-    ui.p.fill_rounded(r, r.h * 0.5, Color::white(0.06));
+    // p606: Apple's: a grey capsule, the chosen part filled blue to its full height with white words, and thin lines
+    // between the parts that are not chosen
+    ui.p.fill_rounded(r, r.h * 0.5, Color::white(0.09));
     let n = labels.len().max(1) as f32;
     let w = r.w / n;
-    // the white highlight glides to the chosen option
+    // the blue highlight glides to the chosen option
     let pos = selected.map(|i| i as f32);
     let slide = ui.glide(rect_key(r, "segmented"), pos.unwrap_or(0.0));
-    // p590: in a window drawn light the chosen part is white with a soft shadow, as Apple's
     let flip = crate::gfx::grey_flip();
-    if pos.is_some() {
-        let pill = Rect::new(r.x + slide * w, r.y, w, r.h).inset(2.0);
-        crate::gfx::set_grey_flip(false);
-        if flip {
-            ui.p.fill_rounded(Rect::new(pill.x, pill.y + 0.8, pill.w, pill.h), pill.h * 0.5, Color::black(0.10));
+    for i in 1..labels.len() {
+        // (a line fades away as the blue comes up to it)
+        let far = if pos.is_some() { ((slide + 0.5 - i as f32).abs() - 0.5).clamp(0.0, 1.0) } else { 1.0 };
+        if far > 0.01 {
+            let h = r.h * 0.5;
+            ui.p.fill_rect(Rect::new(r.x + i as f32 * w - 0.5, r.cy() - h * 0.5, 1.0, h), Color::white(0.18 * far));
         }
-        ui.p.fill_rounded(pill, (r.h - 4.0) * 0.5, Color::white(if flip { 1.0 } else { 0.95 }));
-        crate::gfx::set_grey_flip(flip);
+    }
+    if pos.is_some() {
+        let pill = Rect::new(r.x + slide * w, r.y, w, r.h);
+        ui.p.fill_rounded(pill, r.h * 0.5, if flip { Color::rgba(0.0, 0.533, 1.0, 1.0) } else { GLASS_BLUE });
     }
     stop(r, r.h * 0.5, StopKind::Pick(labels.len(), selected));
     let mut hit = None;
@@ -714,7 +807,7 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
             let c = Color::white(if ui.pressed(seg) { 0.14 } else { 0.08 });
             ui.p.fill_rounded(seg.inset(2.0), (r.h - 4.0) * 0.5, c);
         }
-        let fg = crate::gfx::flipped(palette::TEXT_DIM).lerp(palette::INK, near);
+        let fg = crate::gfx::flipped(palette::TEXT_DIM).lerp(Color::white(1.0), near);
         crate::gfx::set_grey_flip(false);
         ui.p.text(label, seg, &TextStyle::new(12.0, fg).medium().center());
         crate::gfx::set_grey_flip(flip);
@@ -784,13 +877,16 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
         ui.hot = true;
     }
     let lift = ui.spring(rect_key(r, "slider-lift"), if held { 1.0 } else { 0.0 }, 0.22, 1.0);
-    knob_show(ui.spring(rect_key(r, "slider-show"), if held || ui.hovered(r) { 1.0 } else { 0.0 }, 0.2, 1.0));
+    // p606: as Apple's, the white knob is always there, and held it turns to clear glass
+    knob_show(1.0);
     // p590: the knob stays white in a window drawn light; the track is turned round by hand
     let flip = crate::gfx::grey_flip();
     let (rest, behind) =
-        if flip { (Color::black(0.12), Color::white(1.0)) } else { (Color::white(0.15), PANEL_BEHIND) };
+        if flip { (Color::black(0.10), Color::white(1.0)) } else { (Color::white(0.09), PANEL_BEHIND) };
+    // (the empty part of the line lights up a little while the knob is held)
+    let rest = rest.with_a(rest.a + 0.07 * lift.clamp(0.0, 1.0));
     crate::gfx::set_grey_flip(false);
-    glass_slider(ui.p, track, shown, lift, GLASS_BLUE, rest, (26.0, 18.0), behind);
+    glass_slider(ui.p, track, shown, lift, GLASS_BLUE, rest, (24.0, 20.0), behind);
     crate::gfx::set_grey_flip(flip);
     stop(r, 12.0, StopKind::Slide(shown));
     let clicked = ui.clicked(r);

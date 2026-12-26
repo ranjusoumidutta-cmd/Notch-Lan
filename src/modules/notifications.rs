@@ -320,12 +320,11 @@ impl Notifications {
                 }
             }
             let hover = sweep.is_none() && ui.hovered(row) && ui.hovered(body);
-            if hover {
-                ui.p.fill_rounded(row, 22.0, Color::white(0.08));
-            }
-            // a round avatar with the first letter, the name in bold, the message under it
+            // (p606: each one is its own soft card, as Apple's)
+            ui.p.fill_rounded(row, 18.0, Color::white(if hover { 0.12 } else { 0.07 }));
+            // a rounded tile with the first letter, the name in bold, the message under it
             let av = Rect::centered(row.x + 30.0, row.cy(), 42.0, 42.0);
-            ui.p.fill_circle(av.cx(), av.cy(), 21.0, Color::white(0.13));
+            ui.p.fill_rounded(av, 11.0, Color::white(0.13));
             let who = if n.title.is_empty() { &n.app } else { &n.title };
             let letter: String = who.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
             ui.p.text(&letter, av, &TextStyle::new(18.0, Color::white(0.95)).semibold().center());
