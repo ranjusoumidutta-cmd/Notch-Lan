@@ -24,6 +24,9 @@ pub(crate) mod siri;
 #[path = "web.rs"]
 mod web;
 
+#[path = "siri_ask.rs"]
+mod siri_ask;
+
 // p604: the glass wave Siri orb (Settings › Siri & AI › "Siri orb style")
 #[path = "siri_orb.rs"]
 mod siri_orb;
@@ -145,8 +148,11 @@ fn wrap_query(p: &mut Painter, s: &str, st: &TextStyle, w: f32) -> Vec<String> {
     Q_WRAP.with(|c| *c.borrow_mut() = (s.to_string(), w, lines.clone()));
     lines
 }
-/// The height of the card that asks "allow this command?".
+/// The height of the card that asks "allow this command?" at its smallest (it grows with the command), what of it is not
+/// the command's box, and how tall that box gets (a longer command scrolls in it).
 const ASK_H: f32 = 196.0;
+const ASK_REST: f32 = 66.0 + 14.0 + 36.0 + 22.0;
+const ASK_BOX_MAX: f32 = 250.0;
 /// The pill is centred where the middle of the old two-box card was.
 const PY: f32 = (FRAME_H - PH) * 0.5;
 const PANEL_GAP: f32 = 8.0;
@@ -162,6 +168,8 @@ const CARD_TOP: f32 = 22.0;
 // (p561: Siri's card is as tall as what it shows, down to this)
 const CARD_MIN: f32 = 150.0;
 const CARD_MAX: f32 = 560.0;
+/// What of the card is not conversation: the buttons over it, the box under it and a little air.
+const CARD_REST: f32 = 52.0 + 88.0 + 12.0;
 /// Space above the first row of the four categories (Apple's Spotlight proportions).
 const CAT_HEAD: f32 = 9.0;
 /// The height of a row in the results (tighter than the old launcher's).
@@ -389,6 +397,8 @@ thread_local! {
     /// Launchpad's scroll: where the grid is (pixels), where it is heading, and when it last moved.
     static GSCROLL: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
     static GSCROLL_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// p605: the app the grid was last scrolled to (the wheel can go on past it: only a new choice is brought into view).
+    static GSEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The chosen category chip, and where the chips were drawn (for clicks).
     static GCAT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GCHIPS: std::cell::RefCell<Vec<(Rect, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -434,6 +444,7 @@ fn grid_scroll_by(dy: f32, max: f32) {
 /// Back to the top at once (a new list).
 fn grid_scroll_reset() {
     GSCROLL.with(|s| s.set((0.0, 0.0)));
+    GSEEN.with(|s| s.set(0));
 }
 /// What the empty pill offers.
 const CATS: [(&str, Icon); 4] =
@@ -458,6 +469,89 @@ enum Panel {
     Grid,
     Dict,
     Timer,
+    /// p605: nothing to list: it says so, and what would show here.
+    Empty,
+}
+
+/// p605: the height of the panel that says there is nothing (dips).
+const EMPTY_H: f32 = 132.0;
+
+/// p605: the grey words at the right of a result: which folder a file is in (two files can have the same name), whose
+/// action it is, the numbers of a sum or a forecast.
+fn row_note(h: &Hit) -> &str {
+    match h.kind {
+        Kind::File | Kind::Folder => h.path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).nth(1).unwrap_or(""),
+        Kind::System if h.path.starts_with("act:") => &h.detail,
+        Kind::Calc | Kind::Weather | Kind::Day | Kind::Process => &h.detail,
+        _ => "",
+    }
+}
+
+/// p605: which row this is, for its glide from one place to the next.
+fn row_key(h: &Hit) -> u64 {
+    hash_of(&(&h.path, &h.name, h.idx))
+}
+
+/// p605: where a row is drawn: on its way from where it was to `goal`. One that has a long way to go starts a row and a
+/// half off, so that rows never fly across the whole list.
+fn row_from(at: f32, goal: f32) -> f32 {
+    goal + (at - goal).clamp(-1.5 * ROW, 1.5 * ROW)
+}
+
+/// p605: a row of chips over the results or the grid: the chosen one brighter, each lit a little under the pointer. A
+/// row wider than the panel is scrolled sideways (by `x`), and what runs past an edge fades out there. Each chip's
+/// place goes in `out` (24 dips tall, 30 to click). Returns how far the row can be scrolled, and where to scroll to
+/// so that the chosen chip shows whole.
+fn chip_row<'a, T: Copy>(
+    p: &mut Painter,
+    pr: Rect,
+    y: f32,
+    x: f32,
+    items: impl Iterator<Item = (&'a str, T, bool)>,
+    out: &mut Vec<(Rect, T)>,
+) -> (f32, f32) {
+    let a0 = p.alpha;
+    let st = TextStyle::new(12.0, Color::white(0.66)).medium().center();
+    let st_on = TextStyle::new(12.0, Color::white(0.96)).medium().center();
+    let (left, right) = (pr.x + 12.0, pr.right() - 12.0);
+    let (mut at, mut show) = (0.0, x);
+    for (label, id, on) in items {
+        let w = p.measure(label, &st).0.ceil() + 24.0;
+        let r = Rect::new(left + at - x, y, w, 24.0);
+        if on {
+            // (with a little of its neighbour, so that it is seen that there is one)
+            show = x.min((at - 28.0).max(0.0)).max(at + w + 28.0 - (right - left));
+        }
+        at += w + 6.0;
+        let seen = ((r.right().min(right) - r.x.max(left)) / w).clamp(0.0, 1.0);
+        if seen <= 0.02 {
+            continue;
+        }
+        let k = seen * seen * (3.0 - 2.0 * seen);
+        let hk = lhov(p, r);
+        p.alpha = a0 * k;
+        p.fill_rounded(r, 12.0, Color::white(if on { 0.24 } else { 0.10 } + 0.05 * hk));
+        p.text(label, r, if on { &st_on } else { &st });
+        out.push((Rect::new(r.x, r.y - 3.0, r.w, 30.0), id));
+    }
+    p.alpha = a0;
+    let max = (at - 6.0 - (right - left)).max(0.0);
+    (max, show.clamp(0.0, max))
+}
+
+/// p605: the scroll bar of a list or a grid (as the Mac's: there while it scrolls and just after, then gone).
+/// `pos`, `view` and `all`: how far down it is, how much shows and how tall it is, in dips.
+fn scroll_bar(p: &mut Painter, track: Rect, pos: f32, view: f32, all: f32, age: f32) {
+    let a = 1.0 - ((age - BAR_STAY) / BAR_FADE).clamp(0.0, 1.0);
+    if a <= 0.01 || all <= view + 1.0 || track.h < 40.0 {
+        return;
+    }
+    let h = (track.h * view / all).max(28.0);
+    let y = track.y + (track.h - h) * (pos / (all - view)).clamp(0.0, 1.0);
+    let a0 = p.alpha;
+    p.alpha = a0 * a;
+    p.fill_rounded(Rect::new(track.right() - 5.0, y, 5.0, h), 2.5, Color::white(0.38));
+    p.alpha = a0;
 }
 
 /// The things on the card that can be clicked, as last drawn.
@@ -475,6 +569,8 @@ struct Hot {
     plus: Rect,
     allow: Rect,
     deny: Rect,
+    /// p605: the round x that leaves a category (Files, Clipboard ...)
+    back: Rect,
 }
 
 const ZERO: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
@@ -493,6 +589,7 @@ impl Hot {
         plus: ZERO,
         allow: ZERO,
         deny: ZERO,
+        back: ZERO,
     };
 }
 
@@ -1137,6 +1234,8 @@ fn pdf_render(path: String, slot: Arc<Mutex<PdfSlot>>, hwnd: isize) {
 }
 
 struct Look {
+    /// What it shows: Enter and its button open this, whatever row is chosen behind it by then.
+    hit: Hit,
     name: String,
     sub: String,
     body: LookBody,
@@ -1359,6 +1458,11 @@ fn stl_facts(b: &[u8]) -> Option<(String, String)> {
     Some((facts, format!("3D model \u{00B7} {count} triangles")))
 }
 
+/// Quick Look has something to show for this result.
+fn can_look(h: &Hit) -> bool {
+    matches!(h.kind, Kind::App | Kind::Folder | Kind::File) && !h.path.starts_with("shell:")
+}
+
 /// Read what Quick Look should show for a result.
 fn build_look(h: &Hit, hwnd: isize) -> Look {
     let path = h.path.as_str();
@@ -1437,6 +1541,7 @@ fn build_look(h: &Hit, hwnd: isize) -> Look {
         _ => "Open".to_string(),
     };
     Look {
+        hit: h.clone(),
         name: h.name.clone(),
         sub,
         body,
@@ -2236,52 +2341,41 @@ const STARTUP_KEYS: &str = r##"$runs = @('HKCU:\Software\Microsoft\Windows\Curre
 function Approved($p) { $p.Replace('\Run', '\Explorer\StartupApproved\Run') }
 "##;
 
-/// The command Siri is waiting to run, and the answer once the user gave it.
-static ASK: Mutex<Option<(String, Option<bool>)>> = Mutex::new(None);
+/// What Siri waits to be allowed to do, for each question by itself (see `siri_ask`).
+/// (p605: a yes counts only for the request on the card)
+static ASKS: siri_ask::Desk = siri_ask::Desk::new();
 
-/// The command that waits for a yes or a no.
-fn ask_pending() -> Option<String> {
-    ASK.lock().ok().and_then(|a| a.as_ref().filter(|(_, r)| r.is_none()).map(|(c, _)| c.clone()))
+thread_local! {
+    /// Set once the question this thread works on is stopped (and what tells its requests from another question's).
+    static ASK_STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The user's answer (a yes or a no) to the waiting command.
-fn ask_answer(yes: bool) {
-    if let Ok(mut a) = ASK.lock() {
-        if let Some((_, r)) = a.as_mut() {
-            if r.is_none() {
-                *r = Some(yes);
-            }
-        }
-    }
+/// Siri asks where the question was asked (a card with Allow and Don't Allow) and waits here for the answer: a no after
+/// two minutes, or once the question is stopped or its window goes. After a yes: `runs`, the text the card showed, to be
+/// run just as it is. (A question nobody can see asks for nothing.)
+fn allow(title: String, say: &str, runs: Vec<String>, lines: bool) -> Option<Vec<String>> {
+    let of = ASK_STOP.with(|s| s.borrow().clone())?;
+    ASKS.ask(&of, title, say, runs, lines, siri_ask::WAIT)
 }
 
-/// Siri asks inside the launcher (a card with Allow and Don't allow) and waits here for the answer: a no after two
-/// minutes, or when the launcher is put away.
-fn allow_command(cmd: &str) -> bool {
-    if let Ok(mut a) = ASK.lock() {
-        *a = Some((cmd.to_string(), None));
-    }
-    let t0 = Instant::now();
-    loop {
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let state = ASK.lock().ok().and_then(|a| a.as_ref().map(|(_, r)| *r));
-        match state {
-            Some(Some(yes)) => {
-                if let Ok(mut a) = ASK.lock() {
-                    *a = None;
-                }
-                return yes;
-            }
-            Some(None) if t0.elapsed().as_secs() < 120 => {}
-            _ => {
-                if let Ok(mut a) = ASK.lock() {
-                    *a = None;
-                }
-                return false;
-            }
-        }
-    }
+/// "Siri wants to ...", for the actions that ask first.
+fn ask_title(act: &str) -> String {
+    let what = match act {
+        "force_quit_app" => "force an app to quit",
+        "install_app" => "install an app",
+        "uninstall_app" => "uninstall an app",
+        "update_all_apps" => "update your apps",
+        "clean_temp_files" => "delete temporary files",
+        "virus_scan" => "start a virus scan",
+        "download_file" => "download a file",
+        _ => "do something on this PC",
+    };
+    format!("Siri wants to {what}")
 }
+
+/// Under the title of the card that asks, and with more to read than shows.
+const ASK_NOTE: &str = "Allow it only if you asked for this.";
+const ASK_NOTE_MORE: &str = "Allow it only if you asked for this. Scroll to read it all.";
 
 /// The picture attached to the last question (kept on disk for reverse_image_search).
 static LAST_IMG: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -2385,7 +2479,9 @@ fn pic_request(tag: &str, hwnd: windows::Win32::Foundation::HWND) {
             return;
         }
         c.push((tag.to_string(), None, false));
-        if c.len() > 16 {
+        // (the last six turns are asked for at every frame, up to three pictures each: with room for fewer, the oldest
+        // would be fetched again without end)
+        if c.len() > 20 {
             c.remove(0);
         }
     }
@@ -2758,10 +2854,12 @@ if ($done) { 'done' } else { 'no startup app with that name' }"##
                 serde_json::json!({ "error": "running commands is off; the user can turn on Let Siri run commands in Settings, Siri & AI" })
             } else if cmd.trim().is_empty() {
                 serde_json::json!({ "error": "give a command" })
-            } else if !allow_command(&cmd) {
-                serde_json::json!({ "error": "the user did not allow it" })
             } else {
-                ps_tool(ps_run(&cmd, 30))
+                // (what runs is what the card showed, not a second copy of it)
+                match allow("Siri wants to run a command".into(), "", vec![cmd], true) {
+                    Some(ok) => ps_tool(ps_run(&ok.join("\n"), 30)),
+                    None => serde_json::json!({ "error": "the user did not allow it" }),
+                }
             }
         }
         "recycle_files" | "delete_files_forever" => {
@@ -2778,14 +2876,17 @@ if ($done) { 'done' } else { 'no startup app with that name' }"##
                 Err(e) => return serde_json::json!({ "error": e }),
             };
             let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-            let ask = if forever {
-                format!("Delete forever (this cannot be undone):\n{}", list.join("\n"))
+            let n = if list.len() == 1 { "an item".to_string() } else { format!("{} items", list.len()) };
+            let (title, say) = if forever {
+                (format!("Siri wants to delete {n} forever"), "Delete forever (this cannot be undone):")
             } else {
-                format!("Move to the Recycle Bin:\n{}", list.join("\n"))
+                (format!("Siri wants to move {n} to the Recycle Bin"), "Move to the Recycle Bin:")
             };
-            if !allow_command(&ask) {
+            // (what goes is what the card listed)
+            let Some(ok) = allow(title, say, list, false) else {
                 return serde_json::json!({ "error": "the user did not allow it" });
-            }
+            };
+            let paths: Vec<PathBuf> = ok.iter().map(PathBuf::from).collect();
             let mut done = Vec::new();
             let mut failed = Vec::new();
             for p in &paths {
@@ -5074,17 +5175,20 @@ fn do_action(name: &str, input: &str) -> serde_json::Value {
     if !a.input.is_empty() && input.is_empty() && !a.input.contains("nothing") && !a.input.starts_with('(') {
         return serde_json::json!({ "error": format!("give the input: {}", a.input) });
     }
+    let mut input = std::borrow::Cow::Borrowed(input);
     if a.gate == ActGate::Ask {
-        let ask = if input.is_empty() { a.what.to_string() } else { format!("{}\n{}", a.what, input) };
-        if !allow_command(&ask) {
+        let runs = if input.is_empty() { Vec::new() } else { vec![input.to_string()] };
+        let Some(ok) = allow(ask_title(a.name), a.what, runs, false) else {
             return serde_json::json!({ "error": "the user did not allow it" });
-        }
+        };
+        // (what is used is what the card showed)
+        input = ok.into_iter().next().unwrap_or_default().into();
     }
     // (Siri's own clicks and keys must not close the launcher it answers in)
     if a.gate == ActGate::Control {
         DRIVING_UNTIL.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
     }
-    let out = run_act(a, input);
+    let out = run_act(a, &input);
     if a.gate == ActGate::Control {
         DRIVING_UNTIL.store(now_ms() + 1500, std::sync::atomic::Ordering::Relaxed);
     }
@@ -5302,25 +5406,37 @@ $ok = Test-Connection 1.1.1.1 -Count 1 -Quiet -ErrorAction SilentlyContinue
         }
         "power" => {
             let act = arg("action").to_lowercase().replace([' ', '-'], "_");
-            let (ask, script) = match act.as_str() {
+            let (title, ask, script) = match act.as_str() {
                 "sleep" => (
+                    "Siri wants to put the PC to sleep",
                     "Put the PC to sleep",
                     "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)",
                 ),
-                "restart" | "reboot" => ("Restart the PC (unsaved work in open apps may be lost)", "shutdown.exe /r /t 5"),
-                "shut_down" | "shutdown" | "turn_off" => {
-                    ("Shut down the PC (unsaved work in open apps may be lost)", "shutdown.exe /s /t 5")
-                }
-                "sign_out" | "log_out" | "logout" => ("Sign out of Windows (unsaved work in open apps may be lost)", "shutdown.exe /l"),
+                "restart" | "reboot" => (
+                    "Siri wants to restart the PC",
+                    "Restart the PC (unsaved work in open apps may be lost)",
+                    "shutdown.exe /r /t 5",
+                ),
+                "shut_down" | "shutdown" | "turn_off" => (
+                    "Siri wants to shut down the PC",
+                    "Shut down the PC (unsaved work in open apps may be lost)",
+                    "shutdown.exe /s /t 5",
+                ),
+                "sign_out" | "log_out" | "logout" => (
+                    "Siri wants to sign you out",
+                    "Sign out of Windows (unsaved work in open apps may be lost)",
+                    "shutdown.exe /l",
+                ),
                 _ => return serde_json::json!({ "error": "say sleep, restart, shut_down or sign_out" }),
             };
-            if !allow_command(ask) {
+            if allow(title.into(), ask, Vec::new(), false).is_none() {
                 return serde_json::json!({ "error": "the user did not allow it" });
             }
             ps_tool(ps_run(script, 15).map(|o| if o.is_empty() { "done".into() } else { o }))
         }
         "empty_recycle_bin" => {
-            if !allow_command("Empty the Recycle Bin (this cannot be undone)") {
+            let ask = "Empty the Recycle Bin (this cannot be undone)";
+            if allow("Siri wants to empty the Recycle Bin".into(), ask, Vec::new(), false).is_none() {
                 return serde_json::json!({ "error": "the user did not allow it" });
             }
             ps_tool(ps_run("Clear-RecycleBin -Force -ErrorAction SilentlyContinue; 'emptied'", 60))
@@ -5963,6 +6079,10 @@ fn gemini_chat(
         let mut replies = Vec::new();
         let mut pic: Option<Att> = None;
         for c in calls {
+            // (stopped by the user: nothing more is done, and nobody waits for the answer)
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ChatErr { msg: "Stopped.".into(), busy: false });
+            }
             let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = c.get("args").cloned().unwrap_or(serde_json::Value::Null);
             if name == "look_at_screen" {
@@ -6249,6 +6369,10 @@ fn groq_chat(
         messages.push(serde_json::json!({ "role": "assistant", "content": text, "tool_calls": calls }));
         let mut screen_pic: Option<Att> = None;
         for c in &calls {
+            // (stopped by the user: nothing more is done, and nobody waits for the answer)
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ChatErr { msg: "Stopped.".into(), busy: false });
+            }
             let id = c.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
             let name = c.pointer("/function/name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = c
@@ -6384,6 +6508,7 @@ pub(super) fn spawn_ai_att(
             }
         };
         SAW_SCREEN.with(|s| s.set(false));
+        ASK_STOP.with(|s| *s.borrow_mut() = Some(cancel.clone()));
         // p591: whether Siri may run commands for this question (asked of the settings each time)
         RUN_CMDS.store(cfg.run_commands, std::sync::atomic::Ordering::Relaxed);
         let system = if files {
@@ -7092,6 +7217,15 @@ pub(super) struct Spot {
     snd_done: Option<Instant>,
     /// How far the "allow this command?" card is in: 0 - 1.
     ap: f32,
+    /// The question whose requests it shows (its stop flag), the request (kept while the card goes) and which clicks on it
+    /// count; how tall that makes the card, and how far its text is scrolled, is scrolling to and can be.
+    ask_of: Arc<AtomicBool>,
+    ask_card: Option<Arc<siri_ask::Card>>,
+    ask_gate: siri_ask::Gate,
+    ask_h: f32,
+    ask_at: f32,
+    ask_to: f32,
+    ask_max: f32,
     /// "dictionary" / "timer": the pill as a tool, the timer's minutes (chosen, as drawn).
     tool: Tool,
     tval: f32,
@@ -7121,6 +7255,12 @@ pub(super) struct Spot {
     want_chats: bool,
     /// The card keeps showing the newest line until the answer is scrolled by hand.
     stick: bool,
+    /// Where the conversation is scrolling to (`ai.scroll` glides there), how far it is pulled past its end (a trackpad's
+    /// rubber band, dips) and that spring's speed, and when it was last scrolled (its scroll bar shows for a moment).
+    scroll_to: f32,
+    over: f32,
+    over_v: f32,
+    scroll_at: Option<Instant>,
     expanded: bool,
     /// How tall the conversation is (set while drawing) and where the clickable things are.
     content_h: f32,
@@ -7143,6 +7283,29 @@ pub(super) struct Spot {
     kbeads: Vec<Rect>,
     /// When it opened (the text caret pulses from there).
     born: Instant,
+    /// p605: the list as a thing that moves: where each row (and each section title) is on its way to its place (its key,
+    /// dips from the top of the whole list, in the order of the list), a spare for the next frame, how far the list is
+    /// scrolled, where the highlight is, which list this is, and whether any of it is still moving.
+    rows_y: Vec<(u64, f32)>,
+    rows_next: Vec<(u64, f32)>,
+    lscroll: f32,
+    hl_y: f32,
+    rows_of: Option<(Panel, Option<usize>)>,
+    rows_moving: bool,
+    /// p605: when the results opened (what is found later, while typing, comes in more quietly), when the list last
+    /// scrolled (the scroll bar shows, then fades), the wheel's leftover, and the row the button went down on.
+    list_at: Instant,
+    bar_at: Instant,
+    wheel_left: f32,
+    held: Option<usize>,
+    /// A result was picked with the arrows or the pointer since something was last typed: Space previews it.
+    pub(super) picked: bool,
+    /// p605: the row of chips over the results or the grid when it is wider than the panel: how far it is scrolled
+    /// sideways, where that is going and how far it can go, and whether the chosen chip is to be brought into view.
+    chip_x: f32,
+    chip_to: f32,
+    chip_max: f32,
+    chip_show: bool,
 }
 
 impl Spot {
@@ -7209,6 +7372,13 @@ impl Spot {
             snd_prev: Phase::Find,
             snd_done: None,
             ap: 0.0,
+            ask_of: Arc::new(AtomicBool::new(false)),
+            ask_card: None,
+            ask_gate: siri_ask::Gate::default(),
+            ask_h: ASK_H,
+            ask_at: 0.0,
+            ask_to: 0.0,
+            ask_max: 0.0,
             tool: Tool::None,
             tval: 10.0,
             tshow: 10.0,
@@ -7228,6 +7398,10 @@ impl Spot {
             chat_sig: (0, 0, 0),
             want_chats: false,
             stick: true,
+            scroll_to: 0.0,
+            over: 0.0,
+            over_v: 0.0,
+            scroll_at: None,
             expanded: false,
             content_h: 0.0,
             hot: Hot::NONE,
@@ -7243,6 +7417,21 @@ impl Spot {
             kf: 0.0,
             kbeads: Vec::new(),
             born: Instant::now(),
+            rows_y: Vec::new(),
+            rows_next: Vec::new(),
+            lscroll: 0.0,
+            hl_y: 0.0,
+            rows_of: None,
+            rows_moving: false,
+            list_at: Instant::now(),
+            bar_at: Instant::now(),
+            wheel_left: 0.0,
+            held: None,
+            picked: false,
+            chip_x: 0.0,
+            chip_to: 0.0,
+            chip_max: 0.0,
+            chip_show: false,
         }
     }
 
@@ -7251,9 +7440,31 @@ impl Spot {
         self.dlg.is_some_and(|t| t.elapsed().as_millis() < 1500)
     }
 
+    /// What Siri waits to be allowed to do for this panel's question.
+    fn asked(&self) -> Option<Arc<siri_ask::Card>> {
+        ASKS.pending(&self.ask_of)
+    }
+
+    /// The panel goes, or is another one now: what its question asked is a no (not what the Siri window's did).
+    pub(super) fn ask_deny(&self) {
+        ASKS.deny(&self.ask_of);
+    }
+
+    /// Which of the card's two answers is at this point: Allow (true), Don't Allow (false).
+    fn ask_at_pt(&self, x: f32, y: f32) -> Option<bool> {
+        if self.hot.deny.contains(x, y) {
+            Some(false)
+        } else {
+            // (never by a click Siri makes itself)
+            (self.hot.allow.contains(x, y) && !siri_driving()).then_some(true)
+        }
+    }
+
     /// The launcher was opened: a bare pill again.
     pub(super) fn reset(&mut self) {
-        ask_answer(false);
+        self.ask_deny();
+        SP_HELD.with(|h| h.set(None));
+        SP_TIP.with(|t| t.set((ZERO, "", None)));
         let ask = self.want_siri;
         *self = Self::new();
         self.ask_first = ask;
@@ -7261,8 +7472,8 @@ impl Spot {
 
     /// Where the shape is heading: top edge, width, height.
     fn goal(&self) -> (f32, f32, f32) {
-        if ask_pending().is_some() {
-            return (ctop(), pw(), ASK_H);
+        if self.asked().is_some() {
+            return (ctop(), pw(), self.ask_h);
         }
         match self.phase {
             // listening: the pill folds into a small orb in the same place
@@ -7290,18 +7501,14 @@ impl Spot {
             // p584: the preview floats over the launcher, which stays as it was behind it
             Phase::Look if !self.back_siri => (top_y(), pw(), PH + q_extra()),
             Phase::Look | Phase::Siri => {
-                let h = if self.expanded {
-                    CARD_MAX
-                } else {
-                    (self.content_h + 52.0 + 88.0 + 12.0).clamp(CARD_MIN, CARD_MAX)
-                };
+                let h = if self.expanded { CARD_MAX } else { (self.content_h + CARD_REST).clamp(CARD_MIN, CARD_MAX) };
                 (ctop(), pw(), h)
             }
         }
     }
 
     fn alpha_goal(&self) -> (f32, f32, f32, f32) {
-        if ask_pending().is_some() {
+        if self.asked().is_some() {
             return (0.0, 0.0, 0.0, 0.0);
         }
         match self.phase {
@@ -7517,6 +7724,10 @@ fn rr(b: &crate::gfx::PathBuilder, r: Rect, rad: f32) {
     b.smooth_rounded_rect(r, rad);
 }
 
+/// The scroll bar of Siri's conversation and of the results: how long (seconds) it stays after the last scroll, and how long it takes to go.
+const BAR_STAY: f32 = 0.8;
+const BAR_FADE: f32 = 0.3;
+
 /// The answer without the markdown marks (the card shows plain text).
 /// A path on this PC written somewhere in a line of the answer: (where it starts, the path).
 fn path_in(line: &str) -> Option<(usize, String)> {
@@ -7565,6 +7776,29 @@ fn bounce(t: f32) -> f32 {
 /// comes into focus instead), so only a breath of growing in and of shrinking away.
 fn launch_scale(e: f32) -> f32 {
     0.985 + 0.015 * e
+}
+
+/// How far in the launcher is (0 - 1) with its opening or closing `t` along the way: an ease-out in, a smooth ease both
+/// ways out.
+fn open_curve(t: f32, opening: bool) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if opening {
+        1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    } else {
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// p605: the launcher turns round half-way (called while it goes, or put away while it comes): where the other curve is
+/// just as far in, so that it carries on from what is seen instead of jumping.
+pub(super) fn open_turn(t: f32, was_opening: bool) -> f32 {
+    let e = open_curve(t, was_opening);
+    if was_opening {
+        // (onto the way out: smoothstep turned round)
+        (0.5 - ((1.0 - 2.0 * e).clamp(-1.0, 1.0).asin() / 3.0).sin()).clamp(0.0, 1.0)
+    } else {
+        (1.0 - (1.0 - e).max(0.0).cbrt()).clamp(0.0, 1.0)
+    }
 }
 
 /// 0 to 1, fast at first and then gentle.
@@ -7818,6 +8052,25 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
     out
 }
 
+/// The black of the launcher's shape at `card` (0 the bar - 1 Siri's card) over a background as light as `light` (0 dark
+/// - 1 light). Siri's card fades from black to clear glass; over a light screen the fall sits lower and ends at about a
+/// third dark (Apple's dimming layer under clear glass over bright content), so the white words keep at least 4.5 to 1 all
+/// the way down to the last line. Over a dark screen nothing changes.
+fn card_fade(card: f32, light: f32) -> [(f32, Color); 18] {
+    let (c, l) = (card.clamp(0.0, 1.0), light.clamp(0.0, 1.0));
+    let mut out = bar_fade(c, SIRI_FLOOR * c);
+    if c * l > 0.001 {
+        let (hold, end, floor) = (0.34 + 0.16 * l, 0.86 + 0.24 * l, SIRI_FLOOR + 0.27 * l);
+        for (u, col) in out.iter_mut() {
+            let t = ((*u - hold) / (end - hold)).clamp(0.0, 1.0);
+            let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+            let want = 0.95 + (floor - 0.95) * s;
+            col.a = col.a.max(col.a + (want - col.a) * c);
+        }
+    }
+    out
+}
+
 /// The lower lip of a piece of glass: light gathers along the bottom edge the way it does in a thick lens, with
 /// a thin darker line just above it and a bright line on the rim itself. (Drawn, not a bending of the screen.)
 #[allow(dead_code)]
@@ -7981,8 +8234,30 @@ fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, t: f32, k: f32) {
         px.resize(n * n, 0);
         // (the scene's own clock: just before a burst, so it starts gathered and bursts at once)
         dots_pixels(&mut px, n, t.max(0.0) + 9.92);
+        if crate::gfx::grey_flip() {
+            // p605: in light mode the same drops in ink instead of light (white ones could not be seen on white)
+            for q in px.iter_mut() {
+                *q = ink_of(*q);
+            }
+        }
         p.draw_pixels(Rect::centered(cx, cy, half * 2.0, half * 2.0), n, n, &px, 1.0);
     });
+}
+
+/// A pixel of light (premultiplied BGRA) as dark ink of the same shape, for a white window: its soft glow kept a little
+/// closer, the hair of colour at its edge turned round with it.
+fn ink_of(q: u32) -> u32 {
+    let a = (q >> 24) & 0xFF;
+    if a == 0 {
+        return 0;
+    }
+    let v = a as f32 / 255.0;
+    let k = v.powf(0.35) * 0.86;
+    let ch = |sh: u32| {
+        let l = (q >> sh) & 0xFF;
+        (((a - l.min(a)) as f32 * 0.8 + a as f32 * 0.10) * k + 0.5) as u32
+    };
+    (((a as f32 * k + 0.5) as u32) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
 /// How far the dots' picture reaches round them (in rings: the glow fades out before its edge).
@@ -9164,6 +9439,7 @@ fn chats_write(list: &[SavedChat]) {
 
 enum ChatJob {
     Save(u64, Vec<(String, String)>),
+    Put(SavedChat),
     Delete(u64),
 }
 
@@ -9184,6 +9460,11 @@ fn chat_job(job: ChatJob) {
                             let title = chat_title(&turns);
                             list.insert(0, SavedChat { id, at: chat_now(), title, turns });
                             list.truncate(CHATS_MAX);
+                        }
+                        ChatJob::Put(chat) => {
+                            list.retain(|c| c.id != chat.id);
+                            list.push(chat);
+                            list.sort_by(|a, b| b.at.cmp(&a.at));
                         }
                         ChatJob::Delete(id) => list.retain(|c| c.id != id),
                     }
@@ -9214,6 +9495,13 @@ pub(crate) fn chat_save(id: u64, turns: &[(String, String)]) {
         turns.drain(..turns.len() - CHAT_TURNS_MAX);
     }
     chat_job(ChatJob::Save(id, turns));
+}
+
+/// Put a deleted chat back as it was (its own time and place in the list).
+pub(crate) fn chat_put(chat: SavedChat) {
+    if chat.id != 0 {
+        chat_job(ChatJob::Put(chat));
+    }
 }
 
 pub(crate) fn chat_delete(id: u64) {
@@ -9345,6 +9633,93 @@ fn lhov(p: &Painter, r: Rect) -> f32 {
     L_HOV.with(|h| h.borrow_mut().at(p, r))
 }
 
+thread_local! {
+    /// Where the button of the mouse went down on Siri's card (dips), while it is held.
+    static SP_HELD: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// How far `r` (a button of Siri's card, `key` its number) is pressed in, 0 - 1: while the mouse went down on it and is
+/// still on it. Quick in, softer out.
+fn hold_k(p: &Painter, key: u8, r: Rect) -> f32 {
+    let r = p.placed(r);
+    let inside = |at: Option<(f32, f32)>| at.is_some_and(|(x, y)| r.contains(x, y));
+    let on = inside(SP_HELD.with(|h| h.get())) && inside(crate::gfx::pointer());
+    let v = L_HOV.with(|h| h.borrow_mut().ease(key, if on { 1.0 } else { 0.0 }, if on { 0.07 } else { 0.16 }));
+    v * v * (3.0 - 2.0 * v)
+}
+
+/// Forgets the gliding values with these numbers (what uses them is not drawn any more, so nothing waits for them).
+fn hold_forget(keys: std::ops::Range<u8>) {
+    L_HOV.with(|h| h.borrow_mut().vals.retain(|v| !keys.contains(&v.0)));
+}
+
+/// How long (seconds) the pointer rests on a button of Siri's card before its name shows.
+const TIP_WAIT: f32 = 0.7;
+
+thread_local! {
+    /// The button whose name shows, or is about to: its place on the card, its name, and since when the pointer is on it
+    /// (none once it was pressed or left: the name fades out).
+    static SP_TIP: std::cell::Cell<(Rect, &'static str, Option<Instant>)> =
+        const { std::cell::Cell::new((ZERO, "", None)) };
+}
+
+/// The names of the symbol-only buttons, as on a Mac: the one the pointer rests on says what it does, in a small dark
+/// label under it (over it near the card's foot), kept inside `card`. No timer of its own: the caret's frames bring it.
+fn draw_tip(p: &mut Painter, card: Rect, tips: &[(Rect, &'static str)]) {
+    let on = crate::gfx::pointer()
+        .and_then(|(x, y)| tips.iter().find(|(r, _)| r.w > 0.0 && p.placed(*r).contains(x, y)).copied());
+    let held = SP_HELD.with(|h| h.get().is_some());
+    let (mut r, mut name, mut since) = SP_TIP.with(|t| t.get());
+    match on {
+        // (pressed: its name goes, and does not come back until the pointer has left the button)
+        Some((_, n)) if n == name => {
+            if held {
+                since = None;
+            }
+        }
+        Some((nr, n)) => {
+            // (from one name straight to the next button: that one's name comes without the wait)
+            let now = Instant::now();
+            let quick = since.is_some_and(|t| t.elapsed().as_secs_f32() >= TIP_WAIT);
+            let from = if quick { now.checked_sub(std::time::Duration::from_secs_f32(TIP_WAIT)) } else { None };
+            (r, name, since) = (nr, n, (!held).then(|| from.unwrap_or(now)));
+        }
+        None if since.is_some() => since = None,
+        None => {}
+    }
+    let show = since.is_some_and(|t| t.elapsed().as_secs_f32() >= TIP_WAIT);
+    let k = L_HOV.with(|h| h.borrow_mut().ease(56, if show { 1.0 } else { 0.0 }, if show { 0.16 } else { 0.10 }));
+    if on.is_none() && k <= 0.0 {
+        name = "";
+    }
+    SP_TIP.with(|t| t.set((r, name, since)));
+    if k <= 0.01 || name.is_empty() {
+        return;
+    }
+    let st = TextStyle::new(11.0, Color::white(0.95)).center();
+    let (w, h) = (p.measure(name, &st).0 + 18.0, 22.0);
+    let x = (r.cx() - w * 0.5).clamp(card.x + 14.0, (card.right() - 14.0 - w).max(card.x + 14.0));
+    let y = if r.bottom() + 6.0 + h < card.bottom() - 70.0 { r.bottom() + 5.0 } else { r.y - 5.0 - h };
+    let b = Rect::new(x, y, w, h);
+    let a0 = p.alpha;
+    p.alpha = a0 * k * k * (3.0 - 2.0 * k);
+    p.shadow(b, 7.0, 0.30);
+    p.fill_rounded(b, 7.0, Color::rgba(0.16, 0.16, 0.17, 0.98));
+    p.text(name, b, &st);
+    p.alpha = a0;
+}
+
+/// One of the two answers on the card that asks before a command runs.
+fn ask_btn(p: &mut Painter, key: u8, r: Rect, label: &str) {
+    let (hk, dk) = (lhov(p, r), hold_k(p, key, r));
+    let prev = p.push_scale(1.0 - 0.03 * dk, r.cx(), r.cy());
+    p.fill_rounded(r, r.h * 0.5, Color::rgba(0.13, 0.13, 0.14, 0.97));
+    p.fill_rounded(r, r.h * 0.5, Color::white(0.06 * hk + 0.10 * dk));
+    lit(p, r, r.h * 0.5, 1.2);
+    p.text(label, r, &TextStyle::new(13.0, Color::white(0.96)).semibold().center());
+    p.pop_local(prev);
+}
+
 /// A button did its job just now: its animation starts.
 pub(super) fn btn_fire(id: &'static str) {
     BTN_AT.with(|b| {
@@ -9436,18 +9811,24 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
 
 /// p561: Siri's card: a round button of dark glass over the card itself (it blurs the card, not the screen, so on
 /// the card's black top it is black too), with a faint light at its top and the hairline rim.
-fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
+/// `key`: its number (for `hold_k`). Returns how big its symbol is drawn: a little smaller while it is pressed.
+fn card_btn(p: &mut Painter, key: u8, cx: f32, cy: f32, rad: f32) -> f32 {
     // p566: as Apple's measure (the Siri panel's close and expand buttons): flat glass about a tenth white over the card
     // (the card under it bent by the lens), a fine line of light round its edge and a faint shadow below
     if !p.lens_under(cx, cy, rad, 1.0) {
         p.fill_circle(cx, cy, rad, Color::rgba(0.03, 0.03, 0.035, 0.85));
     }
     // p567: lit a little while the pointer is on it (the Siri panel's buttons; eased in and out)
-    let hk = lhov(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0));
+    // (and more while it is held down, so a press answers at once, not when it is let go)
+    let br = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
+    let (hk, dk) = (lhov(p, br), hold_k(p, key, br.expand(4.0)));
+    // (over a light screen the glass is tinted dark first, so the white symbol stays plain to see)
+    p.fill_circle(cx, cy, rad, Color::black(0.34 * LIGHT_BG.with(|c| c.get().0)));
     // (p588: 34 of 255 over the card's black, as Apple's)
-    p.fill_circle(cx, cy, rad, Color::white(0.13 + 0.07 * hk));
+    p.fill_circle(cx, cy, rad, Color::white(0.13 + 0.07 * hk + 0.12 * dk));
     dome(p, cx, cy, rad, 1.0);
     glass_shadow(p, cx, cy, rad, 0.16);
+    1.0 - 0.09 * dk
 }
 
 /// p566: the rim of a round glass button, as Apple's measure (macOS 27, the Siri panel's buttons): the button itself is
@@ -10029,10 +10410,78 @@ impl Launcher {
             } else {
                 Panel::Hits
             }
+        } else if self.sp_empty().is_some() {
+            Panel::Empty
         } else if self.sp.cats {
             Panel::Cats
         } else {
             Panel::None
+        }
+    }
+
+    /// p605: a category (or an app taken with Tab) with nothing in it: the picture, what it says, and what to do.
+    fn sp_empty(&self) -> Option<(Icon, &'static str, &'static str)> {
+        if !self.hits.is_empty() || self.sp.tool != Tool::None {
+            return None;
+        }
+        if !self.query.trim().is_empty() {
+            return self.sp.scope.is_some().then_some((
+                Icon::File,
+                "No Files Found",
+                "Press Enter to ask Siri instead.",
+            ));
+        }
+        Some(match self.sp.cat? {
+            0 => (Icon::Grid, "Looking for Applications", "They appear here in a moment."),
+            1 if !self.cfg.files => {
+                (Icon::File, "File Search Is Off", "Set files = true under [launcher] in the settings file.")
+            }
+            1 => (Icon::File, "No Files Yet", "Files from Documents, Downloads and more appear here."),
+            3 => (Icon::Clipboard, "Nothing Copied Yet", "Text, links and pictures you copy appear here."),
+            _ => return None,
+        })
+    }
+
+    /// p605: the result that Enter opens while the results are on show and something is typed (what the bar says then
+    /// is about this one, not about the first).
+    fn sp_picked(&self) -> Option<usize> {
+        let on = self.sp.phase == Phase::Find
+            && self.mode != Mode::Run
+            && self.sp.tool == Tool::None
+            && self.sp.attach.is_empty()
+            && self.list_open
+            && self.sel < self.hits.len()
+            && !self.query.trim().is_empty();
+        on.then_some(self.sel)
+    }
+
+    /// p605: out of a category: back to the list of categories (one step back), or to the empty bar.
+    fn sp_cat_leave(&mut self, to_cats: bool) {
+        let from = self.sp.cat.take();
+        self.hits.clear();
+        self.list_open = false;
+        self.sel = 0;
+        self.top = 0;
+        if let Some(i) = from.filter(|_| to_cats) {
+            self.sp.cats = true;
+            self.sp.csel = (i + usize::from(has_last())).min(cat_n() - 1);
+        }
+        self.kick();
+    }
+
+    /// p605: the right button on a result: what can be done with it (the same beads as Ctrl+K).
+    pub(super) fn sp_context(&mut self, gfx: &Gfx, lp: LPARAM) {
+        let (x, y) = self.pt(lp);
+        if self.sp.phase != Phase::Find || self.sp.kmenu || !matches!(self.sp_panel(), Panel::Hits | Panel::Grid) {
+            return;
+        }
+        if let Some(i) = self.sp_row_at(x, y) {
+            if i != self.sel {
+                self.sel = i;
+                self.act = 0;
+                self.armed = None;
+            }
+            self.sp_kopen(gfx);
         }
     }
 
@@ -10044,6 +10493,7 @@ impl Launcher {
             Panel::Hits => self.hits_head() + self.hits_rows_h() + 10.0,
             Panel::Dict => 214.0,
             Panel::Timer => 116.0,
+            Panel::Empty => EMPTY_H,
             Panel::Grid => GHEAD + (self.hits.len().div_ceil(GCOLS) as f32).min(GVIS) * GCELL + 8.0,
         }
     }
@@ -10074,10 +10524,11 @@ impl Launcher {
 
     /// The rest of the name Enter would open, shown after what is typed in a lighter grey.
     fn sp_ghost(&self) -> String {
-        if self.sp.ask_first || !self.sp_intent_open() {
+        let picked = self.sp_picked();
+        if picked.is_none() && (self.sp.ask_first || !self.sp_intent_open()) {
             return String::new();
         }
-        let Some(h) = self.hits.first() else {
+        let Some(h) = self.hits.get(picked.unwrap_or(0)) else {
             return String::new();
         };
         if !matches!(h.kind, Kind::App | Kind::Folder | Kind::File | Kind::Process) {
@@ -10094,14 +10545,19 @@ impl Launcher {
     /// The shape is still moving, the spinner is turning, or something fades.
     /// Launchpad (the grid of applications) is showing.
     pub(super) fn sp_grid_on(&self) -> bool {
-        self.mac27_on() && self.sp_panel() == Panel::Grid
+        // (the grid stays behind Quick Look: the wheel is the preview's then)
+        self.mac27_on() && self.sp.phase == Phase::Find && self.sp_panel() == Panel::Grid
     }
 
     /// The mouse wheel over Launchpad: the grid glides by about a row per notch.
     pub(super) fn sp_grid_wheel(&mut self, wp: WPARAM) {
         let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / 120.0;
+        if self.sp_chips_wheel(d) {
+            return;
+        }
         let rows = self.hits.len().div_ceil(GCOLS) as f32;
         grid_scroll_by(-d * GCELL * 0.85, (rows - GVIS) * GCELL);
+        self.sp.bar_at = Instant::now();
         self.kick();
     }
 
@@ -10122,6 +10578,8 @@ impl Launcher {
             || (self.sp.a_work - aw).abs() > 0.004
             || (self.sp.a_siri - asi).abs() > 0.004
             || self.sp.phase == Phase::Working
+            || (self.sp.ap - if self.sp.asked().is_some() { 1.0 } else { 0.0 }).abs() > 0.004
+            || (self.sp.ask_at - self.sp.ask_to).abs() > 0.3
             || self.sp.fresh
             || self.sp.vt.abs() > 0.5
             || self.sp.vw.abs() > 0.5
@@ -10131,13 +10589,204 @@ impl Launcher {
             || (self.sp.ck - self.sp_chip_goal()).abs() > 0.005
             || (self.sp.mk - if self.sp.voice.is_some() { 1.0 } else { 0.0 }).abs() > 0.005
             || (self.sp.phase == Phase::Siri && self.ai.state == AiState::Waiting)
-            || (self.sp.phase == Phase::Siri && self.sp.ans_n < self.sp.ans_h + REVEAL_EDGE)
+            || (self.sp.phase == Phase::Siri && !self.ai.text.is_empty() && self.sp.ans_n < self.sp.ans_h + REVEAL_EDGE)
+            || (self.sp.phase == Phase::Siri
+                && ((self.ai.scroll - self.sp.scroll_to).abs() > 0.3
+                    || self.sp.over != 0.0
+                    || self.sp.scroll_at.is_some_and(|t| t.elapsed().as_secs_f32() < BAR_STAY + BAR_FADE + 0.05)))
             || (self.sp.phase == Phase::Find && self.sp.voice.is_some())
             || (self.sp.kk - if self.sp.kmenu { 1.0 } else { 0.0 }).abs() > 0.004
             || (self.sp.kf - self.sp.ksel as f32).abs() > 0.004
             || (self.sp.tshow - self.sp.tval).abs() > 0.01
             || self.sp.pk < 1.0
             || self.sp.chip_at.elapsed().as_secs_f32() < 0.3
+            || self.sp.rows_moving
+            || self.sp.chip_x != self.sp.chip_to
+            || !self.sp_rows_settled()
+            || (self.sp_scrolls() && self.sp.bar_at.elapsed().as_secs_f32() < BAR_STAY + BAR_FADE)
+    }
+
+    /// p605: every place in the list on show, in order, told to `f` (its key, dips from the top of the list): the
+    /// section titles and the rows.
+    fn sp_places(&self, mut f: impl FnMut(u64, f32)) {
+        let sec = self.sec_on();
+        let mut y = 0.0;
+        for (i, h) in self.hits.iter().enumerate() {
+            if let Some(t) = self.sec_title(i).filter(|_| sec) {
+                f(hash_of(&t), y);
+                y += SEC;
+            }
+            f(row_key(h), y);
+            y += ROW;
+        }
+    }
+
+    /// p605: where row `i` belongs (dips from the top of the list), and where the list starts when it is the first one
+    /// on show (its section's title shows too).
+    fn sp_place_of(&self, i: usize) -> (f32, f32) {
+        let sec = self.sec_on();
+        let mut y = 0.0;
+        for k in 0..self.hits.len() {
+            let from = y;
+            if sec && self.sec_title(k).is_some() {
+                y += SEC;
+            }
+            if k == i {
+                return (y, from);
+            }
+            y += ROW;
+        }
+        (y, y)
+    }
+
+    /// p605: where the scroll and the highlight of the panel on show belong.
+    fn sp_list_goal(&self) -> (f32, f32) {
+        match self.sp_panel() {
+            Panel::Cats => (0.0, self.sp.csel as f32 * ROW),
+            _ => (self.sp_place_of(self.top).1, self.sp_place_of(self.sel).0),
+        }
+    }
+
+    /// p605: everything in the list is where it belongs.
+    fn sp_rows_settled(&self) -> bool {
+        let panel = self.sp_panel();
+        if !matches!(panel, Panel::Hits | Panel::Cats) {
+            return true;
+        }
+        if self.sp.rows_of != Some((panel, self.sp.cat)) || (self.sp.lscroll, self.sp.hl_y) != self.sp_list_goal() {
+            return false;
+        }
+        if panel == Panel::Cats {
+            return true;
+        }
+        let (mut k, mut ok) = (0, true);
+        self.sp_places(|key, y| {
+            ok &= self.sp.rows_y.get(k) == Some(&(key, y));
+            k += 1;
+        });
+        ok && k == self.sp.rows_y.len()
+    }
+
+    /// p605: there is more in the list (or the grid) than shows.
+    fn sp_scrolls(&self) -> bool {
+        match self.sp_panel() {
+            Panel::Hits => self.hits.len() > VIS,
+            Panel::Grid => self.hits.len().div_ceil(GCOLS) as f32 > GVIS,
+            _ => false,
+        }
+    }
+
+    /// p605: the list moves on: while typing, a row that stays among the results glides to its new place instead of
+    /// jumping there; the scroll and the highlight glide too. All of it starts from wherever it is now, so typing on
+    /// or turning round in the middle never makes it jump.
+    fn sp_rows_tick(&mut self, dt: f32, snap: bool) {
+        let panel = self.sp_panel();
+        if grid_moving() {
+            self.sp.bar_at = Instant::now();
+        }
+        let s = &mut self.sp;
+        s.chip_x = if snap { s.chip_to } else { logic::follow(s.chip_x, s.chip_to, dt, 16.0, 0.3) };
+        if s.sh < 6.0 {
+            (s.chip_x, s.chip_to) = (0.0, 0.0);
+        }
+        if !matches!(panel, Panel::Hits | Panel::Cats) {
+            // (what closes keeps its places until it is gone)
+            self.sp.rows_of = None;
+            self.sp.rows_moving = false;
+            return;
+        }
+        let of = Some((panel, self.sp.cat));
+        // a list that is just opening, or another list altogether, is in place at once
+        let snap = snap || self.sp.rows_of != of || self.sp.sh < 6.0;
+        self.sp.rows_of = of;
+        let (sg, hg) = self.sp_list_goal();
+        let mut moving = false;
+        let mut to = |v: f32, goal: f32, rate: f32| {
+            let n = if snap { goal } else { logic::follow(v, goal, dt, rate, 0.2) };
+            moving |= n != goal;
+            n
+        };
+        if self.sp.lscroll != sg {
+            self.sp.bar_at = Instant::now();
+        }
+        self.sp.lscroll = to(self.sp.lscroll, sg, 20.0);
+        // (a jump over many rows does not slide)
+        let hl = if (hg - self.sp.hl_y).abs() > 7.0 * ROW { hg } else { self.sp.hl_y };
+        self.sp.hl_y = to(hl, hg, 24.0);
+        let old = std::mem::take(&mut self.sp.rows_y);
+        let mut new = std::mem::take(&mut self.sp.rows_next);
+        new.clear();
+        if panel == Panel::Hits {
+            self.sp_places(|key, goal| {
+                let at = match old.get(new.len()).filter(|o| o.0 == key).or_else(|| old.iter().find(|o| o.0 == key)) {
+                    Some(o) => row_from(o.1, goal),
+                    None => goal,
+                };
+                new.push((key, to(at, goal, 18.0)));
+            });
+        }
+        self.sp.rows_y = new;
+        self.sp.rows_next = old;
+        self.sp.rows_moving = moving;
+    }
+
+    /// p605: the wheel over the chips: the row slides sideways. True when it was used so.
+    fn sp_chips_wheel(&mut self, d: f32) -> bool {
+        let y = self.mouse.1 - (self.sp.top + self.sp.h + PANEL_GAP);
+        if self.sp.chip_max < 1.0 || !(0.0..CHIP_H).contains(&y) {
+            return false;
+        }
+        self.sp.chip_to = (self.sp.chip_to - d * 90.0).clamp(0.0, self.sp.chip_max);
+        self.kick();
+        true
+    }
+
+    /// p605: the kind of result (or, over the grid, the category of apps) before or after the one shown.
+    fn sp_chip_step(&mut self, back: bool) -> bool {
+        let next = |n: usize, at: usize| if back { at.saturating_sub(1) } else { (at + 1).min(n - 1) };
+        match self.sp_panel() {
+            Panel::Hits => {
+                let list = self.sp_chip_list();
+                if list.is_empty() {
+                    return false;
+                }
+                let at = list.iter().position(|c| c.1 == self.sp.kind_f).unwrap_or(0);
+                self.sp_pick_kind(list[next(list.len(), at)].1);
+            }
+            Panel::Grid => {
+                let cat = GCAT.with(|c| c.get());
+                let list: Vec<usize> = (0..GCATS.len())
+                    .filter(|&k| k == 0 || k == cat || self.apps.iter().any(|e| gcat_of(e.name()) == k))
+                    .collect();
+                let at = list.iter().position(|&k| k == cat).unwrap_or(0);
+                GCAT.with(|c| c.set(list[next(list.len(), at)]));
+                self.sp_pick_cat(0);
+            }
+            _ => return false,
+        }
+        self.sp.chip_show = true;
+        self.kick();
+        true
+    }
+
+    /// p605: the wheel over the results: about two rows a notch, and a touchpad's small steps add up instead of being
+    /// lost.
+    pub(super) fn sp_list_wheel(&mut self, gfx: &Gfx, wp: WPARAM) {
+        let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / 120.0;
+        if self.sp_panel() != Panel::Hits || self.sp_chips_wheel(d) {
+            return;
+        }
+        let v = self.sp.wheel_left - d * 2.0;
+        let rows = v.trunc();
+        self.sp.wheel_left = v - rows;
+        let max = self.hits.len().saturating_sub(VIS) as i32;
+        let top = (self.top as i32 + rows as i32).clamp(0, max) as usize;
+        if top != self.top {
+            self.top = top;
+            self.sp.press = None;
+            self.kick();
+            self.draw(gfx);
+        }
     }
 
     /// 1 while the "Show Results" button belongs under the pill.
@@ -10212,6 +10861,7 @@ impl Launcher {
                 s.kf = s.ksel as f32;
             }
         }
+        self.sp_rows_tick(dt, snap);
         let (t, w, h) = self.sp_goal();
         let (af, aw, asi, alk) = self.sp.alpha_goal();
         let label_len = label_text(self.sp.label, &self.sp.bubble).chars().count();
@@ -10219,7 +10869,8 @@ impl Launcher {
         let chip_goal = self.sp_chip_goal();
         let g_on = !self.sp_ghost().is_empty();
         let lkey = hash_of(&(
-            self.hits.first().map(|h| h.kind.label()),
+            self.hits.get(self.sp_picked().unwrap_or(0)).map(|h| h.kind.label()),
+            self.armed.is_some(),
             self.sp.ask_first,
             self.mode == Mode::Run,
             g_on,
@@ -10288,6 +10939,10 @@ impl Launcher {
                 (225.0, 24.0)
             } else if slow {
                 (95.0, 13.5)
+            } else if s.phase == Phase::Find && s.voice.is_none() {
+                // p605: the bar grows for another line, a sum or the weather while it is typed in: it glides there and
+                // stops (it swung past by a twentieth, under the words)
+                (230.0, 30.4)
             } else {
                 (230.0, 20.5)
             };
@@ -10320,6 +10975,8 @@ impl Launcher {
                     s.pk = 0.0;
                     s.pclose = false;
                     s.ghost.clear();
+                    s.list_at = Instant::now();
+                    s.bar_at = s.list_at;
                 }
                 // opening: it grows out of the bar from 45 % with a quick ease out (about 0.15 s)
                 // p569: a little quicker than 568: about 0.28 s (Apple's is a quarter of a second), on the same curve
@@ -10366,6 +11023,9 @@ impl Launcher {
                 (900.0, 60.0)
             } else if to_orb {
                 orb_spring
+            } else if s.phase == Phase::Siri && !morph {
+                // the card grows with its answer: critically damped, so it follows the words and never bobs
+                (170.0, 26.0)
             } else {
                 (sk, sd)
             };
@@ -10411,7 +11071,12 @@ impl Launcher {
             s.ans_n = 0.0;
         }
         s.ans_len = len;
-        if s.phase == Phase::Siri {
+        if s.phase == Phase::Siri && len == 0 {
+            // (nothing to show yet: the wipe starts with the first words, not while it thinks)
+            s.ans_n = 0.0;
+        } else if s.phase == Phase::Siri && snap {
+            s.ans_n = 1.0e6;
+        } else if s.phase == Phase::Siri {
             let speed = (150.0f32).max((s.ans_h - s.ans_n) * 0.8);
             s.ans_n = (s.ans_n + speed * dt).min(s.ans_h + REVEAL_EDGE);
         } else if s.phase != Phase::Working {
@@ -10419,8 +11084,19 @@ impl Launcher {
         } else {
             s.ans_n = 0.0;
         }
-        let ap_goal = if ask_pending().is_some() { 1.0 } else { 0.0 };
-        s.ap += (ap_goal - s.ap) * (1.0 - (-dt * 14.0).exp());
+        // the conversation glides to where it was scrolled, and springs back when it was pulled past its end
+        if s.phase == Phase::Siri {
+            if snap {
+                self.ai.scroll = s.scroll_to;
+                (s.over, s.over_v) = (0.0, 0.0);
+            } else {
+                self.ai.scroll = logic::follow(self.ai.scroll, s.scroll_to, dt, 13.0, 0.3);
+                spring_k(&mut s.over, &mut s.over_v, 0.0, dt, 170.0, 26.0);
+            }
+        }
+        let ap_goal = if s.asked().is_some() { 1.0 } else { 0.0 };
+        s.ap = if snap { ap_goal } else { logic::follow(s.ap, ap_goal, dt, 14.0, 0.004) };
+        s.ask_at = if snap { s.ask_to } else { logic::follow(s.ask_at, s.ask_to, dt, 13.0, 0.3) };
         s.t_work = if s.phase == Phase::Working { s.t_work + dt } else { 0.0 };
     }
 
@@ -10541,6 +11217,7 @@ impl Launcher {
         }
         self.ai.state = AiState::Waiting;
         self.ai.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.sp.ask_of = self.ai.cancel.clone();
         if let Ok(mut sh) = self.ai.shared.lock() {
             // p602: the answer before this one saw the screen: the conversation keeps it (a new one starts without)
             if self.sp.convo.is_empty() {
@@ -10669,6 +11346,8 @@ impl Launcher {
         if self.sp.attach.is_empty() && self.sp_local_action(&q) {
             return;
         }
+        // (a follow-up goes on from where the conversation is scrolled, it does not jump to its top first)
+        let scrolled = if self.sp.phase == Phase::Siri { self.ai.scroll } else { 0.0 };
         // a follow-up: the turn so far stays above the new one
         if self.sp.phase == Phase::Siri && !self.ai.text.is_empty() && !self.sp.bubble.is_empty() {
             let prev = std::mem::take(&mut self.sp.bubble);
@@ -10703,6 +11382,9 @@ impl Launcher {
         self.top = 0;
         self.list_open = false;
         self.sp.stick = true;
+        self.ai.scroll = scrolled;
+        // (the new answer is wiped in from its top, also when it is longer than the one before)
+        (self.sp.ans_n, self.sp.ans_len) = (0.0, 0);
         self.sp.t_work = 0.0;
         self.sp.phase = if self.ai.state != AiState::Waiting || self.sp.phase == Phase::Siri {
             Phase::Siri
@@ -10805,6 +11487,9 @@ impl Launcher {
                 self.clip_search();
             }
         }
+        if self.sp.cat != Some(i) {
+            (self.sp.chip_x, self.sp.chip_to) = (0.0, 0.0);
+        }
         self.sp.cat = Some(i);
         self.sel = 0;
         self.top = 0;
@@ -10813,17 +11498,28 @@ impl Launcher {
         self.kick();
     }
 
+    /// p605: the apps or files were listed anew: the category on show is made again from them, where it was. False when
+    /// none is on show.
+    pub(super) fn sp_cat_again(&mut self) -> bool {
+        let Some(i) = self.sp.cat.filter(|_| self.mac27_on() && self.sp.phase == Phase::Find) else { return false };
+        let (hl, scroll) = (self.sel_y, GSCROLL.with(|s| s.get()));
+        self.sp_pick_cat(i);
+        self.sel_y = hl;
+        GSCROLL.with(|s| s.set(scroll));
+        true
+    }
+
     /// Enter.
     fn sp_enter(&mut self) {
         match self.sp.phase {
             Phase::Working => {}
             Phase::Look => {
-                let (siri, i) = (self.sp.back_siri, self.sp.fsel);
+                let Some(h) = self.sp.look.as_ref().map(|l| l.hit.clone()) else { return };
+                let siri = self.sp.back_siri;
                 self.sp_look_close();
-                if siri && i < self.sp.found.len() {
-                    self.sp_open_found(i);
-                } else {
-                    self.run();
+                match self.sp.found.iter().position(|f| f.path == h.path).filter(|_| siri) {
+                    Some(i) => self.sp_open_found(i),
+                    None => self.sp_run_hit(h),
                 }
             }
             Phase::Siri => {
@@ -10867,9 +11563,22 @@ impl Launcher {
         }
     }
 
+    /// Opens `h` itself: its row is chosen first (the results may have been listed anew since it was picked).
+    fn sp_run_hit(&mut self, h: Hit) {
+        let i = self.hits.iter().position(|q| q.path == h.path && q.kind == h.kind).unwrap_or_else(|| {
+            self.hits.insert(0, h);
+            0
+        });
+        self.list_open = true;
+        self.focus = Focus::Subject;
+        self.set_cursor(i);
+        self.act = 0;
+        self.run();
+    }
+
     /// A character was typed. True when it was used up here.
     pub(super) fn sp_typed(&mut self, gfx: &Gfx, c: char) -> bool {
-        if self.sp.kmenu || ask_pending().is_some() {
+        if self.sp.kmenu || self.sp.asked().is_some() {
             return true;
         }
         if self.sp.phase == Phase::Siri && c == ' ' && self.query.is_empty() && !self.sp.found.is_empty() {
@@ -10906,10 +11615,12 @@ impl Launcher {
         }
         // p584: in the results panel one Space opens Quick Look of the chosen result (as Apple's); it is not typed,
         // so the results stay as they are and the chosen one stays chosen
+        // (only one picked since the last letter, that has a preview: else the space belongs to the words, "visual studio")
         if c == ' '
             && self.sp.phase == Phase::Find
-            && !self.hits.is_empty()
             && matches!(self.sp_panel(), Panel::Hits | Panel::Grid)
+            && (self.query.is_empty() || self.sp.picked)
+            && self.cur().is_some_and(can_look)
         {
             self.sp_look_open();
             self.draw(gfx);
@@ -10920,14 +11631,34 @@ impl Launcher {
 
     /// Quick Look of the chosen result.
     fn sp_look_open(&mut self) {
-        let Some(h) = self.cur().cloned() else { return };
-        if !matches!(h.kind, Kind::App | Kind::Folder | Kind::File) || h.path.starts_with("shell:") {
-            return;
+        let Some(h) = self.cur().filter(|h| can_look(h)).cloned() else { return };
+        self.sp_look_show(h);
+    }
+
+    /// Quick Look goes on to the next result it can show, or the one before; that row is the chosen one behind it.
+    fn sp_look_step(&mut self, up: bool) {
+        let Some(l) = self.sp.look.as_ref() else { return };
+        let at = self.hits.iter().position(|h| h.path == l.hit.path && h.kind == l.hit.kind).unwrap_or(self.sel);
+        let Some(i) = steps::look_next(self.hits.len(), at, up, |i| can_look(&self.hits[i])) else { return };
+        self.sel = i;
+        if i < self.top {
+            self.top = i;
+        } else if i >= self.top + VIS {
+            self.top = i + 1 - VIS;
         }
+        if self.sp.back_siri {
+            self.sp.fsel = i;
+        }
+        self.sp_look_show(self.hits[i].clone());
+    }
+
+    fn sp_look_show(&mut self, h: Hit) {
+        // (p605: the arrows change what is in the preview: it pops open once, not again for each file)
+        let open = (self.sp.phase == Phase::Look).then_some(self.sp.look_at);
         self.sp_look_free();
         self.sp.look = Some(build_look(&h, self.hwnd.0 as isize));
         self.sp.phase = Phase::Look;
-        self.sp.look_at = Some(Instant::now());
+        self.sp.look_at = open.unwrap_or_else(|| self.cfg.animate.then(Instant::now));
         self.sp.drag = None;
         self.kick();
     }
@@ -10941,7 +11672,7 @@ impl Launcher {
         self.hits = self.sp.found.clone();
         self.sel = i;
         self.sp_look_free();
-        self.sp.look_at = Some(Instant::now());
+        self.sp.look_at = self.cfg.animate.then(Instant::now);
         self.sp.look = Some(build_look(&h, self.hwnd.0 as isize));
         self.sp.back_siri = true;
         self.sp.phase = Phase::Look;
@@ -10956,6 +11687,11 @@ impl Launcher {
         }
         self.sp.phase = if std::mem::take(&mut self.sp.back_siri) { Phase::Siri } else { Phase::Find };
         self.sp.look_gone = Some(Instant::now());
+        if !self.cfg.animate {
+            // (animations off: it is gone at once)
+            self.sp_video_stop();
+            self.sp_look_free();
+        }
         // (a video goes quiet at once)
         self.sp_video_stop();
         self.sp.drag = None;
@@ -11097,23 +11833,6 @@ impl Launcher {
                 if h.kind == Kind::File && is_image(&h.path) {
                     want.push(h.path.clone());
                 }
-            }
-        }
-        if self.sp_panel() == Panel::Hits {
-            let mut n = 0;
-            for h in self.hits.iter().skip(self.top).take(VIS) {
-                if matches!(h.kind, Kind::File | Kind::Folder | Kind::App)
-                    && !h.path.starts_with("shell:")
-                    && !self.sp.meta.contains_key(&h.path)
-                    && n < 3
-                {
-                    n += 1;
-                    let m = meta_line(h);
-                    self.sp.meta.insert(h.path.clone(), m);
-                }
-            }
-            if self.sp.meta.len() > 200 {
-                self.sp.meta.clear();
             }
         }
         let mut loaded = 0;
@@ -11262,9 +11981,7 @@ impl Launcher {
                 }
             }
             KWhat::Add => self.sp_attach_pick(gfx),
-            KWhat::CopyAnswer => {
-                let _ = clip::set_text(self.hwnd, &self.ai.text);
-            }
+            KWhat::CopyAnswer => self.sp_copy_answer(),
             KWhat::Edit => {
                 // back to the question, to change it
                 self.ai.clear();
@@ -11736,11 +12453,21 @@ impl Launcher {
     /// A key in the Mac 27 look. True when it was used (and the picture is already renewed).
     pub(super) fn sp_key(&mut self, gfx: &Gfx, vk: u16, ctrl: bool) -> bool {
         let k = VIRTUAL_KEY(vk);
-        if ask_pending().is_some() {
+        if let Some(card) = self.sp.asked() {
             // Esc says no; nothing else gets through while Siri waits for the answer
             if k == VK_ESCAPE {
-                ask_answer(false);
+                ASKS.answer(&self.sp.ask_of, card.id, false);
             }
+            // (the arrows only move a long command, to read all of it)
+            let d = match k {
+                VK_UP => -34.0,
+                VK_DOWN => 34.0,
+                VK_PRIOR => -200.0,
+                VK_NEXT => 200.0,
+                _ => return true,
+            };
+            self.sp.ask_to = (self.sp.ask_to + d).clamp(0.0, self.sp.ask_max);
+            self.kick();
             return true;
         }
         if k == VK_ESCAPE && self.sp.phase == Phase::Find && self.sp.voice.is_some() {
@@ -11766,7 +12493,8 @@ impl Launcher {
             }
         }
         if matches!(self.sp.phase, Phase::Find | Phase::Siri) && self.sp.voice.is_none() {
-            if ctrl && k == VK_K && !mini() {
+            // (p605: the menu key too, as for any context menu)
+            if ((ctrl && k == VK_K) || k == VK_APPS) && !mini() {
                 self.sp_kopen(gfx);
                 return true;
             }
@@ -11784,7 +12512,16 @@ impl Launcher {
         }
         // search and the assistant are one box: Tab has nothing to change over to (in the pill it takes the
         // suggested rest of the name, like Right does)
-        let app_first = self.hits.first().is_some_and(|h| h.kind == Kind::App) && !self.query.trim().is_empty();
+        // p605: Tab and Shift+Tab over the grid go through its categories
+        if k == VK_TAB && self.sp.phase == Phase::Find && self.sp_panel() == Panel::Grid {
+            let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            self.sp_chip_step(back);
+            self.draw(gfx);
+            return true;
+        }
+        // (p605: with the results on show, the chosen one)
+        let lead = self.sp_picked().unwrap_or(0);
+        let app_first = self.hits.get(lead).is_some_and(|h| h.kind == Kind::App) && !self.query.trim().is_empty();
         if k == VK_TAB && self.sp.phase == Phase::Siri && self.sp.found.len() > 1 {
             self.sp.fsel = (self.sp.fsel + 1) % self.sp.found.len();
             self.draw(gfx);
@@ -11798,22 +12535,7 @@ impl Launcher {
                 match k {
                     VK_ESCAPE => self.sp_look_close(),
                     VK_RETURN => self.sp_enter(),
-                    VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
-                        let n = self.hits.len();
-                        if n > 0 {
-                            let up = matches!(k, VK_UP | VK_LEFT);
-                            let i = if up { self.sel.saturating_sub(1) } else { (self.sel + 1).min(n - 1) };
-                            if i != self.sel {
-                                self.sel = i;
-                                if i < self.top {
-                                    self.top = i;
-                                } else if i >= self.top + VIS {
-                                    self.top = i + 1 - VIS;
-                                }
-                                self.sp_look_open();
-                            }
-                        }
-                    }
+                    VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => self.sp_look_step(matches!(k, VK_UP | VK_LEFT)),
                     VK_NEXT | VK_PRIOR => {
                         if let Some(l) = self.sp.look.as_mut() {
                             let d = if k == VK_NEXT { 200.0 } else { -200.0 };
@@ -11838,24 +12560,23 @@ impl Launcher {
                 true
             }
             Phase::Siri => {
-                let step = |me: &mut Self, d: f32| {
-                    me.sp.stick = false;
-                    me.ai.scroll = (me.ai.scroll + d).clamp(0.0, me.ai.max_scroll);
-                };
+                let step = |me: &mut Self, d: f32| me.sp_scroll(d, false);
+                // (a page is what shows, less a line or two to find the place again)
+                let page = (self.sp.hot.area.h - 40.0).max(60.0);
                 match k {
                     VK_ESCAPE => {
                         self.hide();
                         return true;
                     }
                     VK_RETURN => self.sp_enter(),
-                    VK_DOWN => step(self, 28.0),
-                    VK_UP => step(self, -28.0),
-                    VK_NEXT => step(self, 160.0),
-                    VK_PRIOR => step(self, -160.0),
+                    VK_DOWN => step(self, 40.0),
+                    VK_UP => step(self, -40.0),
+                    VK_NEXT => step(self, page),
+                    VK_PRIOR => step(self, -page),
                     VK_HOME => step(self, f32::MIN / 2.0),
                     VK_END => step(self, f32::MAX / 2.0),
                     VK_C if ctrl && self.ai.state == AiState::Done => {
-                        clip::set_text(self.hwnd, &self.ai.text);
+                        self.sp_copy_answer();
                     }
                     VK_LEFT | VK_RIGHT => {}
                     VK_V => return false,
@@ -11900,12 +12621,16 @@ impl Launcher {
                     }
                     return true;
                 }
+                // p605: Esc in a category goes one step back, to the categories (there it closes them, then the bar)
+                if k == VK_ESCAPE && self.query.is_empty() && self.sp.cat.is_some() {
+                    self.sp_cat_leave(true);
+                    self.draw(gfx);
+                    return true;
+                }
                 // Backspace on an empty box leaves the search mode or the app taken with Tab
                 if k == VK_BACK && self.query.is_empty() && (self.sp.cat.is_some() || self.sp.scope.is_some()) {
                     if self.sp.scope.take().is_none() {
-                        self.sp.cat = None;
-                        self.hits.clear();
-                        self.list_open = false;
+                        self.sp_cat_leave(false);
                     }
                     self.kick();
                     self.draw(gfx);
@@ -11913,7 +12638,7 @@ impl Launcher {
                 }
                 // Tab on an app takes it as the thing to search in (files it could open)
                 if k == VK_TAB && self.sp.scope.is_none() && app_first {
-                    if let Some(h) = self.hits.first() {
+                    if let Some(h) = self.hits.get(lead) {
                         self.sp.scope = Some(h.name.clone());
                     }
                     self.query.clear();
@@ -11939,10 +12664,16 @@ impl Launcher {
                         return true;
                     }
                 }
+                // p605: with the results on show Left and Right go along the kinds over them (Apps, Files ...)
+                if matches!(k, VK_LEFT | VK_RIGHT) && self.sp_panel() == Panel::Hits && self.sp_chip_step(k == VK_LEFT)
+                {
+                    self.draw(gfx);
+                    return true;
+                }
                 // Tab or Right take the grey rest of the name into the box
                 if matches!(k, VK_TAB | VK_RIGHT) {
                     if !self.sp_ghost().is_empty() {
-                        let name = self.hits.first().map(|h| h.name.clone()).unwrap_or_default();
+                        let name = self.hits.get(lead).map(|h| h.name.clone()).unwrap_or_default();
                         self.query = name;
                         self.changed();
                         self.draw(gfx);
@@ -11982,6 +12713,7 @@ impl Launcher {
                 if k == VK_DOWN && self.sp_panel() == Panel::None && !self.hits.is_empty() {
                     self.focus = Focus::Subject;
                     self.list_open = true;
+                    self.sp.picked = true;
                     self.sel = 0;
                     self.top = 0;
                     self.sel_y = 0.0;
@@ -12008,6 +12740,9 @@ impl Launcher {
                     self.draw(gfx);
                     return true;
                 }
+                if matches!(k, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END) {
+                    self.sp.picked = true;
+                }
                 false
             }
         }
@@ -12017,9 +12752,14 @@ impl Launcher {
     pub(super) fn sp_down(&mut self, lp: LPARAM) {
         let (x, y) = self.pt(lp);
         self.sp.press = None;
+        self.sp.ask_gate.down(self.sp.ask_at_pt(x, y), Instant::now());
         // p553: a press in the room left round the glass for its shadow (on nothing) puts the launcher away, like a click
         // anywhere else
         let (hx, hy, hw, hh) = SP_HIT.with(|h| h.get());
+        if matches!(self.sp.phase, Phase::Siri | Phase::Working) {
+            SP_HELD.with(|h| h.set(Some((x, y))));
+            self.kick();
+        }
         if hw > 0.0
             && !(x >= hx - 14.0 && x <= hx + hw + 14.0 && y >= hy - 14.0 && y <= hy + hh + 14.0)
             && self.pick.is_none()
@@ -12027,6 +12767,10 @@ impl Launcher {
             && GRAB_DRAG.with(|g| g.get()).is_none()
         {
             self.hide();
+            return;
+        }
+        // (while Siri waits for a yes or a no only the card's own buttons do something)
+        if self.sp.asked().is_some() {
             return;
         }
         // the card's grabber: pressing it starts a pull down (a click on it alone does nothing)
@@ -12038,9 +12782,13 @@ impl Launcher {
             }
             return;
         }
-        if self.sp.phase == Phase::Find && self.sp_panel() == Panel::Hits {
+        if self.sp.phase == Phase::Find && !self.sp.kmenu {
             if let Some(i) = self.sp_row_at(x, y) {
-                self.sp.press = Some((x, y, i));
+                if self.sp_panel() == Panel::Hits {
+                    self.sp.press = Some((x, y, i));
+                }
+                self.sp.held = Some(i);
+                self.kick();
             }
         }
         if self.sp.phase == Phase::Look
@@ -12065,7 +12813,7 @@ impl Launcher {
                 return None;
             }
             // only what shows (the grid scrolls)
-            if dy - GHEAD > GVIS * GCELL {
+            if dy > GVIS * GCELL {
                 return None;
             }
             let dy = dy + GSCROLL.with(|s| s.get().0);
@@ -12073,27 +12821,29 @@ impl Launcher {
             let i = r * GCOLS + c;
             return (c < GCOLS && i < self.hits.len()).then_some(i);
         }
-        if self.sp_panel() == Panel::Hits && self.sec_on() {
+        if self.sp_panel() == Panel::Hits {
+            // (where the rows are drawn right now, on their way or not)
             let left = W * 0.5 - pw() * 0.5;
-            let top = self.sp.top + self.sp.h + PANEL_GAP;
-            if x < left + 6.0 || x > left + pw() - 6.0 {
+            let head = self.hits_head();
+            let rel = y - (self.sp.top + self.sp.h + PANEL_GAP) - head;
+            if x < left + 6.0 || x > left + pw() - 6.0 || rel < 0.0 || rel >= self.sp.sh - head {
                 return None;
             }
-            let rel = y - top - self.hits_head();
-            let names = self.sec_names();
-            let offs = sec_offsets(&names);
-            let first = self.top.min(offs.len().saturating_sub(1));
-            let base = offs.get(first).map(|o| o - if names[first].is_some() { SEC } else { 0.0 }).unwrap_or(0.0);
-            return (first..self.hits.len().min(self.top + VIS)).find(|&i| {
-                let t = offs[i] - base;
-                rel >= t && rel < t + ROW
-            });
+            let (at, sec) = (rel + self.sp.lscroll, self.sec_on());
+            let mut k = 0;
+            for (i, h) in self.hits.iter().enumerate() {
+                k += usize::from(sec && self.sec_title(i).is_some());
+                if self.sp.rows_y.get(k).is_some_and(|r| r.0 == row_key(h) && at >= r.1 && at < r.1 + ROW) {
+                    return Some(i);
+                }
+                k += 1;
+            }
+            return None;
         }
         let (head, n, first) = match self.sp_panel() {
             Panel::None => return None,
             Panel::Cats => (CAT_HEAD, cat_n(), 0),
-            Panel::Hits => (HEAD, self.hits.len().min(VIS), self.top),
-            Panel::Grid | Panel::Dict | Panel::Timer => return None,
+            Panel::Hits | Panel::Grid | Panel::Dict | Panel::Timer | Panel::Empty => return None,
         };
         let left = W * 0.5 - pw() * 0.5;
         let py = self.sp.top + self.sp.h + PANEL_GAP;
@@ -12134,7 +12884,7 @@ impl Launcher {
             let down = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x01) } < 0;
             if !down {
                 self.sp.press = None;
-            } else if (x - px).abs() + (y - py).abs() > 8.0 {
+            } else if (x - px).hypot(y - py) > 4.0 {
                 // pulled away from the list: the file goes with the pointer (drop it in a folder, an e-mail, a chat)
                 self.sp.press = None;
                 if let Some(h) = self.hits.get(i) {
@@ -12147,6 +12897,7 @@ impl Launcher {
                         self.draw(gfx);
                         let _ = dragdrop::drag_out(self.hwnd, &[path]);
                         self.sp.dragged = None;
+                        self.sp.held = None;
                         self.sp.quiet = Some(Instant::now());
                         self.kick();
                         self.draw(gfx);
@@ -12176,6 +12927,15 @@ impl Launcher {
             return;
         }
         self.mouse = (x, y);
+        if self.sp.held.is_some() && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x01) } >= 0 {
+            // (let go somewhere else)
+            self.sp.held = None;
+            self.kick();
+        }
+        // (what the pointer lights up, or leaves, gets its frames)
+        if L_HOV.with(|h| h.borrow().wants(x, y)) {
+            self.kick();
+        }
         // the card's grabber lights up under the pointer
         if self.sp.phase == Phase::Siri {
             let gh = grab_hit(x, y);
@@ -12183,15 +12943,22 @@ impl Launcher {
                 self.draw(gfx);
             }
         }
+        // (Quick Look lies over the rows: they are not under the pointer, and what it shows stays chosen)
+        if self.sp.phase == Phase::Look {
+            return;
+        }
         if let Some(i) = self.sp_row_at(x, y) {
             match self.sp_panel() {
                 Panel::Cats if self.sp.csel != i => {
                     self.sp.csel = i;
                     self.draw(gfx);
                 }
-                Panel::Hits if i != self.sel => {
-                    self.set_cursor(i);
-                    self.draw(gfx);
+                Panel::Hits => {
+                    self.sp.picked = true;
+                    if i != self.sel {
+                        self.set_cursor(i);
+                        self.draw(gfx);
+                    }
                 }
                 Panel::Grid if i != self.sel => {
                     self.sel = i;
@@ -12206,7 +12973,11 @@ impl Launcher {
     pub(super) fn sp_click(&mut self, gfx: &Gfx, lp: LPARAM) {
         let (x, y) = self.pt(lp);
         let hot = self.sp.hot;
+        SP_HELD.with(|h| h.set(None));
         self.sp.press = None;
+        let held = self.sp.held.take();
+        let on_card = self.sp.ask_gate.held();
+        let said = self.sp.ask_gate.up(self.sp.ask_at_pt(x, y));
         // the grabber let go: pulled far enough, the conversation moves into its own window; if not, the card springs
         // back (a click on the grabber alone does nothing)
         if let Some((_, dy)) = GRAB_DRAG.with(|g| g.take()) {
@@ -12233,11 +13004,10 @@ impl Launcher {
         if self.sp.quiet.is_some_and(|t| t.elapsed().as_millis() < 300) {
             return;
         }
-        if ask_pending().is_some() {
-            if hot.allow.contains(x, y) {
-                ask_answer(true);
-            } else if hot.deny.contains(x, y) {
-                ask_answer(false);
+        // (a press on a card that has gone since does nothing on what is there now)
+        if on_card || self.sp.asked().is_some() {
+            if let Some((id, yes)) = said {
+                ASKS.answer(&self.sp.ask_of, id, yes);
             }
             self.kick();
             return;
@@ -12274,6 +13044,7 @@ impl Launcher {
         if self.sp.phase == Phase::Find && self.sp_panel() == Panel::Hits {
             if let Some(&(_, k)) = self.sp.kchips.iter().find(|(r, _)| r.contains(x, y)) {
                 self.sp_pick_kind(k);
+                self.sp.chip_show = true;
                 self.draw(gfx);
                 return;
             }
@@ -12366,8 +13137,7 @@ impl Launcher {
                     self.sp_open_found(i);
                     return;
                 } else if hot.copy.contains(x, y) && hot.area.contains(x, y) {
-                    btn_fire("copy");
-                    clip::set_text(self.hwnd, &self.ai.text);
+                    self.sp_copy_answer();
                 } else if hot.again.contains(x, y) && hot.area.contains(x, y) && self.ai.state != AiState::Waiting {
                     // the same question once more (the old answer is replaced, not kept)
                     btn_fire("again");
@@ -12376,7 +13146,9 @@ impl Launcher {
                 }
             }
             Phase::Find => {
-                if hot.chip.contains(x, y) && self.sp_panel() == Panel::None && !self.hits.is_empty() {
+                if hot.back.contains(x, y) && self.sp.cat.is_some() {
+                    self.sp_cat_leave(false);
+                } else if hot.chip.contains(x, y) && self.sp_panel() == Panel::None && !self.hits.is_empty() {
                     // "Show Results"
                     self.list_open = true;
                     let c = self.cursor();
@@ -12389,7 +13161,9 @@ impl Launcher {
                     // a category chip of Launchpad
                     GCAT.with(|g| g.set(c));
                     self.sp_pick_cat(0);
-                } else if let Some(i) = self.sp_row_at(x, y) {
+                    self.sp.chip_show = true;
+                } else if let Some(i) = self.sp_row_at(x, y).filter(|i| held == Some(*i)) {
+                    // (p605: let go on the row it was pressed on, as any button: sliding off it does nothing)
                     match self.sp_panel() {
                         Panel::Cats => {
                             self.sp.csel = i;
@@ -12398,6 +13172,11 @@ impl Launcher {
                         Panel::Hits => {
                             self.set_cursor(i);
                             self.run();
+                            // (p605: one that asks twice, Restart say, stays and says so)
+                            if self.open {
+                                self.kick();
+                                self.draw(gfx);
+                            }
                             return;
                         }
                         Panel::Grid => {
@@ -12405,7 +13184,7 @@ impl Launcher {
                             self.run();
                             return;
                         }
-                        Panel::None | Panel::Dict | Panel::Timer => {}
+                        Panel::None | Panel::Dict | Panel::Timer | Panel::Empty => {}
                     }
                 }
             }
@@ -12428,7 +13207,14 @@ impl Launcher {
 
     /// The wheel scrolls the conversation.
     pub(super) fn sp_wheel(&mut self, gfx: &Gfx, wp: WPARAM) {
-        let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32 / 120;
+        let raw = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        let d = raw / 120;
+        if self.sp.asked().is_some() {
+            // a long command scrolls in its box
+            self.sp.ask_to = (self.sp.ask_to - raw as f32 / 120.0 * 34.0).clamp(0.0, self.sp.ask_max);
+            self.kick();
+            return;
+        }
         if self.sp.phase == Phase::Look {
             if let Some(l) = self.sp.look.as_mut() {
                 // p569: the wheel brings a model nearer or farther
@@ -12441,9 +13227,37 @@ impl Launcher {
             self.draw(gfx);
             return;
         }
-        self.sp.stick = false;
-        self.ai.scroll = (self.ai.scroll - d as f32 * 36.0).clamp(0.0, self.ai.max_scroll);
+        // a wheel's notch glides on; a trackpad (many small steps) moves the words with the fingers
+        self.sp_scroll(-(raw as f32) / 120.0 * 54.0, raw % 120 != 0);
         self.draw(gfx);
+    }
+
+    /// Copies the newest answer as it reads on the card (no markdown marks, no picture tags); the copy button shows its
+    /// tick, whichever way it was asked for.
+    fn sp_copy_answer(&mut self) {
+        if clip::set_text(self.hwnd, plain(&self.ai.text).trim()) {
+            btn_fire("copy");
+        }
+        self.kick();
+    }
+
+    /// Scrolls Siri's conversation by `d` dips. `touch`: at once, and past its ends as on a rubber band (a trackpad);
+    /// else it glides there (the wheel, the keys).
+    fn sp_scroll(&mut self, d: f32, touch: bool) {
+        let max = self.ai.max_scroll;
+        let s = &mut self.sp;
+        s.stick = false;
+        s.scroll_at = Some(Instant::now());
+        let to = (s.scroll_to + d).clamp(0.0, max);
+        if touch && self.cfg.animate && max > 0.5 {
+            let past = s.scroll_to + d - to;
+            s.over = (s.over - past * 0.35).clamp(-28.0, 28.0);
+        }
+        if touch {
+            self.ai.scroll = (self.ai.scroll + to - s.scroll_to).clamp(0.0, max);
+        }
+        s.scroll_to = to;
+        self.kick();
     }
 
     /// p569: the launcher goes: a video in Quick Look stops with it (its player let go, no sound left behind)
@@ -12484,7 +13298,9 @@ impl Launcher {
         }
         // p586: while it thinks, the window is cut to the capsule itself: a box of blur showed round it, wider than the
         // capsule (as wide as the room the window keeps for its shadow), and nothing outside the capsule can show now
-        if self.sp.phase == Phase::Working && self.sp.voice.is_none() && self.sp.look.is_none() {
+        // (not while the card that asks "allow this?" shows, or goes: that round cut took its corners off)
+        let asks = self.sp.ap > 0.004 || self.sp.asked().is_some();
+        if self.sp.phase == Phase::Working && self.sp.voice.is_none() && self.sp.look.is_none() && !asks {
             let shape = Rect::new(cx - s.w * 0.5, s.top, s.w, s.h);
             SP_HIT.with(|h| h.set((shape.x, shape.y, shape.w, shape.h)));
             let l = (((ex() + shape.x) * sc).floor() as i32).max(0);
@@ -12598,14 +13414,7 @@ impl Launcher {
         let sc = self.scale;
         // opening: an ease-out over the whole time (fast at first, settling softly, never past the end); closing:
         // a smooth ease both ways. One curve drives the fade, the scale and the blur, so they move as one.
-        let e = {
-            let t = self.anim.clamp(0.0, 1.0);
-            if self.open {
-                1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
-            } else {
-                t * t * (3.0 - 2.0 * t)
-            }
-        };
+        let e = open_curve(self.anim, self.open);
         // p567: as Apple's: the launcher comes into focus as it fades in (soft for about its first 40 ms) and goes out of
         // focus as it fades away; sharp the rest of the time (nothing of this runs while it is still)
         let lsig = if !self.cfg.animate {
@@ -12635,12 +13444,21 @@ impl Launcher {
             self.sp.shown = panel_now;
         }
         let panel = if panel_now != Panel::None || self.sp.sh > 1.0 { self.sp.shown } else { Panel::None };
-        let ask = !self.sp_intent_open() || self.sp_calc();
-        let open_label = self
-            .hits
-            .first()
-            .map(|h| actions(h)[0].label().trim_end_matches('\u{2026}').to_string())
-            .unwrap_or_else(|| "Open".to_string());
+        // p605: with the results on show the bar speaks of the chosen one: what Enter does with it, its name, its icon
+        let picked = self.sp_picked();
+        let lead = picked.unwrap_or(0);
+        let ask = picked.is_none() && (!self.sp_intent_open() || self.sp.ask_first);
+        let empty = self.sp_empty();
+        // (Restart, Shut down and the like ask twice: the bar and the row say so)
+        let armed = self.armed.as_ref().and_then(|a| self.hits.iter().position(|h| h.path == *a));
+        let open_label = if armed == Some(lead) {
+            "Press again to confirm".to_string()
+        } else {
+            self.hits
+                .get(lead)
+                .map(|h| actions(h)[0].label().trim_end_matches('\u{2026}').to_string())
+                .unwrap_or_else(|| "Open".to_string())
+        };
         let shape = Rect::new(cx - self.sp.w * 0.5, self.sp.top, self.sp.w, self.sp.h);
         // the grabber: the card is pulled down with it while it is held, and springs back when it is let go
         let (grab_pull, grab_moving) = if self.sp.phase == Phase::Siri {
@@ -12908,28 +13726,22 @@ impl Launcher {
         let chips_on = !kchips.is_empty();
         let kind_f = self.sp.kind_f;
         self.sp.kchips.clear();
-        let sec_offs = sec_offsets(&sec_names);
-        let sec_top = self.top;
-        let sec_base = match sec_offs.get(sec_top) {
-            Some(o) => o - if sec_names[sec_top].is_some() { SEC } else { 0.0 },
-            None => 0.0,
+        // (p605: where each row belongs; where it is drawn comes from `rows_y`, on its way there)
+        let sec_offs = if sec_on { sec_offsets(&sec_names) } else { Vec::new() };
+        let row_goal = |i: usize| -> f32 { sec_offs.get(i).copied().unwrap_or(i as f32 * ROW) };
+        let lscroll = self.sp.lscroll;
+        let row_at = |rows: &[(u64, f32)], k: usize, key: u64, goal: f32| -> f32 {
+            rows.get(k)
+                .filter(|r| r.0 == key)
+                .or_else(|| rows.iter().find(|r| r.0 == key))
+                .map_or(goal, |r| row_from(r.1, goal))
+                - lscroll
         };
-        let row_off = |i: usize| -> f32 {
-            if sec_on {
-                sec_offs[i] - sec_base
-            } else {
-                i.saturating_sub(sec_top) as f32 * ROW
-            }
-        };
-        let hl_off = if sec_on && !sec_offs.is_empty() {
-            let f = self.sel_y.max(0.0);
-            let a = sec_top + f.floor() as usize;
-            let last = sec_offs.len() - 1;
-            let (ya, yb) = (sec_offs[a.min(last)] - sec_base, sec_offs[(a + 1).min(last)] - sec_base);
-            ya + (f - f.floor()) * (yb - ya)
-        } else {
-            self.sel_y * ROW
-        };
+        // (Windows' animations off: nothing pops or fades in by itself)
+        let still = !self.cfg.animate;
+        // (held down, the chosen row is a little brighter)
+        let hl_c = Color::white(if self.sp.held.is_some() { 0.20 } else { 0.13 });
+        let bar_age = self.sp.bar_at.elapsed().as_secs_f32();
         let (dc, _) = match self.host.begin_draw() {
             Ok(v) => v,
             Err(err) => {
@@ -13029,13 +13841,13 @@ impl Launcher {
                 let hl_a = ((lh - head) / ROW).clamp(0.0, 1.0);
                 let reveal_y = |off: f32| ((lh - head - off) / ROW).clamp(0.0, 1.0);
                 let name_st = TextStyle::new(16.5, Color::white(0.90)).medium();
-                let sub_st = TextStyle::new(12.5, Color::white(0.50));
-                let kind_st = TextStyle::new(13.5, Color::white(0.40)).right();
+                let sub_st = TextStyle::new(12.5, Color::white(0.60));
+                let kind_st = TextStyle::new(12.5, Color::white(0.56)).right();
                 match panel {
                     Panel::Cats => {
                         p.alpha = base * hl_a;
-                        let hl = Rect::new(pr.x + 8.0, y0 + self.sp.csel as f32 * ROW, pr.w - 16.0, ROW - 2.0);
-                        p.fill_rounded(hl, (PANEL_R - 8.0).min(hl.h * 0.5), Color::white(0.13));
+                        let hl = Rect::new(pr.x + 8.0, y0 + self.sp.hl_y, pr.w - 16.0, ROW - 2.0);
+                        p.fill_rounded(hl, (PANEL_R - 8.0).min(hl.h * 0.5), hl_c);
                         let off = usize::from(has_last());
                         let last = LAST.lock().ok().and_then(|l| l.clone());
                         for i in 0..cat_n() {
@@ -13068,103 +13880,116 @@ impl Launcher {
                                 p.text(name, Rect::new(row.x + 56.0, row.y, row.w - 72.0, row.h), &name_st);
                                 p.text(
                                     &format!("Ctrl {}", i - off + 1),
-                                    Rect::new(row.right() - 111.0, row.y, 78.0, row.h),
+                                    Rect::new(row.right() - 94.0, row.y, 80.0, row.h),
                                     &kind_st,
                                 );
                             }
                         }
                     }
                     Panel::Hits => {
-                        // the kinds found, as chips along the top (the first one is the one shown)
+                        // the kinds found, as chips along the top; in a category, its name over the list (p605: there it
+                        // showed chips that did nothing)
                         p.alpha = base * (lh / HEAD).clamp(0.0, 1.0);
-                        let chip_st = TextStyle::new(12.5, Color::white(0.80)).center();
-                        let dim_st = TextStyle::new(12.5, Color::white(0.50)).center();
-                        let mut kinds: Vec<&str> = if self.sp.cat == Some(3) { vec!["Clipboard"] } else { vec!["All"] };
-                        if self.sp.cat != Some(3) {
-                            for h in &self.hits {
-                                let l = h.kind.label();
-                                if !kinds.contains(&l) {
-                                    kinds.push(l);
-                                }
-                            }
-                        }
-                        let mut x = pr.x + 14.0;
-                        for (i, l) in kinds.iter().enumerate().filter(|_| !sec_on) {
-                            let (tw, _) = p.measure(l, &chip_st);
-                            let c = Rect::new(x, pr.y + 5.0, tw + 18.0, 20.0);
-                            if c.right() > pr.right() - 14.0 {
-                                break;
-                            }
-                            if i == 0 {
-                                p.fill_rounded(c, 10.0, Color::white(0.16));
-                            }
-                            p.text(l, c, if i == 0 { &chip_st } else { &dim_st });
-                            x = c.right() + 6.0;
-                        }
-                        if sec_on && !kchips.is_empty() {
-                            // what to show: All, or one kind of result (the chosen one has a soft pill)
-                            let mut x = pr.x + 12.0;
+                        if !sec_on {
+                            let title = match self.sp.cat {
+                                Some(2) => "Quick Actions",
+                                Some(3) => "Recently Copied",
+                                _ if self.mode == Mode::Run => "Recent Commands",
+                                _ => "On This PC",
+                            };
+                            p.text(
+                                title,
+                                Rect::new(pr.x + 22.0, pr.y + 9.0, pr.w - 44.0, 18.0),
+                                &TextStyle::new(11.0, Color::white(0.62)).semibold(),
+                            );
+                        } else if !kchips.is_empty() {
+                            // what to show: All, or one kind of result
                             let mut rects: Vec<(Rect, Option<Kind>)> = Vec::with_capacity(kchips.len());
-                            for (l, k) in &kchips {
-                                let (tw, _) = p.measure(l, &chip_st);
-                                let c = Rect::new(x, pr.y + 8.0, tw + 24.0, 24.0);
-                                if c.x > pr.right() - 12.0 {
-                                    break;
-                                }
-                                let on = *k == kind_f;
-                                // (each kind a soft pill; the row runs on past the edge, fading out there)
-                                let a0 = p.alpha;
-                                let edge = ((pr.right() - 8.0 - c.right()) / 40.0 + 1.0).clamp(0.0, 1.0);
-                                p.alpha = a0 * edge;
-                                p.fill_rounded(c, 12.0, Color::white(if on { 0.24 } else { 0.11 }));
-                                p.text(l, c, if on { &chip_st } else { &dim_st });
-                                p.alpha = a0;
-                                rects.push((c, *k));
-                                x = c.right() + 6.0;
-                            }
+                            let items = kchips.iter().map(|(l, k)| (*l, *k, *k == kind_f));
+                            let (max, show) = chip_row(&mut p, pr, pr.y + 8.0, self.sp.chip_x, items, &mut rects);
+                            self.sp.chip_max = max;
+                            self.sp.chip_to =
+                                if std::mem::take(&mut self.sp.chip_show) { show } else { self.sp.chip_to.min(max) };
                             self.sp.kchips = rects;
+                        } else {
+                            self.sp.chip_max = 0.0;
                         }
                         // (p584: the row being dragged out leaves an empty place, its highlight with it)
                         let dragged = self.sp.dragged.clone();
                         let sel_dragged =
                             dragged.is_some() && self.hits.get(self.sel).map(|h| &h.path) == dragged.as_ref();
+                        // (p605: rows on their way in or out pass under the chips, not over them)
+                        let view = Rect::new(pr.x, y0, pr.w, (pr.bottom() - y0).max(0.0));
+                        p.push_clip(view);
                         if hl_a > 0.0 && !sel_dragged {
                             p.alpha = base * hl_a;
-                            let hl = Rect::new(pr.x + 8.0, y0 + hl_off, pr.w - 16.0, ROW - 2.0);
-                            p.fill_rounded(hl, (PANEL_R - 8.0).min(hl.h * 0.5), Color::white(0.13));
+                            let hl = Rect::new(pr.x + 8.0, y0 + self.sp.hl_y - lscroll, pr.w - 16.0, ROW - 2.0);
+                            p.fill_rounded(hl, (PANEL_R - 8.0).min(hl.h * 0.5), hl_c);
                         }
-                        let shown = self.hits.len().min(VIS);
-                        for (i, h) in self.hits.iter().enumerate().skip(self.top).take(shown) {
-                            let ra = reveal_y(row_off(i));
-                            if ra <= 0.01 {
-                                continue;
-                            }
-                            p.alpha = base * ra;
+                        let first = self.top.min(self.hits.len().saturating_sub(1));
+                        let mut place = 0;
+                        for (i, h) in self.hits.iter().enumerate() {
                             if let Some(Some(title)) = sec_names.get(i) {
-                                p.text(
-                                    title,
-                                    Rect::new(
-                                        pr.x + 22.0,
-                                        y0 + row_off(i) - SEC + 5.0 + (1.0 - ra) * 8.0,
-                                        pr.w - 44.0,
-                                        SEC - 8.0,
-                                    ),
-                                    &TextStyle::new(11.0, Color::white(0.46)).semibold(),
-                                );
+                                let off = row_at(&self.sp.rows_y, place, hash_of(title), row_goal(i) - SEC);
+                                place += 1;
+                                if off > -SEC && off < view.h {
+                                    let ra = reveal_y(off + SEC);
+                                    p.alpha = base * ra;
+                                    p.text(
+                                        title,
+                                        Rect::new(
+                                            pr.x + 22.0,
+                                            y0 + off + 5.0 + (1.0 - ra) * 8.0,
+                                            pr.w - 44.0,
+                                            SEC - 8.0,
+                                        ),
+                                        &TextStyle::new(11.0, Color::white(0.62)).semibold(),
+                                    );
+                                }
                             }
-                            if dragged.as_ref() == Some(&h.path) {
+                            let off = row_at(&self.sp.rows_y, place, row_key(h), row_goal(i));
+                            place += 1;
+                            let ra = reveal_y(off);
+                            if off <= -ROW || ra <= 0.01 || dragged.as_ref() == Some(&h.path) {
                                 continue;
                             }
-                            let row = Rect::new(pr.x + 8.0, y0 + row_off(i) + (1.0 - ra) * 8.0, pr.w - 16.0, ROW - 2.0);
-                            let age = age_of(&self.sp.rborn, &h.path) - (i - self.top) as f32 * 0.03;
+                            let row = Rect::new(pr.x + 8.0, y0 + off + (1.0 - ra) * 8.0, pr.w - 16.0, ROW - 2.0);
+                            // the first ones come in one by one as the results open; what is found later, while typing,
+                            // only fades in, so that the list stays calm under the eye
+                            let (ka, ks, kn) = match self.sp.rborn.get(&h.path) {
+                                Some(b) if !still => {
+                                    if b.duration_since(self.sp.list_at).as_secs_f32() > 0.3 {
+                                        let k = glide(b.elapsed().as_secs_f32() / 0.16);
+                                        (k, 1.0, k)
+                                    } else {
+                                        let age = b.elapsed().as_secs_f32() - i.saturating_sub(first) as f32 * 0.03;
+                                        (glide(age / 0.20), 0.72 + 0.28 * pop(age / 0.34), glide((age - 0.03) / 0.22))
+                                    }
+                                }
+                                _ => (1.0, 1.0, 1.0),
+                            };
                             let ir = Rect::new(row.x + 11.0, row.y + (row.h - 31.0) * 0.5, 31.0, 31.0);
-                            p.alpha = base * ra * glide(age / 0.20);
-                            glyph(&mut p, grow(ir, 0.72 + 0.28 * pop(age / 0.34)), h, pick_img(&self.icons, h));
-                            let name_r = Rect::new(row.x + 56.0, row.y + (row.h - 24.0) * 0.5, row.w - 68.0, 24.0);
-                            p.alpha = base * ra * glide((age - 0.03) / 0.22);
+                            p.alpha = base * ra * ka;
+                            glyph(&mut p, grow(ir, ks), h, pick_img(&self.icons, h));
+                            p.alpha = base * ra * kn;
+                            // p605: what tells it from the others, in grey at the right (its folder, whose action it is)
+                            let (note, note_c) = if armed == Some(i) {
+                                ("Press again to confirm", Color::rgba(1.0, 0.62, 0.52, 0.95))
+                            } else {
+                                (row_note(h), Color::white(0.56))
+                            };
+                            let ny = row.y + (row.h - 24.0) * 0.5;
+                            let mut name_w = row.w - 68.0;
+                            if !note.is_empty() {
+                                let nst = TextStyle::new(12.5, note_c).right();
+                                let w = p.measure(note, &nst).0.min(row.w * 0.42).ceil() + 1.0;
+                                p.text(note, Rect::new(row.right() - 14.0 - w, ny, w, 24.0), &nst);
+                                name_w = row.w - 56.0 - 14.0 - w - 12.0;
+                            }
+                            let name_r = Rect::new(row.x + 56.0, ny, name_w, 24.0);
                             // (the words fade in as the results open: blurring every row's words again on every frame
                             // made the opening stutter)
-                            p.text(&logic::mid(&h.name, 38), name_r, &name_st);
+                            p.text(&logic::mid(&h.name, (name_w / 8.4) as usize), name_r, &name_st);
                             p.alpha = base * ra;
                             if h.kind == Kind::Clip {
                                 // the round button of a clipboard item
@@ -13173,9 +13998,40 @@ impl Launcher {
                                 p.icon(Icon::Copy, Rect::centered(bx, by, 14.0, 14.0), Color::white(0.85));
                             }
                         }
+                        p.pop_clip();
+                        p.alpha = base;
+                        let all = row_goal(self.hits.len().saturating_sub(1)) + ROW;
+                        let track = Rect::new(pr.x, y0 + 2.0, pr.w - 3.0, view.h - 14.0);
+                        if self.hits.len() > VIS {
+                            scroll_bar(&mut p, track, lscroll, view.h - 10.0, all, bar_age);
+                        }
                     }
                     Panel::Dict => {
                         draw_dict(&mut p, pr, &dict_typed, dict.as_ref(), base * (lh / 80.0).clamp(0.0, 1.0))
+                    }
+                    Panel::Empty => {
+                        // (what it said stays while it closes)
+                        thread_local! {
+                            static SAID: std::cell::Cell<Option<(Icon, &'static str, &'static str)>> =
+                                const { std::cell::Cell::new(None) };
+                        }
+                        if empty.is_some() {
+                            SAID.with(|s| s.set(empty));
+                        }
+                        if let Some((icon, title, hint)) = SAID.with(|s| s.get()) {
+                            p.alpha = base * (lh / 80.0).clamp(0.0, 1.0);
+                            p.icon(icon, Rect::centered(pr.cx(), pr.y + 38.0, 28.0, 28.0), Color::white(0.55));
+                            p.text(
+                                title,
+                                Rect::new(pr.x + 16.0, pr.y + 62.0, pr.w - 32.0, 22.0),
+                                &TextStyle::new(15.0, Color::white(0.92)).semibold().center(),
+                            );
+                            p.text(
+                                hint,
+                                Rect::new(pr.x + 16.0, pr.y + 85.0, pr.w - 32.0, 18.0),
+                                &TextStyle::new(12.5, Color::white(0.62)).center(),
+                            );
+                        }
                     }
                     Panel::Timer => draw_timer(&mut p, pr, tshow, base * (lh / 60.0).clamp(0.0, 1.0)),
                     Panel::Grid => {
@@ -13189,21 +14045,12 @@ impl Launcher {
                             let present: Vec<usize> = (0..GCATS.len())
                                 .filter(|&k| k == 0 || k == cat || self.apps.iter().any(|e| gcat_of(e.name()) == k))
                                 .collect();
-                            let st = TextStyle::new(11.5, Color::white(0.80)).medium();
-                            let mut cx0 = pr.x + 12.0;
                             p.alpha = base * (lh / 50.0).clamp(0.0, 1.0);
-                            p.push_clip(Rect::new(pr.x + 6.0, pr.y, pr.w - 12.0, GHEAD));
-                            for k in present {
-                                let label = GCATS[k].0;
-                                let w = p.measure(label, &st).0 + 22.0;
-                                let r = Rect::new(cx0, pr.y + 12.0, w, 24.0);
-                                let on = k == cat;
-                                p.fill_rounded(r, 12.0, if on { Color::white(0.22) } else { Color::white(0.08) });
-                                p.text(label, r, &st.clone().center());
-                                chips.push((r, k));
-                                cx0 = r.right() + 6.0;
-                            }
-                            p.pop_clip();
+                            let items = present.iter().map(|&k| (GCATS[k].0, k, k == cat));
+                            let (max, show) = chip_row(&mut p, pr, pr.y + 12.0, self.sp.chip_x, items, &mut chips);
+                            self.sp.chip_max = max;
+                            self.sp.chip_to =
+                                if std::mem::take(&mut self.sp.chip_show) { show } else { self.sp.chip_to.min(max) };
                         }
                         GCHIPS.with(|g| *g.borrow_mut() = chips);
                         // the grid scrolls smoothly; the selection is kept in view
@@ -13213,7 +14060,9 @@ impl Launcher {
                         GSCROLL.with(|s| {
                             let (pos, to) = s.get();
                             let mut to = to.min(max);
-                            if sel_row * GCELL < to {
+                            if GSEEN.with(|g| g.replace(self.sel)) == self.sel {
+                                // (the same one as before: the wheel may have gone past it)
+                            } else if sel_row * GCELL < to {
                                 to = sel_row * GCELL;
                             } else if (sel_row + 1.0) * GCELL > to + GVIS * GCELL {
                                 to = (sel_row + 1.0) * GCELL - GVIS * GCELL;
@@ -13237,10 +14086,10 @@ impl Launcher {
                             p.alpha = base * ra;
                             let cell = Rect::new(pr.x + 8.0 + c as f32 * cw, ry + (1.0 - ra) * 8.0, cw, GCELL - 4.0);
                             if i == self.sel {
-                                p.fill_rounded(cell, 14.0, Color::white(0.13));
+                                p.fill_rounded(cell, 14.0, hl_c);
                             }
                             let h = &self.hits[i];
-                            let age = age_of(&self.sp.rborn, &h.path) - i as f32 * 0.02;
+                            let age = if still { 9.0 } else { age_of(&self.sp.rborn, &h.path) - i as f32 * 0.02 };
                             p.alpha = base * ra * glide(age / 0.20);
                             glyph(
                                 &mut p,
@@ -13253,12 +14102,16 @@ impl Launcher {
                             );
                             p.alpha = base * ra * glide((age - 0.06) / 0.25);
                             p.text(
-                                &logic::mid(&h.name, 11),
-                                Rect::new(cell.x, cell.y + 55.0, cell.w, 16.0),
-                                &TextStyle::new(10.5, Color::white(0.90)).center(),
+                                // (p605: as much of the name as there is room for, not 11 letters)
+                                &h.name,
+                                Rect::new(cell.x + 3.0, cell.y + 55.0, cell.w - 6.0, 16.0),
+                                &TextStyle::new(11.0, Color::white(0.92)).center(),
                             );
                         }
                         p.pop_clip();
+                        p.alpha = base;
+                        let track = Rect::new(pr.x, y0 + 2.0, pr.w - 3.0, view.h - 14.0);
+                        scroll_bar(&mut p, track, scroll, GVIS * GCELL, rows * GCELL, bar_age);
                     }
                     Panel::None => {}
                 }
@@ -13300,13 +14153,12 @@ impl Launcher {
                 // very bottom); Siri's card stays black further down
                 // black at the top, fading out to clear (refracted, blurred) glass by the 38% mark; Siri's card keeps a
                 // little dark tint under its words
-                let floor = SIRI_FLOOR * card_t;
                 // (while it waits the dark lies at the left, behind the dots, and fades out toward the right)
                 let wk = self.sp.a_work.clamp(0.0, 1.0);
                 let a0 = p.alpha;
                 p.alpha = a0 * (1.0 - wk) * (1.0 - orb_in);
                 // p553: Apple's bar: 0.95 easing to 0.50 at the bottom (Siri's card keeps its own fall)
-                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &bar_fade(card_t, floor));
+                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &card_fade(card_t, light_bg));
                 if wk > 0.001 {
                     p.alpha = a0 * wk * (1.0 - orb_in);
                     // p557: the thinking pill is liquid glass: a light tint (darkest behind the dots) lets the live,
@@ -13403,9 +14255,13 @@ impl Launcher {
                     p.icon(CATS[i].1, Rect::centered(tx + 10.0, row.cy(), 22.0, 22.0), Color::white(0.88));
                     p.text(CATS[i].0, Rect::new(tx + 30.0, row.y, tw, row.h), &st);
                     caret(&mut p, tx + 30.0 - 1.0, row.cy(), 22.0, pulse);
-                    for k in 0..3 {
-                        p.fill_circle(shape.right() - 46.0 + k as f32 * 8.0, row.cy(), 1.8, Color::white(0.6));
-                    }
+                    // p605: the way out, where three dots only looked like a button (as a search field's round x)
+                    let (bx, by) = (shape.right() - 33.0, row.cy());
+                    let area = Rect::centered(bx, by, 36.0, 36.0);
+                    let hk = lhov(&p, area);
+                    p.fill_circle(bx, by, 10.0, Color::white(0.18 + 0.12 * hk));
+                    sf_close(&mut p, bx, by, 10.0, Color::white(0.80 + 0.18 * hk));
+                    hot.back = area;
                 } else if self.query.is_empty() {
                     let ph = if listening {
                         if busy {
@@ -13460,7 +14316,7 @@ impl Launcher {
                         "Run".to_string()
                     } else if self.sp.tool == Tool::Dict {
                         "Define".to_string()
-                    } else if ask || self.sp.ask_first {
+                    } else if ask {
                         "Ask Siri".to_string()
                     } else {
                         open_label.clone()
@@ -13490,12 +14346,13 @@ impl Launcher {
                         }
                         p.alpha = base * a_find;
                     }
-                    match self.hits.first() {
-                        Some(h) if !(ask || self.sp.ask_first) && h.kind.has_icon() => {
+                    match self.hits.get(lead) {
+                        Some(h) if !ask && h.kind.has_icon() => {
                             let ir = Rect::centered(shape.right() - 44.0, top_cy, 36.0, 36.0);
-                            let age = age_of(&self.sp.rborn, &h.path);
-                            p.alpha = base * a_find * glide(age / 0.20);
-                            glyph(&mut p, grow(ir, 0.70 + 0.30 * pop(age / 0.34)), h, pick_img(&self.icons, h));
+                            // p605: it changes with nearly every letter: a soft change of picture, with no bounce
+                            let age = if still { 9.0 } else { age_of(&self.sp.rborn, &h.path) };
+                            p.alpha = base * a_find * glide(age / 0.18);
+                            glyph(&mut p, grow(ir, 0.88 + 0.12 * glide(age / 0.22)), h, pick_img(&self.icons, h));
                             p.alpha = base * a_find;
                         }
                         _ => hot.mic = mic(&mut p, shape.right() - 33.0, top_cy, mic_k, mic_pulse),
@@ -13602,7 +14459,7 @@ impl Launcher {
                     // bottom, a dark line down the ends, a breath of shadow outside), where it had only a hairline
                     // (p595: the Control Center's own rim, full width as it draws it)
                     // (p597: no rim: the launcher has none)
-                    let sw = (self.sp.chip_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
+                    let sw = if still { 1.0 } else { (self.sp.chip_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0) };
                     let ic = 18.0;
                     let slot = |i: usize| c.x + 9.0 + ic * 0.5 + i as f32 * ic * 0.62;
                     let n = self.sp.chip_now.len().min(2);
@@ -14008,25 +14865,25 @@ impl Launcher {
                 p.alpha = base * a_siri;
                 p.push_clip(shape);
                 let c = shape;
-                // the card's contents settle in from a little smaller, as the glass opens
-                let settle = p.push_scale(0.90 + 0.10 * pop(a_siri).min(1.0), c.cx(), c.y + 60.0);
+                // the card's contents come up in place, only a breath smaller, as the glass opens (as the launcher does)
+                let settle = p.push_scale(0.97 + 0.03 * a_siri, c.cx(), c.y + 60.0);
                 // close at the left, expand at the right
                 let bk = 0.55 + 0.45 * pop(a_siri);
                 let close = Rect::centered(c.x + 30.0, c.y + 30.0, 34.0, 34.0);
-                card_btn(&mut p, close.cx(), close.cy(), 17.0 * bk);
+                let dip = card_btn(&mut p, 50, close.cx(), close.cy(), 17.0 * bk);
                 // closing: the cross turns a quarter round as the card goes
                 let xa = btn_age("close");
                 let xturn = if xa < 0.3 { 90.0 * (xa / 0.3) } else { 0.0 };
                 let prev = p.push_rotate(xturn, close.cx(), close.cy());
                 // (p588: Apple's xmark)
-                sf_close(&mut p, close.cx(), close.cy(), 17.0 * bk * btn_press(xa), Color::white(0.94));
+                sf_close(&mut p, close.cx(), close.cy(), 17.0 * bk * btn_press(xa) * dip, Color::white(0.94));
                 p.pop_local(prev);
                 let ex = Rect::centered(c.right() - 30.0, c.y + 30.0, 34.0, 34.0);
-                card_btn(&mut p, ex.cx(), ex.cy(), 17.0 * bk);
+                let dip = card_btn(&mut p, 51, ex.cx(), ex.cy(), 17.0 * bk);
                 {
                     // p588: Apple's two arrows out to the corners; opening the window, they push out
                     let m = 1.0 + 0.3 * btn_bump(btn_age("expand"), 0.35);
-                    sf_expand(&mut p, ex.cx(), ex.cy(), 17.0 * bk, m, Color::white(0.94));
+                    sf_expand(&mut p, ex.cx(), ex.cy(), 17.0 * bk * dip, m, Color::white(0.94));
                 }
                 hot.close = close.expand(4.0);
                 hot.expand = ex.expand(4.0);
@@ -14035,7 +14892,7 @@ impl Launcher {
                     p.text(
                         "Siri can see your screen",
                         Rect::new(c.x + 50.0, c.y + 18.0, c.w - 100.0, 20.0),
-                        &TextStyle::new(11.0, Color::white(0.45)).center(),
+                        &TextStyle::new(11.0, Color::white(0.62)).center(),
                     );
                 }
                 // the grabber at the bottom (iOS 27): click it to open the whole conversation in its window
@@ -14065,9 +14922,23 @@ impl Launcher {
                 // the picture for the newest answer (when its tag is the newest answer's and it has arrived)
                 let pics: Vec<ImageData> = pic_tags(&self.ai.text).iter().filter_map(|t| pic_ready(t)).collect();
                 const PIC_H: f32 = 120.0;
+                // the pictures make room for themselves softly when they arrive; the buttons and the files under the
+                // answer come once its words have
+                let quick = if self.cfg.animate { 1.0 } else { 0.01 };
+                let newest_h = self.sp.ans_h;
+                let (pic_k, tail_k) = L_HOV.with(|h| {
+                    let mut h = h.borrow_mut();
+                    let words_in = self.sp.ans_n >= newest_h + REVEAL_EDGE * 0.5;
+                    let pk = h.ease(41, if pics.is_empty() { 0.0 } else { 1.0 }, 0.45 * quick);
+                    let tk = h.ease(42, if done && words_in { 1.0 } else { 0.0 }, 0.40 * quick);
+                    let s = |v: f32| v * v * (3.0 - 2.0 * v);
+                    (s(pk), if done && words_in { s(tk) } else { 0.0 })
+                });
                 // first pass: how tall everything is
                 let mut sizes: Vec<(f32, f32, f32)> = Vec::with_capacity(turns.len());
                 let mut total = 0.0;
+                // (where the newest question starts, and how much of its answer has not been wiped in yet)
+                let (mut newest, mut hidden) = (0.0, 0.0);
                 for (n, (q, a)) in turns.iter().enumerate() {
                     let last = n + 1 == turns.len();
                     let (bw, bh) = if q.is_empty() {
@@ -14080,26 +14951,52 @@ impl Launcher {
                     // (p574: room for the bigger thinking dots and their glow)
                     let ah = if a.is_empty() { 44.0 } else { p.measure_wrapped(a, &ans_st, area.w) + 4.0 };
                     sizes.push((bw, bh, ah));
+                    if last {
+                        newest = total;
+                        hidden = if a.is_empty() { 0.0 } else { (ah - self.sp.ans_n).max(0.0) };
+                    }
                     total += bh
                         + if bh > 0.0 { 14.0 } else { 0.0 }
                         + ah
-                        + if last && done { 34.0 } else { 0.0 }
-                        + if last && !pics.is_empty() { PIC_H + 12.0 } else { 0.0 }
-                        + if last && done && !found.is_empty() { 4.0 + found.len() as f32 * FROW } else { 0.0 }
+                        + if last && done { 34.0 * tail_k } else { 0.0 }
+                        + if last { (PIC_H + 12.0) * pic_k } else { 0.0 }
+                        + if last && done && !found.is_empty() {
+                            (4.0 + found.len() as f32 * FROW) * tail_k
+                        } else {
+                            0.0
+                        }
                         + 16.0;
                 }
+                // the card grows with the words as they come in, not all at once to an empty box
+                let total = total - hidden;
                 content_h = total;
                 self.sp.ans_h = sizes.last().map(|s| s.2).unwrap_or(0.0);
                 let reveal_px = self.sp.ans_n;
-                max_scroll = (total - area.h).max(0.0);
+                // (measured on the height the card is growing to, so nothing scrolls while it only grows)
+                let tall = if self.sp.expanded { CARD_MAX } else { (total + CARD_REST).clamp(CARD_MIN, CARD_MAX) };
+                max_scroll = (total - (tall - 54.0 - 88.0)).max(0.0);
                 if self.sp.stick {
-                    scroll = max_scroll;
+                    // it follows the words until the newest question is at the top, and stops there: a long answer is
+                    // read from its start
+                    self.sp.scroll_to = max_scroll.min(newest);
                 }
+                self.sp.scroll_to = self.sp.scroll_to.clamp(0.0, max_scroll);
                 scroll = scroll.clamp(0.0, max_scroll);
                 // p584: the conversation is cut off only above and below: at the sides there is room for the thinking
                 // dots' glow and the copy button's capsule, which reach a little past the words' edge
-                p.push_clip(Rect::new(area.x - 20.0, area.y - 4.0, area.w + 40.0, area.h + 4.0));
-                let mut y = area.y - scroll;
+                // where there is more above or below, the words fade out there instead of being cut through
+                let view = Rect::new(area.x - 20.0, area.y - 4.0, area.w + 40.0, area.h + 4.0);
+                let over = self.sp.over;
+                let (above, below) =
+                    ((scroll - over).clamp(0.0, 26.0), (total - scroll + over - area.h).clamp(0.0, 36.0));
+                let faded = (above > 0.5 || below > 0.5) && p.push_fade_clip(view, above, below);
+                if !faded {
+                    p.push_clip(view);
+                }
+                if tail_k <= 0.01 {
+                    hold_forget(52..54);
+                }
+                let mut y = area.y - scroll + over;
                 for (n, ((q, a), (bw, bh, ah))) in turns.iter().zip(&sizes).enumerate() {
                     let last = n + 1 == turns.len();
                     if *bh > 0.0 {
@@ -14116,10 +15013,15 @@ impl Launcher {
                         y += bh + 14.0;
                     }
                     if last {
-                        if !pics.is_empty() {
+                        if !pics.is_empty() && pic_k > 0.01 {
+                            let a0 = p.alpha;
+                            p.alpha = a0 * pic_k * pic_k;
+                            p.push_clip(Rect::new(area.x, y, area.w, (PIC_H + 12.0) * pic_k));
                             draw_pic_strip(&mut p, &pics, area.x, y, area.w, PIC_H);
-                            y += PIC_H + 12.0;
+                            p.pop_clip();
+                            p.alpha = a0;
                         }
+                        y += (PIC_H + 12.0) * pic_k;
                     }
                     if a.is_empty() {
                         if last && (waiting || failed) {
@@ -14154,7 +15056,11 @@ impl Launcher {
                         p.text(a, Rect::new(area.x, y, area.w, *ah), &ans_st);
                     }
                     y += ah;
-                    if last && done && !found.is_empty() {
+                    let a_turn = p.alpha;
+                    if last {
+                        p.alpha = a_turn * tail_k;
+                    }
+                    if last && tail_k > 0.01 && !found.is_empty() {
                         // the files Siri found: a preview, the name and a line about each
                         y += 4.0;
                         for (i, h) in found.iter().enumerate() {
@@ -14176,27 +15082,27 @@ impl Launcher {
                                 p.text(
                                     &logic::mid(m, 44),
                                     Rect::new(row.x + 58.0, row.y + 26.0, row.w - 70.0, 16.0),
-                                    &TextStyle::new(11.5, Color::white(0.55)),
+                                    &TextStyle::new(11.5, Color::white(0.70)),
                                 );
                             }
                             frows.push(row);
                             y += FROW;
                         }
                     }
-                    if last && done {
+                    if last && tail_k > 0.01 {
                         // copy and ask again, under the newest answer
                         let cp = Rect::centered(area.x + 12.0, y + 17.0, 22.0, 22.0);
                         // p585: each on a round button of liquid glass (it bends what is under it)
                         let ag = Rect::centered(area.x + 46.0, y + 17.0, 22.0, 22.0);
-                        card_btn(&mut p, cp.cx(), cp.cy(), 15.0);
-                        card_btn(&mut p, ag.cx(), ag.cy(), 15.0);
+                        let cdip = card_btn(&mut p, 52, cp.cx(), cp.cy(), 15.0);
+                        let adip = card_btn(&mut p, 53, ag.cx(), ag.cy(), 15.0);
                         // copied: the icon turns into a tick that pops in, and back after a moment
                         let ca = btn_age("copy");
                         let tick = (ca / 0.18).clamp(0.0, 1.0) * (1.0 - ((ca - 1.1) / 0.3).clamp(0.0, 1.0));
-                        let cs = btn_press(ca);
+                        let cs = btn_press(ca) * cdip;
                         // p567: brighter while the pointer is on it
                         let chk = lhov(&p, cp.expand(6.0));
-                        p.icon(Icon::Copy, grow(cp, cs), Color::white((0.55 + 0.35 * chk) * (1.0 - tick)));
+                        p.icon(Icon::Copy, grow(cp, cs), Color::white((0.78 + 0.18 * chk) * (1.0 - tick)));
                         if tick > 0.01 {
                             p.icon(
                                 Icon::Check,
@@ -14214,29 +15120,46 @@ impl Launcher {
                         };
                         let prev = p.push_rotate(turn, ag.cx(), ag.cy());
                         let ahk = lhov(&p, ag.expand(6.0));
-                        p.icon(Icon::Refresh, grow(ag, btn_press(aa)), Color::white(0.55 + 0.35 * ahk));
+                        p.icon(Icon::Refresh, grow(ag, btn_press(aa) * adip), Color::white(0.78 + 0.18 * ahk));
                         p.pop_local(prev);
                         hot.copy = cp.expand(6.0);
                         hot.again = ag.expand(6.0);
                         y += 34.0;
                     }
+                    p.alpha = a_turn;
                     y += 16.0;
                 }
-                p.pop_clip();
+                if faded {
+                    p.pop_round_clip();
+                } else {
+                    p.pop_clip();
+                }
+                // the scroll bar: only for a moment after a scroll, over the card's edge
+                let bar_a = self
+                    .sp
+                    .scroll_at
+                    .map_or(0.0, |t| 1.0 - ((t.elapsed().as_secs_f32() - BAR_STAY) / BAR_FADE).clamp(0.0, 1.0));
+                if max_scroll > 1.0 && bar_a > 0.01 {
+                    let h = (area.h * area.h / total.max(1.0)).max(30.0) - over.abs();
+                    let at = if over < 0.0 { area.h - h } else { (area.h - h) * scroll / max_scroll };
+                    p.fill_rounded(Rect::new(c.right() - 11.0, area.y + at, 5.0, h), 2.5, Color::white(0.45 * bar_a));
+                }
 
                 // the box at the bottom: more, what is typed, the mic
                 // (the bottom row of macOS 27: a round + button, the "Ask Siri" capsule, a round mic button)
                 let iy = c.bottom() - 46.0;
                 let side = if mini_on { 14.0 } else { 58.0 };
                 let inp = Rect::new(c.x + side, iy - 20.0, c.w - side - 58.0, 40.0);
+                // (over a light screen its glass is tinted dark first, so what is typed stays easy to read)
+                p.fill_rounded(inp, 20.0, Color::black(0.34 * light_bg));
                 p.fill_rounded(inp, 20.0, Color::white(0.10));
                 rim(&mut p, inp, 20.0, 0.5);
                 let plus = Rect::centered(c.x + 32.0, iy, 36.0, 36.0);
                 // p585: liquid glass: the button bends what is under it (as the close and expand buttons do)
-                card_btn(&mut p, c.right() - 32.0, iy, 18.0 * bk);
+                let mdip = card_btn(&mut p, 54, c.right() - 32.0, iy, 18.0 * bk);
                 if !mini_on {
                     hot.plus = plus.expand(4.0);
-                    card_btn(&mut p, plus.cx(), plus.cy(), 18.0 * bk);
+                    let dip = card_btn(&mut p, 55, plus.cx(), plus.cy(), 18.0 * bk);
                     // attach: the plus turns a quarter round as the files are picked
                     let pa = btn_age("plus");
                     let turn = if pa < 0.45 {
@@ -14246,7 +15169,7 @@ impl Launcher {
                         0.0
                     };
                     let prev = p.push_rotate(turn, plus.cx(), plus.cy());
-                    sf_plus(&mut p, plus.cx(), plus.cy(), 18.0 * bk * btn_press(pa), Color::white(0.94));
+                    sf_plus(&mut p, plus.cx(), plus.cy(), 18.0 * bk * btn_press(pa) * dip, Color::white(0.94));
                     p.pop_local(prev);
                 }
                 if attach_n > 0 && !mini_on {
@@ -14255,7 +15178,7 @@ impl Launcher {
                     p.text(
                         &attach_n.to_string(),
                         Rect::centered(plus.right() - 1.0, plus.y + 1.0, 15.0, 15.0),
-                        &TextStyle::new(9.5, Color::white(1.0)).semibold().center(),
+                        &TextStyle::new(10.0, Color::white(1.0)).semibold().center(),
                     );
                 }
                 let ist = TextStyle::new(15.0, Color::white(0.96));
@@ -14276,23 +15199,47 @@ impl Launcher {
                     } else {
                         "Ask Siri"
                     };
-                    p.text(ph, ir, &TextStyle::new(15.0, Color::white(0.42)));
+                    p.text(ph, ir, &TextStyle::new(15.0, Color::white(0.66)));
                     caret(&mut p, ir.x - 1.0, inp.cy(), 20.0, pulse);
                 } else {
-                    let shown = tail(&self.query, 30);
-                    let (qw, _) = p.measure(&shown, &ist);
-                    p.text(&shown, ir, &ist);
-                    caret(&mut p, ir.x + qw.min(ir.w) + 1.5, inp.cy(), 20.0, pulse);
+                    // as in any text field: all of it is there, and once it is wider than the box it slides left under
+                    // the caret (it was cut to its last 30 letters, and jumped a letter at a time)
+                    let (qw, _) = p.measure(&self.query, &ist);
+                    let off = (qw + 3.0 - ir.w).max(0.0);
+                    p.push_clip(Rect::new(ir.x - 2.0, ir.y, ir.w + 4.0, ir.h));
+                    p.text(&self.query, Rect::new(ir.x - off, ir.y, qw + 6.0, ir.h), &ist);
+                    p.pop_clip();
+                    caret(&mut p, ir.x + qw - off + 1.5, inp.cy(), 20.0, pulse);
                 }
+                let prev = p.push_scale(mdip, c.right() - 32.0, iy);
                 hot.mic = mic(&mut p, c.right() - 32.0, iy, mic_k, mic_pulse);
+                p.pop_local(prev);
                 // the screen button (Settings → Gemini → "Let Siri see your screen"): pressed, the picture of the screen
                 // goes with the next question for sure (otherwise Siri looks only when the question is about the screen)
                 SCREEN_BTN.with(|b| b.set(ZERO));
                 if self.cfg.gemini.see_screen && !mini_on {
                     let (bx, by) = (inp.right() - 22.0, inp.cy());
+                    let sr = Rect::centered(bx, by, 32.0, 32.0);
                     screen_btn_draw(&mut p, bx, by, SCREEN_ONCE.load(std::sync::atomic::Ordering::Relaxed));
-                    SCREEN_BTN.with(|b| b.set(Rect::centered(bx, by, 32.0, 32.0)));
+                    let hk = lhov(&p, sr);
+                    p.fill_circle(bx, by, 14.0, Color::white(0.08 * hk + 0.10 * hold_k(&p, 57, sr)));
+                    SCREEN_BTN.with(|b| b.set(sr));
                 }
+                // (a button scrolled out of the conversation has no name to show)
+                let seen = |r: Rect| if area.contains(r.cx(), r.cy()) { r } else { ZERO };
+                draw_tip(
+                    &mut p,
+                    c,
+                    &[
+                        (hot.close, "Close"),
+                        (hot.expand, "Open in Window"),
+                        (seen(hot.copy), "Copy"),
+                        (seen(hot.again), "Ask Again"),
+                        (hot.plus, "Add Files"),
+                        (SCREEN_BTN.with(|b| b.get()), "Include Screen"),
+                        (hot.mic, if listening { "Stop Dictating" } else { "Dictate" }),
+                    ],
+                );
                 p.pop_local(settle);
                 p.pop_clip();
             }
@@ -14398,38 +15345,80 @@ impl Launcher {
                 p.alpha = base;
             }
             // Siri asks before it runs a command
-            if self.sp.ap > 0.01 {
+            if a_siri <= 0.01 {
+                hold_forget(40..60);
+            }
+            let waits = self.sp.asked();
+            if self.sp.ap <= 0.01 {
+                hold_forget(60..62);
+                (self.sp.ask_at, self.sp.ask_to) = (0.0, 0.0);
+                self.sp.ask_card = None;
+            }
+            // (another request: it is read from its top, and a press on the one before does not count for it)
+            if self.sp.ask_gate.show(waits.as_ref().map_or(0, |c| c.id), false, Instant::now()) && waits.is_some() {
+                hold_forget(60..62);
+                (self.sp.ask_at, self.sp.ask_to) = (0.0, 0.0);
+            }
+            if waits.is_some() {
+                self.sp.ask_card = waits.clone();
+            }
+            if let Some(card) = self.sp.ask_card.clone().filter(|_| self.sp.ap > 0.01) {
                 let ap = self.sp.ap;
-                let r = shape;
-                p.alpha = base * ap;
+                let cmd_st = TextStyle::new(12.0, Color::white(0.90)).mono().top().wrap();
+                let cmd_h = p.measure_wrapped(&card.text, &cmd_st, pw() - 44.0 - 28.0);
+                let box_h = (cmd_h + 20.0).clamp(ASK_H - ASK_REST, ASK_BOX_MAX);
+                self.sp.ask_h = ASK_REST + box_h;
+                self.sp.ask_max = (cmd_h + 20.0 - box_h).max(0.0);
+                self.sp.ask_to = self.sp.ask_to.clamp(0.0, self.sp.ask_max);
+                let at = self.sp.ask_at.clamp(0.0, self.sp.ask_max);
+                // everything keeps its place on the card as it will be, and shows as the glass opens over it
+                let r = Rect::new(cx - pw() * 0.5, shape.y, pw(), self.sp.ask_h);
+                let open = ((shape.h - 60.0) / (r.h - 60.0)).min((shape.w - 200.0) / (r.w - 200.0)).clamp(0.0, 1.0);
+                p.alpha = base * ap * open * open;
+                p.push_clip(shape);
                 p.text(
-                    "Siri wants to run a command",
+                    &card.title,
                     Rect::new(r.x + 24.0, r.y + 18.0, r.w - 48.0, 22.0),
                     &TextStyle::new(15.0, Color::white(0.95)).semibold(),
                 );
                 p.text(
-                    "Allow it only if you asked for this.",
+                    if self.sp.ask_max > 0.5 { ASK_NOTE_MORE } else { ASK_NOTE },
                     Rect::new(r.x + 24.0, r.y + 41.0, r.w - 48.0, 16.0),
-                    &TextStyle::new(12.0, Color::white(0.5)),
+                    &TextStyle::new(12.0, Color::white(0.66)),
                 );
-                let cmd = ask_pending().unwrap_or_default();
-                let boxr = Rect::new(r.x + 22.0, r.y + 66.0, r.w - 44.0, 62.0);
+                let boxr = Rect::new(r.x + 22.0, r.y + 66.0, r.w - 44.0, box_h);
                 p.fill_rounded(boxr, 12.0, Color::rgba(0.0, 0.0, 0.0, 0.42));
                 crate::menubar::cc_rim(&p, boxr, 12.0);
-                p.push_clip(boxr.inset(1.0));
-                p.text(&cmd, boxr.inset(10.0), &TextStyle::new(12.0, Color::white(0.82)).top().wrap());
-                p.pop_clip();
+                let tr = Rect::new(boxr.x + 12.0, boxr.y + 10.0 - at, boxr.w - 28.0, cmd_h + 2.0);
+                let faded = self.sp.ask_max > 0.5
+                    && p.push_fade_clip(boxr.inset(1.0), at.min(22.0), (self.sp.ask_max - at).clamp(0.0, 22.0));
+                if !faded {
+                    p.push_clip(boxr.inset(1.0));
+                }
+                p.text(&card.text, tr, &cmd_st);
+                if faded {
+                    p.pop_round_clip();
+                } else {
+                    p.pop_clip();
+                }
+                if self.sp.ask_max > 0.5 {
+                    // (its scroll bar stays while there is more to read)
+                    let run = box_h - 16.0;
+                    let h = (run * box_h / (cmd_h + 20.0)).max(24.0);
+                    let y = boxr.y + 8.0 + (run - h) * at / self.sp.ask_max;
+                    p.fill_rounded(Rect::new(boxr.right() - 9.0, y, 4.0, h), 2.0, Color::white(0.45));
+                }
                 let by = r.bottom() - 22.0 - 36.0;
                 let bw = (r.w - 44.0 - 10.0) * 0.5;
                 let deny = Rect::new(r.x + 22.0, by, bw, 36.0);
                 let allow = Rect::new(r.x + 22.0 + bw + 10.0, by, bw, 36.0);
-                p.fill_rounded(deny, 18.0, Color::rgba(0.07, 0.07, 0.08, 0.96));
-                lit(&mut p, deny, 18.0, 1.2);
-                p.text("Don't allow", deny, &TextStyle::new(13.0, Color::white(0.85)).semibold().center());
-                p.fill_rounded(allow, 18.0, Color::rgba(0.17, 0.17, 0.19, 0.98));
-                lit(&mut p, allow, 18.0, 1.2);
-                p.text("Allow", allow, &TextStyle::new(13.0, Color::white(1.0)).semibold().center());
-                if ap > 0.6 {
+                // (both look the same: nothing leans toward the answer that lets a command run)
+                ask_btn(&mut p, 60, deny, "Don\u{2019}t Allow");
+                ask_btn(&mut p, 61, allow, "Allow");
+                p.pop_clip();
+                if let Some(c) = waits.filter(|_| ap > 0.97 && open > 0.97) {
+                    // (from now on it can be read: clicks count a moment later)
+                    self.sp.ask_gate.show(c.id, true, Instant::now());
                     hot.deny = deny.expand(3.0);
                     hot.allow = allow.expand(3.0);
                 }
@@ -14452,7 +15441,7 @@ impl Launcher {
         self.sp.content_h = content_h;
         self.ai.max_scroll = max_scroll;
         self.ai.scroll = scroll;
-        if self.sp_moving() {
+        if self.sp_moving() || L_HOV.with(|h| h.borrow().moving()) {
             self.kick();
         }
         // the caret pulses: a light timer renews the picture while the launcher is up
@@ -15148,16 +16137,16 @@ impl Launcher {
 
     /// The title above each row, if the row starts a section.
     fn sec_names(&self) -> Vec<Option<&'static str>> {
-        (0..self.hits.len())
-            .map(|i| {
-                if i == 0 {
-                    Some("Top Hit")
-                } else {
-                    let g = sec_name(self.hits[i].kind);
-                    (i == 1 || sec_name(self.hits[i - 1].kind) != g).then_some(g)
-                }
-            })
-            .collect()
+        (0..self.hits.len()).map(|i| self.sec_title(i)).collect()
+    }
+
+    /// The title above row `i`, if it starts a section.
+    fn sec_title(&self, i: usize) -> Option<&'static str> {
+        if i == 0 {
+            return Some("Top Hit");
+        }
+        let g = sec_name(self.hits[i].kind);
+        (i == 1 || sec_name(self.hits[i - 1].kind) != g).then_some(g)
     }
 
     /// The space above the first row of the list (room for the chips when there are some).
@@ -15233,6 +16222,7 @@ impl Launcher {
         let q = self.query.trim().to_string();
         if self.sp.kinds_q.is_empty() || !q.starts_with(self.sp.kinds_q.as_str()) {
             self.sp.kind_f = None;
+            self.sp.chip_to = 0.0;
         }
         self.sp.all_hits = self.hits.clone();
         self.sp.kinds_q = q;
@@ -15689,6 +16679,8 @@ impl Launcher {
                 return false;
             }
             SIRI_DRAG.with(|c| c.set(Some((p0, w0, z0, s0, corner, true))));
+            // (it is a move now: the button under the press lets go)
+            SP_HELD.with(|h| h.set(None));
             self.sp.press = None;
             unsafe {
                 let _ = SetCapture(self.hwnd);
@@ -15719,6 +16711,7 @@ impl Launcher {
 
     /// The press on Siri's card ended: true if it moved or sized it (then it is not a click).
     pub(super) fn sp_drag_end(&mut self) -> bool {
+        SP_HELD.with(|h| h.set(None));
         let Some(d) = SIRI_DRAG.with(|c| c.replace(None)) else { return false };
         if !d.5 {
             return false;

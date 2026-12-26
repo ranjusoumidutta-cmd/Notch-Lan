@@ -1,6 +1,7 @@
 //! Desktop widgets: small glass cards on the desktop (clock, calendar, weather, now playing, battery and
 //! more). Each one is a window of its own that sits behind your programs; drag it anywhere and it stays
-//! there. Switch them on and pick their size (small, medium, large) in Settings → Widgets.
+//! there. Switch them on in Settings → Widgets; a right-click on one picks its size (small, medium, large)
+//! or takes it off again.
 //!
 //! They are saved as `[desk] items = ["clock|m|120|80", ...]`: the widget, its size (s, m or l) and where
 //! it is on the screen (left out: the next free place along the right edge).
@@ -11,6 +12,7 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -18,24 +20,37 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
+pub(crate) mod menu;
+
+use crate::anim::{smoothstep, Spring};
 use crate::gfx::{Gfx, Icon, Painter, Res, RimPic, TextStyle};
 use crate::host::Host;
+use crate::modules::weather::Tried;
 use crate::util::{Color, Rect};
 
 const CLASS: PCWSTR = w!("DynamicNotch.Desk");
+/// (to a Now playing widget, from the thread that asked) something else is playing, or it was paused.
+const WM_SONG: u32 = WM_APP + 1;
 const T_TICK: usize = 1;
 const T_GLASS: usize = 2;
-const T_SNAP: usize = 3;
+/// The frames of whatever is moving (the card, its outline); it stops when all is at rest.
+const T_MOVE: usize = 3;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// The widgets: (id, name, icon for Settings).
 pub const CHOICES: [(&str, &str, Icon); 14] = [
@@ -201,22 +216,39 @@ pub mod logic {
         format!("[{}]", specs.iter().map(|s| format!("\"{}\"", encode(s))).collect::<Vec<_>>().join(", "))
     }
 
-    /// Places for widgets that have none: down the right edge of a `w` x `h` area, then the next column
-    /// to the left. `sizes` are the widgets' pixel sizes.
-    pub fn auto_slots(sizes: &[(i32, i32)], w: i32, h: i32, margin: i32) -> Vec<(i32, i32)> {
-        let (mut x, mut y, mut col_w) = (w - margin, margin, 0);
-        let mut out = Vec::new();
-        for &(sw, sh) in sizes {
-            if y + sh > h - margin && y > margin {
-                x -= col_w + margin;
-                y = margin;
-                col_w = 0;
+    /// A free place for a widget of `size` pixels in a `w` x `h` area: the first spot of the grid (`pitch` apart, `margin`
+    /// from the edges) that keeps `gap` from every place in `taken` (x, y, w, h), down the right edge and then the next
+    /// column to the left. With no room left, the top right corner.
+    pub fn free_slot(
+        taken: &[(i32, i32, i32, i32)],
+        size: (i32, i32),
+        (w, h): (i32, i32),
+        margin: i32,
+        pitch: f32,
+        gap: i32,
+    ) -> (i32, i32) {
+        let (pw, ph) = size;
+        let clear = |x: i32, y: i32| {
+            !taken
+                .iter()
+                .any(|t| x < t.0 + t.2 + gap && x + pw + gap > t.0 && y < t.1 + t.3 + gap && y + ph + gap > t.1)
+        };
+        for c in 0.. {
+            let x = w - margin - pw - (c as f32 * pitch).round() as i32;
+            if x < margin {
+                break;
             }
-            col_w = col_w.max(sw);
-            out.push((x - sw, y));
-            y += sh + margin;
+            for r in 0.. {
+                let y = margin + (r as f32 * pitch).round() as i32;
+                if y + ph > h - margin {
+                    break;
+                }
+                if clear(x, y) {
+                    return (x, y);
+                }
+            }
         }
-        out
+        ((w - margin - pw).max(0), margin)
     }
 
     pub fn days_in_month(y: i32, m: i32) -> i32 {
@@ -286,12 +318,19 @@ pub mod logic {
         }
 
         #[test]
-        fn slots_wrap_to_a_new_column() {
-            let s = auto_slots(&[(300, 300), (300, 300), (300, 300)], 1000, 800, 20);
-            assert_eq!(s[0], (680, 20));
-            assert_eq!(s[1], (680, 340));
-            assert_eq!(s[2].1, 20);
-            assert!(s[2].0 < 680);
+        fn slots_keep_clear_of_each_other() {
+            let mut taken = Vec::new();
+            for size in [(334, 158), (158, 158), (334, 334), (158, 158), (334, 334), (334, 158)] {
+                let (x, y) = free_slot(&taken, size, (1440, 860), 8, 176.0, 16);
+                assert!(x >= 8 && y >= 8 && x + size.0 <= 1432 && y + size.1 <= 852, "{x} {y}");
+                assert!(taken.iter().all(|t: &(i32, i32, i32, i32)| {
+                    x >= t.0 + t.2 + 16 || x + size.0 + 16 <= t.0 || y >= t.1 + t.3 + 16 || y + size.1 + 16 <= t.1
+                }));
+                taken.push((x, y, size.0, size.1));
+            }
+            // the first one is in the top right corner, the small one in the next gap
+            assert_eq!((taken[0].0, taken[0].1), (1098, 8));
+            assert_eq!((taken[1].0, taken[1].1), (1274, 184));
         }
     }
 }
@@ -310,14 +349,51 @@ struct Wd {
     /// The blurred wallpaper behind the card and the bending glass edge, once they are made.
     blur: Option<RimPic>,
     rim: Option<RimPic>,
+    /// How light the wallpaper is in that blur (0 - 1): the tint over it follows it.
+    bright: f32,
     /// Fingerprints of the last screen copies (0 = make them again), whether new ones are wanted, and a count
     /// of the glass timer's beats.
     blur_sum: u64,
     rim_sum: u64,
     need: bool,
     beat: u32,
-    /// Gliding into its spot: from, to (screen pixels), and since when.
-    glide: Option<(f32, f32, f32, f32, std::time::Instant)>,
+    /// What the settings last said about it (a change there is told from a move made here by this).
+    asked: Spec,
+    /// Where the card belongs (its top left, screen pixels), and where it is on its way there.
+    goal: (i32, i32),
+    at: [Spring; 2],
+    gliding: bool,
+    /// How much of the card is there (0 - 1: it fades and grows in, and out again when it is taken away).
+    show: Spring,
+    leaving: bool,
+    /// The card's size (dips) as it changes, the size it had before, and how far the old contents have given way to
+    /// the new ones (0 - 1).
+    size: [Spring; 2],
+    was: Option<u8>,
+    swap: Spring,
+    /// The button under the pointer and the one held down (by their place in `zones`), and how lit and how pressed in
+    /// each of them is now.
+    hot: Option<usize>,
+    held: Option<usize>,
+    heat: [Spring; BUTTONS],
+    push: [Spring; BUTTONS],
+    /// The Month widget: the month shown, as months away from this one (between two while it turns over), and since when
+    /// it is another one than this.
+    month: Spring,
+    turned: Option<Instant>,
+    /// The Now playing widget: what it shows, what it showed before and how far that has given way (0 - 1), whether its
+    /// button says pause (1) or play (0), and since when a press of it waits for the player's answer.
+    song: Option<Playing>,
+    song_was: Option<Playing>,
+    song_in: Spring,
+    song_on: Spring,
+    pressed: Option<Instant>,
+    /// Since when the last frame of a movement was drawn (None: at rest, no frames are asked for).
+    beat_at: Option<Instant>,
+    /// Windows' animations are off: what moves goes straight to its end.
+    still: bool,
+    /// The place or the size changed here: the settings are written once the card is at rest.
+    save: bool,
     /// The Glass clock settings this window was last drawn with (see `set_clock`).
     clock_gen: u32,
 }
@@ -328,6 +404,12 @@ pub struct Desk {
     /// top left), and the compositor the outline's window is made with.
     ghost: Option<Ghost>,
     target: Option<(isize, i32, i32)>,
+    /// The card's place as the drag began (let go there, or Esc: nothing changed), and how fast it was last dragged
+    /// (when, where, pixels a second).
+    grabbed: Option<(i32, i32)>,
+    /// The right-click menu, while it is there.
+    menu: Option<menu::Menu>,
+    trail: Option<(Instant, i32, i32, f32, f32)>,
     comp: Option<Compositor>,
 }
 
@@ -338,11 +420,18 @@ struct Ghost {
     res: Res,
     px: (i32, i32),
     scale: f32,
+    corner: f32,
+    /// Its place slides from spot to spot, and it fades in and out.
+    at: [Spring; 2],
+    show: Spring,
+    beat_at: Option<Instant>,
+    still: bool,
 }
 
 impl Drop for Ghost {
     fn drop(&mut self) {
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_MOVE);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -351,95 +440,228 @@ impl Drop for Ghost {
 impl Desk {
     pub fn new() -> Self {
         usage_start();
-        Self { ws: Vec::new(), ghost: None, target: None, comp: None }
+        Self { ws: Vec::new(), ghost: None, target: None, grabbed: None, menu: None, trail: None, comp: None }
     }
 
     pub fn is_empty(&self) -> bool {
         self.ws.is_empty()
     }
 
-    /// Make the windows match `specs`: new ones appear, switched-off ones go, the size and place follow.
+    /// Make the windows match `specs`: new ones fade in, switched-off ones fade out, the size and place follow.
     pub fn sync(&mut self, gfx: &Gfx, comp: &Compositor, specs: Vec<Spec>, ui_scale: f32) {
         self.comp = Some(comp.clone());
-        self.ws.retain(|w| specs.iter().any(|s| s.id == w.spec.id));
+        for w in &mut self.ws {
+            if !specs.iter().any(|s| s.id == w.spec.id) {
+                w.leave();
+            }
+        }
         let (sw, sh, left, top, dpi) = work_area();
         let scale = dpi * ui_scale;
-        // places for the ones that have none, in the order they were switched on
-        let blank: Vec<&Spec> = specs.iter().filter(|s| s.x == AUTO || s.y == AUTO).collect();
-        let sizes: Vec<(i32, i32)> = blank
-            .iter()
-            .map(|s| {
-                let d = dims_for(&s.id, s.size);
-                ((d.0 * scale).round() as i32, (d.1 * scale).round() as i32)
-            })
-            .collect();
-        let slots = auto_slots(&sizes, sw, sh, (24.0 * scale) as i32);
+        let px_of = |s: &Spec| {
+            let d = dims_for(&s.id, s.size);
+            ((d.0 * scale).round() as i32, (d.1 * scale).round() as i32)
+        };
+        // (a place on a screen that is not there now counts as none, but it is kept for when the screen comes back)
+        let placed = |s: &Spec| {
+            let (pw, ph) = px_of(s);
+            s.x != AUTO && s.y != AUTO && on_a_screen(s.x + pw / 2, s.y + ph / 2)
+        };
+        // the places in use: the ones set, and those of the widgets that found theirs earlier and stay
+        let mut taken: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for s in &specs {
+            let (pw, ph) = px_of(s);
+            if placed(s) {
+                taken.push((s.x - left, s.y - top, pw, ph));
+            } else if let Some(w) = self.ws.iter().find(|w| w.spec.id == s.id && w.keeps_place(s, scale)) {
+                taken.push((w.goal.0 - left, w.goal.1 - top, pw, ph));
+            }
+        }
         for spec in &specs {
-            let d = dims_for(&spec.id, spec.size);
-            let px = ((d.0 * scale).round() as i32, (d.1 * scale).round() as i32);
-            let (x, y) = if spec.x == AUTO || spec.y == AUTO {
-                let i = blank.iter().position(|b| b.id == spec.id).unwrap_or(0);
-                let (ax, ay) = slots.get(i).copied().unwrap_or((24, 24));
-                (left + ax, top + ay)
-            } else {
+            let px = px_of(spec);
+            let old = self.ws.iter().position(|w| w.spec.id == spec.id);
+            let (x, y) = if placed(spec) {
                 (spec.x, spec.y)
+            } else if let Some(w) = old.map(|i| &self.ws[i]).filter(|w| w.keeps_place(spec, scale)) {
+                w.goal
+            } else {
+                let gap = (GAP * scale) as i32 - 2;
+                let (ax, ay) = free_slot(&taken, px, (sw, sh), (EDGE * scale).round() as i32, PITCH * scale, gap);
+                taken.push((ax, ay, px.0, px.1));
+                (left + ax, top + ay)
             };
-            if let Some(w) = self.ws.iter_mut().find(|w| w.spec.id == spec.id) {
-                let moved = spec.x != AUTO && spec.y != AUTO && {
-                    let mut r = RECT::default();
-                    unsafe {
-                        GetWindowRect(w.hwnd, &mut r).is_ok() && ((r.left - x).abs() > 1 || (r.top - y).abs() > 1)
-                    }
-                };
-                let resized = px != w.px || (scale - w.scale).abs() > 0.001 || spec.size != w.spec.size;
-                w.spec = spec.clone();
+            if let Some(i) = old {
+                let w = &mut self.ws[i];
+                w.come_back();
+                let resize = spec.size != w.asked.size && spec.size != w.spec.size;
+                let rescaled = (scale - w.scale).abs() > 0.001;
+                w.asked = spec.clone();
                 // (the Glass clock's settings changed: it is drawn again with them)
                 let restyled = w.clock_gen != clock_gen_now();
                 w.clock_gen = clock_gen_now();
-                if moved || resized {
+                if rescaled || (restyled && w.px != px && !resize) {
+                    w.spec = spec.clone();
                     w.scale = scale;
-                    w.place(x, y, px);
+                    w.fit_now(x, y);
                     w.draw(gfx);
-                } else if restyled {
-                    w.draw(gfx);
+                } else if resize {
+                    self.resize(i, spec.size);
+                } else if !w.save {
+                    // (a move made here that is not written yet is newer than what the settings say)
+                    w.spec = spec.clone();
+                    if w.goal != (x, y) {
+                        w.glide_to(x, y, (0.0, 0.0));
+                    }
+                    if restyled {
+                        w.draw(gfx);
+                    }
                 }
                 continue;
             }
             let Ok(hwnd) = create_window() else { continue };
-            let Ok(host) = Host::new_shared(hwnd, gfx, px.0.max(8), px.1.max(8), comp.clone()) else {
+            let host = Host::new_shared(hwnd, gfx, px.0.max(8), px.1.max(8), comp.clone());
+            let (Ok(host), Ok(res)) = (host, Res::new(gfx)) else {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
                 continue;
             };
-            let Ok(res) = Res::new(gfx) else { continue };
+            let d = dims_for(&spec.id, spec.size);
             let mut w = Wd {
                 spec: spec.clone(),
+                asked: spec.clone(),
                 hwnd,
                 host,
                 res,
                 scale,
                 px: (0, 0),
                 blur: None,
+                bright: 0.0,
                 rim: None,
                 blur_sum: 0,
                 rim_sum: 0,
                 need: true,
                 beat: 0,
-                glide: None,
+                goal: (x, y),
+                at: [Spring::new(x as f32, GLIDE_S, 1.0), Spring::new(y as f32, GLIDE_S, 1.0)],
+                gliding: false,
+                show: Spring::unit(0.0, SHOW_S, 1.0),
+                leaving: false,
+                size: [Spring::new(d.0, SIZE_S, 1.0), Spring::new(d.1, SIZE_S, 1.0)],
+                was: None,
+                swap: Spring::unit(1.0, SIZE_S, 1.0),
+                hot: None,
+                held: None,
+                heat: [Spring::unit(0.0, 0.24, 1.0); BUTTONS],
+                push: [Spring::unit(0.0, 0.18, 1.0); BUTTONS],
+                month: Spring::unit(0.0, 0.42, 1.0),
+                turned: None,
+                song: None,
+                song_was: None,
+                song_in: Spring::unit(1.0, 0.50, 1.0),
+                song_on: Spring::unit(0.0, 0.26, 1.0),
+                pressed: None,
+                beat_at: None,
+                still: false,
+                save: false,
                 clock_gen: clock_gen_now(),
             };
-            w.place(x, y, px);
+            w.fit_now(x, y);
+            w.show.set_target(1.0);
+            w.draw(gfx);
             unsafe {
                 SetTimer(Some(hwnd), T_TICK, interval(&w.spec.id), None);
                 SetTimer(Some(hwnd), T_GLASS, GLASS_MS, None);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
-            w.draw(gfx);
+            w.wake();
+            if w.spec.id == "music" {
+                w.song_now();
+                music_refresh(hwnd, false);
+            }
             self.ws.push(w);
+        }
+        // (put down here from the settings: it takes the nearest free spot, as after a drag on the desktop)
+        let mut dropped = DROPPED.lock().unwrap_or_else(|p| p.into_inner());
+        let here = |w: &Wd| dropped.as_ref().is_some_and(|d| d.0 == w.spec.id && (d.1, d.2) == (w.spec.x, w.spec.y));
+        if let Some(i) = self.ws.iter().position(here) {
+            *dropped = None;
+            let ((x, y), (pw, ph)) = (self.ws[i].goal, self.ws[i].full_px());
+            let there = self.snap_spot(i, &RECT { left: x, top: y, right: x + pw, bottom: y + ph });
+            if let Some((x, y)) = there {
+                let w = &mut self.ws[i];
+                (w.spec.x, w.spec.y) = (x, y);
+                w.save = true;
+                w.glide_to(x, y, (0.0, 0.0));
+            }
         }
         // keep the order of the list
         self.ws.sort_by_key(|w| specs.iter().position(|s| s.id == w.spec.id).unwrap_or(usize::MAX));
+    }
+
+    /// Give widget `i` another size: it grows (or shrinks) where it stands, held by the corner nearest to the screen's
+    /// own, and moves over to the nearest free spot of the grid when it no longer fits there.
+    fn resize(&mut self, i: usize, size: u8) {
+        let w = &self.ws[i];
+        let (ow, oh) = w.full_px();
+        let d = dims_for(&w.spec.id, size);
+        let (nw, nh) = ((d.0 * w.scale).round() as i32, (d.1 * w.scale).round() as i32);
+        let (gx, gy) = w.goal;
+        let (sw, sh, left, top, _) = work_area();
+        let x = if gx + ow / 2 > left + sw / 2 { gx + ow - nw } else { gx };
+        let y = if gy + oh / 2 > top + sh / 2 { gy + oh - nh } else { gy };
+        let (x, y) = self.snap_spot(i, &RECT { left: x, top: y, right: x + nw, bottom: y + nh }).unwrap_or((x, y));
+        let w = &mut self.ws[i];
+        w.grow_to(size);
+        w.spec.x = x;
+        w.spec.y = y;
+        w.save = true;
+        w.glide_to(x, y, (0.0, 0.0));
+    }
+
+    /// A button of widget `i` was clicked (`act`: see `zones`).
+    fn press(&mut self, i: usize, act: u8) {
+        let w = &mut self.ws[i];
+        match act {
+            10 => w.turn_to(w.month.target as i32 - 1),
+            11 => w.turn_to(w.month.target as i32 + 1),
+            12 => w.turn_to(0),
+            20 => w.play_pause(),
+            _ => {
+                let mut wr = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(w.hwnd, &mut wr);
+                }
+                if let Ok(mut g) = ACTION.lock() {
+                    *g = Some((act, (wr.left + wr.right) / 2, wr.bottom));
+                }
+            }
+        }
+    }
+
+    /// What was chosen in the right-click menu of widget `i`.
+    fn menu_do(&mut self, i: usize, cmd: menu::Cmd) {
+        match cmd {
+            menu::Cmd::Size(z) => {
+                if z != self.ws[i].spec.size {
+                    self.resize(i, z);
+                }
+            }
+            menu::Cmd::Remove => {
+                self.ws[i].leave();
+                self.save_all();
+            }
+            menu::Cmd::Edit => {
+                if let Ok(mut g) = ACTION.lock() {
+                    *g = Some((4, 0, 0));
+                }
+            }
+        }
+    }
+
+    /// Write the widgets, their sizes and places to the settings file.
+    fn save_all(&self) {
+        let all: Vec<Spec> = self.ws.iter().filter(|w| !w.leaving).map(|w| w.spec.clone()).collect();
+        crate::config::set_value("desk", "items", &list_value(&all));
     }
 
     pub fn recover(&mut self, gfx: &Gfx) {
@@ -456,8 +678,34 @@ impl Desk {
     }
 
     pub fn handle(&mut self, gfx: &Gfx, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if self.menu.as_ref().is_some_and(|m| m.hwnd == hwnd) {
+            let m = self.menu.as_mut()?;
+            let widget = m.widget;
+            let (answer, cmd) = m.handle(gfx, msg, wp, lp);
+            if m.gone() {
+                self.menu = None;
+            }
+            if let (Some(cmd), Some(i)) = (cmd, self.ws.iter().position(|w| w.hwnd.0 as isize == widget)) {
+                self.menu_do(i, cmd);
+            }
+            return answer;
+        }
+        // (the outline of a drag: it only fades and slides)
+        if self.ghost.as_ref().is_some_and(|g| g.hwnd == hwnd) {
+            return match msg {
+                WM_TIMER if wp.0 == T_MOVE => {
+                    self.ghost_step(gfx);
+                    Some(LRESULT(0))
+                }
+                WM_NCHITTEST => Some(LRESULT(-1)),
+                WM_ERASEBKGND => Some(LRESULT(1)),
+                _ => None,
+            };
+        }
         let i = self.ws.iter().position(|w| w.hwnd == hwnd)?;
         match msg {
+            // (on its way out: nothing on it can be pressed any more)
+            WM_NCHITTEST if self.ws[i].leaving => Some(LRESULT(-1)),
             // the whole card is a handle: Windows moves the window itself
             // (but what can be clicked is clicked)
             WM_NCHITTEST => {
@@ -467,35 +715,70 @@ impl Desk {
                 unsafe {
                     let _ = GetWindowRect(hwnd, &mut wr);
                 }
-                let hot = zone_at(&w.spec, (sx - wr.left as f32) / w.scale, (sy - wr.top as f32) / w.scale).is_some();
+                let hot = w.button_at((sx - wr.left as f32) / w.scale, (sy - wr.top as f32) / w.scale).is_some();
                 Some(LRESULT(if hot { 1 } else { 2 }))
             }
-            WM_SETCURSOR if (lp.0 & 0xFFFF) == 1 => {
-                unsafe {
-                    if let Ok(c) = LoadCursorW(None, IDC_HAND) {
-                        SetCursor(Some(c));
+            // the buttons: lit under the pointer, pressed in while held; letting go outside the button does nothing
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                let w = &mut self.ws[i];
+                let (cx, cy) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+                let at = w.button_at(cx / w.scale, cy / w.scale);
+                match msg {
+                    WM_LBUTTONDOWN => {
+                        w.held = at.map(|b| b.0);
+                        if at.is_some() {
+                            unsafe { SetCapture(hwnd) };
+                        }
                     }
-                }
-                Some(LRESULT(1))
-            }
-            WM_LBUTTONUP => {
-                let s = self.ws[i].scale;
-                let (cx, cy) = ((lp.0 & 0xFFFF) as i16 as f32 / s, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / s);
-                match zone_at(&self.ws[i].spec, cx, cy) {
-                    Some(a @ (10 | 11)) => {
-                        MONTH_OFF.fetch_add(if a == 10 { -1 } else { 1 }, Ordering::Relaxed);
-                        self.ws[i].draw(gfx);
+                    WM_LBUTTONUP => {
+                        let held = w.held.take();
+                        if held.is_some() {
+                            unsafe {
+                                let _ = ReleaseCapture();
+                            }
+                        }
+                        if let Some((_, act)) = at.filter(|b| held == Some(b.0)) {
+                            self.press(i, act);
+                        }
                     }
-                    Some(a) => {
-                        let mut wr = RECT::default();
+                    _ if w.hot.is_none() && at.is_some() => {
+                        let mut t = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
                         unsafe {
-                            let _ = GetWindowRect(hwnd, &mut wr);
-                        }
-                        if let Ok(mut g) = ACTION.lock() {
-                            *g = Some((a, (wr.left + wr.right) / 2, wr.bottom));
+                            let _ = TrackMouseEvent(&mut t);
                         }
                     }
-                    None => {}
+                    _ => {}
+                }
+                self.ws[i].light_buttons(at.map(|b| b.0));
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                self.ws[i].light_buttons(None);
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                let w = &mut self.ws[i];
+                if w.held.take().is_some() {
+                    w.light_buttons(None);
+                }
+                Some(LRESULT(0))
+            }
+            // the right-click menu, wherever on the card the pointer is (the card is a handle, so the presses come as
+            // presses on a title bar; Windows would wait for a system menu there)
+            WM_NCRBUTTONDOWN | WM_RBUTTONDOWN => Some(LRESULT(0)),
+            WM_NCRBUTTONUP | WM_RBUTTONUP => {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                let w = &self.ws[i];
+                if let Some(comp) = self.comp.as_ref().filter(|_| !w.leaving) {
+                    self.menu = menu::Menu::open(gfx, comp, hwnd, w.spec.size, pt.x, pt.y, w.scale);
                 }
                 Some(LRESULT(0))
             }
@@ -518,7 +801,20 @@ impl Desk {
                     self.target = None;
                     self.ghost_hide();
                 }
-                self.ws[i].draw(gfx);
+                // (another month left open goes back to this one by itself: a glance must find today)
+                if self.ws[i].turned.is_some_and(|t| t.elapsed().as_secs() >= 90) {
+                    self.ws[i].turn_to(0);
+                }
+                // (the Now playing widget is drawn when the answer is another one)
+                if self.ws[i].spec.id == "music" {
+                    music_refresh(hwnd, false);
+                } else {
+                    self.ws[i].draw(gfx);
+                }
+                Some(LRESULT(0))
+            }
+            WM_SONG => {
+                self.ws[i].song_now();
                 Some(LRESULT(0))
             }
             // being dragged: the glass follows at once
@@ -528,11 +824,21 @@ impl Desk {
             }
             WM_MOVING => {
                 let prop = unsafe { *(lp.0 as *const RECT) };
+                // how fast it is dragged (it is let go with that speed)
+                let t = Instant::now();
+                self.trail = Some(match self.trail {
+                    Some((t0, x0, y0, vx, vy)) => {
+                        let dt = t.duration_since(t0).as_secs_f32().max(0.004);
+                        let (nx, ny) = ((prop.left - x0) as f32 / dt, (prop.top - y0) as f32 / dt);
+                        let k = (dt / 0.04).min(1.0);
+                        (t, prop.left, prop.top, vx + (nx - vx) * k, vy + (ny - vy) * k)
+                    }
+                    None => (t, prop.left, prop.top, 0.0, 0.0),
+                });
                 match self.snap_spot(i, &prop) {
                     Some((tx, ty)) => {
                         self.target = Some((hwnd.0 as isize, tx, ty));
-                        let s = self.ws[i].scale;
-                        self.ghost_show(gfx, hwnd, tx, ty, prop.right - prop.left, prop.bottom - prop.top, s);
+                        self.ghost_show(gfx, i, tx, ty);
                     }
                     None => {
                         self.target = None;
@@ -541,35 +847,31 @@ impl Desk {
                 }
                 None
             }
-            WM_TIMER if wp.0 == T_SNAP => {
-                if self.ws[i].glide_step() {
-                    let all: Vec<Spec> = self.ws.iter().map(|w| w.spec.clone()).collect();
-                    crate::config::set_value("desk", "items", &list_value(&all));
+            WM_TIMER if wp.0 == T_MOVE => {
+                let (rest, gone) = self.ws[i].step(gfx);
+                if gone {
+                    self.ws.remove(i);
+                } else if rest && self.ws[i].save {
+                    self.ws[i].save = false;
+                    self.save_all();
                 }
                 Some(LRESULT(0))
             }
+            // picked up, even in the middle of a glide: it stays under the pointer, over the other widgets
             WM_ENTERSIZEMOVE => {
-                self.target = None;
-                None
-            }
-            WM_EXITSIZEMOVE if self.target.is_some() => {
-                let (_, tx, ty) = self.target.take().unwrap_or_default();
-                self.ghost_hide();
                 let mut r = RECT::default();
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                 unsafe {
                     let _ = GetWindowRect(hwnd, &mut r);
-                    let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags);
                 }
-                let w = &mut self.ws[i];
-                w.spec.x = tx;
-                w.spec.y = ty;
-                w.invalidate();
-                w.glide = Some((r.left as f32, r.top as f32, tx as f32, ty as f32, std::time::Instant::now()));
-                unsafe {
-                    SetTimer(Some(hwnd), T_SNAP, 10, None);
-                }
-                Some(LRESULT(0))
+                self.ws[i].gliding = false;
+                self.target = None;
+                self.trail = None;
+                self.grabbed = Some((r.left, r.top));
+                None
             }
+            // let go: it goes on from where it is, as fast as it was dragged, and settles in its spot
             WM_EXITSIZEMOVE => {
                 self.ghost_hide();
                 let mut r = RECT::default();
@@ -577,11 +879,26 @@ impl Desk {
                     let _ = GetWindowRect(hwnd, &mut r);
                     let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
-                self.ws[i].spec.x = r.left;
-                self.ws[i].spec.y = r.top;
-                self.ws[i].invalidate();
-                let all: Vec<Spec> = self.ws.iter().map(|w| w.spec.clone()).collect();
-                crate::config::set_value("desk", "items", &list_value(&all));
+                let v = match self.trail.take() {
+                    Some((t, _, _, vx, vy)) if t.elapsed().as_millis() < 80 => (vx, vy),
+                    _ => (0.0, 0.0),
+                };
+                let to = self.target.take().map(|t| (t.1, t.2));
+                let home = self.grabbed.take() == Some((r.left, r.top));
+                let w = &mut self.ws[i];
+                if home {
+                    // (only clicked, or the drag was called off with Esc: it goes on to where it belongs)
+                    let (x, y) = w.goal;
+                    if (x, y) != (r.left, r.top) {
+                        w.glide_to(x, y, (0.0, 0.0));
+                    }
+                    return Some(LRESULT(0));
+                }
+                let (x, y) = to.unwrap_or((r.left, r.top));
+                w.spec.x = x;
+                w.spec.y = y;
+                w.save = true;
+                w.glide_to(x, y, v);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -601,17 +918,16 @@ impl Desk {
         let s = self.ws[i].scale;
         let (pw, ph) = (prop.right - prop.left, prop.bottom - prop.top);
         // (8 dips from the screen's edges at most; widgets line up in a grid from either side, and with each other)
-        let (pitch, m, gap) = (176.0 * s, (8.0 * s).round() as i32, (18.0 * s).round() as i32);
+        let (pitch, m, gap) = (PITCH * s, (EDGE * s).round() as i32, (GAP * s).round() as i32);
         let (x_min, x_max, y_min, y_max) = (left + m, left + sw - m - pw, top + m, top + sh - m - ph);
         let others: Vec<RECT> = self
             .ws
             .iter()
             .enumerate()
-            .filter(|(k, _)| *k != i)
-            .filter_map(|(_, w)| {
-                let mut r = RECT::default();
-                unsafe { GetWindowRect(w.hwnd, &mut r).ok()? };
-                Some(r)
+            .filter(|(k, w)| *k != i && !w.leaving)
+            .map(|(_, w)| {
+                let ((x, y), (pw, ph)) = (w.goal, w.full_px());
+                RECT { left: x, top: y, right: x + pw, bottom: y + ph }
             })
             .collect();
         let mut xs: Vec<i32> = Vec::new();
@@ -660,101 +976,360 @@ impl Desk {
         best.map(|b| (b.1, b.2))
     }
 
-    /// The outline at the spot (just under the dragged widget `over`), `w` x `h` pixels.
-    #[allow(clippy::too_many_arguments)]
-    fn ghost_show(&mut self, gfx: &Gfx, over: HWND, x: i32, y: i32, w: i32, h: i32, scale: f32) {
+    /// The outline of widget `i` at the spot (just under the widget itself): it fades in there, or slides over from the
+    /// spot it was at.
+    fn ghost_show(&mut self, gfx: &Gfx, i: usize, x: i32, y: i32) {
+        let w = &self.ws[i];
+        let (over, scale, corner) = (w.hwnd, w.scale, corner_for(&w.spec.id, w.spec.size));
+        let px = w.full_px();
         if self.ghost.is_none() {
             let Some(comp) = self.comp.clone() else { return };
             let Ok(hwnd) = create_window() else { return };
-            let Ok(host) = Host::new_shared(hwnd, gfx, w.max(8), h.max(8), comp) else {
+            let host = Host::new_shared(hwnd, gfx, px.0.max(8), px.1.max(8), comp);
+            let (Ok(host), Ok(res)) = (host, Res::new(gfx)) else {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
                 return;
             };
-            let Ok(res) = Res::new(gfx) else {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return;
-            };
-            self.ghost = Some(Ghost { hwnd, host, res, px: (0, 0), scale });
+            let at = [Spring::new(x as f32, 0.30, 1.0), Spring::new(y as f32, 0.30, 1.0)];
+            let show = Spring::unit(0.0, 0.26, 1.0);
+            self.ghost =
+                Some(Ghost { hwnd, host, res, px: (0, 0), scale, corner, at, show, beat_at: None, still: false });
         }
         let Some(g) = self.ghost.as_mut() else { return };
-        unsafe {
-            let _ = SetWindowPos(g.hwnd, Some(over), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        if (w, h) == g.px && (scale - g.scale).abs() < 0.001 {
+        let goal = (x as f32, y as f32);
+        if g.show.target > 0.5 && (g.at[0].target, g.at[1].target) == goal {
             return;
         }
-        g.px = (w, h);
-        g.scale = scale;
-        let _ = g.host.resize(w, h);
-        if let Ok((dc, _)) = g.host.begin_draw() {
-            {
-                let mut p = Painter::new(dc, gfx, &mut g.res, scale, 0.0, 0.0);
-                p.smooth = true;
-                p.clear();
-                let r = Rect::new(0.0, 0.0, w as f32 / scale, h as f32 / scale);
-                p.fill_rounded(r.inset(1.0), CORNER, Color::white(0.07));
-                p.stroke_rounded(r.inset(1.0), CORNER, 1.0, Color::white(0.30));
-            }
-            let _ = g.host.end_draw();
-            g.res.end_frame();
+        if px != g.px {
+            g.px = px;
+            let _ = g.host.resize(px.0, px.1);
         }
+        (g.scale, g.corner) = (scale, corner);
+        // (from nothing: straight at the spot, so it does not fly in from an old one)
+        if g.show.value < 0.02 {
+            g.at[0].snap(goal.0);
+            g.at[1].snap(goal.1);
+        }
+        g.at[0].set_target(goal.0);
+        g.at[1].set_target(goal.1);
+        g.show.set_target(1.0);
+        let (gx, gy) = (g.at[0].value.round() as i32, g.at[1].value.round() as i32);
+        g.draw(gfx);
+        unsafe {
+            let _ = SetWindowPos(g.hwnd, Some(over), gx, gy, px.0, px.1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        g.wake();
     }
 
     fn ghost_hide(&mut self) {
-        if let Some(g) = self.ghost.as_ref() {
+        if let Some(g) = self.ghost.as_mut() {
+            if g.show.target > 0.0 {
+                g.show.set_target(0.0);
+                g.wake();
+            }
+        }
+    }
+
+    fn ghost_step(&mut self, gfx: &Gfx) {
+        let Some(g) = self.ghost.as_mut() else { return };
+        let dt = g.beat_at.map_or(0.016, |t| t.elapsed().as_secs_f32()).clamp(0.001, 0.05);
+        g.beat_at = Some(Instant::now());
+        if g.still {
+            for s in g.at.iter_mut().chain([&mut g.show]) {
+                s.snap(s.target);
+            }
+        }
+        let (mx, my, fading) = (g.at[0].step(dt), g.at[1].step(dt), g.show.step(dt));
+        if mx || my || g.still {
+            let (x, y) = (g.at[0].value.round() as i32, g.at[1].value.round() as i32);
             unsafe {
-                let _ = ShowWindow(g.hwnd, SW_HIDE);
+                let _ = SetWindowPos(g.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        if fading || g.still {
+            g.draw(gfx);
+        }
+        if !(mx || my || fading) {
+            g.beat_at = None;
+            unsafe {
+                let _ = KillTimer(Some(g.hwnd), T_MOVE);
+                if g.show.value <= 0.0 {
+                    let _ = ShowWindow(g.hwnd, SW_HIDE);
+                }
             }
         }
     }
 }
 
+impl Ghost {
+    fn wake(&mut self) {
+        if self.beat_at.is_none() {
+            self.beat_at = Some(Instant::now());
+            self.still = !animations_on();
+            unsafe {
+                SetTimer(Some(self.hwnd), T_MOVE, FRAME_MS, None);
+            }
+        }
+    }
+
+    fn draw(&mut self, gfx: &Gfx) {
+        let Ok((dc, _)) = self.host.begin_draw() else { return };
+        {
+            let sc = self.scale;
+            let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
+            p.smooth = true;
+            p.clear();
+            p.alpha = self.show.value.clamp(0.0, 1.0);
+            let r = Rect::new(0.0, 0.0, self.px.0 as f32 / sc, self.px.1 as f32 / sc).inset(1.0);
+            // (a dark line under the light one: the spot shows on a white wallpaper as on a black one)
+            p.fill_rounded(r, self.corner, Color::white(0.10));
+            p.stroke_rounded(r, self.corner, 2.0, Color::black(0.16));
+            p.stroke_rounded(r.inset(0.5), self.corner - 0.5, 1.0, Color::white(0.55));
+        }
+        let _ = self.host.end_draw();
+        self.res.end_frame();
+    }
+}
+
 impl Wd {
-    fn place(&mut self, x: i32, y: i32, px: (i32, i32)) {
+    /// Its size at rest, in pixels.
+    fn full_px(&self) -> (i32, i32) {
+        let d = dims_for(&self.spec.id, self.spec.size);
+        ((d.0 * self.scale).round() as i32, (d.1 * self.scale).round() as i32)
+    }
+
+    /// The place it found by itself still stands: the settings say the same about its place as before.
+    fn keeps_place(&self, s: &Spec, scale: f32) -> bool {
+        (s.x, s.y) == (self.asked.x, self.asked.y) && (scale - self.scale).abs() < 0.001 && !self.leaving
+    }
+
+    /// Straight to its size at rest, with its top left at (`x`, `y`).
+    fn fit_now(&mut self, x: i32, y: i32) {
+        let d = dims_for(&self.spec.id, self.spec.size);
+        self.size[0].snap(d.0);
+        self.size[1].snap(d.1);
+        self.swap.snap(1.0);
+        self.was = None;
+        self.gliding = false;
+        self.goal = (x, y);
+        self.at[0].snap(x as f32);
+        self.at[1].snap(y as f32);
+        self.window(Some((x, y)), self.full_px());
+    }
+
+    /// The window's place (None: where it is) and size.
+    fn window(&mut self, at: Option<(i32, i32)>, px: (i32, i32)) {
+        let (x, y) = at.unwrap_or_default();
+        let flags = if at.is_none() { SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER } else { SWP_NOACTIVATE };
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_BOTTOM), x, y, px.0, px.1, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_BOTTOM), x, y, px.0, px.1, flags);
         }
         if px != self.px {
             let _ = self.host.resize(px.0, px.1);
-            // the old pictures are the wrong shape now
-            self.blur = None;
+            // the bent edge is the wrong shape now (the blurred wallpaper serves until the next one is made)
             self.rim = None;
         }
         self.px = px;
         self.invalidate();
     }
 
-    /// Make the glass again the next time the card has a clear view of the desktop.
-    /// One step of the glide into the spot (true once it has arrived).
-    fn glide_step(&mut self) -> bool {
-        let Some((x0, y0, x1, y1, t0)) = self.glide else {
+    /// Ask for frames until everything is at rest.
+    fn wake(&mut self) {
+        if self.beat_at.is_none() {
+            self.beat_at = Some(Instant::now());
+            self.still = !animations_on();
             unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_SNAP);
+                SetTimer(Some(self.hwnd), T_MOVE, FRAME_MS, None);
             }
-            return false;
-        };
-        let f = (t0.elapsed().as_secs_f32() / 0.22).min(1.0);
-        let e = 1.0 - (1.0 - f).powi(3);
-        let (x, y) = ((x0 + (x1 - x0) * e).round() as i32, (y0 + (y1 - y0) * e).round() as i32);
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        // (the move message comes back while the app is busy here: the glass is told directly)
-        self.host.glass_follow();
-        if f >= 1.0 {
-            self.glide = None;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_SNAP);
-            }
-            return true;
-        }
-        false
     }
 
+    /// Glide to (`x`, `y`) from where the window is now, at the speed it already has or the one given (pixels a second).
+    fn glide_to(&mut self, x: i32, y: i32, v: (f32, f32)) {
+        self.goal = (x, y);
+        if !self.gliding {
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut r);
+            }
+            self.at[0].snap(r.left as f32);
+            self.at[1].snap(r.top as f32);
+            // (a hard throw must not carry the card far past its spot)
+            self.at[0].velocity = v.0.clamp(-2500.0, 2500.0);
+            self.at[1].velocity = v.1.clamp(-2500.0, 2500.0);
+        }
+        self.at[0].set_target(x as f32);
+        self.at[1].set_target(y as f32);
+        self.gliding = true;
+        self.wake();
+    }
+
+    /// Grow or shrink to another size: the card's edges move, the old contents give way to the new ones.
+    fn grow_to(&mut self, size: u8) {
+        if size == self.spec.size {
+            return;
+        }
+        self.was = Some(self.spec.size);
+        self.spec.size = size;
+        self.swap.snap(0.0);
+        self.swap.set_target(1.0);
+        let d = dims_for(&self.spec.id, size);
+        self.size[0].set_target(d.0);
+        self.size[1].set_target(d.1);
+        // (the window has room for both while the card changes)
+        let room = |s: &Spring| (s.value.max(s.target) * self.scale).ceil() as i32;
+        let px = (room(&self.size[0]), room(&self.size[1]));
+        self.window(None, px);
+        self.wake();
+    }
+
+    /// The button at (`x`, `y`) (dips): its place in `zones` and what it does.
+    fn button_at(&self, x: f32, y: f32) -> Option<(usize, u8)> {
+        let (dw, dh) = dims_for(&self.spec.id, self.spec.size);
+        let z = zones(&self.spec.id, self.spec.size, Rect::new(0.0, 0.0, dw, dh));
+        let i = z.iter().position(|b| b.0.contains(x, y))?;
+        // (the month's name is a button only while another month is shown: it leads back to today)
+        // (and with nothing playing there is nothing to pause)
+        let there = match z[i].1 {
+            12 => self.month.target != 0.0,
+            20 => self.song.is_some(),
+            _ => true,
+        };
+        there.then_some((i, z[i].1))
+    }
+
+    /// The pointer is over button `at` (None: over none).
+    fn light_buttons(&mut self, at: Option<usize>) {
+        // (while one is held, no other lights up)
+        self.hot = at.filter(|b| self.held.is_none_or(|h| h == *b));
+        let mut changed = false;
+        for b in 0..BUTTONS {
+            let lit = f32::from(u8::from(self.hot == Some(b)));
+            let down = if self.held == Some(b) { lit } else { 0.0 };
+            changed |= self.heat[b].target != lit || self.push[b].target != down;
+            self.heat[b].set_target(lit);
+            self.push[b].set_target(down);
+        }
+        if changed {
+            self.wake();
+        }
+    }
+
+    /// The Now playing widget takes over what the player says: another song fades in over the last one, its button follows.
+    fn song_now(&mut self) {
+        let new = PLAYING.lock().ok().and_then(|g| g.clone());
+        // (just pressed: the player needs a moment before it says so itself)
+        let new = match new {
+            Some(mut n) if self.pressed.is_some_and(|t| t.elapsed().as_millis() < 500) => {
+                n.playing = self.song_on.target > 0.5;
+                Some(n)
+            }
+            n => n,
+        };
+        self.song_on.set_target(if new.as_ref().is_some_and(|n| n.playing) { 1.0 } else { 0.0 });
+        let face =
+            |s: &Option<Playing>| s.as_ref().map(|s| (s.title.clone(), s.artist.clone(), s.art.as_ref().map(|a| a.id)));
+        if face(&new) != face(&self.song) {
+            self.song_was = self.song.take();
+            self.song_in.snap(0.0);
+            self.song_in.set_target(1.0);
+        }
+        self.song = new;
+        self.wake();
+    }
+
+    /// The Now playing widget's button: it changes at once, then the player is asked.
+    fn play_pause(&mut self) {
+        let on = self.song_on.target < 0.5;
+        self.song_on.set_target(if on { 1.0 } else { 0.0 });
+        if let Some(s) = self.song.as_mut() {
+            s.playing = on;
+        }
+        self.pressed = Some(Instant::now());
+        music_refresh(self.hwnd, true);
+        self.wake();
+    }
+
+    /// The Month widget turns to the month `off` months away from this one.
+    fn turn_to(&mut self, off: i32) {
+        self.month.set_target(off.clamp(-1200, 1200) as f32);
+        self.turned = (off != 0).then(Instant::now);
+        self.wake();
+    }
+
+    /// Taken away: it fades out where it stands and is then gone.
+    fn leave(&mut self) {
+        if !self.leaving {
+            self.leaving = true;
+            self.show.set_params(LEAVE_S, 1.0);
+            self.show.set_target(0.0);
+            self.wake();
+        }
+    }
+
+    /// Wanted again while it was fading out: it turns round where it is.
+    fn come_back(&mut self) {
+        if self.leaving {
+            self.leaving = false;
+            self.show.set_params(SHOW_S, 1.0);
+            self.show.set_target(1.0);
+            self.wake();
+        }
+    }
+
+    /// One frame of whatever moves: (all at rest now, it has faded out for good).
+    fn step(&mut self, gfx: &Gfx) -> (bool, bool) {
+        let dt = self.beat_at.map_or(0.016, |t| t.elapsed().as_secs_f32()).clamp(0.001, 0.05);
+        self.beat_at = Some(Instant::now());
+        if self.still {
+            let Self { at, show, size, swap, heat, push, month, song_in, song_on, .. } = &mut *self;
+            let few = [show, swap, month, song_in, song_on];
+            for s in at.iter_mut().chain(size.iter_mut()).chain(heat.iter_mut()).chain(push.iter_mut()).chain(few) {
+                s.snap(s.target);
+            }
+        }
+        if self.gliding {
+            self.gliding = self.at[0].step(dt) | self.at[1].step(dt);
+            let (x, y) = (self.at[0].value.round() as i32, self.at[1].value.round() as i32);
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            // (the move message comes back while the app is busy here: the glass is told directly)
+            self.host.glass_follow();
+            if !self.gliding {
+                self.invalidate();
+            }
+        }
+        let sizing = self.size[0].step(dt) | self.size[1].step(dt) | self.swap.step(dt);
+        let mut redraw = self.show.step(dt) | sizing | self.month.step(dt) | self.still;
+        for s in self.heat.iter_mut().chain(self.push.iter_mut()) {
+            redraw |= s.step(dt);
+        }
+        redraw |= self.song_in.step(dt) | self.song_on.step(dt);
+        if self.song_in.value >= 1.0 && self.song_was.take().is_some() {
+            redraw = true;
+        }
+        if !sizing && self.was.take().is_some() {
+            // (the size is reached: the window closes round the card)
+            self.window(None, self.full_px());
+            redraw = true;
+        }
+        if redraw {
+            self.draw(gfx);
+        }
+        let rest = self.still || !(self.gliding || redraw);
+        if rest {
+            self.beat_at = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_MOVE);
+            }
+        }
+        (rest, self.leaving && self.show.value <= 0.0)
+    }
+
+    /// Make the glass again the next time the card has a clear view of the desktop.
     fn invalidate(&mut self) {
         self.need = true;
         self.blur_sum = 0;
@@ -788,6 +1363,10 @@ impl Wd {
         if self.spec.id == "glassclock" {
             return;
         }
+        // (never in the middle of a movement: the picture would be of a place the card has already left)
+        if self.beat_at.is_some() {
+            return;
+        }
         if self.beat % 90 == 0 {
             self.need = true;
         }
@@ -811,6 +1390,7 @@ impl Wd {
             changed = true;
         }
         if let Some(pic) = crate::refract::live_blur(&[(x, y, w, h, rad)], sc, &mut self.blur_sum) {
+            self.bright = lightness(&pic.px);
             self.blur = self.res.rim_pic(pic.x0 - x, pic.y0 - y, pic.w, pic.h, pic.step, &pic.px, sc);
             changed = true;
         }
@@ -823,9 +1403,6 @@ impl Wd {
         if self.px.0 == 0 {
             return;
         }
-        if matches!(self.spec.id.as_str(), "music") {
-            music_refresh();
-        }
         let corner = corner_for(&self.spec.id, self.spec.size);
         // (the Glass clock: its font for the digits, its tint and saturation for the glass behind it, and the next beat when
         // the minute changes: nothing needs drawing in between)
@@ -833,23 +1410,41 @@ impl Wd {
             let c = clock_look();
             crate::gfx::set_clock_font(clock_family(gfx, c.font));
             crate::glasscap::set_window_look(self.hwnd.0 as isize, Some([c.hue, c.tint, c.sat]));
+        }
+        // what shows minutes or days is drawn again just as they change, not at some moment in between
+        let next = match self.spec.id.as_str() {
+            "glassclock" | "calendar" | "month" => Some(ms_to_next_minute()),
+            "digital" => Some(if self.spec.size < 2 { ms_to_next_minute() } else { 1000 }),
+            // (still waiting for the first forecast: it is looked for a little more often)
+            "weather" => {
+                let soon = WEATHER_CITY.load(Ordering::Relaxed) && crate::modules::weather::brief().is_none();
+                Some(if soon { 10_000 } else { interval("weather") })
+            }
+            _ => None,
+        };
+        if let Some(ms) = next {
             unsafe {
-                SetTimer(Some(self.hwnd), T_TICK, ms_to_next_minute(), None);
+                SetTimer(Some(self.hwnd), T_TICK, ms, None);
             }
         }
         // (the clear look: the card is live liquid glass, like the Control Center's)
         let clear = crate::menubar::clear_glass();
         // p552: the Glass clock is only its digits and date: no card, no blur, no outline
         let bare = self.spec.id == "glassclock";
+        // the card as it is now: how much of it is there, a touch smaller while it comes and goes, and its size
+        let shown = self.show.value.clamp(0.0, 1.0);
+        let grown = 0.92 + 0.08 * shown;
+        let card = Rect::new(0.0, 0.0, self.size[0].value, self.size[1].value);
         // (no screen copies: they make Windows redraw the screen without the glass)
         let light: Option<f32> = None;
         {
             let sc = self.scale;
-            let (dw, dh) = dims_for(&self.spec.id, self.spec.size);
             if clear && !bare {
+                let g = Rect::centered(card.cx(), card.cy(), (card.w - 2.0) * grown, (card.h - 2.0) * grown);
+                let px = Rect::new(g.x * sc, g.y * sc, g.w * sc, g.h * sc);
                 self.host.set_glass_styles(&[8]);
                 self.host.set_glass_bend(crate::host::bend_level());
-                self.host.set_glass(&[(Rect::new(sc, sc, (dw - 2.0) * sc, (dh - 2.0) * sc), corner * sc, 1.0)]);
+                self.host.set_glass(&[(px, corner * grown * sc, shown)]);
             } else {
                 self.host.set_glass(&[]);
             }
@@ -861,14 +1456,42 @@ impl Wd {
                 return;
             }
         };
-        let (dw, dh) = dims_for(&self.spec.id, self.spec.size);
         {
-            let Self { res, spec, scale, blur, rim, .. } = &mut *self;
+            let Self {
+                res,
+                spec,
+                scale,
+                blur,
+                rim,
+                bright: light_behind,
+                was,
+                swap,
+                heat,
+                push,
+                month,
+                song,
+                song_was,
+                song_in,
+                song_on,
+                ..
+            } = &mut *self;
+            let tint = (TINT.0 + (*light_behind - 0.42) * 0.72).clamp(TINT.0, TINT.1);
+            let view = View {
+                heat: heat.map(|s| s.value.clamp(0.0, 1.0)),
+                push: push.map(|s| s.value.clamp(0.0, 1.0)),
+                month: month.value,
+                song_in: song_in.value.clamp(0.0, 1.0),
+                song_on: song_on.value.clamp(0.0, 1.0),
+                song: song.as_ref(),
+                song_was: song_was.as_ref(),
+            };
             let mut p = Painter::new(dc, gfx, res, *scale, 0.0, 0.0);
             // Apple's smooth corners (the corners ease in instead of being plain quarter circles)
             p.smooth = true;
             p.clear();
-            let r = Rect::new(0.0, 0.0, dw, dh);
+            let r = card;
+            p.alpha = shown;
+            p.push_scale(grown, r.cx(), r.cy());
             // (the Glass clock: the glass behind it as set, how dense and, with no live glass, its tint)
             // (p552: the Glass clock has no card)
             if !bare {
@@ -883,7 +1506,7 @@ impl Wd {
                         // (macOS 27's widgets: a clearer glass, only lightly darkened, with a bright frost toward the top)
                         Some(b) => {
                             p.fill_rim_rounded(b, r.inset(1.0), corner, 1.0);
-                            p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.05, 0.06, 0.09, 0.20));
+                            p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.05, 0.06, 0.09, tint));
                             if let Some(g) = p.path(|pb| pb.smooth_rounded_rect(r.inset(1.0), corner)) {
                                 p.fill_geometry_vgrad(
                                     &g,
@@ -910,7 +1533,24 @@ impl Wd {
                     }
                 }
             }
-            paint(&mut p, &spec.id, spec.size, r);
+            // (small words straight on the glass get a soft shade behind them)
+            p.shade = if bare { 0.0 } else { WORD_SHADE };
+            match *was {
+                // changing size: the old contents fade out first, the new ones in after them, both inside the card
+                Some(old) => {
+                    let t = swap.value.clamp(0.0, 1.0);
+                    let clipped = p.push_round_clip(r.inset(1.0), corner - 1.0);
+                    for (size, a) in [(old, 1.0 - smoothstep(0.0, 0.5, t)), (spec.size, smoothstep(0.35, 1.0, t))] {
+                        let d = dims_for(&spec.id, size);
+                        p.alpha = shown * a;
+                        paint(&mut p, &spec.id, size, Rect::new(0.0, 0.0, d.0, d.1), &view);
+                    }
+                    if clipped {
+                        p.pop_round_clip();
+                    }
+                }
+                None => paint(&mut p, &spec.id, spec.size, r, &view),
+            }
         }
         if let Err(err) = self.host.end_draw() {
             crate::log!("desk: end_draw failed: {err}");
@@ -924,8 +1564,15 @@ impl Drop for Wd {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_TICK);
             let _ = KillTimer(Some(self.hwnd), T_GLASS);
+            let _ = KillTimer(Some(self.hwnd), T_MOVE);
             crate::glasscap::set_window_look(self.hwnd.0 as isize, None);
             let _ = DestroyWindow(self.hwnd);
+        }
+        // (the cover is not kept with nobody to show it)
+        if self.spec.id == "music" {
+            if let Ok(mut g) = PLAYING.lock() {
+                *g = None;
+            }
         }
     }
 }
@@ -944,7 +1591,36 @@ const LIT: [(f32, Color); 6] = [
 /// The corner radius of every card (dips), how often the glass timer looks (ms).
 // (p561: rounder, as Apple's widgets)
 const CORNER: f32 = 28.0;
+/// The room between a card's edge and what is on it: what reaches into a corner has that much less of a radius.
+const MARGIN: f32 = 16.0;
 const GLASS_MS: u32 = 500;
+
+/// The grid widgets stand on (dips): how far from the screen's edges, the gap between two, and from one small widget to the
+/// next (a medium one is two small ones and the gap).
+const EDGE: f32 = 8.0;
+const GAP: f32 = 18.0;
+const PITCH: f32 = 158.0 + GAP;
+
+/// How long the movements take (each a spring's response in seconds; none of them bounces): coming, going, gliding into a
+/// spot and changing size; and the time between two frames while something moves.
+const SHOW_S: f32 = 0.42;
+const LEAVE_S: f32 = 0.28;
+const GLIDE_S: f32 = 0.40;
+const SIZE_S: f32 = 0.46;
+const FRAME_MS: u32 = 10;
+
+/// Windows' "Animation effects" are on (off: everything goes straight to where it belongs).
+fn animations_on() -> bool {
+    let mut on = BOOL(1);
+    let flags = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let got = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), flags) };
+    got.is_err() || on.as_bool()
+}
+
+/// Whether the point is on a screen that is there now.
+fn on_a_screen(x: i32, y: i32) -> bool {
+    !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
 
 /// The look of the glass edge: a wide band (about a quarter of a small card) that pulls the wallpaper in strongly
 /// toward the edge, with a little colour fringing and no hard highlight (the thin light is drawn separately).
@@ -1012,6 +1688,9 @@ pub fn scale_for(ui_scale: f32) -> f32 {
     work_area().4 * ui_scale
 }
 
+/// A widget just dragged out of the settings (which, and where it was let go), until it has found its spot.
+static DROPPED: Mutex<Option<(String, i32, i32)>> = Mutex::new(None);
+
 /// Settings: an icon was pressed. When the mouse button is let go somewhere else, that widget appears
 /// there (switched on at its size, or moved if it was already on). The wait is on a thread of its own.
 pub fn drag_from_icon(items: Vec<String>, id: String, ui_scale: f32) {
@@ -1028,6 +1707,7 @@ pub fn drag_from_icon(items: Vec<String>, id: String, ui_scale: f32) {
             return;
         }
         let mut specs = parse_items(&items);
+        let dropped = id.clone();
         let size = specs.iter().find(|s| s.id == id).map(|s| s.size).unwrap_or(1);
         let (w, h) = dims_for(&id, size);
         let s = scale_for(ui_scale);
@@ -1038,6 +1718,9 @@ pub fn drag_from_icon(items: Vec<String>, id: String, ui_scale: f32) {
                 sp.y = y;
             }
             None => specs.push(Spec { id, size, x, y }),
+        }
+        if let Ok(mut d) = DROPPED.lock() {
+            *d = Some((dropped, x, y));
         }
         crate::config::set_value("desk", "items", &list_value(&specs));
     });
@@ -1105,7 +1788,7 @@ fn clock_family(gfx: &Gfx, font: u8) -> &'static str {
     }
 }
 
-/// Milliseconds until the minute changes (the Glass clock needs no drawing in between).
+/// Milliseconds until the minute changes (the clocks without seconds and the calendars need no drawing in between).
 fn ms_to_next_minute() -> u32 {
     let t = unsafe { GetLocalTime() };
     ((60 - t.wSecond as i32) * 1000 - t.wMilliseconds as i32 + 30).clamp(30, 60_030) as u32
@@ -1183,7 +1866,22 @@ fn glassclock(p: &mut Painter, _size: u8, r: Rect) {
     }
 }
 
-fn paint(p: &mut Painter, id: &str, size: u8, r: Rect) {
+/// What a widget's drawing needs to know beside its size: how lit and how pressed in its buttons are, and the month shown.
+struct View<'a> {
+    heat: [f32; BUTTONS],
+    push: [f32; BUTTONS],
+    month: f32,
+    /// What is playing, and what gives way to it (see `Wd`).
+    song_in: f32,
+    song_on: f32,
+    song: Option<&'a Playing>,
+    song_was: Option<&'a Playing>,
+}
+
+/// The most buttons a widget has.
+const BUTTONS: usize = 5;
+
+fn paint(p: &mut Painter, id: &str, size: u8, r: Rect, v: &View) {
     match id {
         "clock" => clock(p, size, r),
         "digital" => digital(p, size, r),
@@ -1191,11 +1889,11 @@ fn paint(p: &mut Painter, id: &str, size: u8, r: Rect) {
         "calendar" => calendar(p, size, r),
         "progress" => progress(p, size, r),
         "weather" => weather(p, size, r),
-        "music" => music(p, size, r),
+        "music" => music(p, size, r, v),
         "battery" => battery(p, size, r),
-        "month" => month(p, size, r),
+        "month" => month(p, size, r, v),
         "screentime" => screentime(p, size, r),
-        "siri" => siri(p, size, r),
+        "siri" => siri(p, size, r, v),
         "cpu" => {
             let cpu = crate::modules::stats::cpu_percent();
             let ram = ram_status().map(|m| m.0);
@@ -1207,7 +1905,7 @@ fn paint(p: &mut Painter, id: &str, size: u8, r: Rect) {
                 Some(c) => (Some(c as f32 / 100.0), format!("{c}%")),
                 None => (None, "\u{2014}".to_string()),
             };
-            gauge(p, size, r, "Processor", f, &m, "Load right now", &sub, Color::rgba(0.40, 0.72, 1.0, 1.0));
+            gauge(p, size, r, "Processor", f, &m, "Load right now", &sub, Icon::Cpu);
         }
         "memory" => match ram_status() {
             Some((pct, total, avail)) => {
@@ -1221,10 +1919,10 @@ fn paint(p: &mut Painter, id: &str, size: u8, r: Rect) {
                     &format!("{pct}%"),
                     &format!("{} of {} used", gb(used), gb(total)),
                     &format!("{} free", gb(avail)),
-                    Color::rgba(0.70, 0.52, 1.0, 1.0),
+                    Icon::Ram,
                 );
             }
-            None => gauge(p, size, r, "Memory", None, "\u{2014}", "", "", Color::white(0.5)),
+            None => gauge(p, size, r, "Memory", None, "\u{2014}", "", "", Icon::Ram),
         },
         "disk" => match disk_status() {
             Some((free, total)) => {
@@ -1239,17 +1937,17 @@ fn paint(p: &mut Painter, id: &str, size: u8, r: Rect) {
                     &format!("{pct}%"),
                     &format!("{} free of {}", gb(free), gb(total)),
                     &format!("{} used", gb(used)),
-                    Color::rgba(1.0, 0.65, 0.30, 1.0),
+                    Icon::Folder,
                 );
             }
-            None => gauge(p, size, r, "Disk", None, "\u{2014}", "", "", Color::white(0.5)),
+            None => gauge(p, size, r, "Disk", None, "\u{2014}", "", "", Icon::Folder),
         },
         _ => {}
     }
 }
 
 /// A ring that fills up (`frac` 0..1), with `main` inside it.
-fn ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, width: f32, frac: Option<f32>, _col: Color) {
+fn ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, width: f32, frac: Option<f32>) {
     p.stroke_circle(cx, cy, rad, width, Color::white(0.14));
     if let Some(f) = frac {
         let f = f.clamp(0.0, 1.0);
@@ -1270,86 +1968,75 @@ fn gauge(
     main: &str,
     sub1: &str,
     sub2: &str,
-    col: Color,
+    icon: Icon,
 ) {
     match size {
         0 => {
             let rad = r.w.min(r.h) * 0.5 - 26.0;
             let (cx, cy) = (r.cx(), r.y + 14.0 + rad + 6.0);
-            ring(p, cx, cy, rad, 9.0, frac, col);
+            ring(p, cx, cy, rad, 9.0, frac);
             txt(p, main, Rect::centered(cx, cy, rad * 1.7, 34.0), 24.0, 1.0, true, true);
-            txt(p, title, Rect::new(r.x, r.bottom() - 30.0, r.w, 20.0), 12.5, 0.60, false, true);
+            txt(p, title, Rect::new(r.x, r.bottom() - 30.0, r.w, 20.0), 12.5, DIM, false, true);
         }
         1 => {
             let rad = r.h * 0.5 - 22.0;
-            let (cx, cy) = (r.x + 18.0 + rad, r.cy());
-            ring(p, cx, cy, rad, 10.0, frac, col);
-            txt(p, main, Rect::centered(cx, cy, rad * 1.7, 34.0), 24.0, 1.0, true, true);
+            let (cx, cy) = (r.x + 22.0 + rad, r.cy());
+            ring(p, cx, cy, rad, 10.0, frac);
+            // (the number stands beside the ring once: inside it is what it measures)
+            p.icon(icon, Rect::centered(cx, cy, rad * 0.78, rad * 0.78), wa(0.95));
             let x = cx + rad + 24.0;
-            let w = r.right() - x - 14.0;
-            txt(p, title, Rect::new(x, r.y + 26.0, w, 22.0), 14.0, 0.62, false, false);
-            txt(p, main, Rect::new(x, r.y + 50.0, w, 40.0), 32.0, 1.0, true, false);
-            txt(p, sub1, Rect::new(x, r.y + 94.0, w, 18.0), 12.0, 0.62, false, false);
-            txt(p, sub2, Rect::new(x, r.y + 114.0, w, 18.0), 12.0, 0.45, false, false);
+            let w = r.right() - x - MARGIN;
+            txt(p, title, Rect::new(x, r.y + 26.0, w, 20.0), 14.0, DIM, false, false);
+            txt(p, main, Rect::new(x - 1.0, r.y + 47.0, w, 42.0), 34.0, 1.0, true, false);
+            txt(p, sub1, Rect::new(x, r.y + 93.0, w, 18.0), 12.5, 0.95, false, false);
+            txt(p, sub2, Rect::new(x, r.y + 111.0, w, 18.0), 12.5, DIM, false, false);
         }
         _ => {
             let rad = 98.0;
             let (cx, cy) = (r.cx(), r.y + 26.0 + rad);
-            ring(p, cx, cy, rad, 15.0, frac, col);
+            ring(p, cx, cy, rad, 15.0, frac);
             txt(p, main, Rect::centered(cx, cy, rad * 1.6, 56.0), 44.0, 1.0, true, true);
             txt(p, title, Rect::new(r.x, cy + rad + 14.0, r.w, 24.0), 17.0, 0.95, true, true);
-            txt(p, sub1, Rect::new(r.x + 10.0, cy + rad + 40.0, r.w - 20.0, 20.0), 13.0, 0.62, false, true);
-            txt(p, sub2, Rect::new(r.x + 10.0, cy + rad + 60.0, r.w - 20.0, 20.0), 13.0, 0.45, false, true);
+            txt(p, sub1, Rect::new(r.x + 10.0, cy + rad + 40.0, r.w - 20.0, 20.0), 13.0, 0.95, false, true);
+            txt(p, sub2, Rect::new(r.x + 10.0, cy + rad + 60.0, r.w - 20.0, 20.0), 13.0, DIM, false, true);
         }
     }
 }
 
 fn digital(p: &mut Painter, size: u8, r: Rect) {
     let t = now();
-    let time = format!("{}:{:02}", clock12(t.h), t.mi);
-    let ampm = if t.h >= 12 { "PM" } else { "AM" };
-    let date = format!("{}, {} {}", DAYS[t.dow as usize], MONTHS[(t.mo - 1) as usize], t.d);
+    let time = hm(t.h, t.mi);
+    // (with 24 hours there is no half of the day to name)
+    let half = match (h24(), t.h >= 12) {
+        (true, _) => "",
+        (_, true) => "PM",
+        _ => "AM",
+    };
+    let (day, month) = (DAYS[t.dow as usize], MONTHS[(t.mo - 1) as usize]);
+    let date = format!("{day}, {month} {}", t.d);
     match size {
         0 => {
-            txt(p, &time, Rect::new(r.x, r.y + 30.0, r.w, 56.0), 46.0, 1.0, true, true);
-            txt(p, ampm, Rect::new(r.x, r.y + 86.0, r.w, 20.0), 13.0, 0.55, true, true);
-            txt(
-                p,
-                &format!("{} {}", &DAYS[t.dow as usize][..3], t.d),
-                Rect::new(r.x, r.bottom() - 36.0, r.w, 20.0),
-                13.0,
-                0.65,
-                false,
-                true,
-            );
+            // the time in the middle, its half of the day above it, the date below
+            txt(p, half, Rect::new(r.x, r.y + MARGIN + 6.0, r.w, 18.0), 13.0, DIM, true, true);
+            txt(p, &time, Rect::new(r.x, r.cy() - 29.0, r.w, 56.0), 48.0, 1.0, true, true);
+            let short = format!("{} {}", &day[..3], t.d);
+            txt(p, &short, Rect::new(r.x, r.bottom() - MARGIN - 24.0, r.w, 18.0), 13.0, DIM, true, true);
         }
         1 => {
-            txt(p, &time, Rect::new(r.x + 22.0, r.y + 28.0, r.w - 44.0, 76.0), 68.0, 1.0, true, false);
-            txt(p, ampm, Rect::new(r.right() - 70.0, r.y + 46.0, 50.0, 22.0), 15.0, 0.55, true, false);
-            txt(p, &date, Rect::new(r.x + 24.0, r.bottom() - 40.0, r.w - 48.0, 22.0), 15.0, 0.70, false, false);
+            let st = TextStyle::new(72.0, Color::white(1.0)).semibold();
+            let (w, _) = p.measure(&time, &st);
+            txt(p, &time, Rect::new(r.x + 20.0, r.y + 18.0, r.w - 36.0, 88.0), 72.0, 1.0, true, false);
+            txt(p, half, Rect::new(r.x + 28.0 + w, r.y + 71.0, 50.0, 22.0), 16.0, DIM, true, false);
+            txt(p, &date, Rect::new(r.x + 24.0, r.bottom() - 46.0, r.w - 40.0, 22.0), 15.0, DIM, true, false);
         }
         _ => {
-            txt(p, &time, Rect::new(r.x, r.y + 40.0, r.w, 110.0), 96.0, 1.0, true, true);
-            txt(
-                p,
-                &format!("{ampm}  \u{b7}  {:02} s", t.s),
-                Rect::new(r.x, r.y + 150.0, r.w, 24.0),
-                15.0,
-                0.55,
-                true,
-                true,
-            );
-            txt(p, &date, Rect::new(r.x, r.y + 196.0, r.w, 26.0), 18.0, 0.85, true, true);
+            txt(p, &time, Rect::new(r.x, r.y + 52.0, r.w, 116.0), 100.0, 1.0, true, true);
+            let under = if half.is_empty() { format!("{:02} s", t.s) } else { format!("{half}  \u{b7}  {:02} s", t.s) };
+            txt(p, &under, Rect::new(r.x, r.y + 164.0, r.w, 24.0), 15.0, DIM, true, true);
+            txt(p, &date, Rect::new(r.x, r.y + 216.0, r.w, 26.0), 18.0, 1.0, true, true);
             let doy = day_of_year(t.y, t.mo, t.d);
-            txt(
-                p,
-                &format!("Day {doy} of {}", if days_in_month(t.y, 2) == 29 { 366 } else { 365 }),
-                Rect::new(r.x, r.y + 226.0, r.w, 22.0),
-                13.0,
-                0.5,
-                false,
-                true,
-            );
+            let all = if days_in_month(t.y, 2) == 29 { 366 } else { 365 };
+            txt(p, &format!("Day {doy} of {all}"), Rect::new(r.x, r.y + 244.0, r.w, 22.0), 13.0, DIM, false, true);
         }
     }
 }
@@ -1362,31 +2049,27 @@ fn progress(p: &mut Painter, size: u8, r: Rect) {
     let ylen = if days_in_month(t.y, 2) == 29 { 366.0 } else { 365.0 };
     let year = ((day_of_year(t.y, t.mo, t.d) - 1) as f32 + day) / ylen;
     let pct = |f: f32| format!("{}%", (f * 100.0).floor() as i32);
-    let rows = [
-        ("Day", day, Color::rgba(1.0, 0.45, 0.35, 1.0)),
-        ("Month", month, Color::rgba(0.40, 0.80, 0.55, 1.0)),
-        ("Year", year, Color::rgba(0.45, 0.65, 1.0, 1.0)),
-    ];
+    let rows = [("Day", day), ("Month", month), ("Year", year)];
     match size {
-        0 => gauge(p, 0, r, "Today", Some(day), &pct(day), "", "", rows[0].2),
+        0 => gauge(p, 0, r, "Today", Some(day), &pct(day), "", "", Icon::Pulse),
         1 => {
             let rad = 34.0;
-            for (i, (name, f, c)) in rows.iter().enumerate() {
+            for (i, (name, f)) in rows.iter().enumerate() {
                 let cx = r.x + r.w / 6.0 + i as f32 * r.w / 3.0;
                 let cy = r.y + 62.0;
-                ring(p, cx, cy, rad, 8.0, Some(*f), *c);
+                ring(p, cx, cy, rad, 8.0, Some(*f));
                 txt(p, &pct(*f), Rect::centered(cx, cy, rad * 1.6, 24.0), 16.0, 1.0, true, true);
-                txt(p, name, Rect::new(cx - 50.0, cy + rad + 14.0, 100.0, 20.0), 13.0, 0.62, false, true);
+                txt(p, name, Rect::new(cx - 50.0, cy + rad + 14.0, 100.0, 20.0), 13.0, DIM, false, true);
             }
         }
         _ => {
             let rad = 44.0;
-            for (i, (name, f, c)) in rows.iter().enumerate() {
+            for (i, (name, f)) in rows.iter().enumerate() {
                 let cx = r.x + r.w / 6.0 + i as f32 * r.w / 3.0;
                 let cy = r.y + 70.0;
-                ring(p, cx, cy, rad, 10.0, Some(*f), *c);
+                ring(p, cx, cy, rad, 10.0, Some(*f));
                 txt(p, &pct(*f), Rect::centered(cx, cy, rad * 1.6, 28.0), 19.0, 1.0, true, true);
-                txt(p, name, Rect::new(cx - 50.0, cy + rad + 12.0, 100.0, 20.0), 13.0, 0.62, false, true);
+                txt(p, name, Rect::new(cx - 50.0, cy + rad + 12.0, 100.0, 20.0), 13.0, DIM, false, true);
             }
             let lines = [
                 format!("{} of {} hours left today", 24 - t.h - i32::from(t.mi > 0 || t.s > 0), 24),
@@ -1397,7 +2080,7 @@ fn progress(p: &mut Painter, size: u8, r: Rect) {
                 let y = r.y + 196.0 + i as f32 * 36.0;
                 p.fill_circle(r.x + 30.0, y + 12.0, 5.0, Color::white(0.9));
                 txt(p, rows[i].0, Rect::new(r.x + 46.0, y, 80.0, 24.0), 14.0, 0.95, true, false);
-                txt(p, l, Rect::new(r.x + 120.0, y, r.w - 134.0, 24.0), 13.0, 0.62, false, false);
+                txt(p, l, Rect::new(r.x + 120.0, y, r.w - 134.0, 24.0), 13.0, DIM, false, false);
             }
         }
     }
@@ -1424,6 +2107,26 @@ fn uptime_text() -> String {
 
 // -- 513: the widgets drawn after macOS's own, in white only (the glass under them stays ours) -------------
 
+/// How white the quieter words are (a label, a unit, a time): clearly second, still easy to read.
+const DIM: f32 = 0.88;
+/// The soft shade behind the small words of a widget: with it the quiet ones (`DIM`) come to 4.5:1 over a white wallpaper,
+/// the others to 5.3:1, and the glass itself stays as clear as it was.
+const WORD_SHADE: f32 = 0.24;
+/// With the clear look off: how dark the tint over the wallpaper is, over a dark one and over a white one.
+const TINT: (f32, f32) = (0.20, 0.56);
+
+/// How light a blurred piece of wallpaper is where words may lie on it (0 - 1): its mean, drawn toward its lightest spot.
+fn lightness(px: &[u32]) -> f32 {
+    let (mut sum, mut top) = (0.0f32, 0.0f32);
+    for v in px {
+        let part = |s: u32| (v >> s & 0xFF) as f32 / 255.0;
+        let l = 0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0);
+        sum += l;
+        top = top.max(l);
+    }
+    0.4 * sum / px.len().max(1) as f32 + 0.6 * top
+}
+
 /// White at `a` (the widgets are monochrome).
 fn wa(a: f32) -> Color {
     Color::white(a)
@@ -1433,7 +2136,12 @@ fn wa(a: f32) -> Color {
 /// `w` is the weight (400 regular, 600 semibold).
 #[allow(clippy::too_many_arguments)]
 fn tl(p: &mut Painter, s: &str, x: f32, cy: f32, size: f32, a: f32, w: u16, al: u8) {
-    let bw = 420.0;
+    tl_in(p, s, x, cy, size, a, w, al, 420.0);
+}
+
+/// Like `tl`, at most `bw` wide (longer words end in three dots).
+#[allow(clippy::too_many_arguments)]
+fn tl_in(p: &mut Painter, s: &str, x: f32, cy: f32, size: f32, a: f32, w: u16, al: u8, bw: f32) {
     // (a line's box is centred on the whole line; capitals sit a little above that)
     let y = cy + size * 0.09 - size;
     let mut st = TextStyle::new(size, wa(a)).weight(w);
@@ -1449,6 +2157,42 @@ fn tl(p: &mut Painter, s: &str, x: f32, cy: f32, size: f32, a: f32, w: u16, al: 
         _ => Rect::new(x, y, bw, size * 2.0),
     };
     p.text(s, r, &st);
+}
+
+/// A widget with nothing to show: a sign, what it is, and what makes it fill up.
+fn empty(p: &mut Painter, r: Rect, icon: Icon, title: &str, lines: [&str; 2]) {
+    let cy = r.cy();
+    p.icon(icon, Rect::centered(r.cx(), cy - 31.0, 30.0, 30.0), wa(DIM));
+    tl_in(p, title, r.cx(), cy + 5.0, 14.0, 1.0, 600, 1, r.w - 2.0 * MARGIN);
+    for (i, l) in lines.iter().enumerate() {
+        tl_in(p, l, r.cx(), cy + 24.0 + i as f32 * 15.0, 11.5, DIM, 400, 1, r.w - 2.0 * MARGIN);
+    }
+}
+
+/// Windows shows the time with 24 hours.
+fn h24() -> bool {
+    crate::app::clock_parts().3.is_empty()
+}
+
+/// "14:05" or "2:05", as Windows shows the time.
+fn hm(h: i32, mi: i32) -> String {
+    format!("{}:{mi:02}", if h24() { h } else { clock12(h) })
+}
+
+/// The hour alone, for a scale: "14" or "2".
+fn hour_name(h: i32) -> String {
+    (if h24() { h.rem_euclid(24) } else { clock12(h) }).to_string()
+}
+
+/// The day the week starts with, as set in Windows (0 = Sunday).
+fn week_start() -> i32 {
+    // (LOCALE_IFIRSTDAYOFWEEK: "0" is Monday, "6" Sunday)
+    let mut b = [0u16; 4];
+    let n = unsafe { windows::Win32::Globalization::GetLocaleInfoEx(PCWSTR::null(), 0x100C, Some(&mut b)) };
+    match b[0] {
+        c @ 0x30..=0x36 if n > 0 => (c as i32 - 0x30 + 1) % 7,
+        _ => 0,
+    }
 }
 
 /// "12°" (never "-0°").
@@ -1468,7 +2212,8 @@ fn dur(secs: u32) -> String {
 }
 
 /// What can be clicked on a widget (dips inside the card) and what it does: 1 the Siri pill, 2 Siri listening,
-/// 3 a part of the screen to Siri, 10 / 11 the month before / after. The rest of a card is a handle to drag it by.
+/// 3 a part of the screen to Siri, 10 / 11 the month before / after, 12 back to this month, 20 play
+/// or pause. The rest of a card is a handle to drag it by.
 fn zones(id: &str, size: u8, r: Rect) -> Vec<(Rect, u8)> {
     match id {
         "siri" => siri_parts(size, r).into_iter().map(|(z, a, _)| (z, a)).collect(),
@@ -1476,25 +2221,21 @@ fn zones(id: &str, size: u8, r: Rect) -> Vec<(Rect, u8)> {
             let f = month_face_rect(size, r);
             let k = f.w / 158.0;
             vec![
-                (Rect::centered(f.x + 18.6 * k, f.y + 19.2 * k, 26.0 * k, 26.0 * k), 10),
-                (Rect::centered(f.x + 138.4 * k, f.y + 19.2 * k, 26.0 * k, 26.0 * k), 11),
+                (Rect::centered(f.x + 18.6 * k, f.y + 19.2 * k, 28.0 * k, 28.0 * k), 10),
+                (Rect::centered(f.x + 138.4 * k, f.y + 19.2 * k, 28.0 * k, 28.0 * k), 11),
+                (Rect::centered(f.x + 78.5 * k, f.y + 19.2 * k, 88.0 * k, 24.0 * k), 12),
             ]
         }
+        "music" => vec![(music_parts(size, r).3, 20)],
         _ => Vec::new(),
     }
 }
 
-fn zone_at(spec: &Spec, x: f32, y: f32) -> Option<u8> {
-    let (dw, dh) = dims_for(&spec.id, spec.size);
-    zones(&spec.id, spec.size, Rect::new(0.0, 0.0, dw, dh)).into_iter().find(|z| z.0.contains(x, y)).map(|z| z.1)
-}
-
-/// The month shown, as months away from this one (the arrows on the Month widget).
-static MONTH_OFF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 /// A click the app has to answer (Siri lives in the app): what, and the card's bottom centre on the screen.
 static ACTION: Mutex<Option<(u8, i32, i32)>> = Mutex::new(None);
 
-/// A widget asked for Siri: 1 the pill, 2 listening, 3 a part of the screen (with the card's bottom centre).
+/// A widget asked for Siri: 1 the pill, 2 listening, 3 a part of the screen (with the card's bottom centre); or, from its
+/// menu, 4 for the Widgets page of the settings.
 pub fn take_action() -> Option<(u8, i32, i32)> {
     ACTION.lock().ok().and_then(|mut a| a.take())
 }
@@ -1663,11 +2404,11 @@ fn sym(p: &Painter, kind: u8, night: bool, r: Rect, a: f32) {
 }
 
 /// The place, then the small location arrow after it.
-fn place_line(p: &mut Painter, place: &str, x: f32, cy: f32, size: f32) {
+fn place_line(p: &mut Painter, place: &str, x: f32, cy: f32, size: f32, room: f32) {
     let st = TextStyle::new(size, wa(1.0)).weight(600);
     let (w, _) = p.measure(place, &st);
-    let w = w.min(190.0);
-    tl(p, place, x, cy, size, 1.0, 600, 0);
+    let w = w.min(room);
+    tl_in(p, place, x, cy, size, 1.0, 600, 0, w + 0.5);
     let (ax, ay, s) = (x + w + size * 0.62, cy, size * 0.66);
     let pts = [(0.45, -0.45), (-0.45, -0.06), (-0.04, 0.04), (0.06, 0.45)];
     if let Some(g) = p.path(|b| {
@@ -1682,7 +2423,14 @@ fn place_line(p: &mut Painter, place: &str, x: f32, cy: f32, size: f32) {
 }
 
 /// "8PM", "12AM", "8:23PM".
+/// (with 24 hours: "20", "0", "20:23")
 fn ampm(h: u32, m: Option<u32>) -> String {
+    if h24() {
+        return match m {
+            Some(m) => format!("{}:{m:02}", h % 24),
+            None => format!("{:02}", h % 24),
+        };
+    }
     let h12 = match h % 12 {
         0 => 12,
         n => n,
@@ -1694,27 +2442,95 @@ fn ampm(h: u32, m: Option<u32>) -> String {
     }
 }
 
+/// A city is set for the forecast (else the Weather widget says that one is missing).
+static WEATHER_CITY: AtomicBool = AtomicBool::new(true);
+
+pub fn set_weather_city(set: bool) {
+    WEATHER_CITY.store(set, Ordering::Relaxed);
+}
+
+/// The Weather widget before its first forecast: its own layout, with soft shapes where the words and numbers will be.
+fn weather_soon(p: &mut Painter, size: u8, r: Rect) {
+    let (x, y) = (r.x + MARGIN, r.y + MARGIN);
+    let right = r.right() - MARGIN;
+    let bar =
+        |p: &mut Painter, x: f32, y: f32, w: f32, h: f32| p.fill_rounded(Rect::new(x, y, w, h), h * 0.5, wa(0.16));
+    bar(p, x, y + 1.0, 78.0, 12.0);
+    p.fill_rounded(Rect::new(x, y + 23.0, 54.0, 32.0), 10.0, wa(0.16));
+    if size == 0 {
+        tl_in(p, "Waiting for the", x, r.bottom() - 38.0, 12.0, DIM, 500, 0, right - x);
+        tl_in(p, "forecast\u{2026}", x, r.bottom() - 22.0, 12.0, DIM, 500, 0, right - x);
+        return;
+    }
+    tl(p, "Waiting for the forecast\u{2026}", right, y + 7.0, 12.0, DIM, 500, 2);
+    p.fill_rect(Rect::new(x, r.y + 79.2, right - x, 1.0), wa(0.18));
+    for i in 0..6 {
+        let cx = r.x + 28.0 + i as f32 * (r.w - 56.0) / 5.0;
+        bar(p, cx - 11.0, r.y + 91.0, 22.0, 8.0);
+        p.fill_circle(cx, r.y + 118.8, 9.0, wa(0.16));
+        bar(p, cx - 9.0, r.y + 138.0, 18.0, 9.0);
+    }
+    if size > 1 {
+        p.fill_rect(Rect::new(x, r.y + 157.7, right - x, 1.0), wa(0.18));
+        for i in 0..5 {
+            let cy = r.y + 185.1 + i as f32 * 29.55;
+            bar(p, x, cy - 5.0, 30.0, 10.0);
+            p.fill_circle(r.x + 75.0, cy, 9.0, wa(0.16));
+            bar(p, r.x + 128.0, cy - 5.0, right - r.x - 128.0, 10.0);
+        }
+    }
+}
+
+/// "3 hr. ago" under a forecast that is no longer fresh: the last try failed, or none was made for two hours.
+fn forecast_age() -> Option<String> {
+    let (tried, age) = crate::modules::weather::brief_state();
+    let m = age?.as_secs() / 60;
+    if m < 2 || (tried == Tried::Fine && m < 120) {
+        return None;
+    }
+    Some(match m {
+        0..=59 => format!("{m} min. ago"),
+        60..=1439 => format!("{} hr. ago", m / 60),
+        1440..=2879 => "1 day ago".to_string(),
+        _ => format!("{} days ago", m / 1440),
+    })
+}
+
 fn weather(p: &mut Painter, size: u8, r: Rect) {
     let Some(b) = crate::modules::weather::brief() else {
-        sym(p, 2, false, Rect::centered(r.cx(), r.cy() - 16.0, 40.0, 40.0), 0.55);
-        tl(p, "Weather shows up here once", r.cx(), r.cy() + 21.0, 12.0, 0.62, 400, 1);
-        tl(p, "the forecast has loaded", r.cx(), r.cy() + 39.0, 12.0, 0.62, 400, 1);
+        let tried = crate::modules::weather::brief_state().0;
+        if WEATHER_CITY.load(Ordering::Relaxed) && tried == Tried::Failed {
+            empty(p, r, Icon::Cloud, "No Forecast", ["It could not be loaded.", "Open the notch to retry."]);
+        } else if WEATHER_CITY.load(Ordering::Relaxed) && tried == Tried::NoSuchCity {
+            empty(p, r, Icon::Cloud, "City Not Found", ["Check it in Settings,", "under Weather"]);
+        } else if WEATHER_CITY.load(Ordering::Relaxed) {
+            weather_soon(p, size, r);
+        } else {
+            empty(p, r, Icon::Cloud, "No City Set", ["Set one in Settings,", "under Weather"]);
+        }
         return;
     };
     let (lo, hi) = b.days.first().map(|d| (d.lo, d.hi)).unwrap_or((b.temp, b.temp));
     let (x, y) = (r.x, r.y);
     let (kind, night) = b.sym();
+    let old = forecast_age();
     if size == 0 {
-        place_line(p, &b.place, x + 17.1, y + 22.7, 14.6);
+        if let Some(t) = &old {
+            tl_in(p, t, x + 17.0, y + 84.0, 11.0, DIM, 500, 0, r.w - 30.0);
+        }
+        place_line(p, &b.place, x + 17.1, y + 22.7, 14.6, r.w - 52.0);
         tl(p, &deg(b.temp), x + 15.6, y + 55.2, 42.0, 1.0, 400, 0);
         sym(p, kind, night, Rect::centered(x + 25.4, y + 102.6, 17.5, 17.5), 1.0);
-        tl(p, b.label, x + 17.0, y + 120.0, 13.5, 1.0, 600, 0);
+        tl_in(p, b.label, x + 17.0, y + 120.0, 13.5, 1.0, 600, 0, r.w - 30.0);
         tl(p, &format!("L:{} H:{}", deg(lo), deg(hi)), x + 17.0, y + 135.9, 13.5, 1.0, 600, 0);
         return;
     }
     // the top: the place and the temperature; the sky, its name and today's highs and lows on the right
-    place_line(p, &b.place, x + 15.5, y + 22.3, 14.6);
+    place_line(p, &b.place, x + 15.5, y + 22.3, 14.6, r.w - 90.0);
     tl(p, &deg(b.temp), x + 14.2, y + 52.7, 35.5, 1.0, 400, 0);
+    if let Some(t) = &old {
+        tl_in(p, &format!("Updated {t}"), x + 92.0, y + 59.8, 11.0, DIM, 500, 0, r.w - 210.0);
+    }
     sym(p, kind, night, Rect::centered(r.right() - 25.5, y + 22.3, 18.0, 18.0), 1.0);
     tl(p, b.label, r.right() - 17.1, y + 45.0, 13.3, 1.0, 600, 2);
     tl(p, &format!("H:{} L:{}", deg(hi), deg(lo)), r.right() - 17.1, y + 59.8, 13.3, 1.0, 600, 2);
@@ -1737,7 +2553,7 @@ fn weather(p: &mut Painter, size: u8, r: Rect) {
     let step = (r.w - 56.0) / 5.0;
     for (i, (t, k, n, temp)) in cols.iter().enumerate() {
         let cx = x + 28.0 + i as f32 * step;
-        tl(p, t, cx, y + 95.5, 10.7, 1.0, 600, 1);
+        tl(p, t, cx, y + 95.5, 11.0, 1.0, 600, 1);
         sym(p, *k, *n, Rect::centered(cx, y + 118.8, 18.6, 18.6), 1.0);
         tl(p, temp, cx, y + 143.3, 13.3, 1.0, 600, 1);
     }
@@ -1756,7 +2572,7 @@ fn weather(p: &mut Painter, size: u8, r: Rect) {
         let ry = y + 185.1 + i as f32 * 29.55;
         tl(p, &DAYS[(today + i) % 7][..3], x + 15.5, ry, 13.3, 1.0, 600, 0);
         sym(p, d.sym(), false, Rect::centered(x + 75.0, ry, 18.6, 18.6), 1.0);
-        tl(p, &deg(d.lo), x + 152.0, ry, 13.3, 0.5, 600, 2);
+        tl(p, &deg(d.lo), x + 152.0, ry, 13.3, DIM, 600, 2);
         let a = bx0 + (d.lo - lo_all) / span * (bx1 - bx0);
         let e = bx0 + (d.hi - lo_all) / span * (bx1 - bx0);
         p.line(a, ry, e.max(a + 1.0), ry, 3.1, wa(0.9));
@@ -1766,12 +2582,55 @@ fn weather(p: &mut Painter, size: u8, r: Rect) {
 
 // -- calendars --------------------------------------------------------------------------------------------
 
-/// Up next: the day and the date, then what is on tomorrow.
+/// What waits today and tomorrow: the day (0 today, 1 tomorrow), the hour and minute, and what it is.
+fn reminders(t: &Tm) -> Vec<(i32, i32, i32, String)> {
+    let start = (t.h * 3600 + t.mi * 60 + t.s) as i64;
+    let mut v = crate::remind::upcoming(24);
+    v.retain(|r| start + (r.0 as i64) < 2 * 86400);
+    v.into_iter()
+        .map(|(secs, what)| {
+            let at = (start + secs as i64) as i32;
+            (at / 86400, at % 86400 / 3600, at % 3600 / 60, what)
+        })
+        .collect()
+}
+
+/// The time of a reminder: "14:05" or "2:05 PM".
+fn when(h: i32, mi: i32) -> String {
+    match (h24(), h >= 12) {
+        (true, _) => hm(h, mi),
+        (_, true) => format!("{} PM", hm(h, mi)),
+        _ => format!("{} AM", hm(h, mi)),
+    }
+}
+
+/// Up next: the day and the date, then the next reminders of today and tomorrow, as many as there is room for.
 fn up_next(p: &mut Painter, t: &Tm, x: f32, y: f32) {
-    tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 17.0, y + 25.6, 10.8, 1.0, 600, 0);
+    let w = 158.0 - 17.0 - 12.0;
+    tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 17.0, y + 25.6, 11.0, 1.0, 600, 0);
     tl(p, &t.d.to_string(), x + 15.8, y + 50.8, 34.0, 1.0, 400, 0);
-    tl(p, "TOMORROW", x + 17.0, y + 83.0, 10.8, 0.55, 600, 0);
-    tl(p, "No events", x + 17.0, y + 107.0, 12.5, 0.55, 500, 0);
+    let list = reminders(t);
+    if list.is_empty() {
+        tl_in(p, "No reminders", x + 17.0, y + 85.0, 13.0, 1.0, 600, 0, w);
+        tl_in(p, "today or tomorrow", x + 17.0, y + 101.0, 12.0, DIM, 500, 0, w);
+        return;
+    }
+    let (mut cy, mut day) = (y + 82.0, 0);
+    for (d, h, mi, what) in list {
+        // (a reminder of tomorrow says so once, over the first of them)
+        let head = if d > day { 16.0 } else { 0.0 };
+        if cy + head + 15.0 > y + 146.0 {
+            break;
+        }
+        if d > day {
+            tl(p, "TOMORROW", x + 17.0, cy, 11.0, DIM, 600, 0);
+            day = d;
+            cy += head;
+        }
+        tl_in(p, &what, x + 17.0, cy, 12.5, 1.0, 600, 0, w);
+        tl_in(p, &when(h, mi), x + 17.0, cy + 15.0, 11.5, DIM, 500, 0, w);
+        cy += 34.0;
+    }
 }
 
 fn calendar(p: &mut Painter, size: u8, r: Rect) {
@@ -1786,36 +2645,56 @@ fn calendar(p: &mut Painter, size: u8, r: Rect) {
     }
 }
 
-/// Today from this hour on, and tomorrow from 9 to 4, with a line at the time now.
+/// Today from this hour on, and tomorrow from 9 to 4, with the reminders in their place and a line at the time now.
 fn day_view(p: &mut Painter, t: &Tm, r: Rect) {
     let (x, y) = (r.x, r.y);
-    tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 16.8, y + 22.8, 10.3, 1.0, 600, 0);
+    tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 16.8, y + 22.8, 11.0, 1.0, 600, 0);
     tl(p, &t.d.to_string(), x + 15.6, y + 47.1, 34.3, 1.0, 400, 0);
-    tl(p, "TOMORROW", x + 186.2, y + 22.8, 10.3, 0.6, 600, 0);
+    tl(p, "TOMORROW", x + 186.2, y + 22.8, 11.0, DIM, 600, 0);
     for i in 0..5 {
         let ly = y + 83.6 + i as f32 * 56.4;
-        tl(p, &clock12(t.h + i).to_string(), x + 28.0, ly, 10.5, 0.55, 600, 2);
+        tl(p, &hour_name(t.h + i), x + 28.0, ly, 11.0, DIM, 600, 2);
         p.fill_rect(Rect::new(x + 31.8, ly - 0.5, 131.0, 1.0), wa(0.12));
+    }
+    for i in 0..8 {
+        let ly = y + 47.4 + i as f32 * 37.4;
+        tl(p, &hour_name(9 + i), x + 182.5, ly, 11.0, DIM, 600, 2);
+        p.fill_rect(Rect::new(x + 186.2, ly - 0.5, 131.0, 1.0), wa(0.12));
+    }
+    // each reminder hangs at its time (one that would lie on the last is put just under it)
+    let mut free = [f32::MIN; 2];
+    for (d, h, mi, what) in reminders(t) {
+        let day = d.clamp(0, 1) as usize;
+        let hours = (h - if day == 0 { t.h } else { 9 }) as f32 + mi as f32 / 60.0;
+        let (left, top, step, last) = [(x + 33.0, y + 83.6, 56.4, 4.35), (x + 187.4, y + 47.4, 37.4, 7.2)][day];
+        if !(0.0..=last).contains(&hours) {
+            continue;
+        }
+        let box_ = Rect::new(left, (top + hours * step).max(free[day]), 129.0, 19.0);
+        if box_.bottom() > r.bottom() - 8.0 {
+            continue;
+        }
+        free[day] = box_.bottom() + 2.0;
+        p.fill_rounded(box_, 6.0, wa(0.24));
+        p.fill_rounded(Rect::new(box_.x + 4.0, box_.y + 4.0, 3.0, box_.h - 8.0), 1.5, wa(0.95));
+        tl_in(p, &what, box_.x + 12.0, box_.cy(), 11.5, 1.0, 600, 0, box_.w - 17.0);
     }
     let ny = y + 83.6 + t.mi as f32 / 60.0 * 56.4;
     p.line(x + 19.3, ny, x + 162.8, ny, 1.9, wa(0.92));
     p.fill_circle(x + 19.3, ny, 2.6, wa(1.0));
-    for i in 0..8 {
-        let ly = y + 47.4 + i as f32 * 37.4;
-        tl(p, &clock12(9 + i).to_string(), x + 182.5, ly, 10.5, 0.55, 600, 2);
-        p.fill_rect(Rect::new(x + 186.2, ly - 0.5, 131.0, 1.0), wa(0.12));
-    }
 }
 
 /// A month: weekday letters, then the days, today in a white square.
 fn month_grid(p: &mut Painter, area: Rect, t: &Tm, font: f32) {
-    let first = weekday(t.y, t.mo, 1);
+    let start = week_start();
+    let first = (weekday(t.y, t.mo, 1) - start).rem_euclid(7);
     let n = days_in_month(t.y, t.mo);
     let rows = ((first + n + 6) / 7) as f32;
     let cw = area.w / 7.0;
     let ch = area.h / (rows + 1.0);
-    for (i, l) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
-        tl(p, l, area.x + (i as f32 + 0.5) * cw, area.y + ch * 0.5, font * 0.9, 0.7, 500, 1);
+    for i in 0..7 {
+        let l = &DAYS[(start as usize + i) % 7][..1];
+        tl(p, l, area.x + (i as f32 + 0.5) * cw, area.y + ch * 0.5, font, DIM, 500, 1);
     }
     for d in 1..=n {
         let slot = first + d - 1;
@@ -1839,32 +2718,77 @@ fn month_face_rect(size: u8, r: Rect) -> Rect {
     }
 }
 
-fn month(p: &mut Painter, size: u8, r: Rect) {
+fn month(p: &mut Painter, size: u8, r: Rect, v: &View) {
     let t = now();
-    let m0 = t.y * 12 + (t.mo - 1) + MONTH_OFF.load(Ordering::Relaxed);
-    let (yy, mm) = (m0.div_euclid(12), m0.rem_euclid(12) + 1);
     if size == 1 {
-        tl(p, &DAYS[t.dow as usize].to_uppercase(), r.x + 17.0, r.y + 25.6, 10.8, 1.0, 600, 0);
+        tl(p, &DAYS[t.dow as usize].to_uppercase(), r.x + 17.0, r.y + 25.6, 11.0, 1.0, 600, 0);
         tl(p, &t.d.to_string(), r.x + 15.8, r.y + 50.8, 34.0, 1.0, 400, 0);
-        tl(p, &format!("{} {}", MONTHS[(t.mo - 1) as usize], t.y), r.x + 17.0, r.bottom() - 22.0, 12.5, 0.55, 500, 0);
+        tl(p, &format!("{} {}", MONTHS[(t.mo - 1) as usize], t.y), r.x + 17.0, r.bottom() - 22.0, 12.5, DIM, 500, 0);
     }
     let f = month_face_rect(size, r);
     let k = f.w / 158.0;
     let (x, y) = (f.x, f.y);
+    // what the pointer is on is lit, and shrinks a touch while it is held
+    let lit = |p: &mut Painter, b: usize, z: Rect| {
+        let a = 0.10 * v.heat[b] + 0.10 * v.push[b];
+        if a > 0.0 {
+            p.fill_rounded(z, z.h * 0.5, wa(a));
+        }
+        p.push_scale(1.0 - 0.08 * v.push[b], z.cx(), z.cy())
+    };
     // the arrows and the month's name
-    for (cx, dir) in [(x + 18.6 * k, -1.0f32), (x + 138.4 * k, 1.0)] {
+    for (b, cx, dir) in [(0, x + 18.6 * k, -1.0f32), (1, x + 138.4 * k, 1.0)] {
         let cy = y + 19.2 * k;
         let (ex, ey) = (2.4 * k, 4.7 * k);
+        let was = lit(p, b, Rect::centered(cx, cy, 24.0 * k, 24.0 * k));
         p.line(cx - dir * ex, cy - ey, cx + dir * ex, cy, 1.7 * k, wa(0.95));
         p.line(cx + dir * ex, cy, cx - dir * ex, cy + ey, 1.7 * k, wa(0.95));
+        p.pop_local(was);
     }
-    tl(p, &format!("{} {}", MONTHS[(mm - 1) as usize], yy), x + 79.0 * k, y + 19.2 * k, 14.0 * k, 1.0, 600, 1);
-    let col = |i: i32| x + (20.2 + i as f32 * 19.45) * k;
-    for (i, l) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
-        tl(p, l, col(i as i32), y + 40.7 * k, 10.0 * k, 0.72, 500, 1);
+    let start = week_start();
+    for i in 0..7 {
+        let l = &DAYS[(start as usize + i) % 7][..1];
+        tl(p, l, x + (20.2 + i as f32 * 19.45) * k, y + 40.7 * k, 11.0 * k, DIM, 500, 1);
     }
     p.fill_rect(Rect::new(x + 11.5 * k, y + 49.0 * k, 135.0 * k, k.max(1.0)), wa(0.15));
-    let first = weekday(yy, mm, 1);
+    // the month, or the two it is turning between: the days slide by, one name gives way to the other
+    let was = lit(p, 2, Rect::centered(x + 78.5 * k, y + 19.2 * k, 88.0 * k, 22.0 * k));
+    let (first, part) = (v.month.floor(), v.month - v.month.floor());
+    let pages = [(first as i32, 1.0 - part), (first as i32 + 1, part)];
+    for (off, a) in pages.into_iter().filter(|q| q.1 > 0.001) {
+        let (yy, mm) = month_of(&t, off);
+        let words = format!("{} {}", MONTHS[(mm - 1) as usize], yy);
+        tl(p, &words, x + 78.5 * k, y + 19.2 * k, 14.0 * k, smoothstep(0.25, 1.0, a), 600, 1);
+    }
+    p.pop_local(was);
+    let days = Rect::new(x + 8.0 * k, y + 49.0 * k + 1.0, 142.0 * k, 158.0 * k - 49.0 * k - 1.0);
+    let turning = part > 0.001;
+    if turning {
+        p.push_clip(days);
+    }
+    for (off, a) in pages.into_iter().filter(|q| q.1 > 0.001) {
+        let was = p.push_move((off as f32 - v.month) * days.w, 0.0);
+        let old = p.alpha;
+        p.alpha = old * smoothstep(0.0, 0.7, a);
+        month_days(p, &t, month_of(&t, off), x, y, k);
+        p.alpha = old;
+        p.pop_local(was);
+    }
+    if turning {
+        p.pop_clip();
+    }
+}
+
+/// The year and month (1 - 12) `off` months away from today's.
+fn month_of(t: &Tm, off: i32) -> (i32, i32) {
+    let m0 = t.y * 12 + (t.mo - 1) + off;
+    (m0.div_euclid(12), m0.rem_euclid(12) + 1)
+}
+
+/// The days of one month on the Month widget's face at (`x`, `y`), `k` as big as the small one.
+fn month_days(p: &mut Painter, t: &Tm, (yy, mm): (i32, i32), x: f32, y: f32, k: f32) {
+    let col = |i: i32| x + (20.2 + i as f32 * 19.45) * k;
+    let first = (weekday(yy, mm, 1) - week_start()).rem_euclid(7);
     let n = days_in_month(yy, mm);
     let rows = (first + n + 6) / 7;
     let (py, pm) = if mm == 1 { (yy - 1, 12) } else { (yy, mm - 1) };
@@ -1882,12 +2806,13 @@ fn month(p: &mut Painter, size: u8, r: Rect) {
         } else {
             (d, true)
         };
-        if inside && this_month && d == t.d {
-            p.fill_rounded(Rect::new(x + 10.6 * k, cy - 9.3 * k, 135.9 * k, 18.6 * k), 3.0 * k, wa(0.14));
-            p.fill_rounded(Rect::centered(cx, cy, 18.6 * k, 18.6 * k), 3.7 * k, wa(0.92));
-        }
         let today = inside && this_month && d == t.d;
-        let st = TextStyle::new(11.5 * k, if today { Color::black(0.85) } else { wa(if inside { 1.0 } else { 0.45 }) })
+        if today {
+            let h = if rows > 5 { 16.4 } else { 18.6 };
+            p.fill_rounded(Rect::new(x + 10.6 * k, cy - h * 0.5 * k, 135.9 * k, h * k), 6.0 * k, wa(0.14));
+            p.fill_rounded(Rect::centered(cx, cy, 18.6 * k, h * k), 6.0 * k, wa(0.92));
+        }
+        let st = TextStyle::new(11.5 * k, if today { Color::black(0.85) } else { wa(if inside { 1.0 } else { 0.50 }) })
             .weight(600)
             .center();
         p.text(&num.to_string(), Rect::centered(cx, cy + 11.5 * k * 0.09, 19.0 * k, 24.0 * k), &st);
@@ -1939,9 +2864,9 @@ fn clock(p: &mut Painter, size: u8, r: Rect) {
     if size == 1 {
         face(p, Rect::new(r.x, r.y, r.h, r.h), &t);
         let x = r.x + r.h + 10.0;
-        tl(p, &format!("{}:{:02}", clock12(t.h), t.mi), x, r.y + 62.0, 40.0, 1.0, 400, 0);
-        tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 2.0, r.y + 98.0, 10.8, 1.0, 600, 0);
-        tl(p, &format!("{} {}", MONTHS[(t.mo - 1) as usize], t.d), x + 2.0, r.y + 116.0, 12.5, 0.55, 500, 0);
+        tl(p, &hm(t.h, t.mi), x, r.y + 62.0, 40.0, 1.0, 400, 0);
+        tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 2.0, r.y + 98.0, 11.0, 1.0, 600, 0);
+        tl(p, &format!("{} {}", MONTHS[(t.mo - 1) as usize], t.d), x + 2.0, r.y + 116.0, 12.5, DIM, 500, 0);
     } else {
         face(p, r.center_square(r.w.min(r.h)), &t);
     }
@@ -2005,6 +2930,12 @@ fn battery_ring(p: &mut Painter, cell: Option<&(u8, u8, bool, String)>, cx: f32,
 
 fn battery(p: &mut Painter, size: u8, r: Rect) {
     let cells = battery_cells();
+    if cells.is_empty() {
+        let more = ["Headphones, mice and other", "Bluetooth devices show up here"];
+        let more = if size == 0 { ["Bluetooth devices", "show up here"] } else { more };
+        empty(p, r, Icon::Bolt, "No Batteries", more);
+        return;
+    }
     match size {
         0 => {
             for i in 0..4 {
@@ -2026,7 +2957,7 @@ fn battery(p: &mut Painter, size: u8, r: Rect) {
                 let cy = r.y + 44.0 + i as f32 * 82.0;
                 battery_ring(p, cells.get(i), r.x + 50.0, cy, 28.1, 3.9);
                 if let Some(c) = cells.get(i) {
-                    tl(p, &c.3, r.x + 96.0, cy, 14.0, 1.0, 600, 0);
+                    tl_in(p, &c.3, r.x + 96.0, cy, 14.0, 1.0, 600, 0, r.w - 96.0 - 78.0);
                     tl(p, &format!("{}%", c.1), r.right() - 20.0, cy, 20.0, 1.0, 500, 2);
                 }
             }
@@ -2161,12 +3092,14 @@ fn usage_loop() {
     if let Ok(mut g) = USAGE.lock() {
         *g = Some(u.clone());
     }
-    let mut since_save = 0;
+    let (mut since_save, mut unsaved) = (0u32, false);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(STEP as u64));
         let t = now();
         let day = t.y * 10000 + t.mo * 100 + t.d;
-        if day != u.day {
+        // (with nobody at the PC nothing is counted: nothing is sorted, handed on or written then)
+        let mut counted = day != u.day;
+        if counted {
             u = Usage { day, ..Default::default() };
         }
         if idle_secs() < 120 {
@@ -2179,16 +3112,21 @@ fn usage_loop() {
                         None => u.apps.push((app_name(&path), path.clone(), STEP)),
                     }
                     want_icon(&path);
+                    counted = true;
                 }
             }
         }
-        u.apps.sort_by(|a, b| b.2.cmp(&a.2));
-        if let Ok(mut g) = USAGE.lock() {
-            *g = Some(u.clone());
+        if counted {
+            u.apps.sort_by(|a, b| b.2.cmp(&a.2));
+            if let Ok(mut g) = USAGE.lock() {
+                *g = Some(u.clone());
+            }
+            unsaved = true;
         }
         since_save += STEP;
-        if since_save >= 60 {
+        if since_save >= 60 && unsaved {
             since_save = 0;
+            unsaved = false;
             usage_save(&u);
         }
     }
@@ -2227,12 +3165,13 @@ fn usage_chart(p: &mut Painter, hours: &[u32; 24], plot: Rect, lab: f32) {
         }
         if i < n {
             let name = match hh % 24 {
+                h if h24() => format!("{h:02}"),
                 0 => "12 am".to_string(),
                 12 => "12 pm".to_string(),
                 h if h < 12 => format!("{h} am"),
                 h => format!("{} pm", h - 12),
             };
-            tl(p, &name, vx + 4.6, plot.bottom() + lab * 1.0 + 0.6, lab, 0.6, 500, 0);
+            tl(p, &name, vx + 4.6, plot.bottom() + lab * 1.0 + 0.6, lab, DIM, 500, 0);
         }
     }
     let bw = 5.6 * cw / 11.95;
@@ -2248,7 +3187,7 @@ fn usage_chart(p: &mut Painter, hours: &[u32; 24], plot: Rect, lab: f32) {
         }
     }
     for (s, yy) in [("60m", plot.y), ("30m", plot.y + plot.h * 0.5), ("0", plot.bottom())] {
-        tl(p, s, plot.right() + 3.8, yy, lab, 0.6, 500, 0);
+        tl(p, s, plot.right() + 3.8, yy, lab, DIM, 500, 0);
     }
 }
 
@@ -2273,7 +3212,7 @@ fn screentime(p: &mut Painter, size: u8, r: Rect) {
     match size {
         0 => {
             head(p, x + 28.0, y + 28.0, 13.0, x + 49.0, 18.5);
-            usage_chart(p, &u.hours, Rect::from_ltrb(x + 14.0, y + 60.0, x + 124.0, y + 122.0), 9.0);
+            usage_chart(p, &u.hours, Rect::from_ltrb(x + 14.0, y + 60.0, x + 120.0, y + 122.0), 11.0);
         }
         1 => {
             head(p, x + 30.5, y + 30.2, 14.0, x + 53.3, 19.6);
@@ -2281,7 +3220,7 @@ fn screentime(p: &mut Painter, size: u8, r: Rect) {
             for (i, (_, path, secs)) in u.apps.iter().take(4).enumerate() {
                 let cy = y + 26.5 + i as f32 * 35.03;
                 app_tile(p, path, Rect::centered(x + 258.2, cy, 16.2, 16.2));
-                tl(p, &dur(*secs), x + 280.0, cy, 11.7, 0.6, 500, 0);
+                tl(p, &dur(*secs), x + 280.0, cy, 12.0, DIM, 500, 0);
             }
         }
         _ => {
@@ -2290,8 +3229,11 @@ fn screentime(p: &mut Painter, size: u8, r: Rect) {
             for (i, (name, path, secs)) in u.apps.iter().take(6).enumerate() {
                 let cy = y + 188.0 + i as f32 * 23.5;
                 app_tile(p, path, Rect::centered(x + 26.0, cy, 17.0, 17.0));
-                tl(p, name, x + 44.0, cy, 13.0, 1.0, 600, 0);
-                tl(p, &dur(*secs), r.right() - 17.0, cy, 12.5, 0.6, 500, 2);
+                tl_in(p, name, x + 44.0, cy, 13.0, 1.0, 600, 0, r.w - 44.0 - 90.0);
+                tl(p, &dur(*secs), r.right() - 17.0, cy, 12.5, DIM, 500, 2);
+            }
+            if u.apps.is_empty() {
+                tl(p, "The apps you use today show up here", r.cx(), y + 240.0, 13.0, DIM, 400, 1);
             }
         }
     }
@@ -2377,47 +3319,61 @@ fn siri_icon(p: &mut Painter, g: u8, cx: f32, cy: f32, s: f32) {
 }
 
 /// A button on the glass: Apple's glass circle, as measured (a light fill, as 542's, and Apple's fine rim of light).
-fn glass_button(p: &mut Painter, z: Rect, rad: f32) {
+/// Under the pointer it is a little brighter, held down brighter still.
+fn glass_button(p: &mut Painter, z: Rect, rad: f32, heat: f32, push: f32) {
+    let fill = wa(0.24 + 0.08 * heat + 0.10 * push);
     if (z.w - z.h).abs() < 0.5 {
-        p.fill_circle(z.cx(), z.cy(), z.w * 0.5, wa(0.24));
+        p.fill_circle(z.cx(), z.cy(), z.w * 0.5, fill);
     } else {
-        p.fill_rounded(z, rad, wa(0.24));
+        p.fill_rounded(z, rad, fill);
     }
     // p595: the Control Center's rim
     crate::menubar::cc_rim(p, z, rad);
 }
 
-fn siri(p: &mut Painter, size: u8, r: Rect) {
-    for (z, _, g) in siri_parts(size, r) {
+fn siri(p: &mut Painter, size: u8, r: Rect, v: &View) {
+    for (i, (z, _, g)) in siri_parts(size, r).into_iter().enumerate() {
+        let (heat, push) = (v.heat[i], v.push[i]);
+        // (held down, a button gives way a little, the whole of it together)
+        let was = p.push_scale(1.0 - 0.04 * push, z.cx(), z.cy());
         if g == 0 {
-            glass_button(p, z, z.h * 0.5);
+            glass_button(p, z, z.h * 0.5, heat, push);
             siri_glyph(p, z.x + z.h * 0.47, z.cy(), z.h * 0.245);
             let words = if size == 0 { "Ask Siri" } else { "Ask anything" };
-            tl(p, words, z.x + z.h * 0.97, z.cy(), z.h * 0.315, 0.5, 400, 0);
+            tl(p, words, z.x + z.h * 0.97, z.cy(), z.h * 0.315, DIM, 400, 0);
         } else {
-            glass_button(p, z, z.w * 0.5);
+            glass_button(p, z, z.w * 0.5, heat, push);
             siri_icon(p, g, z.cx(), z.cy(), z.w * 0.5);
         }
+        p.pop_local(was);
     }
 }
 
 // -- now playing ------------------------------------------------------------------------------------------
 
+/// What is playing: the song, who plays it, whether it plays or is paused, and its cover.
+#[derive(Clone)]
 struct Playing {
     title: String,
     artist: String,
     playing: bool,
+    art: Option<crate::gfx::ImageData>,
+    /// How often the cover was looked at (a player often sends the last song's first, and the right one a moment later).
+    looks: u8,
 }
 
 static PLAYING: Mutex<Option<Playing>> = Mutex::new(None);
 static MUSIC_BUSY: AtomicBool = AtomicBool::new(false);
 
-/// Ask Windows what is playing (on a thread, so drawing never waits for it); the answer is there next time.
-fn music_refresh() {
-    if MUSIC_BUSY.swap(true, Ordering::Relaxed) {
+/// Ask Windows what is playing (on a thread, so drawing never waits for it), after telling the player to play or pause when
+/// `press`. When the answer is another one than the last, the widget is told (`WM_SONG`).
+fn music_refresh(widget: HWND, press: bool) {
+    // (a press is never dropped: it does not wait for a question that is still open)
+    if MUSIC_BUSY.swap(true, Ordering::Relaxed) && !press {
         return;
     }
-    let _ = std::thread::Builder::new().name("desk-music".into()).spawn(|| {
+    let widget = crate::util::SendHwnd::new(widget);
+    let started = std::thread::Builder::new().name("desk-music".into()).spawn(move || {
         use windows::Media::Control::{
             GlobalSystemMediaTransportControlsSessionManager as Mgr,
             GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
@@ -2425,70 +3381,156 @@ fn music_refresh() {
         unsafe {
             let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
         }
+        let last = PLAYING.lock().ok().and_then(|g| g.clone());
         let got = (|| -> windows::core::Result<Playing> {
             let mgr = Mgr::RequestAsync()?.join()?;
             let s = mgr.GetCurrentSession()?;
+            if press {
+                let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
+                // (the player says so itself a moment later)
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
             let props = s.TryGetMediaPropertiesAsync()?.join()?;
             let playing = s.GetPlaybackInfo()?.PlaybackStatus()? == Status::Playing;
-            Ok(Playing { title: props.Title()?.to_string(), artist: props.Artist()?.to_string(), playing })
+            let (title, artist) = (props.Title()?.to_string(), props.Artist()?.to_string());
+            // the cover is loaded for a new song only, and looked at again the next few times
+            let same = last.as_ref().filter(|l| l.title == title && l.artist == artist);
+            let (mut art, looks) = same.map_or((None, 0), |l| (l.art.clone(), l.looks));
+            if looks < 4 && !title.is_empty() {
+                let new = props.Thumbnail().ok().and_then(|t| crate::modules::media::load_thumbnail(&t));
+                let kept = art.as_ref().zip(new.as_ref()).is_some_and(|(a, b)| a.pixels == b.pixels);
+                if new.is_some() && !kept {
+                    art = new;
+                }
+            }
+            Ok(Playing { title, artist, playing, art, looks: (looks + 1).min(4) })
         })();
+        let got = got.ok().filter(|p| !p.title.is_empty());
+        let face = |p: &Option<Playing>| {
+            p.as_ref().map(|p| (p.title.clone(), p.artist.clone(), p.playing, p.art.as_ref().map(|a| a.id)))
+        };
+        let news = face(&got) != face(&last);
         if let Ok(mut g) = PLAYING.lock() {
-            *g = got.ok().filter(|p| !p.title.is_empty());
+            *g = got;
         }
         MUSIC_BUSY.store(false, Ordering::Relaxed);
+        if news || press {
+            unsafe {
+                let _ = PostMessageW(Some(widget.hwnd()), WM_SONG, WPARAM(0), LPARAM(0));
+            }
+        }
     });
+    if started.is_err() {
+        MUSIC_BUSY.store(false, Ordering::Relaxed);
+    }
 }
 
-fn music(p: &mut Painter, size: u8, r: Rect) {
-    let (title, artist, playing) =
-        match PLAYING.lock().ok().and_then(|g| g.as_ref().map(|m| (m.title.clone(), m.artist.clone(), m.playing))) {
-            Some(v) => v,
-            None => ("Nothing playing".to_string(), String::new(), false),
-        };
-    // p569: a plain light squircle
-    let tile = |p: &mut Painter, t: Rect| p.light_squircle(t, t.w * 0.22);
-    let state = if playing { "Playing" } else { "Paused" };
+/// Where the Now playing widget has its cover, the song's name, who plays it, and its button.
+fn music_parts(size: u8, r: Rect) -> (Rect, Rect, Rect, Rect) {
+    let (x, y) = (r.x + MARGIN, r.y + MARGIN);
+    let w = r.w - 2.0 * MARGIN;
     match size {
-        0 => {
-            tile(p, Rect::new(r.x + 16.0, r.y + 16.0, 56.0, 56.0));
-            p.push_clip(Rect::new(r.x + 12.0, r.y + 80.0, r.w - 24.0, 70.0));
-            txt(p, &title, Rect::new(r.x + 16.0, r.y + 82.0, r.w - 32.0, 22.0), 14.0, 1.0, true, false);
-            txt(p, &artist, Rect::new(r.x + 16.0, r.y + 104.0, r.w - 32.0, 18.0), 12.0, 0.55, false, false);
-            p.pop_clip();
-        }
+        0 => (
+            Rect::new(x, y, 76.0, 76.0),
+            Rect::new(x, r.bottom() - MARGIN - 37.0, w, 20.0),
+            Rect::new(x, r.bottom() - MARGIN - 17.0, w, 17.0),
+            Rect::new(r.right() - MARGIN - 36.0, y, 36.0, 36.0),
+        ),
         1 => {
-            tile(p, Rect::new(r.x + 18.0, r.y + 18.0, r.h - 36.0, r.h - 36.0));
-            let x = r.x + r.h;
-            p.push_clip(Rect::new(x, r.y, r.right() - x - 8.0, r.h));
-            txt(p, &title, Rect::new(x, r.y + 38.0, r.right() - x - 16.0, 26.0), 17.0, 1.0, true, false);
-            txt(p, &artist, Rect::new(x, r.y + 66.0, r.right() - x - 16.0, 20.0), 13.5, 0.62, false, false);
-            txt(
-                p,
-                if artist.is_empty() && !playing { "" } else { state },
-                Rect::new(x, r.y + 96.0, 120.0, 18.0),
-                12.0,
-                0.42,
-                false,
-                false,
-            );
-            p.pop_clip();
+            let side = r.h - 2.0 * MARGIN;
+            let tx = x + side + MARGIN;
+            let tw = r.right() - MARGIN - tx;
+            (
+                Rect::new(x, y, side, side),
+                Rect::new(tx, y + 13.0, tw, 23.0),
+                Rect::new(tx, y + 36.0, tw, 19.0),
+                Rect::new(tx, y + 69.0, 40.0, 40.0),
+            )
         }
         _ => {
-            tile(p, Rect::centered(r.cx(), r.y + 28.0 + 110.0, 220.0, 220.0));
-            p.push_clip(Rect::new(r.x + 10.0, r.y + 250.0, r.w - 20.0, 80.0));
-            txt(p, &title, Rect::new(r.x + 20.0, r.y + 254.0, r.w - 40.0, 26.0), 18.0, 1.0, true, true);
-            txt(p, &artist, Rect::new(r.x + 20.0, r.y + 282.0, r.w - 40.0, 20.0), 14.0, 0.62, false, true);
-            txt(
-                p,
-                if artist.is_empty() && !playing { "" } else { state },
-                Rect::new(r.x + 20.0, r.y + 304.0, r.w - 40.0, 18.0),
-                12.0,
-                0.42,
-                false,
-                true,
-            );
-            p.pop_clip();
+            let side = 236.0;
+            let ty = y + side + 15.0;
+            let ax = r.cx() - side * 0.5;
+            (
+                Rect::new(ax, y, side, side),
+                Rect::new(ax, ty, side - 56.0, 25.0),
+                Rect::new(ax, ty + 25.0, side - 56.0, 20.0),
+                Rect::new(ax + side - 44.0, ty, 44.0, 44.0),
+            )
         }
+    }
+}
+
+fn music(p: &mut Painter, size: u8, r: Rect, v: &View) {
+    let (art, title, artist, button) = music_parts(size, r);
+    // (the cover's corners run along the card's own; the large one stands clear of them)
+    let rad = if size == 2 { 16.0 } else { CORNER - MARGIN };
+    let t = v.song_in;
+    let base = p.alpha;
+    // the cover: the new one comes in over the old one (p569: with none, a plain light squircle)
+    let new_art = v.song.and_then(|s| s.art.as_ref());
+    let old_art = v.song_was.and_then(|s| s.art.as_ref());
+    if t < 1.0 {
+        match old_art {
+            Some(img) => p.image(img, art, rad, if new_art.is_some() { 1.0 } else { 1.0 - t }),
+            None => {
+                p.alpha = base * (1.0 - t);
+                p.light_squircle(art, rad);
+            }
+        }
+    }
+    match new_art {
+        Some(img) => p.image(img, art, rad, t),
+        None => {
+            p.alpha = base * t;
+            p.light_squircle(art, rad);
+        }
+    }
+    p.alpha = base;
+    if new_art.is_some() {
+        // (a fine light edge, so a dark cover does not sink into the glass)
+        p.stroke_rounded(art.inset(0.5), rad - 0.5, 1.0, wa(0.12 * t));
+    }
+    // the words: the old ones go first, the new ones rise into their place
+    let sizes = [(14.0, 12.0), (17.0, 13.5), (18.0, 14.0)][size.min(2) as usize];
+    for (song, a, dy) in [
+        (v.song_was, if t < 1.0 { 1.0 - smoothstep(0.0, 0.45, t) } else { 0.0 }, 0.0),
+        (v.song, smoothstep(0.35, 1.0, t), 5.0 * (1.0 - t)),
+    ] {
+        if a <= 0.0 {
+            continue;
+        }
+        let (name, who) = match song {
+            Some(s) => (s.title.as_str(), s.artist.as_str()),
+            None if size == 0 => ("Not Playing", ""),
+            None => ("Not Playing", "Play something to see it here"),
+        };
+        // (with nothing playing there is no button: the words may run on under it)
+        let wide = |q: Rect| Rect::new(q.x, q.y, if song.is_none() { r.right() - MARGIN - q.x } else { q.w }, q.h);
+        p.alpha = base * a;
+        txt(p, name, wide(title).translate(0.0, dy), sizes.0, 1.0, true, false);
+        txt(p, who, wide(artist).translate(0.0, dy), sizes.1, DIM, false, false);
+    }
+    p.alpha = base;
+    // play and pause: one sign shrinks away as the other grows in its place
+    let there = match (v.song.is_some(), v.song_was.is_some()) {
+        (true, true) => 1.0,
+        (true, false) => t,
+        (false, true) => 1.0 - t,
+        _ => 0.0,
+    };
+    if there > 0.0 {
+        p.alpha = base * there;
+        let was = p.push_scale(1.0 - 0.06 * v.push[0], button.cx(), button.cy());
+        glass_button(p, button, button.w * 0.5, v.heat[0], v.push[0]);
+        for (icon, a) in [(Icon::Pause, v.song_on), (Icon::Play, 1.0 - v.song_on)] {
+            if a > 0.01 {
+                let side = button.w * 0.44 * (0.6 + 0.4 * a);
+                p.icon(icon, Rect::centered(button.cx(), button.cy(), side, side), wa(0.97 * a));
+            }
+        }
+        p.pop_local(was);
+        p.alpha = base;
     }
 }
 

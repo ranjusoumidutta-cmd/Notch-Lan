@@ -374,7 +374,7 @@ impl Module for Wifi {
                     // no buttons: the whole row is the control, its state is a quiet word on the right
                     let (word, col) = match (is_conn, rh) {
                         (true, true) => ("Disconnect", palette::TEXT_DIM),
-                        (true, false) => ("Connected", accent),
+                        (true, false) => ("Connected", palette::BLUE_TEXT),
                         (false, true) => ("Connect", palette::TEXT_DIM),
                         (false, false) => ("", palette::TEXT_FAINT),
                     };

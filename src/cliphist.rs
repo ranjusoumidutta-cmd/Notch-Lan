@@ -199,13 +199,33 @@ pub fn remove(id: u64) {
     store().recs.retain(|r| r.id != id);
 }
 
-pub fn clear() {
-    store().recs.clear();
+/// Things that were deleted, with the places they had, so that they can be put back.
+pub struct Removed(Vec<(usize, Rec)>);
+
+/// Delete one thing (`id`), or everything that is not pinned (None). None: there was nothing to delete.
+pub fn take_out(id: Option<u64>) -> Option<Removed> {
+    let mut s = store();
+    let (mut kept, mut out) = (Vec::with_capacity(s.recs.len()), Vec::new());
+    for (i, r) in std::mem::take(&mut s.recs).into_iter().enumerate() {
+        if id.map_or(!r.pinned, |id| r.id == id) {
+            out.push((i, r));
+        } else {
+            kept.push(r);
+        }
+    }
+    s.recs = kept;
+    (!out.is_empty()).then_some(Removed(out))
 }
 
-/// Everything goes except what is pinned.
-pub fn clear_unpinned() {
-    store().recs.retain(|r| r.pinned);
+/// Put deleted things back where they were (one that was copied again meanwhile is there already).
+pub fn put_back(removed: Removed) {
+    let mut s = store();
+    for (i, r) in removed.0 {
+        if !s.recs.iter().any(|o| o.content == r.content && o.sig == r.sig) {
+            let at = i.min(s.recs.len());
+            s.recs.insert(at, r);
+        }
+    }
 }
 
 pub fn toggle_pin(id: u64) {

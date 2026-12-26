@@ -68,11 +68,22 @@ pub struct Clipboard {
     filter: usize,
     /// How many times in a row the clipboard could not be read (it is looked at again a moment later).
     retry: u8,
+    /// What Clear took away, for a moment.
+    undo: super::Undo<Item>,
 }
 
 impl Clipboard {
     pub fn new() -> Self {
-        Self { items: Vec::new(), next_id: 1, max: 8, hwnd: SendHwnd(0), self_write: false, filter: 0, retry: 0 }
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+            max: 8,
+            hwnd: SendHwnd(0),
+            self_write: false,
+            filter: 0,
+            retry: 0,
+            undo: super::Undo::new(),
+        }
     }
 
     fn push(&mut self, kind: Kind) -> u64 {
@@ -88,6 +99,23 @@ impl Clipboard {
         self.items.insert(0, Item { id, kind, thumb: None, at: Instant::now() });
         self.items.truncate(self.max);
         id
+    }
+
+    /// Clear the list; "Undo" stands in its place for a moment.
+    fn clear(&mut self, ui: &mut Ui) {
+        self.undo.keep(ui.now, std::mem::take(&mut self.items));
+        ui.fx.layout_changed = true;
+    }
+
+    /// Put the cleared items back (behind anything copied since).
+    fn put_back(&mut self, ui: &mut Ui) {
+        for it in self.undo.take(ui.now) {
+            if !self.items.iter().any(|i| i.kind == it.kind) {
+                self.items.push(it);
+            }
+        }
+        self.items.truncate(self.max);
+        ui.fx.layout_changed = true;
     }
 
     fn copy_back(&mut self, idx: usize, cx_peek: &mut Vec<Peek>) {
@@ -128,6 +156,15 @@ impl Module for Clipboard {
 
     fn stop(&mut self) {
         self.items.clear();
+        self.undo = super::Undo::new();
+    }
+
+    fn next_tick(&self) -> Option<Instant> {
+        self.undo.until()
+    }
+
+    fn on_tick(&mut self, cx: &mut Cx) {
+        self.undo.expire(cx.now);
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -269,15 +306,19 @@ impl Module for Clipboard {
         }
         let (head, body) = r.split_top(24.0, 4.0);
         ui.caption("CLIPBOARD HISTORY", Rect::new(head.x, head.y, 200.0, head.h));
+        let undo = self.undo.offered(ui.now);
+        if undo && super::undo_pill(ui, Rect::new(head.right() - 64.0, head.y, 64.0, 24.0)) {
+            return self.put_back(ui);
+        }
         if self.items.is_empty() {
             ui.empty_state(body, Icon::Clipboard, "Copy something and it shows up here");
             return;
         }
         let clear = Rect::new(head.right() - 24.0, head.y, 24.0, 24.0);
-        if ui.icon_button(clear, Icon::Trash, ButtonStyle::default().scale(0.55).fg(palette::TEXT_DIM)) {
-            self.items.clear();
-            return;
+        if !undo && ui.icon_button(clear, Icon::Trash, ButtonStyle::default().scale(0.55).fg(palette::TEXT_DIM)) {
+            return self.clear(ui);
         }
+        let clear = if undo { Rect::new(head.right() - 64.0, head.y, 64.0, 24.0) } else { clear };
         // how full the history is, as a short run of ticks beside the clear button
         let fill = self.items.len() as f32 / self.max.max(1) as f32;
         ui.ticks(Rect::new(clear.x - 10.0 - 72.0, head.cy() - 5.0, 72.0, 10.0), fill, Color::white(0.85));
@@ -328,6 +369,10 @@ impl Clipboard {
     fn draw_alcove(&mut self, ui: &mut Ui, r: Rect) {
         let (head, body) = r.split_top(32.0, 12.0);
         crate::alcove::title(ui, head, Icon::Clipboard, palette::BLUE, "Clipboard", "");
+        let undo = self.undo.offered(ui.now);
+        if undo && super::undo_chip(ui, head) {
+            return self.put_back(ui);
+        }
         if self.items.is_empty() {
             crate::alcove::empty(
                 ui,
@@ -361,9 +406,9 @@ impl Clipboard {
             x += w + 8.0;
         }
         let cw = crate::alcove::chip_w(ui, "Clear", None);
-        if crate::alcove::chip(ui, Rect::new(head.right() - cw, head.y + 2.0, cw, 28.0), "Clear", None, false) {
-            self.items.clear();
-            return;
+        if !undo && crate::alcove::chip(ui, Rect::new(head.right() - cw, head.y + 2.0, cw, 28.0), "Clear", None, false)
+        {
+            return self.clear(ui);
         }
         let card_w = 176.0;
         let gap = 10.0;

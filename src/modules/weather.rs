@@ -206,6 +206,22 @@ impl Brief {
 
 thread_local! {
     static BRIEF: std::cell::RefCell<Option<std::rc::Rc<Brief>>> = const { std::cell::RefCell::new(None) };
+    /// When that forecast came, and how the last try went.
+    static CAME: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static TRIED: std::cell::Cell<Tried> = const { std::cell::Cell::new(Tried::Fine) };
+}
+
+/// How the last try to get a forecast went.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tried {
+    Fine,
+    Failed,
+    NoSuchCity,
+}
+
+/// For the desktop widget: how the last try went, and how old the forecast is that it shows.
+pub fn brief_state() -> (Tried, Option<Duration>) {
+    (TRIED.with(|t| t.get()), CAME.with(|c| c.get()).map(|t| t.elapsed()))
 }
 
 /// What the weather is now, when a forecast has arrived.
@@ -234,6 +250,7 @@ impl Weather {
         if city.is_empty() {
             self.data = None;
             BRIEF.with(|b| *b.borrow_mut() = None);
+            TRIED.with(|t| t.set(Tried::Fine));
             self.error = None;
             self.loading = false;
             return;
@@ -307,10 +324,16 @@ impl Module for Weather {
                     night: d.night,
                 };
                 BRIEF.with(|b| *b.borrow_mut() = Some(std::rc::Rc::new(brief)));
+                CAME.with(|c| c.set(Some(Instant::now())));
+                TRIED.with(|t| t.set(Tried::Fine));
                 self.data = Some(std::sync::Arc::new(d));
                 self.error = None;
             }
-            WMsg::Error(e) => self.error = Some(e),
+            WMsg::Error(e) => {
+                let how = if e.starts_with("couldn't find") { Tried::NoSuchCity } else { Tried::Failed };
+                TRIED.with(|t| t.set(how));
+                self.error = Some(e);
+            }
         }
         cx.fx.redraw = true;
         cx.fx.layout_changed = true;
@@ -321,7 +344,9 @@ impl Module for Weather {
             SystemEvent::Expanded(true) => {
                 let max_age = Duration::from_secs(cx.cfg.weather.refresh_minutes as u64 * 60);
                 let stale = self.last_fetch.is_none_or(|t| t.elapsed() > max_age);
-                if stale && !self.loading {
+                // (the last try failed: another one, but not at every opening)
+                let again = self.error.is_some() && self.last_fetch.is_none_or(|t| t.elapsed().as_secs() > 60);
+                if (stale || again) && !self.loading {
                     self.fetch(cx.cfg);
                 }
             }
@@ -509,7 +534,7 @@ impl Module for Weather {
                 ui.p.text(
                     &format!("{p:.0}% rain"),
                     Rect::new(inner.x, c.y + 98.0, inner.w, 16.0),
-                    &TextStyle::new(11.0, palette::BLUE).semibold().center(),
+                    &TextStyle::new(11.0, palette::BLUE_TEXT).semibold().center(),
                 );
             }
         }

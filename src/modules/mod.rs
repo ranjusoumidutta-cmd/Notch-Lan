@@ -404,6 +404,68 @@ pub trait Module {
     fn on_key(&mut self, key: Key, cx: &mut Cx) {}
 }
 
+/// How long something cleared or removed can be put back.
+const UNDO_KEEP: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What a Clear or a remove took off a list, kept a moment so "Undo" can put it back; then it is really gone
+/// (the module drops it in `on_tick`).
+pub struct Undo<T> {
+    kept: Vec<T>,
+    until: Option<Instant>,
+}
+
+impl<T> Undo<T> {
+    pub fn new() -> Self {
+        Self { kept: Vec::new(), until: None }
+    }
+
+    /// Keep what was just taken off the list (whatever was kept before goes for good).
+    pub fn keep(&mut self, now: Instant, items: Vec<T>) {
+        self.until = (!items.is_empty()).then(|| now + UNDO_KEEP);
+        self.kept = items;
+    }
+
+    /// When the kept items go (for `next_tick`).
+    pub fn until(&self) -> Option<Instant> {
+        self.until
+    }
+
+    /// There is something to put back now.
+    pub fn offered(&self, now: Instant) -> bool {
+        self.until.is_some_and(|t| now < t)
+    }
+
+    /// Hand the kept items back (none once the time is up).
+    pub fn take(&mut self, now: Instant) -> Vec<T> {
+        let ok = self.offered(now);
+        self.until = None;
+        let kept = std::mem::take(&mut self.kept);
+        if ok {
+            kept
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Let the kept items go once their time is up.
+    pub fn expire(&mut self, now: Instant) {
+        if self.until.is_some() && !self.offered(now) {
+            self.keep(now, Vec::new());
+        }
+    }
+}
+
+/// The "Undo" button that stands where Clear was (the Alcove look has its own chip). True when clicked.
+fn undo_pill(ui: &mut Ui, r: Rect) -> bool {
+    ui.pill_button(r, "Undo", None, crate::ui::ButtonStyle::filled(crate::util::Color::white(0.14)))
+}
+
+/// The same in the Alcove look, at the right end of the page's title row `head`.
+fn undo_chip(ui: &mut Ui, head: Rect) -> bool {
+    let w = crate::alcove::chip_w(ui, "Undo", None);
+    crate::alcove::chip(ui, Rect::new(head.right() - w, head.y + 2.0, w, 28.0), "Undo", None, false)
+}
+
 /// Factory for all built-in modules, in tab order.
 pub fn all() -> Vec<Box<dyn Module>> {
     vec![
@@ -434,4 +496,26 @@ pub fn all() -> Vec<Box<dyn Module>> {
         Box::new(greeting::Greeting::new()),
         Box::new(settings::Settings::new()),
     ]
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+
+    #[test]
+    fn kept_for_a_moment_only() {
+        let t = Instant::now();
+        let mut u = Undo::new();
+        assert!(!u.offered(t));
+        u.keep(t, vec![1, 2]);
+        assert!(u.offered(t));
+        assert_eq!(u.take(t), vec![1, 2]);
+        assert!(u.take(t).is_empty() && u.until().is_none());
+        u.keep(t, vec![3]);
+        let late = t + UNDO_KEEP;
+        assert!(u.take(late).is_empty());
+        u.keep(t, vec![4]);
+        u.expire(late);
+        assert!(u.kept.is_empty() && u.until().is_none());
+    }
 }

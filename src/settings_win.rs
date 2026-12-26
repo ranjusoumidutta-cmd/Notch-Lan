@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
@@ -23,6 +24,7 @@ use crate::bus::Bus;
 use crate::config::Config;
 use crate::gfx::{Gfx, Painter, Res};
 use crate::host::Host;
+use crate::modules::settings::{self as page_keys, Nav};
 use crate::modules::{Effects, Key, Module};
 use crate::ui::{Input, Ui};
 use crate::util::{Color, Rect};
@@ -31,11 +33,15 @@ const CLASS: PCWSTR = w!("DynamicNotch.Settings");
 /// The size of the page area, in logical pixels (smaller screens get a smaller window).
 const WIN_W: f32 = 940.0;
 const WIN_H: f32 = 660.0;
+/// The smallest it can be made (the sidebar and a page still fit side by side).
+const MIN_W: f32 = 720.0;
+const MIN_H: f32 = 420.0;
 /// Room around the page (p590: the sidebar floats this far in, as Apple's).
 const PAD: f32 = 10.0;
 const TIMER_ID: usize = 1;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_THICKFRAME.0);
 
 pub struct SettingsWin {
     hwnd: HWND,
@@ -59,6 +65,10 @@ pub struct SettingsWin {
     closed: bool,
     /// p590: whether the window is drawn light (it follows Windows' apps setting), None before the first drawing.
     light: Option<bool>,
+    /// Windows' animation effects are off: nothing glides or springs in here.
+    still: bool,
+    /// The page's name, as the title bar shows it.
+    title: String,
 }
 
 impl SettingsWin {
@@ -84,6 +94,7 @@ impl SettingsWin {
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
         }
+        page_keys::set_active(true);
         Ok(Self {
             hwnd,
             host,
@@ -102,6 +113,8 @@ impl SettingsWin {
             timer: 0,
             closed: false,
             light: None,
+            still: !crate::winset::animations(),
+            title: String::new(),
         })
     }
 
@@ -111,6 +124,7 @@ impl SettingsWin {
             let _ = ShowWindow(self.hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(self.hwnd);
         }
+        page_keys::set_active(true);
         self.dirty = true;
     }
 
@@ -224,7 +238,38 @@ impl SettingsWin {
                 self.dirty = true;
                 Some(LRESULT(0))
             }
+            WM_GETMINMAXINFO => {
+                // (a small screen's window may be smaller than that already)
+                let m = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (MIN_W.min(self.w) * self.scale) as i32,
+                    bottom: (MIN_H * self.scale) as i32,
+                };
+                unsafe {
+                    let dpi = (self.scale * 96.0).round() as u32;
+                    let _ = AdjustWindowRectExForDpi(&mut rc, STYLE, false, WS_EX_NOREDIRECTIONBITMAP, dpi);
+                }
+                m.ptMinTrackSize.x = rc.right - rc.left;
+                m.ptMinTrackSize.y = rc.bottom - rc.top;
+                Some(LRESULT(0))
+            }
+            WM_ACTIVATE => {
+                page_keys::set_active((wp.0 & 0xFFFF) != 0);
+                self.dirty = true;
+                None
+            }
+            // a mouse's back and forward buttons
+            WM_XBUTTONUP => {
+                page_keys::nav(if (wp.0 >> 16) & 0xFFFF == 1 { Nav::Back } else { Nav::Forward });
+                self.dirty = true;
+                Some(LRESULT(1))
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if let Some(done) = self.shortcut(wp.0 as u16, lp) {
+                    return Some(done);
+                }
                 if let Some(k) = crate::app::translate_key(wp.0 as u32) {
                     self.keys.push(k);
                     self.dirty = true;
@@ -244,6 +289,10 @@ impl SettingsWin {
                 };
                 if let Some(c) = ch {
                     if !c.is_control() {
+                        // (Space presses the control the keyboard is on; held down it does not press it again)
+                        if c == ' ' && lp.0 & (1 << 30) == 0 {
+                            page_keys::nav(Nav::Press);
+                        }
                         self.keys.push(Key::Char(c));
                         self.dirty = true;
                     }
@@ -253,6 +302,7 @@ impl SettingsWin {
             // p590: light or dark may have changed: look again
             WM_SETTINGCHANGE => {
                 crate::winset::theme_changed();
+                self.still = !crate::winset::animations();
                 self.dirty = true;
                 None
             }
@@ -270,6 +320,58 @@ impl SettingsWin {
             }
             _ => None,
         }
+    }
+
+    /// The keys that move about in the window (see `Nav`), beside what they do in a box being typed in. Some(..) when
+    /// the key is used up.
+    fn shortcut(&mut self, vk: u16, lp: LPARAM) -> Option<LRESULT> {
+        let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
+        let (ctrl, shift, alt) = (down(VK_CONTROL.0), down(VK_SHIFT.0), down(VK_MENU.0));
+        // (AltGr types letters on many keyboards)
+        let only_ctrl = ctrl && !alt;
+        let again = lp.0 & (1 << 30) != 0;
+        if only_ctrl && vk == b'W' as u16 {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Some(LRESULT(0));
+        }
+        use windows::Win32::UI::Input::KeyboardAndMouse as K;
+        let key = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk);
+        // (used up: the key means nothing else)
+        let own = match key {
+            K::VK_LEFT if alt => Some(Nav::Back),
+            K::VK_RIGHT if alt => Some(Nav::Forward),
+            _ if only_ctrl && vk == b'F' as u16 => Some(Nav::Find),
+            _ if only_ctrl && vk == b'Z' as u16 => Some(Nav::Undo),
+            VK_PRIOR => Some(Nav::PageUp),
+            VK_NEXT => Some(Nav::PageDown),
+            _ => None,
+        };
+        if let Some(n) = own {
+            page_keys::nav(n);
+            self.dirty = true;
+            return Some(LRESULT(0));
+        }
+        if alt || ctrl {
+            return None;
+        }
+        // (a box being typed in may want these too: the page works out whose they are)
+        let n = match key {
+            K::VK_TAB => Nav::Next { back: shift },
+            K::VK_RETURN if !again => Nav::Press,
+            K::VK_ESCAPE => Nav::Esc,
+            K::VK_LEFT => Nav::Left,
+            K::VK_RIGHT => Nav::Right,
+            K::VK_UP => Nav::Up,
+            K::VK_DOWN => Nav::Down,
+            K::VK_HOME => Nav::Home,
+            K::VK_END => Nav::End,
+            _ => return None,
+        };
+        page_keys::nav(n);
+        self.dirty = true;
+        None
     }
 
     /// Draw the page once. `fx` gets what the page asks for (saved values, a reload...).
@@ -298,6 +400,8 @@ impl SettingsWin {
             set_bar(self.hwnd, light);
         }
         crate::gfx::set_grey_flip(light);
+        crate::ui::set_still(self.still);
+        crate::ui::wakes_begin();
         {
             let mut p = Painter::new(dc, gfx, &mut self.res, self.scale, 0.0, 0.0);
             p.clear();
@@ -320,6 +424,16 @@ impl SettingsWin {
             );
         }
         crate::gfx::set_grey_flip(false);
+        crate::ui::set_still(false);
+        let wake = crate::ui::wakes_take();
+        let title = page_keys::window_title();
+        if title != self.title {
+            let w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, PCWSTR(w.as_ptr()));
+            }
+            self.title = title;
+        }
         if let Err(e) = self.host.end_draw() {
             crate::log!("settings window: end_draw failed: {e}");
         }
@@ -329,9 +443,11 @@ impl SettingsWin {
         } else if fx.animate_slow {
             33
         } else {
-            0
+            // (a caret or a message: one drawing when it next changes, none until then)
+            wake.unwrap_or(0)
         };
-        if want != self.timer {
+        let once = want != 0 && !fx.animate && !fx.animate_slow;
+        if want != self.timer || once {
             unsafe {
                 if want == 0 {
                     let _ = KillTimer(Some(self.hwnd), TIMER_ID);
@@ -370,7 +486,7 @@ fn create_window() -> Result<HWND> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
-            w!("DynamicNotch Settings"),
+            w!("Settings"),
             STYLE,
             0,
             0,

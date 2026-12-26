@@ -2,6 +2,7 @@
 //! screen with everything you copied as a row of cards, newest first. A card shows what it holds (the
 //! words, a link, a picture, code, a colour, files), when it was copied, and how big it is. Click a card to
 //! paste it, or use the arrow keys and Enter. The `...` button (or a right click) opens the menu of a card.
+//! What was deleted can be put back while the bar is open (the Undo button, or Ctrl+Z).
 //! Typing searches, and the mouse wheel scrolls sideways. Cards that run out of view at either end fade out.
 //! Everything moves: the panel rises, the cards come in one after the other, they glide when the list
 //! changes, lift under the pointer, sink when pressed and fade when deleted; the search box grows out of the
@@ -31,6 +32,7 @@ use windows::UI::Composition::Compositor;
 use crate::cliphist::{self, Row};
 use crate::gfx::{Gfx, Icon, Painter, Res, TextStyle};
 use crate::host::Host;
+use crate::quick::Rest;
 use crate::util::{Color, Rect};
 
 use logic::*;
@@ -224,7 +226,9 @@ mod logic {
 
     /// Black on light colours, white on dark ones: 1 for black ink, 0 for white.
     pub fn dark_ink(r: u8, g: u8, b: u8) -> bool {
-        0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32 > 150.0
+        let lin = |c: u8| (c as f32 / 255.0).powf(2.2);
+        // (from here on black has more contrast than white: at least 4.5:1 on every colour)
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) > 0.18
     }
 
     /// `n` of something: "1 character", "40 characters".
@@ -452,6 +456,11 @@ pub struct ClipBar {
     ring: (f32, f32),
     /// The card the button is held down on.
     press: Option<u64>,
+    /// Where the pointer lay when the bar opened.
+    rest: Rest,
+    /// What was deleted last (gone for good once the bar is away), and how much of the Undo button shows.
+    undo: Option<cliphist::Removed>,
+    undo_t: f32,
     timer_on: bool,
     tracking: bool,
     last_tick: Instant,
@@ -491,6 +500,9 @@ impl ClipBar {
             empty_t: 0.0,
             ring: (PAD, 0.0),
             press: None,
+            rest: Rest::default(),
+            undo: None,
+            undo_t: 0.0,
             timer_on: false,
             tracking: false,
             last_tick: Instant::now(),
@@ -626,6 +638,9 @@ impl ClipBar {
         self.scroll = 0.0;
         self.scroll_to = 0.0;
         self.mouse = (-1.0, -1.0);
+        self.rest = Rest::here();
+        self.undo = None;
+        self.undo_t = 0.0;
         self.search_t = 0.0;
         self.hv = [0.0; 2];
         self.empty_t = 0.0;
@@ -674,6 +689,7 @@ impl ClipBar {
         self.rows = Vec::new();
         self.cards = Vec::new();
         self.ghosts = Vec::new();
+        self.undo = None;
         self.blink_on = false;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_ANIM);
@@ -727,6 +743,8 @@ impl ClipBar {
         // the search box opens and closes
         let shown = if self.searching_shown() { 1.0 } else { 0.0 };
         busy |= step(&mut self.search_t, shown, dt / 0.26);
+
+        busy |= step(&mut self.undo_t, self.undo.is_some() as u8 as f32, dt / 0.18);
 
         // the glow under the buttons
         let hr = head_rects(self.w);
@@ -836,7 +854,7 @@ impl ClipBar {
     /// The menu of a card (or, with `id` None, of the button in the corner), with its corner at (`x`, `y`).
     fn open_menu(&mut self, id: Option<u64>, x: f32, y: f32) {
         let items: Vec<(String, Act)> = match id {
-            None => vec![("Clear history".to_string(), Act::ClearAll)],
+            None => vec![("Clear Unpinned Items".to_string(), Act::ClearAll)],
             Some(id) => {
                 let r = self.rows.iter().find(|r| r.id == id);
                 let (pinned, fav) = r.map_or((false, false), |r| (r.pinned, r.fav));
@@ -884,12 +902,27 @@ impl ClipBar {
             }
             (Act::Pin, Some(id)) => cliphist::toggle_pin(id),
             (Act::Fav, Some(id)) => cliphist::toggle_fav(id),
-            (Act::Delete, Some(id)) => cliphist::remove(id),
-            (Act::ClearAll, _) => cliphist::clear_unpinned(),
+            (Act::Delete, Some(id)) => self.delete(Some(id)),
+            (Act::ClearAll, _) => self.delete(None),
             _ => {}
         }
         self.reload(false);
         self.kick();
+    }
+
+    /// Delete one card, or all that are not pinned (None); it can be undone while the bar is open.
+    fn delete(&mut self, id: Option<u64>) {
+        if let Some(gone) = cliphist::take_out(id) {
+            self.undo = Some(gone);
+        }
+        self.reload(false);
+    }
+
+    fn undo(&mut self) {
+        if let Some(gone) = self.undo.take() {
+            cliphist::put_back(gone);
+            self.reload(false);
+        }
     }
 
     /// A letter typed: the cards are searched.
@@ -909,8 +942,11 @@ impl ClipBar {
         self.kick();
     }
 
-    fn key(&mut self, vk: u16) {
-        let n = self.rows.len();
+    fn key(&mut self, vk: u16, held: bool) {
+        // (with a menu open the keys are the menu's: the cards behind it stay as they are)
+        let menu = self.menu_live().is_some();
+        let n = if menu { 0 } else { self.rows.len() };
+        self.rest = Rest::here();
         if vk == VK_ESCAPE.0 {
             if self.menu_live().is_some() {
                 self.close_menu();
@@ -957,17 +993,19 @@ impl ClipBar {
             } else if let Some(id) = self.rows.get(self.sel).map(|r| r.id) {
                 self.paste(id);
             }
-        } else if vk == VK_DELETE.0 {
+        } else if vk == VK_DELETE.0 && !menu && !held {
+            // (a held key deletes one card, not all of them)
             if let Some(id) = self.rows.get(self.sel).map(|r| r.id) {
-                cliphist::remove(id);
-                self.reload(false);
+                self.delete(Some(id));
             }
+        } else if vk == b'Z' as u16 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && !menu {
+            self.undo();
         }
         self.sync_blink();
         self.kick();
     }
 
-    fn click(&mut self, x: f32, y: f32) {
+    fn click(&mut self, x: f32, y: f32, press: Option<u64>) {
         if self.menu_live().is_some() {
             match self.menu_hit(x, y) {
                 Some(i) => self.run_menu(i),
@@ -985,6 +1023,8 @@ impl ClipBar {
         } else if !self.searching_shown() && hr.search.contains(x, y) {
             self.searching = true;
             self.caret_on = true;
+        } else if self.undo.is_some() && hr.undo.contains(x, y) {
+            self.undo();
         } else if hr.more.contains(x, y) {
             self.open_menu(None, hr.more.right() - MENU_W, hr.more.bottom() + 4.0);
         } else if let Some(i) = self.card_at(x, y) {
@@ -994,7 +1034,8 @@ impl ClipBar {
                 self.sel = i;
                 let b = more_button(c);
                 self.open_menu(Some(id), b.right() - MENU_W, b.bottom() + 4.0);
-            } else {
+            } else if press == Some(id) {
+                // (let go on another card than the one it went down on: nothing is pasted)
                 self.paste(id);
             }
         }
@@ -1017,7 +1058,7 @@ impl ClipBar {
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_KEYDOWN | WM_SYSKEYDOWN if self.open => {
-                self.key(wp.0 as u16);
+                self.key(wp.0 as u16, (lp.0 >> 30) & 1 != 0);
                 Some(LRESULT(0))
             }
             WM_CHAR if self.open => {
@@ -1036,6 +1077,10 @@ impl ClipBar {
                     unsafe {
                         let _ = TrackMouseEvent(&mut t);
                     }
+                }
+                // (a pointer nobody moved does not change which card Enter pastes)
+                if self.rest.resting() {
+                    return Some(LRESULT(0));
                 }
                 let (x, y) = pos(self);
                 self.mouse = (x, y);
@@ -1079,8 +1124,8 @@ impl ClipBar {
             }
             WM_LBUTTONUP if self.open => {
                 let (x, y) = pos(self);
-                self.press = None;
-                self.click(x, y);
+                let press = self.press.take();
+                self.click(x, y, press);
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP if self.open => {
@@ -1161,6 +1206,8 @@ impl ClipBar {
                 w,
                 search_t,
                 hv,
+                undo_t,
+                mouse,
                 empty_t,
                 ring,
                 anim,
@@ -1181,6 +1228,7 @@ impl ClipBar {
                 search_t: *search_t,
                 menu: menu.as_ref(),
                 hv: *hv,
+                undo: (*undo_t, head_rects(*w).undo.contains(mouse.0, mouse.1)),
                 empty_t: *empty_t,
                 ring: *ring,
                 anim: *anim,
@@ -1217,6 +1265,8 @@ struct HeadRects {
     field: Rect,
     close: Rect,
     more: Rect,
+    /// Puts back what was deleted last.
+    undo: Rect,
 }
 
 fn head_rects(w: f32) -> HeadRects {
@@ -1230,6 +1280,7 @@ fn head_rects(w: f32) -> HeadRects {
         field,
         close: Rect::centered(field.right() - 17.0, cy, 24.0, 24.0),
         more: Rect::centered(w - 26.0, cy, 26.0, 24.0),
+        undo: Rect::new(w - 47.0 - 56.0, cy - 12.0, 56.0, 24.0),
     }
 }
 
@@ -1251,6 +1302,8 @@ struct View<'a> {
     search_t: f32,
     menu: Option<&'a Menu>,
     hv: [f32; 2],
+    /// How much of the Undo button shows, and whether the pointer is on it.
+    undo: (f32, bool),
     empty_t: f32,
     ring: (f32, f32),
     /// How far the panel has opened (0..1, linear) and the same eased.
@@ -1285,15 +1338,15 @@ fn paint(p: &mut Painter, v: &View) {
     let row = Rect::new(0.0, HEAD - 6.0, v.w, CARD_H + 12.0);
     p.push_clip(row);
     if v.empty_t > 0.01 {
-        let msg = if v.query.is_empty() { "Nothing copied yet" } else { "Nothing found" };
+        let msg = if v.query.is_empty() { "Nothing here yet. Copy something and it shows up" } else { "Nothing found" };
         let lift = (1.0 - ease_out(v.empty_t)) * 8.0;
         p.alpha = v.e * v.empty_t;
         p.icon(
             Icon::Clipboard,
             Rect::centered(v.w * 0.5, HEAD + CARD_H * 0.5 - 18.0 + lift, 30.0, 30.0),
-            Color::white(0.28),
+            Color::white(0.70),
         );
-        let st = TextStyle::new(13.0, Color::white(0.45)).medium().center();
+        let st = TextStyle::new(13.0, Color::white(0.92)).medium().center();
         p.text(msg, Rect::new(0.0, HEAD + CARD_H * 0.5 + 6.0 + lift, v.w, 20.0), &st);
         p.alpha = v.e;
     }
@@ -1425,7 +1478,7 @@ fn paint_head(p: &mut Painter, v: &View) {
         let tr = Rect::new(field.x + 32.0, field.y, field.w - 32.0 - 36.0, field.h);
         let st = TextStyle::new(12.0, Color::white(0.95));
         let tw = if v.query.is_empty() {
-            p.text("Search what you copied", tr, &TextStyle::new(12.0, Color::white(0.38)));
+            p.text("Search what you copied", tr, &TextStyle::new(12.0, Color::white(0.58)));
             0.0
         } else {
             p.text(v.query, tr, &st);
@@ -1459,6 +1512,13 @@ fn paint_head(p: &mut Painter, v: &View) {
         clock(p, t.x + 13.0, t.cy(), Color::white(0.95));
         let st = TextStyle::new(11.5, Color::white(0.95)).medium();
         p.text("Clipboard", Rect::new(t.x + 25.0, t.y, t.w - 29.0, t.h), &st);
+    }
+
+    // the way back from a deleted card
+    if v.undo.0 > 0.01 {
+        p.alpha = a0 * v.undo.0;
+        p.fill_rounded(hr.undo, 12.0, Color::white(if v.undo.1 { 0.26 } else { 0.15 }));
+        p.text("Undo", hr.undo, &TextStyle::new(12.0, Color::white(0.96)).medium().center());
     }
 
     // the three dots
@@ -1547,14 +1607,14 @@ fn paint_card(p: &mut Painter, c: Rect, r: &Row, age: u64, pin_t: f32, fav_t: f3
             p.push_clip(body);
             p.text(&r.text, body, &TextStyle::new(11.0, Color::white(0.94)).wrap().top());
             p.pop_clip();
-            let st = TextStyle::new(9.5, ink).center();
+            let st = TextStyle::new(10.0, ink).center();
             p.text(&count(r.chars, "character", "characters"), foot, &st);
         }
         Kind::Link => {
             let (cx, cy) = (c.cx(), c.y + 76.0);
             p.fill_circle(cx, cy, 14.0, Color::hex(0x5B5BF0));
             p.icon(Icon::Globe, Rect::centered(cx, cy, 15.0, 15.0), Color::white(0.95));
-            let st = TextStyle::new(9.0, ink);
+            let st = TextStyle::new(10.0, ink);
             p.text(&r.summary, Rect::new(c.x + 8.0, foot.y, c.w - 16.0, foot.h), &st);
         }
         Kind::Image => {
@@ -1563,21 +1623,21 @@ fn paint_card(p: &mut Painter, c: Rect, r: &Row, age: u64, pin_t: f32, fav_t: f3
                 Some(t) => p.image(t, img, 0.0, 1.0),
                 None => p.icon(Icon::Image, Rect::centered(img.cx(), img.cy(), 30.0, 30.0), Color::white(0.3)),
             }
-            let st = TextStyle::new(9.5, Color::white(0.88)).medium().center();
+            let st = TextStyle::new(10.0, Color::white(0.88)).medium().center();
             p.text(&format!("{} × {}", r.dims.0, r.dims.1), foot, &st);
         }
         Kind::Code => {
             code_block(p, body, &r.text);
-            let st = TextStyle::new(9.5, ink).center();
+            let st = TextStyle::new(10.0, ink).center();
             p.text(&format!("{} · {}", lang, count(r.chars, "character", "characters")), foot, &st);
         }
         Kind::Color => {
             let (cr, cg, cb) = swatch.unwrap_or((128, 128, 128));
             let dark = dark_ink(cr, cg, cb);
-            let tc = if dark { Color::black(0.78) } else { Color::white(0.95) };
+            let tc = if dark { Color::black(1.0) } else { Color::white(1.0) };
             let hex = format!("#{:02X}{:02X}{:02X}", cr, cg, cb);
             p.text(&hex, Rect::new(c.x, c.cy() - 16.0, c.w, 30.0), &TextStyle::new(17.0, tc).semibold().center());
-            let st = TextStyle::new(9.5, tc.with_a(0.62)).center();
+            let st = TextStyle::new(10.0, tc).center();
             p.text(&format!("RGB {cr}, {cg}, {cb}"), foot, &st);
         }
         Kind::Files => {
@@ -1586,7 +1646,7 @@ fn paint_card(p: &mut Painter, c: Rect, r: &Row, age: u64, pin_t: f32, fav_t: f3
             p.push_clip(names);
             p.text(&r.text, names, &TextStyle::new(10.0, Color::white(0.9)).wrap().top().center());
             p.pop_clip();
-            p.text(&count(r.chars, "file", "files"), foot, &TextStyle::new(9.5, ink).center());
+            p.text(&count(r.chars, "file", "files"), foot, &TextStyle::new(10.0, ink).center());
         }
     }
 
@@ -1609,8 +1669,8 @@ fn paint_card(p: &mut Painter, c: Rect, r: &Row, age: u64, pin_t: f32, fav_t: f3
     }
     let (label, tint, icon) = kind_info(kind);
     let when = ago(r.age_secs + age);
-    let lst = TextStyle::new(9.5, Color::black(0.86)).semibold();
-    let wst = TextStyle::new(9.5, Color::black(0.5));
+    let lst = TextStyle::new(10.0, Color::black(0.86)).semibold();
+    let wst = TextStyle::new(10.0, Color::black(0.68));
     let lw = p.measure(label, &lst).0;
     let ww = p.measure(&when, &wst).0;
     let full = 5.0 + 12.0 + 5.0 + lw + 5.0 + ww + 7.0;
@@ -1628,9 +1688,9 @@ fn paint_card(p: &mut Painter, c: Rect, r: &Row, age: u64, pin_t: f32, fav_t: f3
 
 /// The first lines of some code, coloured (keywords, text in quotes, numbers, comments, types).
 fn code_block(p: &mut Painter, body: Rect, text: &str) {
-    let st = TextStyle::new(9.5, Color::white(0.9)).mono();
+    let st = TextStyle::new(10.0, Color::white(0.9)).mono();
     let cw = p.measure("M", &st).0.max(3.0);
-    let lh = 12.5;
+    let lh = 13.0;
     let max_lines = (body.h / lh).floor() as usize;
     let max_chars = (body.w / cw).floor() as usize;
     let pal = [

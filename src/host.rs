@@ -84,6 +84,132 @@ pub struct Host {
     pub bars: Bars,
     /// Extra pieces of blur (see `set_glass`).
     glass: Vec<Glass>,
+    /// The blurs and live layers of this window, for Windows' "Transparency effects" and contrast themes (see `Skins`).
+    skins: std::rc::Rc<Skins>,
+}
+
+/// A window's glass as it is dressed: with Windows' "Transparency effects" off, or a contrast theme on, every piece is a solid
+/// surface instead of blur (nothing behind it shows through, and nothing is filmed for it).
+struct Skins {
+    /// Each blur, and the brush it has while transparency is on.
+    blurs: std::cell::RefCell<Vec<(SpriteVisual, CompositionBrush)>>,
+    /// The live layers and their rims, over the blurs.
+    live: std::cell::RefCell<Vec<Visual>>,
+    /// The solid surface's colour, made the first time it is wanted.
+    solid: std::cell::RefCell<Option<CompositionColorBrush>>,
+    /// Its colour follows Windows' light or dark mode (the dialogs and the Siri window); everything else is dark.
+    themed: bool,
+    /// It changed since the pieces were last placed: they are placed afresh.
+    stale: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    static SKINS: std::cell::RefCell<Vec<std::rc::Weak<Skins>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Windows asks for solid surfaces ("Transparency effects" off, or a contrast theme), and for stronger edges (a contrast
+/// theme). Read when the app starts and when Windows says a setting changed.
+static SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CONTRAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn solid() -> bool {
+    SOLID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Windows has a contrast theme on: edges are drawn plainly.
+pub fn contrast() -> bool {
+    CONTRAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Windows' transparency, contrast and animation settings read again; the glass on the screen follows at once. True when
+/// the first two changed.
+pub fn access_changed() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::glasscap::set_still(!crate::winset::animations());
+    let contrast = crate::winnative::high_contrast();
+    let plain = contrast || !crate::winset::transparency();
+    let was = CONTRAST.swap(contrast, Relaxed);
+    let changed = SOLID.swap(plain, Relaxed) != plain;
+    if changed {
+        crate::log!("glass: {}", if plain { "solid (Windows' transparency is off)" } else { "clear" });
+        SKINS.with(|a| {
+            let mut a = a.borrow_mut();
+            a.retain(|s| s.strong_count() > 0);
+            a.iter().filter_map(|s| s.upgrade()).for_each(|s| s.refresh());
+        });
+    } else if plain {
+        // (Windows may have gone from light to dark: the solid surfaces that follow it do too)
+        SKINS.with(|a| {
+            for s in a.borrow().iter().filter_map(|s| s.upgrade()).filter(|s| s.themed) {
+                let c = s.solid.borrow().as_ref().and_then(|b| b.Compositor().ok());
+                let _ = c.map(|c| s.solid_brush(&c));
+            }
+        });
+    }
+    changed || was != contrast
+}
+
+impl Skins {
+    fn new(hwnd: HWND) -> std::rc::Rc<Self> {
+        let themed = matches!(
+            crate::glasscap::win_kind(hwnd.0 as isize).as_str(),
+            "DynamicNotch.Alert" | "DynamicNotch.SiriChat"
+        );
+        let s = std::rc::Rc::new(Self {
+            blurs: Default::default(),
+            live: Default::default(),
+            solid: Default::default(),
+            themed,
+            stale: std::cell::Cell::new(false),
+        });
+        SKINS.with(|a| {
+            let mut a = a.borrow_mut();
+            a.retain(|s| s.strong_count() > 0);
+            a.push(std::rc::Rc::downgrade(&s));
+        });
+        s
+    }
+
+    /// Gives a blur its brush: `b`, or the solid surface while Windows asks for that.
+    fn dress(&self, v: &SpriteVisual, b: &CompositionBrush) -> Result<()> {
+        let mut blurs = self.blurs.borrow_mut();
+        match blurs.iter_mut().find(|e| e.0 == *v) {
+            Some(e) => e.1 = b.clone(),
+            None => blurs.push((v.clone(), b.clone())),
+        }
+        if solid() {
+            v.SetBrush(&self.solid_brush(&v.Compositor()?)?)
+        } else {
+            v.SetBrush(b)
+        }
+    }
+
+    fn solid_brush(&self, c: &Compositor) -> Result<CompositionColorBrush> {
+        let (r, g, b) = if self.themed && crate::winset::apps_light() { (246, 246, 248) } else { (30u8, 30u8, 32u8) };
+        let col = windows::UI::Color { A: 255, R: r, G: g, B: b };
+        let mut s = self.solid.borrow_mut();
+        if let Some(b) = s.as_ref() {
+            b.SetColor(col)?;
+            return Ok(b.clone());
+        }
+        let b = c.CreateColorBrushWithColor(col)?;
+        *s = Some(b.clone());
+        Ok(b)
+    }
+
+    fn refresh(&self) {
+        self.stale.set(true);
+        let now: Vec<(SpriteVisual, CompositionBrush)> = self.blurs.borrow().clone();
+        for (v, b) in &now {
+            let _ = self.dress(v, b);
+        }
+        if solid() {
+            // (they come back the next time their window places its glass)
+            for v in self.live.borrow().iter() {
+                let _ = v.SetIsVisible(false);
+            }
+        }
+    }
 }
 
 fn v2(x: f32, y: f32) -> Vector2 {
@@ -194,16 +320,17 @@ impl Host {
             crate::glasscap::register(root.as_raw() as usize, hwnd);
 
             // Blurred backdrop
+            let skins = Skins::new(hwnd);
             let backdrop = compositor.CreateSpriteVisual()?;
             let brush = compositor.CreateHostBackdropBrush()?;
-            backdrop.SetBrush(&brush)?;
+            skins.dress(&backdrop, &brush.cast()?)?;
             backdrop.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
             let backdrop_geom = RClip::attach(&compositor, &backdrop)?;
             backdrop.SetIsVisible(false)?;
             root.Children()?.InsertAtTop(&backdrop)?;
             let backdrop2 = compositor.CreateSpriteVisual()?;
             let brush2 = compositor.CreateHostBackdropBrush()?;
-            backdrop2.SetBrush(&brush2)?;
+            skins.dress(&backdrop2, &brush2.cast()?)?;
             backdrop2.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
             let backdrop2_geom = RClip::attach(&compositor, &backdrop2)?;
             backdrop2.SetIsVisible(false)?;
@@ -270,6 +397,7 @@ impl Host {
                 size: (w, h),
                 bars,
                 glass: Vec::new(),
+                skins,
             })
         }
     }
@@ -297,6 +425,9 @@ impl Host {
     /// Begin drawing into the back buffer. Returns the DC and the pixel
     /// offset of the drawable area (always 0,0 for a swap chain).
     pub fn begin_draw(&self) -> Result<(ID2D1DeviceContext, POINT)> {
+        // (where the pointer was in the window drawn before is nothing to this one: it says so itself after this, or the
+        // light on its glass comes from above)
+        crate::gfx::set_pointer(None);
         LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
         // (its buffers were put away while it was hidden: they come back first)
         if self.park.parked.get() {
@@ -699,8 +830,9 @@ impl Bars {
             g.SetCornerRadius(v2(bw * 0.5, bw * 0.5))?;
             let _ = g.StopAnimation(&size_name);
             let _ = g.StopAnimation(&off_name);
-            if !self.playing {
-                let bh = min_h;
+            // (Windows' animation effects off: bars of uneven height that stand still say "playing")
+            if !self.playing || crate::anim::still() {
+                let bh = if self.playing { (h * [0.55, 0.9, 0.7, 0.45][i]).max(min_h) } else { min_h };
                 g.SetSize(v2(bw, bh))?;
                 g.SetOffset(v2(x, (h - bh) * 0.5))?;
                 continue;
@@ -748,8 +880,8 @@ impl Host {
         let hb = c.CreateHostBackdropBrush()?;
         // p589: this window's glass frostier (see `set_glass_heavy`), else Windows' own blur
         match (self.heavy > 0.0).then(|| glassfx::blur_brush(c, &hb, self.heavy).ok()).flatten() {
-            Some(b) => sprite.SetBrush(&b)?,
-            None => sprite.SetBrush(&hb)?,
+            Some(b) => self.skins.dress(&sprite, &b.cast()?)?,
+            None => self.skins.dress(&sprite, &hb.cast()?)?,
         }
         sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let geom = RClip::attach(c, &sprite)?;
@@ -817,6 +949,10 @@ impl Host {
                 g.low = made;
             }
         }
+        // (Windows' transparency was turned off or on: every live layer is placed afresh)
+        if self.skins.stale.replace(false) {
+            self.glass.iter_mut().for_each(|g| g.rlast = [f32::NAN; 8]);
+        }
         let amt = self.piece_amt.unwrap_or_else(bend_amount);
         let key = self._root.as_raw() as usize;
         let c = self.compositor.clone();
@@ -833,7 +969,7 @@ impl Host {
                 g.visible = base_on;
             }
             if !on {
-                bend_piece(&c, key, i, g, r, rad, 0.0, 0.0, 0);
+                bend_piece(&c, &self.skins, key, i, g, r, rad, 0.0, 0.0, 0);
                 continue;
             }
             // the shape and the opacity are set apart: a fade should not touch the (costly) clip
@@ -844,11 +980,17 @@ impl Host {
                 let _ = g.geom.SetSize(v2(r.w, r.h));
                 let _ = g.geom.SetCornerRadius(v2(rad, rad));
             }
-            if (op - g.op).abs() > 0.004 {
-                g.op = op;
-                let _ = g.sprite.SetOpacity(op);
-            }
             let style = self.styles.get(i).copied().unwrap_or(0);
+            // the live glass covers Windows' blur under it. While a piece fades, both let through what is behind, and together
+            // they were far more solid than the words on them (at half way 75 %, not 50): so Windows' blur holds back until
+            // the end, and the glass and what is drawn on it come and go as one
+            let covers = matches!(style & 15, 4..=9) || style & 0x80 != 0;
+            let live = op < 0.996 && covers && g.cap.is_some() && !solid() && crate::glasscap::shown(key, i);
+            let base_op = if live { op.powi(3) } else { op };
+            if (base_op - g.op).abs() > 0.004 {
+                g.op = base_op;
+                let _ = g.sprite.SetOpacity(base_op);
+            }
             // the Siri orb is a glass ball whatever the edge-bend slider says
             let amt = if style & 15 == 3 { amt.max(0.6) } else { amt };
             // the Siri orb is a glass ball whatever the edge-bend slider says
@@ -863,7 +1005,7 @@ impl Host {
                 10 => 0.002,
                 _ => amt,
             };
-            bend_piece(&c, key, i, g, r, rad, op, amt, style);
+            bend_piece(&c, &self.skins, key, i, g, r, rad, op, amt, style);
         }
         // p562: waiting live glass that is drawn now shows this frame (not only at the timer's next tick)
         unsafe { cap_check() };
@@ -1128,14 +1270,17 @@ impl Host {
             }
         }
         self.glass_on = on;
+        let put = |v: &SpriteVisual, b: Result<CompositionBrush>| {
+            let _ = b.and_then(|b| self.skins.dress(v, &b));
+        };
         match (on, &self.fx1, &self.fx2) {
             (true, Some(a), Some(b)) => {
-                let _ = self.backdrop.SetBrush(a);
-                let _ = self.backdrop2.SetBrush(b);
+                put(&self.backdrop, a.cast());
+                put(&self.backdrop2, b.cast());
             }
             _ => {
-                let _ = self.backdrop.SetBrush(&self.hb1);
-                let _ = self.backdrop2.SetBrush(&self.hb2);
+                put(&self.backdrop, self.hb1.cast());
+                put(&self.backdrop2, self.hb2.cast());
             }
         }
     }
@@ -1396,7 +1541,7 @@ impl Host {
                 let mut bands = Vec::with_capacity(FADE_STEPS + 1);
                 for _ in 0..=FADE_STEPS {
                     let sprite = self.compositor.CreateSpriteVisual()?;
-                    sprite.SetBrush(&self.compositor.CreateHostBackdropBrush()?)?;
+                    self.skins.dress(&sprite, &self.compositor.CreateHostBackdropBrush()?.cast()?)?;
                     sprite.SetIsVisible(false)?;
                     self._root.Children()?.InsertAtBottom(&sprite)?;
                     bands.push(sprite);
@@ -1458,8 +1603,8 @@ impl Host {
             };
             let fx = if glassy && !self.fx_failed { glassfx::saturate_brush(&c, &hb, 1.7).ok() } else { None };
             let _ = match &fx {
-                Some(b) => g.sprite.SetBrush(b),
-                None => g.sprite.SetBrush(&hb),
+                Some(b) => b.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
+                None => hb.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
             };
         }
     }
@@ -1525,8 +1670,8 @@ impl Host {
                 return;
             };
             let _ = match (self.heavy > 0.0).then(|| glassfx::blur_brush(&c, &hb, self.heavy).ok()).flatten() {
-                Some(b) => g.sprite.SetBrush(&b),
-                None => g.sprite.SetBrush(&hb),
+                Some(b) => b.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
+                None => hb.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
             };
         }
     }
@@ -1559,17 +1704,15 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     v.SetIsVisible(false)?;
     let below: Visual = base.cast()?;
     base.Parent()?.Children()?.InsertAbove(&v, &below)?;
-    // the thin bright rim of Liquid Glass: a hairline round the piece, brightest toward the top left and the
-    // bottom right where the light catches the rounded edge, faint in between
+    // the thin bright rim of Liquid Glass: a hairline round the piece, lit from straight above as every other rim is: bright
+    // along the top and, a little less, along the bottom, faint down the sides (`light_ends` says where the light stops)
     let rg = c.CreateRoundedRectangleGeometry()?;
     let shape = c.CreateSpriteShapeWithGeometry(&rg)?;
     let grad = c.CreateLinearGradientBrush()?;
     grad.SetStartPoint(v2(0.0, 0.0))?;
-    grad.SetEndPoint(v2(1.0, 1.0))?;
-    // (p571: the light fades out sooner along the sides, as on Apple's glass)
-    for (o, a) in
-        [(0.0f32, 140u8), (0.08, 104), (0.2, 76), (0.36, 48), (0.5, 26), (0.64, 41), (0.8, 60), (0.92, 80), (1.0, 105)]
-    {
+    grad.SetEndPoint(v2(0.0, 1.0))?;
+    for (k, a) in HAIRLINE {
+        let o = if k < 0.0 { 1.0 + 0.2 * k } else { 0.2 * k };
         let stop =
             c.CreateColorGradientStopWithOffsetAndColor(o, windows::UI::Color { A: a, R: 255, G: 255, B: 255 })?;
         grad.ColorStops()?.Append(&stop)?;
@@ -1583,6 +1726,22 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     let over: Visual = v.cast()?;
     base.Parent()?.Children()?.InsertAbove(&sv, &over)?;
     Ok((v, g, b, sv, rg, shape, std::cell::Cell::new([f32::NAN; 5])))
+}
+
+/// The hairline's light, from the top edge down and (below 0) from the bottom edge up: how far from the edge, as a share of
+/// where the light ends, and how bright.
+const HAIRLINE: [(f32, u8); 8] =
+    [(0.0, 98), (0.35, 80), (0.7, 45), (1.0, 26), (-1.0, 26), (-0.7, 38), (-0.35, 64), (-0.001, 78)];
+
+/// The hairline's light ends just before the corners turn into the sides, where the drawn rim's does (1.33 corner radii from
+/// the edge, at most a fifth of the height), however tall the glass is.
+fn light_ends(shape: &CompositionSpriteShape, h: f32, rad: f32) -> Result<()> {
+    let e = (1.33 * rad / h.max(1.0)).clamp(0.01, 0.2);
+    let stops = shape.StrokeBrush()?.cast::<CompositionLinearGradientBrush>()?.ColorStops()?;
+    for (i, (k, _)) in HAIRLINE.iter().enumerate() {
+        stops.GetAt(i as u32)?.SetOffset(if *k < 0.0 { 1.0 + e * k } else { e * k })?;
+    }
+    Ok(())
 }
 
 /// Where the live picture lies under a piece, and how much it is stretched. p604: the glass wave orb's ball (style 11) has a
@@ -1603,14 +1762,30 @@ fn cap_look(b: &CompositionSurfaceBrush, r: Rect, style: u8, at: (f32, f32)) {
 /// p554: windows whose big glass has no bright rim (the launcher: Apple's search bar and results have none)
 static NO_RIM: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, rad: f32, op: f32, amt: f32, style: u8) {
+fn bend_piece(
+    c: &Compositor,
+    skins: &Skins,
+    key: usize,
+    idx: usize,
+    g: &mut Glass,
+    r: Rect,
+    rad: f32,
+    op: f32,
+    amt: f32,
+    style: u8,
+) {
     // ("Liquid glass" off: only the desktop widgets keep their live glass; the rest is plain blur)
     let want = amt > 0.001 && op > 0.002 && r.w > 8.0 && r.h > 8.0 && crate::glasscap::glass_allowed(key);
+    // (Windows' transparency off: a solid surface, nothing live over it; the orbs keep their balls)
+    let want = want && (!solid() || matches!(style & 15, 3 | 11));
     if want && g.cap.is_none() && !BEND_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         match build_cap(c, &g.sprite) {
             Ok(l) => {
                 if !BEND_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::log!("glass bend: live layer ready (strength {:.2})", amt);
+                }
+                if let (Ok(v), Ok(sv)) = (l.0.cast::<Visual>(), l.3.cast::<Visual>()) {
+                    skins.live.borrow_mut().extend([v, sv]);
                 }
                 g.cap = Some(l);
             }
@@ -1666,6 +1841,11 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     // or a circle is the same either way)
     let outline = [r.x, r.y, r.w, r.h, rad];
     if outline != shaped.get() {
+        let was = shaped.get();
+        // (NaN the first time: not equal)
+        if (was[3], was[4]) != (r.h, rad) {
+            let _ = light_ends(shape, r.h, rad);
+        }
         shaped.set(outline);
         let inner = Rect::new(r.x + 0.5, r.y + 0.5, (r.w - 1.0).max(1.0), (r.h - 1.0).max(1.0));
         let ir = (rad - 0.5).max(0.0);

@@ -193,6 +193,9 @@ fn bubble_curve(t: f32) -> Option<(f32, f32, f32, f32)> {
     if t >= BUBBLE_END {
         return None;
     }
+    if crate::anim::still() {
+        return Some((1.0, 1.0, 1.0, 1.0));
+    }
     Some(if t < BUBBLE_OUT {
         let u = t / BUBBLE_OUT;
         // ease-out with a touch of overshoot
@@ -572,6 +575,8 @@ impl Anim {
     }
     fn step(&mut self, dt: f32) -> bool {
         let mut m = false;
+        // (Windows' animation effects off: straight to the new shape, one more frame draws it at rest)
+        let still = crate::anim::still();
         for s in [
             &mut self.w,
             &mut self.h,
@@ -586,7 +591,7 @@ impl Anim {
             &mut self.split,
             &mut self.page,
         ] {
-            m |= s.step(dt);
+            m |= if still { s.finish() } else { s.step(dt) };
         }
         m
     }
@@ -996,6 +1001,8 @@ impl App {
         crate::alerts::set_on(self.cfg.general.mac_alerts);
         crate::corners::configure(self.hwnd, &self.cfg.menubar);
         crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
+        crate::host::access_changed();
+        crate::anim::set_still(!crate::launcher::windows_animates());
         crate::host::set_bend(self.cfg.launcher.glass_lens);
         crate::host::set_bend_dock(self.cfg.launcher.glass_dock);
         crate::gfx::set_rim_glow(self.cfg.menubar.rim_glow);
@@ -1265,12 +1272,21 @@ impl App {
                 // (the live glass follows the screens as they are now)
                 crate::glasscap::display_changed();
                 self.place();
+                // (the widgets of a screen that went, or came back, take their places)
+                self.desk_sync();
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
                 if wp.0 as u32 == SPI_SETWORKAREA.0 {
                     self.place();
                 }
+                // (Windows' transparency or contrast setting: the glass turns solid, or clear again)
+                if crate::host::access_changed() {
+                    self.dock_apply();
+                    self.desk_sync();
+                }
+                // (and its animation effects: off, nothing in the notch or the pop-ups moves)
+                crate::anim::set_still(!crate::launcher::windows_animates());
                 if let Some(t) = self.tray.as_mut() {
                     t.refresh_icon();
                 }
@@ -1624,7 +1640,7 @@ impl App {
             }
         };
         let dir = if pos(new) >= pos(self.page) { 1.0 } else { -1.0 };
-        self.page_from = Some((self.page, dir));
+        self.page_from = (!crate::anim::still()).then_some((self.page, dir));
         self.page_at = Instant::now();
         self.page = new;
         self.anim.page.snap(0.0);
@@ -2984,12 +3000,14 @@ impl App {
         let t = self.targets();
         // note when the open notch, a peek and the compact activity start to come or go
         {
-            let now = Instant::now();
+            let still = crate::anim::still();
+            // (Windows' animation effects off: every fade counts as long over)
+            let now = if still { crate::ui::long_ago(Instant::now()) } else { Instant::now() };
             let sp = self.cfg.appearance.animation_speed.max(0.25);
             let cm = self.cfg.appearance.close_time;
             if self.veil_exp.on != t.exp {
                 // Alcove: the closed notch squeezes first, and the burst (and the content) follow
-                let anti = t.exp && crate::ui::look_alcove() && self.anim.exp.value < 0.05;
+                let anti = t.exp && !still && crate::ui::look_alcove() && self.anim.exp.value < 0.05;
                 let lead = if anti { OPEN_ANTI * self.cfg.appearance.open_time / sp } else { 0.0 };
                 self.veil_exp = Veil { on: t.exp, at: now + Duration::from_secs_f32(lead) };
                 if anti {
@@ -4518,7 +4536,7 @@ impl App {
                             / pk.peek.duration.as_secs_f32().max(0.1);
                         let swap = pk.swap.as_ref().and_then(|(at, old)| {
                             let t = now.saturating_duration_since(*at).as_secs_f32() / SWAP_SECS;
-                            (t < 1.0).then_some((t, &**old))
+                            (t < 1.0 && !crate::anim::still()).then_some((t, &**old))
                         });
                         let band = if band_k > 0.01 && self.mode == Mode::Peek && swap.is_none() {
                             self.snap_band.as_ref()
@@ -4925,7 +4943,9 @@ impl App {
                 }
             }
             if let Some(s) = self.appswitch.as_mut() {
-                s.step(&self.gfx, self.cfg.appearance.scale, back);
+                // (the keys that hold it open: letting go of them opens the chosen app)
+                let hold = crate::hotkeys::parse(&self.cfg.hotkeys.launcher_switch).map_or(0, |(m, _)| m.0 & 0xF);
+                s.step(&self.gfx, self.cfg.appearance.scale, back, hold);
                 return;
             }
         }
@@ -4959,6 +4979,11 @@ impl App {
             Some((1, x, y)) => self.launcher_siri_at(x, y),
             Some((2, _, _)) => self.launcher_voice_toggle(),
             Some((3, _, _)) => self.snip_toggle(),
+            // (a widget's menu: the Widgets page of the settings)
+            Some((4, _, _)) => {
+                self.broadcast(SystemEvent::Command { verb: "settings_page".into(), args: vec!["12".into()] });
+                self.open_settings();
+            }
             _ => {}
         }
         r
@@ -4977,6 +5002,7 @@ impl App {
         let scale = self.cfg.appearance.scale;
         // (the Glass clock's own settings, before the widgets are sized)
         crate::desk::set_clock(&self.cfg.desk);
+        crate::desk::set_weather_city(!self.cfg.weather.city.trim().is_empty());
         if let Some(d) = self.desk.as_mut() {
             d.sync(&self.gfx, &comp, specs, scale);
         }
@@ -5632,7 +5658,7 @@ fn hud_motion(now: Instant, frac: f32, variant: i32) -> (bool, i32, f32) {
     }
     if variant != target {
         target = variant;
-        began = Some(now);
+        began = (!crate::anim::still()).then_some(now);
     }
     let mut scale = 1.0;
     match began {
@@ -6271,6 +6297,9 @@ fn pod(ui: &mut Ui, cx: f32, cy: f32, u: f32, f: f32, k: f32) {
 /// number at the right. Everything is laid out in proportion to the pill's height and on a fixed
 /// frame, so nothing squeezes while the pill is still growing. `t` runs 0..1 over the peek.
 fn draw_bt_pill(ui: &mut Ui, body: Rect, pk: &Peek, t: f32) {
+    // (Windows' animation effects off: the finished picture, the case open and the ring full)
+    let still = crate::anim::still();
+    let t = if still { 0.85 } else { t };
     let alpha = ui.p.alpha;
     let gone = pk.subtitle == "Disconnected";
     let (cw, h) = bt_pill_size(ui.cfg);
@@ -6340,7 +6369,7 @@ fn draw_bt_pill(ui: &mut Ui, body: Rect, pk: &Peek, t: f32) {
     ui.p.pop_clip();
 
     ui.p.alpha = alpha;
-    if t < 0.95 {
+    if t < 0.95 && !still {
         ui.animate();
     }
 }
@@ -7393,7 +7422,7 @@ fn draw_calendar(ui: &mut Ui, area: Rect) {
     let month_w = 54.0;
     let days = Rect::new(area.x + month_w, area.y, (area.w - month_w).max(60.0), area.h);
     let cw = days.w / 6.0;
-    let blue = Color::hex(0x3D95FF);
+    let blue = palette::BLUE_TEXT;
 
     // the month of the chosen day; a click on it jumps back to today
     let (_, month, _) = civil_from_days(today + off as i64);
@@ -7404,7 +7433,7 @@ fn draw_calendar(ui: &mut Ui, area: Rect) {
         &TextStyle::new(22.0, Color::white(0.98)).semibold().display(),
     );
     if off != 0 {
-        ui.p.text("today", Rect::new(area.x, area.y + 28.0, month_w, 14.0), &TextStyle::new(10.5, palette::TEXT_FAINT));
+        ui.p.text("Today", Rect::new(area.x, area.y + 28.0, month_w, 14.0), &TextStyle::new(10.5, palette::TEXT_FAINT));
         if ui.clicked(label) {
             off = 0;
         }
@@ -7428,14 +7457,14 @@ fn draw_calendar(ui: &mut Ui, area: Rect) {
         let wd = weekday_of(z);
         // how close this day is to being the chosen one (smooth while scrolling)
         let near = (1.0 - (d as f32 - scroll).abs()).clamp(0.0, 1.0);
-        let body = if d < 0 { Color::white(0.50) } else { Color::white(0.90) };
+        let body = if d < 0 { palette::TEXT_FAINT } else { Color::white(0.90) };
         let col = body.lerp(blue, near);
         ui.p.alpha = base_alpha * fade;
         let name = if near > 0.5 { DAY_SHORT[wd] } else { DAY_LETTER[wd] };
         ui.p.text(
             name,
-            Rect::new(cell.x, cell.y + 2.0, cell.w, 12.0),
-            &TextStyle::new(9.5, Color::white(0.50).lerp(blue, near)).medium().center(),
+            Rect::new(cell.x, cell.y, cell.w, 15.0),
+            &TextStyle::new(10.5, palette::TEXT_FAINT.lerp(blue, near)).medium().center(),
         );
         ui.p.text(
             &dd.to_string(),

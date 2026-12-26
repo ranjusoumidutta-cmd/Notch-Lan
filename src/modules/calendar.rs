@@ -123,7 +123,7 @@ fn soft_text(ui: &mut Ui, s: &str, r: Rect, st: &TextStyle, sig: f32) {
 
 /// The left side of the page: the weekday, the big day number and the date, faded by `alpha` and blurred by `sig`.
 fn left_block(ui: &mut Ui, r: Rect, left_w: f32, sel: Ymd, now: Ymd, alpha: f32, sig: f32) {
-    let red = palette::RED;
+    let red = palette::RED_TEXT;
     let base = ui.p.alpha;
     ui.p.alpha = base * alpha;
     let wd = weekday(sel);
@@ -167,7 +167,7 @@ fn draw_month(
     alpha: f32,
     live: bool,
 ) -> Option<Ymd> {
-    let red = palette::RED;
+    let red = palette::RED_TEXT;
     let base = ui.p.alpha;
     ui.p.alpha = base * alpha;
     let gx = g.x + dx;
@@ -202,7 +202,7 @@ fn draw_month(
         } else if hover {
             ui.p.fill_circle(cell.cx(), cell.cy(), rad, Color::white(0.08));
         }
-        let base_c = if col >= 5 { 0.4 } else { 0.9 };
+        let base_c = if col >= 5 { 0.58 } else { 0.9 };
         let c0 = if is_today { red } else { Color::white(base_c) };
         let c = c0.lerp(palette::INK, kc);
         let st = TextStyle::new(13.5, c);
@@ -243,7 +243,7 @@ impl Module for Calendar {
         match self.shown {
             Some(prev) if prev != sel => {
                 let dir = if day_number(sel) >= day_number(prev) { 1.0 } else { -1.0 };
-                self.roll = Some((prev, dir, ui.now));
+                self.roll = (!crate::anim::still()).then_some((prev, dir, ui.now));
                 self.shown = Some(sel);
             }
             None => self.shown = Some(sel),
@@ -298,7 +298,7 @@ impl Module for Calendar {
         let head_y = g.y + 30.0;
         let letters = ["M", "T", "W", "T", "F", "S", "S"];
         for (i, l) in letters.iter().enumerate() {
-            let dim = if i >= 5 { 0.3 } else { 0.5 };
+            let dim = if i >= 5 { 0.54 } else { 0.66 };
             ui.p.text(
                 l,
                 Rect::new(g.x + cw * i as f32, head_y, cw, 18.0),
@@ -315,7 +315,7 @@ impl Module for Calendar {
             m_to = mi;
             m_at = ui.now;
         }
-        let mu = prog(m_at, ui.now);
+        let mu = if crate::anim::still() { 1.0 } else { prog(m_at, ui.now) };
         let mv = if mu >= 1.0 { m_to } else { m_from + (m_to - m_from) * ease(mu) };
         self.mt = Some((m_from, m_to, m_at));
         if mu < 1.0 {

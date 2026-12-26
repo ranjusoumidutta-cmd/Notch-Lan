@@ -24,11 +24,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
+use crate::alerts::plan::{BTN_GAP, BTN_H, CARD_R, EDGE, TEXT_IN, TOP};
+use crate::alerts::{draw_button, draw_card, inks, Look, Motion};
+use crate::anim::lerp;
 use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
 use crate::util::{Color, Rect};
@@ -38,19 +42,16 @@ const T_WATCH: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// The card (dips): its width, the room round it for its shadow, its corners, its inner edge.
+/// (p605: the corners, the edges and the buttons are the alerts'.)
 const CARD_W: f32 = 340.0;
 const MARGIN: f32 = 28.0;
-const CARD_R: f32 = 24.0;
-const PAD: f32 = 18.0;
 const FILE_ICON: f32 = 48.0;
+/// The room between the list's well and its rows.
+const LIST_IN: f32 = 5.0;
 /// The list: a row's height, how many rows show at once, an app icon's size.
 const ROW_H: f32 = 32.0;
 const ROWS_SHOWN: usize = 7;
 const APP_ICON: f32 = 22.0;
-const BTN_H: f32 = 30.0;
-const BTN_GAP: f32 = 8.0;
-const IN_S: f32 = 0.22;
-const OUT_S: f32 = 0.14;
 /// At most this many apps are listed.
 const MAX_APPS: usize = 40;
 
@@ -103,12 +104,19 @@ struct Picker {
     sel: usize,
     /// how far the list is scrolled (dips)
     scroll: f32,
+    scroll_to: f32,
     hot: Option<Hit>,
     down: Option<Hit>,
     tracking: bool,
-    born: Instant,
-    leaving: Option<Instant>,
+    motion: Motion,
     dark: bool,
+    /// p605: the button the keyboard is on (none: the list, and Return opens), and how the three buttons look now
+    key: Option<Hit>,
+    looks: [Look; 3],
+    last: Instant,
+    ticking: bool,
+    /// letters typed one after the other pick an app by its name
+    typed: (String, Instant),
     hits: Vec<(Rect, Hit)>,
     list_r: Rect,
     /// the last click on a row (for a double click)
@@ -134,6 +142,9 @@ thread_local! {
     /// p580: kinds of window already noted in the log
     static NOTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
+
+/// The buttons, from the leading side.
+const BUTTONS: [(Hit, &str); 3] = [(Hit::Other, "Other\u{2026}"), (Hit::Cancel, "Cancel"), (Hit::Open, "Open")];
 
 /// Whether window `h` is the top window of Windows' "Open with" box: a window of Windows' OpenWith program, or one
 /// called "Open With" or titled like that box (p580: whatever its size when it appears, as long as it is not
@@ -679,11 +690,16 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         h,
         sel: 0,
         scroll: 0.0,
+        scroll_to: 0.0,
         hot: None,
         down: None,
         tracking: false,
-        born: Instant::now(),
-        leaving: None,
+        motion: Motion::new(),
+        key: None,
+        looks: [Look::default(), Look::default(), Look { main: 1.0, ..Look::default() }],
+        last: Instant::now(),
+        ticking: false,
+        typed: (String::new(), Instant::now()),
         dark: !crate::alerts::light_mode(),
         hits: Vec::new(),
         list_r: Rect::default(),
@@ -696,13 +712,15 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
     let centre = ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
     pk.draw(gfx);
     pk.place(centre);
+    // (it begins to come in now, whatever making it ready took)
+    pk.motion.start();
     pk.draw(gfx);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        SetTimer(Some(hwnd), T_ANIM, 15, None);
         SetTimer(Some(hwnd), T_WATCH, 250, None);
     }
+    pk.tick();
     PICKERS.with(|p| p.borrow_mut().push(pk));
 }
 
@@ -723,16 +741,35 @@ impl Picker {
         let _ = self.host.resize(pw, ph);
     }
 
-    fn k(&self) -> (f32, bool) {
-        let tin = (self.born.elapsed().as_secs_f32() / IN_S).min(1.0);
-        let ein = 1.0 - (1.0 - tin) * (1.0 - tin) * (1.0 - tin);
-        match self.leaving {
-            Some(at) => {
-                let t = (at.elapsed().as_secs_f32() / OUT_S).min(1.0);
-                (ein * (1.0 - t * t), t < 1.0)
+    /// Ask for frames until everything has settled.
+    fn tick(&mut self) {
+        if !self.ticking {
+            self.ticking = true;
+            self.last = Instant::now();
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
             }
-            None => (ein, tin < 1.0),
         }
+    }
+
+    /// How button `hit` should look now.
+    fn look(&self, hit: Hit) -> Look {
+        let is = |b: bool| if b { 1.0 } else { 0.0 };
+        let lit = self.hot == Some(hit);
+        Look {
+            lit: is(lit),
+            held: is(lit && self.down == Some(hit)),
+            main: is(self.key.unwrap_or(Hit::Open) == hit),
+            ring: is(self.key == Some(hit)),
+        }
+    }
+
+    /// Pick app `i` and keep it in view.
+    fn pick(&mut self, i: usize) {
+        self.sel = i.min(self.apps.len().saturating_sub(1));
+        self.key = None;
+        self.reveal();
+        self.tick();
     }
 
     /// How tall the list's whole content is, and how far it can scroll.
@@ -747,72 +784,51 @@ impl Picker {
             Ok(v) => v,
             Err(_) => return,
         };
-        let (k, _) = self.k();
+        let (k, s, _) = self.motion.now();
         let dark = self.dark;
-        let ink = if dark { Color::white(0.94) } else { Color::rgba(0.0, 0.0, 0.0, 0.86) };
-        let grey = if dark { Color::white(0.55) } else { Color::rgba(0.0, 0.0, 0.0, 0.50) };
-        let inner = CARD_W - 2.0 * PAD;
+        let (ink, grey) = inks(dark);
+        let inner = CARD_W - 2.0 * EDGE;
         let (list_h, max_scroll) = self.list_room();
         self.scroll = self.scroll.clamp(0.0, max_scroll);
         let name =
             std::path::Path::new(&self.file).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let title = format!("Choose an app to open the document \u{201C}{name}\u{201D}.");
-        let title_st = TextStyle::new(13.0, ink).semibold().center().wrap().top();
+        let title_st = TextStyle::new(13.5, ink).semibold().wrap().top();
         let mut hits = Vec::new();
         let card_h;
         let list_r;
         {
             let scale = self.scale;
-            let Self { res, apps, rows, file_icon, hot, down, sel, scroll, w, .. } = &mut *self;
+            let Self { res, apps, rows, file_icon, hot, down, sel, scroll, w, looks, .. } = &mut *self;
             let mut p = Painter::new(dc, gfx, res, scale, 0.0, 0.0);
             p.clear();
-            let th = p.measure_wrapped(&title, &title_st, inner).ceil();
-            let icon_h = if file_icon.is_some() { FILE_ICON + 10.0 } else { 0.0 };
-            card_h = 20.0 + icon_h + th + 14.0 + list_h + 8.0 + 18.0 + BTN_H + PAD;
+            let tw = CARD_W - 2.0 * TEXT_IN;
+            let th = p.measure_wrapped(&title, &title_st, tw).ceil();
+            let icon_h = if file_icon.is_some() { FILE_ICON + 12.0 } else { 0.0 };
+            card_h = TOP + icon_h + th + 14.0 + list_h + 2.0 * LIST_IN + 12.0 + BTN_H + EDGE;
             let card = Rect::new(MARGIN, MARGIN, CARD_W, card_h);
             let (cx, cy) = (*w * 0.5, MARGIN + card_h * 0.5);
-            p.set_local(1.0 + 0.06 * (1.0 - k), cx, cy, 0.0, 0.0);
+            p.set_local(s, cx, cy, 0.0, 0.0);
             p.alpha = k;
-            p.shadow(card, CARD_R, if dark { 0.55 } else { 0.30 });
-            p.fill_rounded(
-                card,
-                CARD_R,
-                if dark { Color::rgba(0.12, 0.12, 0.13, 0.56) } else { Color::rgba(0.98, 0.98, 0.99, 0.58) },
-            );
-            if let Some(g) = p.path(|b| b.smooth_rounded_rect(card, CARD_R)) {
-                p.fill_geometry_vgrad(
-                    &g,
-                    card.y,
-                    card.bottom(),
-                    &[
-                        (0.0, Color::white(if dark { 0.06 } else { 0.25 })),
-                        (0.35, Color::white(0.0)),
-                        (1.0, Color::white(0.0)),
-                    ],
-                );
-            }
-            // p595: dark, the Control Center's rim (its light would not show on a light card)
-            if dark {
-                crate::menubar::cc_rim(&p, card, CARD_R);
-            } else {
-                p.stroke_rounded(card.inset(0.5), CARD_R - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.10));
-            }
-            let mut y = card.y + 20.0;
+            draw_card(&mut p, card, CARD_R, dark);
+            // (the picture and the words from the leading edge, as the alerts have them)
+            let mut y = card.y + TOP;
             if let Some(img) = file_icon.as_ref() {
-                p.image(img, Rect::new(cx - FILE_ICON * 0.5, y, FILE_ICON, FILE_ICON), 6.0, 1.0);
-                y += FILE_ICON + 10.0;
+                p.image(img, Rect::new(card.x + TEXT_IN, y, FILE_ICON, FILE_ICON), 6.0, 1.0);
+                y += FILE_ICON + 12.0;
             }
-            p.text(&title, Rect::new(card.x + PAD, y, inner, th + 2.0), &title_st);
+            p.text(&title, Rect::new(card.x + TEXT_IN, y, tw, th + 2.0), &title_st);
             y += th + 14.0;
-            // the list: an inset well, the picked app blue as macOS picks
-            list_r = Rect::new(card.x + PAD, y, inner, list_h + 8.0);
-            p.fill_rounded(list_r, 10.0, if dark { Color::white(0.06) } else { Color::rgba(0.0, 0.0, 0.0, 0.045) });
+            // the list: an inset well, the picked app blue; its corners and the rows' run side by side with the card's
+            list_r = Rect::new(card.x + EDGE, y, inner, list_h + 2.0 * LIST_IN);
+            let well = CARD_R - EDGE;
+            p.fill_rounded(list_r, well, if dark { Color::white(0.06) } else { Color::rgba(0.0, 0.0, 0.0, 0.045) });
             if dark {
-                crate::menubar::cc_rim(&p, list_r, 10.0);
+                crate::menubar::cc_rim(&p, list_r, well);
             } else {
-                p.stroke_rounded(list_r.inset(0.5), 9.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.06));
+                p.stroke_rounded(list_r.inset(0.5), well - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.06));
             }
-            let rows_box = Rect::new(list_r.x + 4.0, list_r.y + 4.0, list_r.w - 8.0, list_h);
+            let rows_box = Rect::new(list_r.x + LIST_IN, list_r.y + LIST_IN, list_r.w - 2.0 * LIST_IN, list_h);
             p.push_clip(rows_box);
             for (i, row) in rows.iter().enumerate() {
                 let ry = rows_box.y + i as f32 * ROW_H - *scroll;
@@ -832,15 +848,15 @@ impl Picker {
                         let lit = *hot == Some(Hit::App(ai));
                         if picked {
                             let blue = if *down == Some(Hit::App(ai)) {
-                                Color::rgba(0.0, 0.40, 0.90, 1.0)
+                                Color::rgba(0.0, 0.34, 0.73, 1.0)
                             } else {
-                                Color::rgba(0.0, 0.47, 1.0, 1.0)
+                                Color::rgba(0.0, 0.443, 0.925, 1.0)
                             };
-                            p.fill_rounded(r.inset(1.0), 7.0, blue);
+                            p.fill_rounded(r.inset_xy(0.0, 1.0), CARD_R - EDGE - LIST_IN, blue);
                         } else if lit {
                             p.fill_rounded(
-                                r.inset(1.0),
-                                7.0,
+                                r.inset_xy(0.0, 1.0),
+                                CARD_R - EDGE - LIST_IN,
                                 if dark { Color::white(0.08) } else { Color::rgba(0.0, 0.0, 0.0, 0.05) },
                             );
                         }
@@ -878,62 +894,12 @@ impl Picker {
                     if dark { Color::white(0.28) } else { Color::rgba(0.0, 0.0, 0.0, 0.25) },
                 );
             }
-            y = list_r.bottom() + 18.0;
-            // the buttons: Other... on the left, Cancel and Open (blue) on the right, as macOS lays them out
-            let bw = 86.0;
-            let btns = [
-                (Rect::new(card.x + PAD, y, bw, BTN_H), Hit::Other, "Other\u{2026}", false),
-                (Rect::new(card.right() - PAD - 2.0 * bw - BTN_GAP, y, bw, BTN_H), Hit::Cancel, "Cancel", false),
-                (Rect::new(card.right() - PAD - bw, y, bw, BTN_H), Hit::Open, "Open", true),
-            ];
-            for (r, hit, label, primary) in btns {
-                let lit = *hot == Some(hit);
-                let pressed = lit && *down == Some(hit);
-                let (fill, txt) = if primary {
-                    let f = if pressed {
-                        Color::rgba(0.0, 0.38, 0.86, 1.0)
-                    } else if lit {
-                        Color::rgba(0.12, 0.54, 1.0, 1.0)
-                    } else {
-                        Color::rgba(0.0, 0.47, 1.0, 1.0)
-                    };
-                    (f, Color::white(1.0))
-                } else if dark {
-                    (
-                        Color::white(if pressed {
-                            0.24
-                        } else if lit {
-                            0.19
-                        } else {
-                            0.14
-                        }),
-                        Color::white(0.92),
-                    )
-                } else {
-                    (
-                        Color::rgba(
-                            0.0,
-                            0.0,
-                            0.0,
-                            if pressed {
-                                0.16
-                            } else if lit {
-                                0.11
-                            } else {
-                                0.07
-                            },
-                        ),
-                        Color::rgba(0.0, 0.0, 0.0, 0.85),
-                    )
-                };
-                p.fill_rounded(r, BTN_H * 0.5, fill);
-                if dark {
-                    // p595: the Control Center's rim on every button
-                    crate::menubar::cc_rim(&p, r, BTN_H * 0.5);
-                } else if primary {
-                    p.stroke_rounded(r.inset(0.5), BTN_H * 0.5 - 0.5, 1.0, Color::white(0.18));
-                }
-                p.text(label, r, &TextStyle::new(13.0, txt).medium().center());
+            y = list_r.bottom() + 12.0;
+            // the buttons: Other... on the leading side, then Cancel, and Open (the main one) on the trailing side
+            let bw = (inner - 2.0 * BTN_GAP) / 3.0;
+            for (i, (hit, label)) in BUTTONS.into_iter().enumerate() {
+                let r = Rect::new(list_r.x + i as f32 * (bw + BTN_GAP), y, bw, BTN_H);
+                draw_button(&mut p, r, label, looks[i], true, false, dark);
                 hits.push((r, hit));
             }
             p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
@@ -943,7 +909,6 @@ impl Picker {
         self.hits = hits;
         self.list_r = list_r;
         let sc = self.scale;
-        let s = 1.0 + 0.06 * (1.0 - k);
         let (cw, ch) = (CARD_W * s, card_h * s);
         let (cx, cy) = (self.w * 0.5, MARGIN + card_h * 0.5);
         let card_px = Rect::new((cx - cw * 0.5) * sc, (cy - ch * 0.5) * sc, cw * sc, ch * sc);
@@ -971,17 +936,17 @@ impl Picker {
         let top = i as f32 * ROW_H;
         // (a heading just above the first app shows with it)
         let top = if i == 1 { 0.0 } else { top };
-        if top < self.scroll {
-            self.scroll = top;
-        } else if (i + 1) as f32 * ROW_H > self.scroll + shown {
-            self.scroll = (i + 1) as f32 * ROW_H - shown;
+        if top < self.scroll_to {
+            self.scroll_to = top;
+        } else if (i + 1) as f32 * ROW_H > self.scroll_to + shown {
+            self.scroll_to = (i + 1) as f32 * ROW_H - shown;
         }
-        self.scroll = self.scroll.clamp(0.0, max);
+        self.scroll_to = self.scroll_to.clamp(0.0, max);
     }
 
     /// The answer: open with the picked app, cancel, or bring Windows' own box back.
     fn answer(&mut self, hit: Hit) {
-        if self.leaving.is_some() {
+        if self.motion.leaving() {
             return;
         }
         let oh = HWND(self.orig as _);
@@ -1004,10 +969,8 @@ impl Picker {
             }
             Hit::Other => show_again(self.orig),
         }
-        self.leaving = Some(Instant::now());
-        unsafe {
-            SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-        }
+        self.motion.leave();
+        self.tick();
     }
 
     /// Returns true when the picker is done and its window can go.
@@ -1024,53 +987,85 @@ impl Picker {
             WM_TIMER if wp.0 == T_WATCH => {
                 // (the Windows box went away by itself: the picker goes too)
                 let alive = unsafe { IsWindow(Some(HWND(self.orig as _))) }.as_bool();
-                if !alive && self.leaving.is_none() {
+                if !alive && !self.motion.leaving() {
                     HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).retain(|x| *x != self.orig);
-                    self.leaving = Some(Instant::now());
-                    unsafe {
-                        SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-                    }
+                    self.motion.leave();
+                    self.tick();
                 }
                 (Some(LRESULT(0)), false)
             }
             WM_TIMER if wp.0 == T_ANIM => {
-                let (_, moving) = self.k();
+                let dt = self.last.elapsed().as_secs_f32().min(0.1);
+                self.last = Instant::now();
+                let (_, _, mut moving) = self.motion.now();
+                for (i, (hit, _)) in BUTTONS.iter().enumerate() {
+                    let to = self.look(*hit);
+                    moving |= self.looks[i].step(to, dt);
+                }
+                if (self.scroll_to - self.scroll).abs() > 0.3 {
+                    self.scroll = lerp(self.scroll_to, self.scroll, (-dt / 0.05).exp());
+                    moving = true;
+                } else {
+                    self.scroll = self.scroll_to;
+                }
                 self.draw(gfx);
                 if !moving {
+                    self.ticking = false;
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_ANIM);
                     }
-                    if self.leaving.is_some() {
+                    if self.motion.leaving() {
                         return (Some(LRESULT(0)), true);
                     }
                 }
                 (Some(LRESULT(0)), false)
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN if !self.motion.leaving() => {
                 let n = self.apps.len();
                 match wp.0 as u16 {
-                    k if k == VK_DOWN.0 && n > 0 => {
-                        self.sel = (self.sel + 1).min(n - 1);
-                        self.reveal();
-                        self.draw(gfx);
+                    k if k == VK_DOWN.0 => self.pick(self.sel + 1),
+                    k if k == VK_UP.0 => self.pick(self.sel.saturating_sub(1)),
+                    k if k == VK_NEXT.0 => self.pick(self.sel + ROWS_SHOWN - 1),
+                    k if k == VK_PRIOR.0 => self.pick(self.sel.saturating_sub(ROWS_SHOWN - 1)),
+                    k if k == VK_HOME.0 => self.pick(0),
+                    k if k == VK_END.0 => self.pick(n.saturating_sub(1)),
+                    // (Tab: the list, then each button, and round; Shift and Tab the other way)
+                    k if k == VK_TAB.0 => {
+                        let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                        let at = self.key.and_then(|h| BUTTONS.iter().position(|b| b.0 == h)).map_or(0, |i| i + 1);
+                        let to = (at + if back { 3 } else { 1 }) % 4;
+                        self.key = to.checked_sub(1).map(|i| BUTTONS[i].0);
+                        self.tick();
                     }
-                    k if k == VK_UP.0 => {
-                        self.sel = self.sel.saturating_sub(1);
-                        self.reveal();
-                        self.draw(gfx);
+                    k if k == VK_RETURN.0 || (k == VK_SPACE.0 && self.key.is_some()) => {
+                        self.answer(self.key.unwrap_or(Hit::Open))
                     }
-                    k if k == VK_RETURN.0 => self.answer(Hit::Open),
                     k if k == VK_ESCAPE.0 => self.answer(Hit::Cancel),
                     _ => {}
                 }
                 (Some(LRESULT(0)), false)
             }
+            // (letters typed pick the app whose name starts with them)
+            WM_CHAR if !self.motion.leaving() => {
+                let c = char::from_u32(wp.0 as u32).filter(|c| !c.is_control());
+                if let Some(c) = c.filter(|c| *c != ' ' || !self.typed.0.is_empty()) {
+                    if self.typed.1.elapsed().as_millis() > 900 {
+                        self.typed.0.clear();
+                    }
+                    self.typed.0.extend(c.to_lowercase());
+                    self.typed.1 = Instant::now();
+                    let at = self.apps.iter().position(|a| a.name.to_lowercase().starts_with(&self.typed.0));
+                    if let Some(i) = at {
+                        self.pick(i);
+                    }
+                }
+                (Some(LRESULT(0)), false)
+            }
             WM_MOUSEWHEEL => {
                 let d = (wp.0 >> 16) as u16 as i16 as f32;
-                self.scroll -= d / 120.0 * ROW_H * 2.0;
                 let (_, max) = self.list_room();
-                self.scroll = self.scroll.clamp(0.0, max);
-                self.draw(gfx);
+                self.scroll_to = (self.scroll_to - d / 120.0 * ROW_H * 2.0).clamp(0.0, max);
+                self.tick();
                 (Some(LRESULT(0)), false)
             }
             WM_MOUSEMOVE => {
@@ -1088,16 +1083,24 @@ impl Picker {
                 }
                 let (x, y) = self.at(lp);
                 let h = self.hit(x, y);
+                // (while something is held only that answers: off it, it lets go; back on it, it is held again)
+                let h = h.filter(|h| self.down.is_none_or(|d| d == *h));
                 if h != self.hot {
                     self.hot = h;
-                    self.draw(gfx);
+                    self.tick();
                 }
                 (Some(LRESULT(0)), false)
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 if self.hot.take().is_some() {
-                    self.draw(gfx);
+                    self.tick();
+                }
+                (Some(LRESULT(0)), false)
+            }
+            WM_CAPTURECHANGED => {
+                if self.down.take().is_some() {
+                    self.tick();
                 }
                 (Some(LRESULT(0)), false)
             }
@@ -1106,15 +1109,21 @@ impl Picker {
                 self.down = self.hit(x, y);
                 self.hot = self.down;
                 if let Some(Hit::App(i)) = self.down {
-                    self.sel = i;
+                    self.pick(i);
                 }
-                self.draw(gfx);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.tick();
                 (Some(LRESULT(0)), false)
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.at(lp);
                 let h = self.hit(x, y);
                 let d = self.down.take();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 match (h, d) {
                     (Some(Hit::App(i)), Some(Hit::App(j))) if i == j => {
                         // (a second click on the same app soon after: open with it)
@@ -1129,7 +1138,7 @@ impl Picker {
                     (Some(a), Some(b)) if a == b => self.answer(a),
                     _ => {}
                 }
-                self.draw(gfx);
+                self.tick();
                 (Some(LRESULT(0)), false)
             }
             _ => (None, false),

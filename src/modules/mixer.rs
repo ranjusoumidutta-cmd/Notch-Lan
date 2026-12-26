@@ -180,7 +180,8 @@ impl Module for Mixer {
             self.asked = Some(now);
             self.send(ui.bus, Cmd::Scan);
         }
-        let t = now.saturating_duration_since(self.opened).as_secs_f32();
+        // (Windows' animation effects off: the rows are simply there)
+        let t = if crate::anim::still() { 9.0 } else { now.saturating_duration_since(self.opened).as_secs_f32() };
         let a0 = ui.p.alpha;
         let mut busy = false;
 

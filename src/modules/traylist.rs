@@ -692,11 +692,7 @@ impl TrayList {
         let mut hits: Vec<Rect> = Vec::new();
         let mut fb_hits: Vec<(Rect, usize)> = Vec::new();
         if all.is_empty() {
-            ui.empty_state(
-                area,
-                Icon::Grid,
-                if scanning { "Looking for tray icons..." } else { "No tray icons found" },
-            );
+            ui.empty_state(area, Icon::Grid, if scanning { "Looking for tray icons…" } else { "No tray icons found" });
         } else {
             let used = all.len().min(cols);
             let x0 = area.x + (area.w - (used as f32 * (TILE + GAP) - GAP)) * 0.5;
@@ -762,7 +758,7 @@ impl TrayList {
         ui.p.icon(Icon::Grid, Rect::new(head.x + 2.0, head.cy() - 9.0, 18.0, 18.0), palette::TEXT_DIM);
         let text = match (&note, scanning) {
             (Some(n), _) => truncate_chars(n, 44),
-            (None, true) => "Looking for tray icons...".to_string(),
+            (None, true) => "Looking for tray icons…".to_string(),
             (None, false) if all.is_empty() => "Tray".to_string(),
             (None, false) => format!("{} tray icons: click to open, right-click for the menu", all.len()),
         };

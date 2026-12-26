@@ -819,7 +819,8 @@ pub fn scroll_x(ui: &mut Ui, area: Rect, content_w: f32, tag: &str) -> f32 {
 
 /// A calm empty state: an icon floating gently on a softly breathing halo, and one line below.
 pub fn empty(ui: &mut Ui, r: Rect, icon: Icon, msg: &str) {
-    let t = crate::ui::epoch_secs() * 1.4;
+    let still = crate::anim::still();
+    let t = if still { 0.0 } else { crate::ui::epoch_secs() * 1.4 };
     let (bob, breath) = (t.sin() * 2.2, 0.5 + 0.5 * t.sin());
     let (cx, cy) = (r.cx(), r.cy() - 18.0);
     ui.p.fill_circle(cx, cy + bob * 0.4, 25.0 + 2.5 * breath, Color::white(0.035 + 0.02 * breath));
@@ -832,7 +833,7 @@ pub fn empty(ui: &mut Ui, r: Rect, icon: Icon, msg: &str) {
     );
     // only keeps frames coming while the pointer is on the page, so an open notch left alone
     // settles and costs nothing
-    if ui.hovered(r) {
+    if !still && ui.hovered(r) {
         ui.animate_slow();
     }
 }
@@ -867,7 +868,9 @@ pub fn scroll_rows(ui: &mut Ui, area: Rect, off: &mut f32, content_h: f32, pitch
     let tug = KICK.with(|k| {
         k.borrow()
             .get(&key)
-            .filter(|(_, at)| ui.now.saturating_duration_since(*at) < Duration::from_millis(150))
+            .filter(|(_, at)| {
+                !crate::anim::still() && ui.now.saturating_duration_since(*at) < Duration::from_millis(150)
+            })
             .map_or(0.0, |(v, _)| *v)
     });
     let bump = ui.glide(gkey(tag, 3), tug);

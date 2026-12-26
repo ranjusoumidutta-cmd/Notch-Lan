@@ -301,6 +301,8 @@ pub struct Res {
     shadow_sq: Option<ID2D1Bitmap1>,
     /// p554: a wide, soft shadow (the launcher's), filled inside
     shadow_wide: Option<ID2D1Bitmap1>,
+    /// The soft shade behind small words on clear glass (see `Painter::shade`).
+    text_shade: Option<ID2D1Bitmap1>,
     /// Tessellated shapes kept on the GPU (see `Painter::fill_cached`).
     realizations: std::cell::RefCell<HashMap<(RKey, u8), (ID2D1GeometryRealization, u64)>>,
     /// Glass rims worked out once per corner (see `Painter::glass_rim`): the picture, its size, where its middle is,
@@ -496,6 +498,7 @@ impl Res {
                 shadow: None,
                 shadow_sq: None,
                 shadow_wide: None,
+                text_shade: None,
                 realizations: std::cell::RefCell::new(HashMap::new()),
                 bevels: std::cell::RefCell::new(HashMap::new()),
                 frost: None,
@@ -721,6 +724,8 @@ fn flip_grey(c: Color) -> Color {
 enum ClipRec {
     Rect(D2D_RECT_F, Matrix3x2),
     Layer(ID2D1Geometry, D2D_RECT_F, Matrix3x2),
+    /// The box, and how far in from its top and its bottom it fades out (see `Painter::push_fade_clip`).
+    Fade(Rect, f32, f32, Matrix3x2),
 }
 
 fn rf(r: Rect) -> D2D_RECT_F {
@@ -778,6 +783,8 @@ pub struct Painter<'a> {
     /// p592: how much smoothing those corners get (1 = full, as before; 0 = a plain round corner). A window can draw
     /// with less (Siri's panel and window: half).
     pub smoothing: f32,
+    /// How dark the soft shade behind small light words is (0: none). For words that lie straight on clear glass.
+    pub shade: f32,
     /// p565: the clips in force, oldest first.
     clips: std::cell::RefCell<Vec<ClipRec>>,
 }
@@ -787,7 +794,8 @@ thread_local! {
     static POINTER: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
 }
 
-/// The window drawing now says where the pointer is (its own coordinates), or None.
+/// The window drawing now says where the pointer is (its own coordinates), or None. Said after `Host::begin_draw`, which
+/// forgets what the window drawn before said.
 pub fn set_pointer(p: Option<(f32, f32)>) {
     POINTER.with(|c| c.set(p));
 }
@@ -818,6 +826,7 @@ impl<'a> Painter<'a> {
             // p593: every painter draws smooth corners, at the smoothing measured from the user's icon
             smooth: true,
             smoothing: SMOOTHING,
+            shade: 0.0,
             clips: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -957,6 +966,58 @@ impl<'a> Painter<'a> {
     pub fn push_geo_clip(&self, g: &ID2D1Geometry, bounds: Rect) {
         self.push_layer(g, rf(bounds));
         self.clips.borrow_mut().push(ClipRec::Layer(g.clone(), rf(bounds), self.now_transform()));
+    }
+
+    /// Draw only inside `r`, softly: what is drawn until `pop_round_clip` fades out over the first `top` and the last
+    /// `bot` of it (0: a plain edge), as content fades where it runs under a bar. False (nothing clipped, do not pop)
+    /// when it cannot be made.
+    pub fn push_fade_clip(&self, r: Rect, top: f32, bot: f32) -> bool {
+        if !self.fade_layer(r, top, bot) {
+            return false;
+        }
+        self.clips.borrow_mut().push(ClipRec::Fade(r, top, bot, self.now_transform()));
+        true
+    }
+
+    /// The layer of `push_fade_clip` (made in the drawing's transform now).
+    fn fade_layer(&self, r: Rect, top: f32, bot: f32) -> bool {
+        if r.h < 1.0 {
+            return false;
+        }
+        let (a, b) = ((top / r.h).clamp(0.0, 0.5), 1.0 - (bot / r.h).clamp(0.0, 0.5));
+        // (eased in and out, so neither end of a fade shows as a line)
+        const EASE: [f32; 5] = [0.0, 0.156, 0.5, 0.844, 1.0];
+        let mut stops = [D2D1_GRADIENT_STOP::default(); 10];
+        for (i, v) in EASE.iter().enumerate() {
+            let u = i as f32 / 4.0;
+            let (vt, vb) = (if a > 0.0 { *v } else { 1.0 }, if b < 1.0 { *v } else { 1.0 });
+            stops[i] = D2D1_GRADIENT_STOP { position: a * u, color: d2c(Color::black(vt)) };
+            stops[9 - i] = D2D1_GRADIENT_STOP { position: 1.0 - (1.0 - b) * u, color: d2c(Color::black(vb)) };
+        }
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, r.y), endPoint: v2(0.0, r.bottom()) };
+        unsafe {
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return false;
+            };
+            let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return false };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rf(r),
+                geometricMask: ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(Some(brush.into())),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&params, None::<&ID2D1Layer>);
+            let _ = ManuallyDrop::into_inner(params.opacityBrush);
+        }
+        true
     }
 
     pub fn pop_round_clip(&self) {
@@ -1504,7 +1565,44 @@ impl<'a> Painter<'a> {
                     self.draw_layout(&l, r.x + dx, r.y + dy, halo);
                 }
             }
+            if self.shade > 0.0 && style.size <= SHADE_MAX && style.color.r.min(style.color.g).min(style.color.b) > 0.7
+            {
+                self.text_shade(&l, r, style);
+            }
             self.draw_layout(&l, r.x, r.y, style.color);
+        }
+    }
+
+    /// The soft shade behind one line (or block) of small light words: darkest under the words, gone a few points past them, so
+    /// it never shows as a shape of its own. One small picture, its middle drawn out to the words' width.
+    fn text_shade(&mut self, l: &TextLayout, r: Rect, style: &TextStyle) {
+        if self.res.text_shade.is_none() {
+            self.res.text_shade = make_text_shade(&self.res.dc);
+        }
+        let Some(bmp) = &self.res.text_shade else { return };
+        let at = |a: Align, from: f32, room: f32, size: f32| match a {
+            Align::Start => from,
+            Align::Center => from + (room - size) * 0.5,
+            Align::End => from + room - size,
+        };
+        let (w, h) = (l.width.min(r.w), l.height);
+        let (x, y) = (at(style.align, r.x, r.w, w), at(style.valign, r.y, r.h, h));
+        let (px, py) = (style.size * 1.2, style.size * 0.8);
+        let cap = px + (w * 0.5).min(style.size * 0.5);
+        let n = SHADE_N as f32;
+        let xs = [x - px, x - px + cap, x + w + px - cap, x + w + px];
+        let from = [0.0, n * 0.5 - 0.5, n * 0.5 + 0.5, n];
+        // (fainter words need it as much: only words fading in or out bring it with them)
+        let opacity = self.shade * (style.color.a * 2.0).min(1.0) * self.alpha;
+        for i in 0..3 {
+            if xs[i + 1] - xs[i] <= 0.01 {
+                continue;
+            }
+            let d = D2D_RECT_F { left: xs[i], top: y - py, right: xs[i + 1], bottom: y + h + py };
+            let s = D2D_RECT_F { left: from[i], top: 0.0, right: from[i + 1], bottom: n };
+            unsafe {
+                self.dc.DrawBitmap(bmp, Some(&d), opacity, D2D1_INTERPOLATION_MODE_LINEAR, Some(&s), None);
+            }
         }
     }
 
@@ -2193,6 +2291,21 @@ impl<'a> Painter<'a> {
         // (Settings -> "Glass: rim glow": the glow into the glass, lit as the rim)
         let lp = (r.cx() + dir.0 * 10_000.0, r.cy() + dir.1 * 10_000.0);
         self.rim_glow(r, radius, &GLOW_LIGHT, true, Some(lp), k.clamp(0.5, 1.0));
+        // (the light turns smoothly as it follows the pointer: between two of the kept directions both are drawn, each by its
+        // share. It went round in 32 steps, and a straight edge lost half its light from one step to the next. At rest the light
+        // stands exactly on a direction: one is drawn)
+        let turn = dir.1.atan2(dir.0) / std::f32::consts::TAU * 32.0;
+        let (s0, t) = (turn.floor(), turn - turn.floor());
+        if t < 0.97 {
+            self.glass_rim_step(r, radius, if t > 0.03 { a * (1.0 - t) } else { a }, s0 as i32);
+        }
+        if t > 0.03 {
+            self.glass_rim_step(r, radius, if t < 0.97 { a * t } else { a }, s0 as i32 + 1);
+        }
+    }
+
+    /// `glass_rim` with the light from one of its 32 kept directions, `a` strong.
+    fn glass_rim_step(&self, r: Rect, radius: f32, a: f32, step: i32) {
         let sc = self.scale.max(0.5);
         let budget = r.w.min(r.h) * 0.5;
         let rad = radius.min(budget).max(0.0);
@@ -2218,7 +2331,6 @@ impl<'a> Painter<'a> {
             ((0.1 * rad + 1.0).clamp(1.5, 4.0).min(budget * 0.8).max(1.0) * sc * 2.0).round() / 2.0
         };
         let q = |v: f32| (v * 4.0).round().max(0.0) as u32;
-        let step = (dir.1.atan2(dir.0) / std::f32::consts::TAU * 32.0).round() as i32;
         let ang = step as f32 / 32.0 * std::f32::consts::TAU;
         let key = (
             q(rad_px),
@@ -2370,7 +2482,7 @@ impl<'a> Painter<'a> {
             for c in held.iter().rev() {
                 match c {
                     ClipRec::Rect(..) => self.dc.PopAxisAlignedClip(),
-                    ClipRec::Layer(..) => self.dc.PopLayer(),
+                    ClipRec::Layer(..) | ClipRec::Fade(..) => self.dc.PopLayer(),
                 }
             }
         }
@@ -2386,6 +2498,15 @@ impl<'a> Painter<'a> {
                     ClipRec::Layer(g, b, t) => {
                         self.dc.SetTransform(t);
                         self.push_layer(g, *b);
+                    }
+                    ClipRec::Fade(r, top, bot, t) => {
+                        self.dc.SetTransform(t);
+                        if !self.fade_layer(*r, *top, *bot) {
+                            // (something has to be there to pop: a plain edge)
+                            if let Some(g) = self.path(|b| b.rounded_rect(*r, 0.0, true)) {
+                                self.push_layer(&g, rf(*r));
+                            }
+                        }
                     }
                 }
             }
@@ -3459,6 +3580,44 @@ fn lens_map(w: u32, h: u32, ox: f32, oy: f32, dr: f32) -> Vec<u8> {
         }
     }
     px
+}
+
+/// The app's one blue for a surface that carries white words (a main button, a chosen row): at rest, under the pointer and held
+/// down. White on them is 4.6, 5.4 and 6.9 to 1; it only ever gets darker, so the words never get harder to read.
+pub const WORDS_BLUE: Color = Color::rgba(0.0, 0.443, 0.925, 1.0);
+pub const WORDS_BLUE_LIT: Color = Color::rgba(0.0, 0.40, 0.85, 1.0);
+pub const WORDS_BLUE_HELD: Color = Color::rgba(0.0, 0.34, 0.73, 1.0);
+
+/// How dark the shade behind small words on clear glass is: over a white page it brings them from about 3.8:1 to 4.5:1.
+pub const TEXT_SHADE: f32 = 0.14;
+/// The largest words that get it (points); larger ones stand out enough by their size.
+const SHADE_MAX: f32 = 18.0;
+/// How many pixels wide and tall its picture is.
+const SHADE_N: usize = 32;
+
+/// The soft shade's picture: full in the middle, falling smoothly to nothing at every side.
+fn make_text_shade(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
+    let mut px = vec![0u8; SHADE_N * SHADE_N * 4];
+    let half = SHADE_N as f32 * 0.5;
+    let fall = |i: usize| {
+        let t = ((half - (i as f32 + 0.5 - half).abs()) / half).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for y in 0..SHADE_N {
+        for x in 0..SHADE_N {
+            px[(y * SHADE_N + x) * 4 + 3] = (fall(x) * fall(y) * 255.0).round() as u8;
+            // premultiplied black
+        }
+    }
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: ManuallyDrop::new(None),
+    };
+    let size = D2D_SIZE_U { width: SHADE_N as u32, height: SHADE_N as u32 };
+    unsafe { dc.CreateBitmap(size, Some(px.as_ptr() as *const _), (SHADE_N * 4) as u32, &props).ok() }
 }
 
 /// p554: the wide shadow's corner radius and fall (DIPs; its picture is one pixel per DIP).

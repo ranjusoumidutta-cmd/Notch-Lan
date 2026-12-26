@@ -29,6 +29,7 @@ use windows::UI::Composition::Compositor;
 
 use crate::gfx::{Gfx, Icon, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
+use crate::quick::{Glide, Rest};
 use crate::switcher::Win;
 use crate::util::{Color, Rect};
 
@@ -37,8 +38,11 @@ const T_ANIM: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// A picture of a window is ready.
 const WM_SHOT: u32 = WM_APP + 7;
-/// Seconds the grid takes to open (and to close again).
-const OPEN_SECS: f32 = 0.30;
+/// The pace of the grid opening (nearly there after 0.22 s) and closing (all the way back after 0.32 s).
+const OPEN_W: f32 = 22.0;
+const CLOSE_W: f32 = 24.0;
+/// How long a window that was told to close is waited for (seconds), before its picture is as the others again.
+const CLOSING_SECS: f32 = 3.0;
 /// Space around the grid, the strip under each window for its name, and the gap between windows (dips).
 const SIDE: f32 = 70.0;
 const TOP: f32 = 64.0;
@@ -52,11 +56,6 @@ const ASSUMED: (f32, f32) = (960.0, 600.0);
 /// Pure helpers (no Windows in here).
 mod logic {
     use crate::util::Rect;
-
-    pub fn ease_out(t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
-        1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
-    }
 
     pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
         a + (b - a) * t
@@ -143,8 +142,19 @@ struct Item {
     /// Where the window really is, and where the grid puts it (dips, from the screen's corner).
     from: Rect,
     to: Rect,
+    /// Its place in the grid now (it glides to `to` when the others make room).
+    at: Rect,
     /// Glow under the pointer, 0..1.
     hov: f32,
+    /// It was told to close then; it stays, dimmed, until it is really gone.
+    closing: Option<Instant>,
+}
+
+/// What the pointer can press.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Tile(isize),
+    Cross(isize),
 }
 
 type Slot = Arc<Mutex<Vec<(isize, ImageData)>>>;
@@ -161,7 +171,16 @@ pub struct Mission {
     /// The screen in dips.
     size: (f32, f32),
     /// 0 = windows where they are, 1 = the grid.
-    anim: f32,
+    anim: Glide,
+    /// The window that was picked (it flies back in front of the others).
+    front: Option<isize>,
+    /// What the button went down on, and the cross under the pointer.
+    press: Option<Part>,
+    hot: Option<isize>,
+    /// Where the pointer lay when the grid opened.
+    rest: Rest,
+    /// Windows' animations are off: the grid fades instead of flying.
+    still: bool,
     items: Vec<Item>,
     sel: usize,
     mouse: (f32, f32),
@@ -189,7 +208,12 @@ impl Mission {
             scale: 1.0,
             win_px: (0, 0, 0, 0),
             size: (0.0, 0.0),
-            anim: 0.0,
+            anim: Glide::at(0.0),
+            front: None,
+            press: None,
+            hot: None,
+            rest: Rest::default(),
+            still: false,
             items: Vec::new(),
             sel: 0,
             mouse: (-1.0, -1.0),
@@ -282,7 +306,10 @@ impl Mission {
             .into_iter()
             .zip(froms)
             .zip(spots)
-            .map(|((win, from), t)| Item { win, from, to: Rect::new(t.x + SIDE, t.y + TOP, t.w, t.h), hov: 0.0 })
+            .map(|((win, from), t)| {
+                let to = Rect::new(t.x + SIDE, t.y + TOP, t.w, t.h);
+                Item { win, from, to, at: to, hov: 0.0, closing: None }
+            })
             .collect();
         self.shots.clear();
         if self.icons.len() > 96 {
@@ -290,11 +317,16 @@ impl Mission {
         }
         self.sel = 0;
         self.mouse = (-1.0, -1.0);
+        self.front = None;
+        self.press = None;
+        self.hot = None;
+        self.rest = Rest::here();
+        self.still = crate::quick::still();
         let again = self.visible;
         self.open = true;
         self.visible = true;
         if !again {
-            self.anim = 0.0;
+            self.anim = Glide::at(0.0);
         }
         // the pictures, one after the other, on a thread of their own
         self.cancel.store(true, Ordering::Relaxed);
@@ -326,6 +358,7 @@ impl Mission {
             return;
         }
         self.open = false;
+        self.press = None;
         self.cancel.store(true, Ordering::Relaxed);
         self.kick();
     }
@@ -358,12 +391,10 @@ impl Mission {
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.05);
         self.last_tick = Instant::now();
         let goal = if self.open { 1.0 } else { 0.0 };
-        let step = dt / OPEN_SECS;
-        let mut busy = false;
-        if (self.anim - goal).abs() > 0.0005 {
-            self.anim = if self.anim < goal { (self.anim + step).min(goal) } else { (self.anim - step).max(goal) };
-            busy = true;
-        }
+        // it goes on from where it is, as fast as it was going: closing it while it opens never jumps
+        let mut busy = self.anim.step(goal, dt, if self.open { OPEN_W } else { CLOSE_W }, 0.004);
+        busy |= self.watch_closing();
+        let k = if self.still { 1.0 } else { 1.0 - (-dt * 14.0).exp() };
         let m = self.mouse;
         for (i, it) in self.items.iter_mut().enumerate() {
             let on = self.open && (i == self.sel || it.to.contains(m.0, m.1));
@@ -373,6 +404,14 @@ impl Mission {
                 busy = true;
             } else {
                 it.hov = goal;
+            }
+            // the others glide into the room a closed window leaves
+            let d = [it.to.x - it.at.x, it.to.y - it.at.y, it.to.w - it.at.w, it.to.h - it.at.h];
+            if d.iter().any(|d| d.abs() > 0.3) {
+                it.at = lerp_rect(it.at, it.to, k);
+                busy = true;
+            } else {
+                it.at = it.to;
             }
         }
         // a few icons per step, so opening never waits for them
@@ -411,43 +450,109 @@ impl Mission {
         self.items.iter().position(|i| i.to.contains(x, y))
     }
 
-    /// The cross of a window's corner.
+    /// The cross of a window's corner: all of it can be pressed, the half outside the window too.
     fn cross(r: Rect) -> Rect {
-        Rect::centered(r.x + 4.0, r.y + 4.0, 24.0, 24.0)
+        Rect::centered(r.x + 4.0, r.y + 4.0, 28.0, 28.0)
+    }
+
+    /// The cross under a point (every window has one at its corner, shown while the pointer is on the window).
+    fn cross_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.items.iter().position(|i| i.closing.is_none() && Self::cross(i.to).contains(x, y))
+    }
+
+    fn part_at(&self, x: f32, y: f32) -> Option<Part> {
+        let id = |i: usize| self.items[i].win.hwnd;
+        self.cross_at(x, y).map(|i| Part::Cross(id(i))).or_else(|| self.at(x, y).map(|i| Part::Tile(id(i))))
     }
 
     fn pick(&mut self, i: usize) {
         let Some(it) = self.items.get(i) else { return };
         let h = it.win.hwnd;
+        self.front = Some(h);
         self.hide();
         crate::sys::activate_window(h);
     }
 
+    /// Ask a window to close, as its own cross would. Its picture stays, dimmed, until the window is really gone: it may
+    /// want to know first whether to save.
     fn close_window(&mut self, i: usize) {
-        if i >= self.items.len() {
+        let Some(it) = self.items.get_mut(i) else { return };
+        if it.closing.is_some() {
             return;
         }
-        let it = self.items.remove(i);
+        it.closing = Some(Instant::now());
         unsafe {
             let _ = PostMessageW(Some(HWND(it.win.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+        self.kick();
+    }
+
+    /// The windows that were told to close: gone ones leave the grid; one that asks something (whether to save) comes to
+    /// the front with its question. True while one is still waited for.
+    fn watch_closing(&mut self) -> bool {
+        if !self.open || !self.items.iter().any(|i| i.closing.is_some()) {
+            return false;
+        }
+        let mut gone = Vec::new();
+        let mut asks = None;
+        for it in self.items.iter_mut() {
+            let Some(since) = it.closing else { continue };
+            let h = HWND(it.win.hwnd as *mut _);
+            unsafe {
+                if !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() {
+                    gone.push(it.win.hwnd);
+                    continue;
+                }
+                let box_ = GetLastActivePopup(h);
+                if box_ != h && !box_.is_invalid() && IsWindowVisible(box_).as_bool() && !IsWindowEnabled(h).as_bool() {
+                    asks = Some((it.win.hwnd, box_.0 as isize));
+                }
+            }
+            if since.elapsed().as_secs_f32() > CLOSING_SECS {
+                it.closing = None;
+            }
+        }
+        if let Some((win, question)) = asks {
+            self.front = Some(win);
+            self.hide();
+            crate::sys::activate_window(question);
+            return true;
+        }
+        for h in gone {
+            self.remove(h);
+        }
+        self.open && self.items.iter().any(|i| i.closing.is_some())
+    }
+
+    /// A window is gone: the rest take the room.
+    fn remove(&mut self, h: isize) {
+        let Some(i) = self.items.iter().position(|i| i.win.hwnd == h) else { return };
+        self.items.remove(i);
+        self.hot = None;
         if self.items.is_empty() {
             self.hide();
             return;
         }
-        // the rest take the room
         let sizes: Vec<(f32, f32)> = self.items.iter().map(|i| (i.from.w, i.from.h)).collect();
         let (sw, sh) = self.size;
         let spots = grid(&sizes, sw - 2.0 * SIDE, sh - TOP - BOTTOM, GAP, LABEL);
         for (it, t) in self.items.iter_mut().zip(spots) {
             it.to = Rect::new(t.x + SIDE, t.y + TOP, t.w, t.h);
         }
+        if i < self.sel {
+            self.sel -= 1;
+        }
         self.sel = self.sel.min(self.items.len() - 1);
         self.kick();
     }
 
-    fn key(&mut self, vk: u16) {
+    fn key(&mut self, vk: u16, held: bool) {
         let n = self.items.len();
+        // the keyboard leads now: the window under a pointer that lies still is not lit up as well
+        self.rest = Rest::here();
+        self.mouse = (-1.0, -1.0);
+        self.hot = None;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         const ESC: u16 = VK_ESCAPE.0;
         const ENTER: u16 = VK_RETURN.0;
         const RIGHT: u16 = VK_RIGHT.0;
@@ -456,12 +561,18 @@ impl Mission {
         const UP: u16 = VK_UP.0;
         const DOWN: u16 = VK_DOWN.0;
         const DEL: u16 = VK_DELETE.0;
+        const SPACE: u16 = VK_SPACE.0;
+        const HOME: u16 = VK_HOME.0;
+        const END: u16 = VK_END.0;
         match vk {
             ESC => self.hide(),
-            ENTER => {
+            ENTER | SPACE => {
                 let i = self.sel;
                 self.pick(i);
             }
+            TAB if n > 0 && shift => self.sel = (self.sel + n - 1) % n,
+            HOME if n > 0 => self.sel = 0,
+            END if n > 0 => self.sel = n - 1,
             RIGHT | TAB if n > 0 => self.sel = (self.sel + 1) % n,
             LEFT if n > 0 => self.sel = (self.sel + n - 1) % n,
             DOWN | UP if n > 0 => {
@@ -483,7 +594,8 @@ impl Mission {
                     self.sel = i;
                 }
             }
-            DEL if n > 0 => {
+            // (a held key closes one window, not all of them)
+            DEL if n > 0 && !held => {
                 let i = self.sel;
                 self.close_window(i);
             }
@@ -512,7 +624,7 @@ impl Mission {
                 Some(LRESULT(0))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN if self.open => {
-                self.key(wp.0 as u16);
+                self.key(wp.0 as u16, (lp.0 >> 30) & 1 != 0);
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE if self.open => {
@@ -528,9 +640,14 @@ impl Mission {
                         let _ = TrackMouseEvent(&mut t);
                     }
                 }
+                if self.rest.resting() {
+                    return Some(LRESULT(0));
+                }
                 let (x, y) = pos(self);
                 self.mouse = (x, y);
-                if let Some(i) = self.at(x, y) {
+                let cross = self.cross_at(x, y);
+                self.hot = cross.map(|i| self.items[i].win.hwnd);
+                if let Some(i) = cross.or_else(|| self.at(x, y)) {
                     self.sel = i;
                 }
                 self.kick();
@@ -539,16 +656,37 @@ impl Mission {
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 self.mouse = (-1.0, -1.0);
+                self.hot = None;
+                self.press = None;
                 self.kick();
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN if self.open => {
+                let (x, y) = pos(self);
+                self.press = self.part_at(x, y);
+                self.draw(gfx);
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP if self.open => {
                 let (x, y) = pos(self);
-                match self.at(x, y) {
-                    Some(i) if Self::cross(self.items[i].to).contains(x, y) => self.close_window(i),
-                    Some(i) => self.pick(i),
+                let (press, part) = (self.press.take(), self.part_at(x, y));
+                let find = |s: &Self, h: isize| s.items.iter().position(|i| i.win.hwnd == h);
+                match part {
+                    // (let go somewhere else than where the button went down: nothing happens)
+                    _ if part != press => {}
+                    Some(Part::Cross(h)) => {
+                        if let Some(i) = find(self, h) {
+                            self.close_window(i);
+                        }
+                    }
+                    Some(Part::Tile(h)) => {
+                        if let Some(i) = find(self, h) {
+                            self.pick(i);
+                        }
+                    }
                     None => self.hide(),
                 }
+                self.draw(gfx);
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP if self.open => {
@@ -586,20 +724,30 @@ impl Mission {
                 return;
             }
         };
-        let e = ease_out(self.anim);
+        let e = self.anim.x.clamp(0.0, 1.0);
+        // (Windows' animations off: everything is in its place at once and fades)
+        let fly = if self.still { 1.0 } else { e };
         let scale = self.scale;
         {
-            let Self { res, items, shots, icons, sel, size, .. } = &mut *self;
+            let Self { res, items, shots, icons, sel, size, front, press, hot, still, .. } = &mut *self;
+            let still = *still;
+            // the window in front is drawn last, as on the screen, and the one that was picked over all of them
+            let top = front.and_then(|h| items.iter().position(|i| i.win.hwnd == h));
+            let order = (0..items.len()).rev().filter(|&i| Some(i) != top).chain(top);
             let mut p = Painter::new(dc, gfx, res, scale, 0.0, 0.0);
             p.clear();
             p.alpha = 1.0;
             p.fill_rect(Rect::new(0.0, 0.0, size.0, size.1), Color::rgba(0.02, 0.03, 0.06, 0.62 * e));
-            for (i, it) in items.iter().enumerate() {
-                let lift = it.hov * 0.035;
-                let base = lerp_rect(it.from, it.to, e);
+            for i in order {
+                let it = &items[i];
+                let down = *press == Some(Part::Tile(it.win.hwnd));
+                let lift = if down || still { 0.0 } else { it.hov * 0.035 };
+                let base = lerp_rect(it.from, it.at, fly);
                 let r = Rect::centered(base.cx(), base.cy(), base.w * (1.0 + lift), base.h * (1.0 + lift));
                 let on = i == *sel;
-                p.alpha = 0.35 + 0.65 * e;
+                // (a window that is closing is dimmed until it is gone)
+                let dim = if it.closing.is_some() { 0.40 } else { 1.0 };
+                p.alpha = if still { e } else { 0.35 + 0.65 * e } * dim;
                 p.shadow(r, TILE_R, 0.55 * e);
                 match shots.get(&it.win.hwnd) {
                     Some(img) => p.image(img, r, TILE_R, 1.0),
@@ -612,10 +760,13 @@ impl Mission {
                     }
                 }
                 let lw = 1.0 + it.hov * 2.0;
+                if down {
+                    p.fill_rounded(r, TILE_R, Color::black(0.18));
+                }
                 let rim = if on { Color::rgba(0.45, 0.68, 1.0, 0.95) } else { Color::white(0.18) };
                 p.stroke_rounded(r.inset(lw * 0.5), TILE_R - lw * 0.5, lw, rim);
                 // the name under the window, with the program's icon in front
-                p.alpha = e * e;
+                p.alpha = e * e * dim;
                 let ly = r.bottom() + 8.0;
                 let title = if it.win.title.is_empty() { it.win.app() } else { it.win.title.clone() };
                 let ic = icons.get(&it.win.exe).and_then(|o| o.as_ref());
@@ -633,21 +784,38 @@ impl Mission {
                 }
                 p.pop_clip();
                 // the cross to close it, while the pointer is on it
-                if it.hov > 0.02 {
+                if it.hov > 0.02 && it.closing.is_none() {
                     p.alpha = e * it.hov;
                     let c = Self::cross(r);
-                    p.fill_circle(c.cx(), c.cy(), 11.0, Color::rgba(0.10, 0.10, 0.12, 0.92));
+                    // (lighter under the pointer, darker while it is pressed)
+                    let g = if *press == Some(Part::Cross(it.win.hwnd)) {
+                        0.02
+                    } else if *hot == Some(it.win.hwnd) {
+                        0.34
+                    } else {
+                        0.10
+                    };
+                    p.fill_circle(c.cx(), c.cy(), 12.0, Color::white(0.55));
+                    p.fill_circle(c.cx(), c.cy(), 11.0, Color::rgba(g, g, g + 0.02, 1.0));
                     p.icon(Icon::Close, Rect::centered(c.cx(), c.cy(), 12.0, 12.0), Color::white(0.95));
                 }
             }
-            p.alpha = e * 0.45;
-            let hint = if items.is_empty() {
-                "No open windows"
+            p.alpha = e;
+            if items.is_empty() {
+                let (cx, cy) = (size.0 * 0.5, size.1 * 0.5);
+                let st = TextStyle::new(20.0, Color::white(0.96)).semibold().center();
+                p.text("No Open Windows", Rect::new(cx - 200.0, cy - 26.0, 400.0, 28.0), &st);
+                let st = TextStyle::new(13.0, Color::white(0.92)).center();
+                p.text("Click anywhere or press Esc to go back", Rect::new(cx - 200.0, cy + 6.0, 400.0, 20.0), &st);
             } else {
-                "Click a window to open it  \u{b7}  \u{2715} closes it  \u{b7}  Esc goes back"
-            };
-            let st = TextStyle::new(12.0, Color::white(1.0)).center();
-            p.text(hint, Rect::new(0.0, size.1 - 46.0, size.0, 20.0), &st);
+                // on a dark capsule, so it reads over whatever lies behind (10:1 over white)
+                let hint = "Click a window to open it  \u{b7}  \u{2715} closes it  \u{b7}  Esc goes back";
+                let st = TextStyle::new(12.0, Color::white(0.92)).center();
+                let (tw, _) = p.measure(hint, &st);
+                let cap = Rect::centered(size.0 * 0.5, size.1 - 35.0, tw + 28.0, 26.0);
+                p.fill_rounded(cap, 13.0, Color::rgba(0.07, 0.07, 0.09, 0.60));
+                p.text(hint, cap, &st);
+            }
         }
         if let Err(err) = self.host.end_draw() {
             crate::log!("mission: end_draw failed: {err}");

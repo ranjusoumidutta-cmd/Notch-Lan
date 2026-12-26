@@ -493,7 +493,7 @@ impl Module for Ai {
         let footer = Rect::new(r.x, r.bottom() - FOOTER_H, r.w, FOOTER_H);
         let area = Rect::new(r.x, body_top, r.w, (footer.y - body_top - 4.0).max(0.0));
         if let Some(err) = self.error.clone() {
-            let es = TextStyle::new(12.5, palette::RED).wrap().top();
+            let es = TextStyle::new(12.5, palette::RED_TEXT).wrap().top();
             self.text_h = ui.p.measure_wrapped(&err, &es, area.w - 8.0);
             ui.p.text(&err, Rect::new(area.x + 4.0, area.y + 4.0, area.w - 8.0, area.h), &es);
         } else if let Some(turn) = self.response_text().cloned() {

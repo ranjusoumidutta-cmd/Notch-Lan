@@ -5,12 +5,29 @@
 use super::Key;
 use crate::gfx::{Painter, TextStyle};
 use crate::sys::clip;
-use crate::ui::{rect_key, Ui};
+use crate::ui::{rect_key, stop, StopKind, Ui};
 use crate::util::{palette, Color, Rect, SendHwnd};
 
 // ---------------------------------------------------------------------------
 // Text field
 // ---------------------------------------------------------------------------
+
+/// A box's hint: grey, and still readable (4.8:1 or more in dark and light).
+const HINT: Color = Color::white(0.56);
+
+/// How lit the caret after `before` is: it fades softly out and in where the window keeps a clock for it, and stands
+/// still elsewhere and while Windows' animations are off.
+fn caret_light(before: &str, all: &str) -> f32 {
+    if crate::ui::still() {
+        return 1.0;
+    }
+    let t = crate::ui::caret_clock(0x5E77, &format!("{before}|{all}"));
+    if crate::ui::wake_in(crate::ui::caret_wait_ms(t)) {
+        crate::ui::caret_level(t)
+    } else {
+        1.0
+    }
+}
 
 pub struct TextField {
     chars: Vec<char>,
@@ -139,11 +156,12 @@ impl TextField {
         if ui.hovered(r) {
             ui.hot = true;
         }
+        stop(r, 8.0, StopKind::Text);
         let clicked = ui.clicked(r);
         let st = TextStyle::new(size, palette::TEXT);
         let shown: String = if self.masked { "•".repeat(self.chars.len()) } else { self.text() };
         if shown.is_empty() {
-            ui.p.text(hint, r, &st.color(palette::TEXT_FAINT));
+            ui.p.text(hint, r, &st.color(HINT));
         }
         let before: String =
             if self.masked { "•".repeat(self.caret) } else { self.chars[..self.caret].iter().collect() };
@@ -162,7 +180,8 @@ impl TextField {
             ui.p.text(&shown, Rect::new(r.x - shift, r.y, tw + 20.0, r.h), &st);
         }
         if focused {
-            ui.p.fill_rect(Rect::new(r.x + cx - shift, r.cy() - size * 0.6, 1.6, size * 1.2), Color::white(0.95));
+            let a = caret_light(&before, &shown);
+            ui.p.fill_rect(Rect::new(r.x + cx - shift, r.cy() - size * 0.6, 1.6, size * 1.2), Color::white(0.95 * a));
         }
         ui.p.pop_clip();
         clicked
@@ -177,12 +196,13 @@ impl TextField {
         if ui.hovered(r) {
             ui.hot = true;
         }
+        stop(r, radius, StopKind::Text);
         let clicked = ui.clicked(r);
         let tr = r.inset_xy((radius * 0.75).clamp(10.0, 18.0), 0.0);
         let st = TextStyle::new(13.0, palette::TEXT);
         let shown: String = if self.masked { "•".repeat(self.chars.len()) } else { self.text() };
         if shown.is_empty() {
-            ui.p.text(hint, tr, &st.color(palette::TEXT_FAINT));
+            ui.p.text(hint, tr, &st.color(HINT));
         }
         let before: String =
             if self.masked { "•".repeat(self.caret) } else { self.chars[..self.caret].iter().collect() };
@@ -197,7 +217,8 @@ impl TextField {
             ui.p.text(&shown, Rect::new(tr.x - shift, tr.y, tw + 20.0, tr.h), &st);
         }
         if focused {
-            ui.p.fill_rect(Rect::new(tr.x + cx - shift, r.cy() - 8.0, 1.6, 16.0), Color::white(0.95));
+            let a = caret_light(&before, &shown);
+            ui.p.fill_rect(Rect::new(tr.x + cx - shift, r.cy() - 8.0, 1.6, 16.0), Color::white(0.95 * a));
         }
         ui.p.pop_clip();
         clicked
@@ -236,10 +257,11 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     }
     // the knob turns into glass while it is held and for a moment after each flip, then settles back into white
     let since = flip_age(key, on);
-    if since < 0.7 {
+    let still = crate::ui::still();
+    if since < 0.7 && !still {
         ui.animate();
     }
-    let lift_to = if ui.pressed(r) || since < 0.32 { 1.0 } else { 0.0 };
+    let lift_to = if ui.pressed(r) || (since < 0.32 && !still) { 1.0 } else { 0.0 };
     let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.22, 1.0);
     // the track as it looks under the glass (its colour over the dark panel)
     let under = crate::gfx::flipped(Color::rgba(0.27, 0.27, 0.29, 1.0)).lerp(on_col, t);
@@ -250,6 +272,7 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     let behind = if flip { Color::white(1.0) } else { PANEL_BEHIND };
     glass_knob(ui.p, track, pos, lift, under, (32.0 * k, track.h - 4.0 * k), 2.0 * k, behind);
     crate::gfx::set_grey_flip(flip);
+    stop(track, trr, StopKind::Press);
     ui.clicked(r)
 }
 
@@ -270,7 +293,7 @@ fn flip_age(key: u64, on: bool) -> f32 {
         if e.0 != on {
             *e = (on, Some(std::time::Instant::now()));
         }
-        e.1.map_or(9.0, |a| a.elapsed().as_secs_f32())
+        e.1.filter(|_| !crate::anim::still()).map_or(9.0, |a| a.elapsed().as_secs_f32())
     })
 }
 
@@ -371,6 +394,9 @@ const JELLY_HOLD: f32 = 0.11;
 /// it is dragged back it stays squeezed (down to half as wide); once it stops, or is let go, it springs back to its shape
 /// and wobbles like jelly.
 fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
+    if crate::anim::still() {
+        return (1.0, 1.0);
+    }
     let key = ((track.y * 4.0).round() as i64) * 1_000_000 + (track.x * 4.0).round() as i64;
     let now = std::time::Instant::now();
     let shape = |d: f32| (1.0 + d, 1.0 / (1.0 + d).max(0.4).sqrt());
@@ -675,6 +701,7 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
         ui.p.fill_rounded(pill, (r.h - 4.0) * 0.5, Color::white(if flip { 1.0 } else { 0.95 }));
         crate::gfx::set_grey_flip(flip);
     }
+    stop(r, r.h * 0.5, StopKind::Pick(labels.len(), selected));
     let mut hit = None;
     for (i, label) in labels.iter().enumerate() {
         let seg = Rect::new(r.x + i as f32 * w, r.y, w, r.h);
@@ -684,7 +711,8 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
         }
         let near = if pos.is_some() { (1.0 - (slide - i as f32).abs()).clamp(0.0, 1.0) } else { 0.0 };
         if hover && near < 0.5 {
-            ui.p.fill_rounded(seg.inset(2.0), (r.h - 4.0) * 0.5, Color::white(0.08));
+            let c = Color::white(if ui.pressed(seg) { 0.14 } else { 0.08 });
+            ui.p.fill_rounded(seg.inset(2.0), (r.h - 4.0) * 0.5, c);
         }
         let fg = crate::gfx::flipped(palette::TEXT_DIM).lerp(palette::INK, near);
         crate::gfx::set_grey_flip(false);
@@ -697,27 +725,62 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
     hit
 }
 
-/// Apple's Liquid Glass slider across `r`: a thin track filled in blue up to the value and a white capsule knob
-/// that lifts into a glass lens while it is dragged. While the button is held the knob follows the mouse; the new
-/// value (0..1) is returned once, when the button is released, so callers can write it to the config without
-/// spamming the file.
-pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
-    let track = Rect::new(r.x + 14.0, r.cy() - 3.0, (r.w - 28.0).max(8.0), 6.0);
-    let at = |mx: f32| ((mx - track.x) / track.w).clamp(0.0, 1.0);
-    let mut shown = frac.clamp(0.0, 1.0);
-    let held = ui.pressed(r);
-    let hk = rect_key(r, "slider-hold");
-    if held {
-        if let Some((mx, _)) = ui.input.mouse {
-            shown = at(mx);
+thread_local! {
+    /// The slider the pointer took hold of (it follows the pointer until the button is let go, wherever that goes).
+    static DRAGGED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The track of a slider drawn across `r`, and where on it (0 - 1) an x is.
+fn slider_track(r: Rect) -> Rect {
+    Rect::new(r.x + 14.0, r.cy() - 3.0, (r.w - 28.0).max(8.0), 6.0)
+}
+
+/// The x of the place `v` (0 - 1) on a slider drawn across `r`.
+pub fn slider_x(r: Rect, v: f32) -> f32 {
+    let t = slider_track(r);
+    t.x + t.w * v.clamp(0.0, 1.0)
+}
+
+/// Is the slider across `r` held by the pointer now?
+fn slider_held(ui: &Ui, r: Rect) -> bool {
+    let key = rect_key(r, "slider-hold");
+    let Some((dx, dy)) = ui.input.down else { return false };
+    if !r.contains(dx, dy) {
+        return false;
+    }
+    if DRAGGED.with(|d| d.get()) != Some(key) && ui.pressed(r) {
+        DRAGGED.with(|d| d.set(Some(key)));
+    }
+    DRAGGED.with(|d| d.get()) == Some(key)
+}
+
+/// What the slider across `r` shows now: the pointer's place while it is held, else its value. For the words beside
+/// it, which then change with it.
+pub fn slider_shown(ui: &Ui, r: Rect, frac: f32) -> f32 {
+    match ui.input.mouse {
+        Some((mx, _)) if slider_held(ui, r) => {
+            let t = slider_track(r);
+            ((mx - t.x) / t.w).clamp(0.0, 1.0)
         }
+        _ => held_value(rect_key(r, "slider-hold"), frac.clamp(0.0, 1.0)),
+    }
+}
+
+/// Apple's Liquid Glass slider across `r`: a thin track filled in blue up to the value and a white capsule knob
+/// that lifts into a glass lens while it is dragged. While the button is held the knob follows the mouse (also when
+/// it strays off the slider); the new value (0..1) is returned once, when the button is released, so callers can
+/// write it to the config without spamming the file.
+pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
+    let track = slider_track(r);
+    let at = |mx: f32| ((mx - track.x) / track.w).clamp(0.0, 1.0);
+    let held = slider_held(ui, r);
+    let hk = rect_key(r, "slider-hold");
+    let shown = slider_shown(ui, r, frac);
+    if held {
         hold_value(hk, shown);
         ui.animate();
-    } else {
-        // (let go, it stays there until the settings have the new value)
-        shown = held_value(hk, shown);
     }
-    if ui.hovered(r) {
+    if ui.hovered(r) || held {
         ui.hot = true;
     }
     let lift = ui.spring(rect_key(r, "slider-lift"), if held { 1.0 } else { 0.0 }, 0.22, 1.0);
@@ -729,15 +792,18 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
     crate::gfx::set_grey_flip(false);
     glass_slider(ui.p, track, shown, lift, GLASS_BLUE, rest, (26.0, 18.0), behind);
     crate::gfx::set_grey_flip(flip);
-    if ui.clicked(r) {
-        let v = ui.input.click.map(|(_, (ux, _))| at(ux));
-        if let Some(v) = v {
-            hold_value(hk, v);
-        }
-        v
-    } else {
-        None
+    stop(r, 12.0, StopKind::Slide(shown));
+    let clicked = ui.clicked(r);
+    let (press, release) = ui.input.click?;
+    let mine = DRAGGED.with(|d| d.get()) == Some(hk) && r.contains(press.0, press.1);
+    if !(clicked || mine) {
+        return None;
     }
+    DRAGGED.with(|d| d.set(None));
+    ui.fx.redraw = true;
+    let v = at(release.0);
+    hold_value(hk, v);
+    Some(v)
 }
 
 /// Selectable chip: filled with the accent when `on`, with an optional
@@ -749,6 +815,8 @@ pub fn chip(ui: &mut Ui, r: Rect, label: &str, on: bool, badge: Option<usize>, _
     }
     let bg = if on {
         Color::white(if hover { 1.0 } else { 0.94 })
+    } else if ui.pressed(r) {
+        Color::white(0.15)
     } else if hover {
         Color::white(0.10)
     } else {
@@ -764,6 +832,7 @@ pub fn chip(ui: &mut Ui, r: Rect, label: &str, on: bool, badge: Option<usize>, _
         ui.p.fill_circle(b.cx(), b.cy(), 8.0, Color::black(0.14));
         ui.p.text(&n.to_string(), b, &TextStyle::new(10.5, palette::INK).semibold().center());
     }
+    stop(r, 10.0, StopKind::Press);
     ui.clicked(r)
 }
 

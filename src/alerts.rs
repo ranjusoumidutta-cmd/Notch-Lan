@@ -42,7 +42,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use windows::core::{w, BOOL, PCWSTR, PWSTR};
+use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_USE_HOSTBACKDROPBRUSH,
@@ -59,9 +59,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
-use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle};
+use crate::anim::lerp;
+use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle, WORDS_BLUE, WORDS_BLUE_HELD, WORDS_BLUE_LIT};
 use crate::host::Host;
 use crate::util::{Color, Rect};
+
+pub(crate) mod plan;
 
 const CLASS: PCWSTR = w!("DynamicNotch.Alert");
 /// A dialog box opened, or closed (Windows' own numbers).
@@ -73,23 +76,35 @@ const T_ANIM: usize = 1;
 const T_WATCH: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// The card's width, the room round it for its shadow, its corners (dips).
-const CARD_W: f32 = 260.0;
+/// p605: something about the box changed (its keyboard focus, a button, its words, the window in front).
+const WM_SYNC: u32 = WM_APP + 0x25;
+/// Windows' own numbers: another window came to the front; the keyboard moved, or a button's state changed; words
+/// changed.
+const FRONT: u32 = 0x0003;
+const FOCUS: u32 = 0x8005;
+const STATE: u32 = 0x800A;
+const NAME: u32 = 0x800C;
+
+/// The marks of a box that reads from right to left (its words, or all of it).
+const RTL: isize = (WS_EX_RTLREADING.0 | WS_EX_LAYOUTRTL.0) as isize;
+
+/// The room round the card for its shadow (dips).
 const MARGIN: f32 = 28.0;
-const CARD_R: f32 = 24.0;
-const PAD: f32 = 18.0;
-const ICON: f32 = 58.0;
-const BTN_H: f32 = 30.0;
-const BTN_GAP: f32 = 8.0;
-/// How long it takes to come in and to go (seconds).
-const IN_S: f32 = 0.20;
-const OUT_S: f32 = 0.14;
+/// The words: the title, the message under it, the caption over them.
+const TITLE_PT: f32 = 13.5;
+const BODY_PT: f32 = 12.0;
+const HEAD_PT: f32 = 11.0;
 
 /// Settings -> `[general] mac_alerts`: on unless turned off.
 static ON: AtomicBool = AtomicBool::new(false);
 static HOOK: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
 /// p577: the second watch (a window appeared)
 static HOOK2: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
+
+/// p605: programs whose boxes ask who you are or whether an app may change the PC: never replaced, whatever is in them.
+/// (Windows shows most of them where no app can reach; this is the rule all the same.)
+const NEVER: [&str; 7] =
+    ["consent.exe", "logonui.exe", "winlogon.exe", "lsass.exe", "credentialuibroker.exe", "credwiz.exe", "rdpsign.exe"];
 
 /// p578: what Windows' accessibility reader found in a task dialog: its lines of words and its buttons' names
 type TaskRead = Result<(Vec<String>, Vec<String>), String>;
@@ -99,6 +114,8 @@ static TASK_READS: std::sync::Mutex<Vec<(isize, TaskRead)>> = std::sync::Mutex::
 
 /// p578: what `read_box` found
 struct Read {
+    /// p605: the box's caption, where it says more than the app's name (a small line over the title)
+    head: String,
     title: String,
     body: String,
     btns: Vec<Btn>,
@@ -110,8 +127,14 @@ struct Btn {
     id: i32,
     hwnd: isize,
     label: String,
+    /// the box's own main button as it opened
     primary: bool,
-    cancel: bool,
+    /// p605: it can be pressed now (a box may hold a button back for a moment)
+    on: bool,
+    /// p605: its name says that something will be lost
+    danger: bool,
+    /// p605: where in its name its access letter is (Alt and that letter press it)
+    letter: Option<usize>,
 }
 
 struct Alert {
@@ -121,9 +144,12 @@ struct Alert {
     /// the Windows box this stands for, and its own extended style (given back if it has to show again)
     orig: isize,
     orig_ex: isize,
+    /// the words, and where everything is (worked out again only when the words, the buttons or the screen change)
+    head: String,
     title: String,
     body: String,
     btns: Vec<Btn>,
+    plan: plan::Plan,
     icon: Option<ImageData>,
     scale: f32,
     /// the window's size (dips)
@@ -131,19 +157,189 @@ struct Alert {
     h: f32,
     hot: Option<usize>,
     down: Option<usize>,
+    /// p605: the card is held: where the pointer was, and the window, when it was picked up
+    drag: Option<((i32, i32), (i32, i32))>,
     tracking: bool,
-    born: Instant,
-    /// set once a button was pressed (or the box went away): it fades out
-    leaving: Option<Instant>,
-    shown: bool,
+    motion: Motion,
     dark: bool,
-    /// where the buttons are (dips, in the window)
-    hits: Vec<Rect>,
+    /// p605: how each button looks now, on its way to how it should
+    looks: Vec<Look>,
+    /// when the looks last moved, and whether frames are being asked for
+    last: Instant,
+    ticking: bool,
+    /// p605: the button Return presses now, the one with the keyboard's focus once the keyboard has moved it, whether the
+    /// box is the window in front (else the keys go elsewhere), and whether Alt is held (the letters show)
+    main: Option<usize>,
+    ring: Option<usize>,
+    focus0: isize,
+    front: bool,
+    letters: bool,
+    /// the words scrolled (dips), and where to
+    scroll: f32,
+    scroll_to: f32,
+    /// the box's words changed: they are read again at the next look
+    stale: bool,
+    /// Windows' notices about this box while it is open
+    hooks: [isize; 2],
     /// p578: a task dialog (pressed with its own message)
     task: bool,
-    /// p578: when a button of a task dialog was pressed (the alert waits to see the box close), and whether the
-    /// button itself was pressed too
+    /// p578: when a button was pressed (the alert waits to see the box close), and whether a task dialog's button
+    /// itself was pressed too
     pressed: Option<(Instant, usize, bool)>,
+}
+
+/// p605: an alert's coming and going: it fades in as it grows the last bit to its size, and fades out where it is. It can
+/// turn round at any moment without a jump. With Windows' animations off it only fades.
+pub(crate) struct Motion {
+    born: Instant,
+    /// when it began to go, and how it looked then
+    left: Option<(Instant, f32, f32)>,
+    still: bool,
+}
+
+impl Motion {
+    pub(crate) fn new() -> Self {
+        Self { born: Instant::now(), left: None, still: !crate::winset::animations() }
+    }
+    /// It comes in from now (what was made ready before it shows takes nothing from it).
+    pub(crate) fn start(&mut self) {
+        self.born = Instant::now();
+    }
+    pub(crate) fn leave(&mut self) {
+        if self.left.is_none() {
+            let (a, s, _) = self.now();
+            self.left = Some((Instant::now(), a, s));
+        }
+    }
+    pub(crate) fn leaving(&self) -> bool {
+        self.left.is_some()
+    }
+    /// How solid it is (0 - 1), its size (1: its own), and whether it still moves.
+    pub(crate) fn now(&self) -> (f32, f32, bool) {
+        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+        if let Some((at, a, s)) = self.left {
+            let t = (at.elapsed().as_secs_f32() / if self.still { 0.12 } else { 0.18 }).min(1.0);
+            let e = smooth(t);
+            return (a * (1.0 - e), if self.still { 1.0 } else { lerp(s, s * 0.975, e) }, t < 1.0);
+        }
+        let t = self.born.elapsed().as_secs_f32();
+        if self.still {
+            return (smooth((t / 0.12).min(1.0)), 1.0, t < 0.12);
+        }
+        // (a spring that does not run past its mark)
+        let w = std::f32::consts::TAU / 0.32;
+        let far = (1.0 + w * t) * (-w * t).exp();
+        if far < 0.004 && t > 0.16 {
+            return (1.0, 1.0, false);
+        }
+        (smooth((t / 0.16).min(1.0)), 1.0 - 0.06 * far, true)
+    }
+}
+
+/// How a button looks: under the pointer, held down, the main one, with the keyboard's focus (each 0 - 1).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Look {
+    pub lit: f32,
+    pub held: f32,
+    pub main: f32,
+    pub ring: f32,
+}
+
+impl Look {
+    /// `dt` seconds nearer to `to`; true while it still moves.
+    pub(crate) fn step(&mut self, to: Look, dt: f32) -> bool {
+        let mut moving = false;
+        for (v, t, tau) in [
+            (&mut self.lit, to.lit, 0.045),
+            (&mut self.held, to.held, 0.03),
+            (&mut self.main, to.main, 0.06),
+            (&mut self.ring, to.ring, 0.04),
+        ] {
+            *v = lerp(t, *v, (-dt / tau).exp());
+            if (*v - t).abs() < 0.01 {
+                *v = t;
+            } else {
+                moving = true;
+            }
+        }
+        moving
+    }
+}
+
+/// The card of an alert (and of the "Open with" picker): its shadow, its glass and its edge.
+pub(crate) fn draw_card(p: &mut Painter, card: Rect, rad: f32, dark: bool) {
+    p.shadow(card, rad, if dark { 0.55 } else { 0.30 });
+    // (p605: more of its own colour than before (it was 56 %), so that small words read over any screen behind it; the
+    // live blur still shows through; dark, more again: over a white window red words need it)
+    p.fill_rounded(
+        card,
+        rad,
+        if dark { Color::rgba(0.12, 0.12, 0.13, 0.86) } else { Color::rgba(0.98, 0.98, 0.99, 0.76) },
+    );
+    // a breath of light at the top of the glass, and a fine edge
+    if let Some(g) = p.path(|b| b.smooth_rounded_rect(card, rad)) {
+        p.fill_geometry_vgrad(
+            &g,
+            card.y,
+            card.bottom(),
+            &[(0.0, Color::white(if dark { 0.06 } else { 0.25 })), (0.35, Color::white(0.0)), (1.0, Color::white(0.0))],
+        );
+    }
+    // p595: dark, the Control Center's rim (its light would not show on a light card)
+    if dark {
+        crate::menubar::cc_rim(p, card, rad);
+    } else {
+        p.stroke_rounded(card.inset(0.5), rad - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.10));
+    }
+}
+
+/// The words' colours on the card: the title's, and the message's.
+pub(crate) fn inks(dark: bool) -> (Color, Color) {
+    if dark {
+        (Color::white(0.95), Color::white(0.78))
+    } else {
+        (Color::black(0.88), Color::black(0.70))
+    }
+}
+
+/// p605: a push button of an alert or of the picker, in every state: at rest, under the pointer, held, the main one
+/// (blue: Return presses it), with the keyboard's focus (a ring round it), not to be pressed now (faint).
+pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bool, danger: bool, dark: bool) {
+    let was = p.alpha;
+    if !on {
+        p.alpha *= 0.40;
+    }
+    let rad = (r.h * 0.5).min(plan::BTN_H * 0.5);
+    let plain = |a: f32| if dark { Color::white(a) } else { Color::black(a) };
+    let (rest, lit, held) = if dark { (0.14, 0.05, 0.06) } else { (0.07, 0.04, 0.05) };
+    // (white on each of these blues is 4.5 to 1 or better)
+    let blue = WORDS_BLUE.lerp(WORDS_BLUE_LIT, k.lit).lerp(WORDS_BLUE_HELD, k.held);
+    p.fill_rounded(r, rad, plain(rest + lit * k.lit + held * k.held).lerp(blue, k.main));
+    if dark {
+        // p595: the Control Center's rim on every button
+        crate::menubar::cc_rim(p, r, rad);
+    } else if k.main > 0.01 {
+        // (the glass's own light along the top of the blue)
+        p.stroke_rounded(r.inset(0.5), rad - 0.5, 1.0, Color::white(0.18 * k.main));
+    }
+    if k.ring > 0.01 {
+        // (it closes in on the button as it comes)
+        let d = 2.5 + 2.0 * (1.0 - k.ring);
+        p.stroke_rounded(r.expand(d), rad + d, 3.0, Color::rgba(0.16, 0.56, 1.0, 0.75 * k.ring));
+    }
+    let ink = match (danger, dark) {
+        (true, true) => Color::rgba(1.0, 0.82, 0.80, 1.0),
+        (true, false) => Color::rgba(0.60, 0.0, 0.05, 1.0),
+        (false, true) => Color::white(0.95),
+        (false, false) => Color::black(0.86),
+    };
+    let st = TextStyle::new(13.0, ink.lerp(Color::white(1.0), k.main)).medium().center();
+    if r.h > plan::BTN_H + 0.5 {
+        p.text(label, r.inset_xy(14.0, 0.0), &st.wrap());
+    } else {
+        p.text(label, r, &st);
+    }
+    p.alpha = was;
 }
 
 thread_local! {
@@ -156,6 +352,51 @@ thread_local! {
     static READING: RefCell<Vec<(isize, Instant)>> = const { RefCell::new(Vec::new()) };
     /// p579: boxes made invisible as they appeared, before their alert is ready (and their old style)
     static EARLY: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
+    /// p605: the watch for the window in front (only while an alert is open)
+    static FRONT_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// p605: Windows' notices while an alert is open: another window came to the front, or in the box itself the keyboard
+/// moved, a button changed, or the words did. Each alert it is about looks at its box again.
+unsafe extern "system" fn box_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if hwnd.is_invalid() || !(event == FRONT || (FOCUS..=NAME).contains(&event)) {
+        return;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) }.0 as isize;
+    // (while an alert is busy drawing, its own look at the box a moment later finds the change)
+    let to: Vec<isize> = ALERTS.with(|a| {
+        a.try_borrow().map_or(Vec::new(), |a| {
+            a.iter().filter(|al| event == FRONT || al.orig == root).map(|al| al.hwnd.0 as isize).collect()
+        })
+    });
+    for h in to {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as _)), WM_SYNC, WPARAM(event as usize), LPARAM(0));
+        }
+    }
+}
+
+/// p605: the watch for the window in front runs while there is an alert, and stops with the last one.
+fn watch_front() {
+    let any = ALERTS.with(|a| a.try_borrow().map(|a| !a.is_empty()).unwrap_or(true));
+    let now = FRONT_HOOK.with(|c| c.get());
+    unsafe {
+        if any && now == 0 {
+            let hook = SetWinEventHook(FRONT, FRONT, None, Some(box_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+            FRONT_HOOK.with(|c| c.set(hook.0 as isize));
+        } else if !any && now != 0 {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(now as _));
+            FRONT_HOOK.with(|c| c.set(0));
+        }
+    }
 }
 
 /// p579: show again every Windows box this app made invisible that is still open (at start, after a crash, and
@@ -251,6 +492,8 @@ unsafe extern "system" fn dlg_event(
     if event == DLG_END {
         gone(h);
         release(h);
+        // (its number may be another box's next: that one is looked at afresh)
+        NOTED.with(|n| n.borrow_mut().retain(|x| *x != h));
         return;
     }
     if !ON.load(Ordering::Relaxed) {
@@ -328,11 +571,9 @@ fn release(orig: isize) {
 fn gone(orig: isize) {
     ALERTS.with(|a| {
         if let Ok(mut a) = a.try_borrow_mut() {
-            for al in a.iter_mut().filter(|al| al.orig == orig && al.leaving.is_none()) {
-                al.leaving = Some(Instant::now());
-                unsafe {
-                    SetTimer(Some(al.hwnd), T_ANIM, 15, None);
-                }
+            for al in a.iter_mut().filter(|al| al.orig == orig) {
+                al.motion.leave();
+                al.tick();
             }
         }
     });
@@ -344,9 +585,13 @@ fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// A control's text, asked of its own app (so it works across apps; nothing if the app does not answer quickly).
-fn text_of(h: HWND) -> String {
-    let mut buf = vec![0u16; 2048];
+/// The longest message read (p605: a longer one is left as Windows draws it, never cut short).
+const MOST: usize = 16 * 1024;
+
+/// A control's text, asked of its own app (so it works across apps). p605: None if the app does not answer quickly or
+/// the text is longer than is read here, so that no part of a message is ever lost.
+fn text_of(h: HWND) -> Option<String> {
+    let mut buf = vec![0u16; MOST];
     let mut got = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -360,10 +605,25 @@ fn text_of(h: HWND) -> String {
         )
     };
     if ok.0 == 0 {
-        return String::new();
+        return None;
     }
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(0).min(buf.len());
-    String::from_utf16_lossy(&buf[..n])
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (n + 1 < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
+}
+
+/// The words in a window's title bar.
+fn caption_of(h: HWND) -> String {
+    let n = unsafe { GetWindowTextLengthW(h) }.max(0) as usize;
+    let mut buf = vec![0u16; n + 1];
+    let got = unsafe { GetWindowTextW(h, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..got])
+}
+
+/// The name of the program that owns window `h`, without its ending.
+fn app_name(h: HWND) -> String {
+    exe_path(h)
+        .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default()
 }
 
 /// A button's words without Windows' underline marks ("&Yes" -> "Yes").
@@ -383,6 +643,28 @@ fn plain(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// Where in a button's plain name its access letter is ("&Yes" -> 0).
+fn letter_of(s: &str) -> Option<usize> {
+    let s = s.trim_start();
+    let mut out = 0;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '&' {
+            match it.peek() {
+                Some('&') => {
+                    out += 1;
+                    it.next();
+                }
+                Some(n) if n.is_alphanumeric() => return Some(out),
+                _ => {}
+            }
+            continue;
+        }
+        out += c.len_utf8();
+    }
+    None
+}
+
 unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
     let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
     v.push(h);
@@ -395,12 +677,17 @@ fn read_box(h: HWND) -> Result<Read, String> {
     if class_of(h) != "#32770" || !unsafe { IsWindowVisible(h) }.as_bool() {
         return Err(String::new());
     }
+    if NEVER.contains(&exe_name(h).to_ascii_lowercase().as_str()) {
+        return Err("it asks who you are or for permission: always Windows' own".into());
+    }
     let mut kids: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumChildWindows(Some(h), Some(collect), LPARAM(&mut kids as *mut _ as isize));
     }
     let mut btns = Vec::new();
-    let mut texts: Vec<(i32, String)> = Vec::new();
+    // (each piece of words, and where it is: top, left, height)
+    let mut texts: Vec<(String, i32, i32, i32)> = Vec::new();
+    let room = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) }.max(96) as i32;
     // p578: a task dialog's drawn panel (its words are read another way)
     let mut task: Option<isize> = None;
     for k in kids {
@@ -410,6 +697,11 @@ fn read_box(h: HWND) -> Result<Read, String> {
         let class = class_of(k).to_ascii_lowercase();
         let style = unsafe { GetWindowLongW(k, GWL_STYLE) } as u32;
         let id = unsafe { GetDlgCtrlID(k) };
+        let mut kr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(k, &mut kr);
+        }
+        let (kw, kh) = (kr.right - kr.left, kr.bottom - kr.top);
         match class.as_str() {
             "button" => {
                 // push buttons only (a tick box or a choice means it is more than a message: left alone)
@@ -417,20 +709,36 @@ fn read_box(h: HWND) -> Result<Read, String> {
                 if kind > 1 {
                     return Err(format!("it has a tick box or a choice in it (button kind {kind})"));
                 }
-                let label = plain(&text_of(k));
+                let raw = text_of(k).unwrap_or_default();
+                let label = plain(&raw);
+                let letter = letter_of(&raw).filter(|i| *i < label.len());
                 if label.is_empty() {
                     return Err(format!("a button with no words (id {id}), or its app did not answer"));
                 }
-                btns.push(Btn { id, hwnd: k.0 as isize, label, primary: kind == 1, cancel: false });
+                let on = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(k) }.as_bool();
+                let danger = plan::danger(&label);
+                btns.push(Btn { id, hwnd: k.0 as isize, label, primary: kind == 1, on, danger, letter });
             }
             "static" => {
-                // (a picture: the box's icon)
-                if style & 0x1F == 3 || style & 0x1F == 0x0E {
+                let kind = style & 0x1F;
+                // (a picture: the box's icon; p605: a bigger one is part of what the box shows)
+                if kind == 3 || kind == 0x0E || kind == 0x0F {
+                    if kw.max(kh) > room {
+                        return Err("it has a picture in it, not only words and buttons".into());
+                    }
                     continue;
                 }
-                let t = text_of(k);
+                // p605: (words its app draws by itself cannot be read)
+                if kind == 0x0D && kw > 2 && kh > 2 {
+                    return Err("it has a part its app draws itself".into());
+                }
+                let Some(t) = text_of(k) else {
+                    return Err("some of its words could not be read, or are very long".into());
+                };
+                // (a single & marks a letter, unless the box says it is an &)
+                let t = if style & 0x80 == 0 { plain(&t) } else { t };
                 if !t.trim().is_empty() {
-                    texts.push((id, t));
+                    texts.push((t, kr.top, kr.left, kh));
                 }
             }
             // p578: a task dialog's drawn panel, and the holders of its buttons
@@ -442,11 +750,7 @@ fn read_box(h: HWND) -> Result<Read, String> {
             "ctrlnotifysink" => {}
             _ => {
                 // p577: a piece with no size on screen is passed over; anything else is more than a message
-                let mut kr = RECT::default();
-                unsafe {
-                    let _ = GetWindowRect(k, &mut kr);
-                }
-                if kr.right - kr.left <= 2 || kr.bottom - kr.top <= 2 {
+                if kw <= 2 || kh <= 2 {
                     continue;
                 }
                 return Err(format!("it has a '{}' in it, not only words and buttons", class_of(k)));
@@ -456,44 +760,52 @@ fn read_box(h: HWND) -> Result<Read, String> {
     if btns.is_empty() || btns.len() > 4 || (texts.is_empty() && task.is_none()) {
         return Err(format!("{} buttons and {} lines of words", btns.len(), texts.len()));
     }
-    // the message: Windows' message boxes keep it in the control numbered 0xFFFF, else the longest text
-    let msg = texts
-        .iter()
-        .find(|(id, _)| *id == 0xFFFF)
-        .or_else(|| texts.iter().max_by_key(|(_, t)| t.len()))
-        .map(|(_, t)| t.clone())
-        .unwrap_or_default();
-    // the main button: the box's default one, else the usual answers
+    if texts.len() > 12 {
+        return Err(format!("{} lines of words, more than a message has", texts.len()));
+    }
+    if task.is_some() {
+        // p605: (its buttons are told apart by their names)
+        for (i, b) in btns.iter().enumerate() {
+            if btns[..i].iter().any(|o| o.label.eq_ignore_ascii_case(&b.label)) {
+                return Err(format!("two of its buttons are called '{}'", b.label));
+            }
+        }
+    }
+    // p605: every line of words is kept, as it reads on the box: from the top, and pieces side by side on one line
+    // (it was the longest one only)
+    texts.sort_by_key(|(_, top, left, _)| (*top, *left));
+    let mut msg = String::new();
+    let mut line: Option<(i32, i32)> = None;
+    for (t, top, _, hh) in &texts {
+        match line {
+            None => {}
+            Some((y, lh)) if (top - y).abs() * 2 < lh.min(*hh) => msg.push(' '),
+            Some(_) => msg.push('\n'),
+        }
+        if line.is_none_or(|(y, lh)| (top - y).abs() * 2 >= lh.min(*hh)) {
+            line = Some((*top, *hh));
+        }
+        msg.push_str(t.trim());
+    }
+    // the main button: the box's default one (p605: with none, the one Windows answers Return with)
     if !btns.iter().any(|b| b.primary) {
-        if let Some(b) = btns.iter_mut().find(|b| matches!(b.id, 1 | 6 | 4 | 10 | 11)) {
+        if let Some(b) = btns.iter_mut().find(|b| b.id == 1) {
             b.primary = true;
-        } else if let Some(b) = btns.first_mut() {
+        } else if let [b] = btns.as_mut_slice() {
             b.primary = true;
         }
     }
-    for b in btns.iter_mut() {
-        b.cancel = !b.primary && matches!(b.id, 2 | 7 | 3);
-    }
-    // macOS's order: side by side the main button on the right; stacked, the main one on top, Cancel last
-    if btns.len() <= 2 {
-        btns.sort_by_key(|b| b.primary);
+    let ids: Vec<i32> = btns.iter().map(|b| b.id).collect();
+    let order = plan::order(&ids, btns.iter().position(|b| b.primary));
+    let mut from: Vec<Option<Btn>> = btns.into_iter().map(Some).collect();
+    let btns: Vec<Btn> = order.into_iter().filter_map(|i| from[i].take()).collect();
+    let (title, body) = plan::split(&msg);
+    let (head, title, body) = if task.is_some() {
+        (caption_of(h), title, body)
     } else {
-        btns.sort_by_key(|b| (!b.primary, b.cancel));
-    }
-    let caption = {
-        let n = unsafe { GetWindowTextLengthW(h) }.max(0) as usize;
-        let mut buf = vec![0u16; n + 1];
-        let got = unsafe { GetWindowTextW(h, &mut buf) }.max(0) as usize;
-        String::from_utf16_lossy(&buf[..got])
+        plan::words(&caption_of(h), title, body, &app_name(h))
     };
-    // as macOS: the first part of the message in bold, the rest under it in grey
-    let msg = msg.replace("\r\n", "\n");
-    let (title, body) = match msg.split_once("\n\n") {
-        Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
-        None => (msg.trim().to_string(), String::new()),
-    };
-    let title = if title.is_empty() { caption } else { title };
-    Ok(Read { title, body, btns, task })
+    Ok(Read { head, title, body, btns, task })
 }
 
 /// p578: read a task dialog's drawn panel with Windows' accessibility reader (on a thread of its own: it asks the
@@ -541,6 +853,10 @@ fn read_task(panel: isize) -> TaskRead {
                         continue;
                     }
                     50000 /* button */ => {
+                        // p605: (a button on the screen that says nothing cannot be offered: the box stays)
+                        if name.is_empty() && !el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                            return Err("it has a button with no words in it".into());
+                        }
                         btns.push(name);
                         continue;
                     }
@@ -572,7 +888,9 @@ fn read_task(panel: isize) -> TaskRead {
 }
 
 /// p580: press the button called `label` in box `dlg` as a screen reader does (Windows' accessibility reader).
-fn invoke_button(dlg: isize, label: &str) -> Result<(), String> {
+/// p605: it must be the very button `bh`: the same window, or in the same place. The X in the box's title bar is called
+/// "Close" too, and gives the app another answer than a Close button does.
+fn invoke_button(dlg: isize, bh: isize, label: &str) -> Result<(), String> {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
@@ -596,10 +914,20 @@ fn invoke_button(dlg: isize, label: &str) -> Result<(), String> {
             let all = root.FindAll(TreeScope_Descendants, &cond).map_err(|x| e("no buttons were found", x))?;
             let n = all.Length().unwrap_or(0);
             let want = plain(label);
+            let mut at = RECT::default();
+            let _ = GetWindowRect(HWND(bh as _), &mut at);
             for i in 0..n {
                 let Ok(el) = all.GetElement(i) else { continue };
                 let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
                 if !plain(&name).eq_ignore_ascii_case(&want) {
+                    continue;
+                }
+                let own = el.CurrentNativeWindowHandle().map(|h| h.0 as isize).unwrap_or(0) == bh;
+                let same = el.CurrentBoundingRectangle().is_ok_and(|r| {
+                    let near = |a: i32, b: i32| (a - b).abs() <= 6;
+                    near(r.left, at.left) && near(r.top, at.top) && near(r.right, at.right) && near(r.bottom, at.bottom)
+                });
+                if !own && !same {
                     continue;
                 }
                 let inv: IUIAutomationInvokePattern = el
@@ -674,11 +1002,11 @@ fn task_words(lines: Vec<String>, names: Vec<String>, btns: &[Btn]) -> Result<(S
     let mut it = out.into_iter();
     let title = it.next().unwrap_or_default();
     let body: Vec<String> = it.collect();
-    let mut body = body.join("\n");
-    if body.chars().count() > 1200 {
-        body = body.chars().take(1200).collect::<String>() + "…";
+    // p605: (all of it: a long one scrolls; one line alone is parted as a message box's is)
+    if body.is_empty() {
+        return Ok(plan::split(&title));
     }
-    Ok((title, body))
+    Ok((title, body.join("\n")))
 }
 
 /// p577: the program that owns window `h` (its full path).
@@ -796,7 +1124,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
     if ALERTS.with(|a| a.borrow().iter().any(|al| al.orig == orig)) {
         return;
     }
-    let Read { mut title, mut body, btns, task } = match read_box(oh) {
+    let Read { mut head, mut title, mut body, btns, task } = match read_box(oh) {
         Ok(b) => b,
         Err(why) => {
             if !why.is_empty() {
@@ -852,8 +1180,15 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
             }
             Some(Ok((lines, names))) => match task_words(lines, names, &btns) {
                 Ok((t, b)) => {
-                    title = t;
-                    body = b;
+                    // p605: (words the box has outside its panel are kept too)
+                    let more = [std::mem::take(&mut title), std::mem::take(&mut body)].join("\n");
+                    let more = more.trim();
+                    let b = if more.is_empty() || t.contains(more) || b.contains(more) {
+                        b
+                    } else {
+                        [b.as_str(), more].join("\n").trim().to_string()
+                    };
+                    (head, title, body) = plan::words(&head, t, b, &app_name(oh));
                 }
                 Err(why) => {
                     note_skip(orig, &why);
@@ -871,12 +1206,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
     unsafe {
         let _ = GetWindowRect(oh, &mut wr);
     }
-    let scale = unsafe {
-        let mon = MonitorFromWindow(oh, MONITOR_DEFAULTTONEAREST);
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (dx as f32 / 96.0).max(0.5)
-    };
+    let scale = scale_at(oh);
     // (p579: most boxes were already made invisible as they appeared)
     let early = EARLY.with(|e| {
         let mut e = e.borrow_mut();
@@ -886,7 +1216,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         note_skip(orig, "Windows would not let it be hidden (an app running as administrator?)");
         return;
     };
-    let (w, h) = (CARD_W + 2.0 * MARGIN, 220.0 + 2.0 * MARGIN);
+    let (w, h) = (plan::WIDTHS[0] + 2.0 * MARGIN, 220.0 + 2.0 * MARGIN);
     let made = create_window().and_then(|hwnd| {
         let host = Host::new_shared(hwnd, gfx, (w * scale).ceil() as i32, (h * scale).ceil() as i32, comp)?;
         let res = Res::new(gfx)?;
@@ -902,74 +1232,361 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         if task.is_some() { "newer-style box" } else { "box" },
         exe_name(oh)
     );
+    let name = [head.as_str(), title.as_str(), body.as_str()].join(" ");
     let mut al = Alert {
         hwnd,
         host,
         res,
         orig,
         orig_ex,
+        head,
         title,
         body,
+        looks: vec![Look::default(); btns.len()],
+        main: btns.iter().position(|b| b.primary),
         btns,
+        plan: plan::Plan::default(),
         icon: app_icon(oh),
         scale,
         w,
         h,
         hot: None,
         down: None,
+        drag: None,
         tracking: false,
-        born: Instant::now(),
-        leaving: None,
-        shown: false,
+        motion: Motion::new(),
         dark: !light_mode(),
-        hits: Vec::new(),
+        last: Instant::now(),
+        ticking: false,
+        ring: None,
+        focus0: focus_in(oh).map_or(0, |f| f.0 as isize),
+        front: true,
+        letters: false,
+        scroll: 0.0,
+        scroll_to: 0.0,
+        stale: false,
+        hooks: watch_box(oh),
         task: task.is_some(),
         pressed: None,
     };
-    // where the Windows box was (its middle), kept on its screen
-    let centre = ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
+    unsafe {
+        // (what a reader that looks at this window finds; the box itself, which keeps the keyboard, is read as always)
+        let _ = SetWindowTextW(hwnd, &windows::core::HSTRING::from(name.trim()));
+    }
+    // where the Windows box was (its middle), kept on its screen; not right on top of another alert
+    let mut centre = ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
+    let step = (24.0 * scale) as i32;
+    ALERTS.with(|a| {
+        let a = a.borrow();
+        while a.iter().any(|o| o.near(centre, step / 2)) {
+            centre = (centre.0 + step, centre.1 + step);
+        }
+    });
+    al.sync();
+    for (l, i) in al.looks.iter_mut().zip(0..) {
+        l.main = if al.main == Some(i) && al.front { 1.0 } else { 0.0 };
+    }
+    al.arrange(gfx);
+    if al.plan.btns.len() != al.btns.len() {
+        // (nothing to press could be drawn: letting the alert go shows the Windows box again)
+        drop(al);
+        note_skip(orig, "the alert could not be laid out");
+        return;
+    }
     al.place(centre);
-    // (the first drawing measures the words; the window takes the size they need, then shows)
-    al.draw(gfx);
-    al.place(centre);
+    // (it begins to come in now, whatever making it ready took)
+    al.motion.start();
     al.draw(gfx);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), T_ANIM, 15, None);
         SetTimer(Some(hwnd), T_WATCH, 250, None);
     }
-    al.shown = true;
+    al.tick();
     ALERTS.with(|a| a.borrow_mut().push(al));
+    watch_front();
+}
+
+/// How big things are drawn on the screen window `h` is on (1: 96 dots an inch).
+fn scale_at(h: HWND) -> f32 {
+    let (mut dx, mut dy) = (96u32, 96u32);
+    unsafe {
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    (dx as f32 / 96.0).max(0.5)
+}
+
+/// The room on the screen window `h` is on (without the taskbar).
+fn work_area(h: HWND) -> Option<RECT> {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool().then_some(mi.rcWork)
+}
+
+/// The part of box `h` that has the keyboard (as the box itself knows it, in front or not).
+fn focus_in(h: HWND) -> Option<HWND> {
+    let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe {
+        let tid = GetWindowThreadProcessId(h, None);
+        GetGUIThreadInfo(tid, &mut gi).ok()?;
+        (!gi.hwndFocus.is_invalid() && GetAncestor(gi.hwndFocus, GA_ROOT) == h).then_some(gi.hwndFocus)
+    }
+}
+
+/// Whether button `b` of box `h` could be pressed in the box now: it is there, not greyed, and nothing the box waits for
+/// (another box over it) holds the whole box back.
+fn can_press(h: HWND, b: isize) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    let b = HWND(b as _);
+    unsafe { IsWindowEnabled(h).as_bool() && IsWindowEnabled(b).as_bool() && IsWindowVisible(b).as_bool() }
+}
+
+/// Whether the app of box `h` answers now (asked for 30 ms at most).
+fn answers(h: HWND) -> bool {
+    let mut got = 0usize;
+    let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+    unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), flags, 30, Some(&mut got)) }.0 != 0
+}
+
+/// Windows' notices about box `h`: the keyboard moving in it and its buttons changing, and its words changing.
+fn watch_box(h: HWND) -> [isize; 2] {
+    let mut pid = 0u32;
+    let tid = unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    if tid == 0 {
+        return [0; 2];
+    }
+    [(FOCUS, STATE), (NAME, NAME)].map(|(from, to)| {
+        unsafe { SetWinEventHook(from, to, None, Some(box_event), pid, tid, WINEVENT_OUTOFCONTEXT) }.0 as isize
+    })
 }
 
 impl Alert {
+    /// Work out where everything is, from the words, the buttons' names and the room on the screen.
+    fn arrange(&mut self, gfx: &Gfx) {
+        let at = if self.w > 0.0 && self.plan.w > 0.0 { self.hwnd } else { HWND(self.orig as _) };
+        let max_h = work_area(at).map_or(700.0, |r| (r.bottom - r.top) as f32 / self.scale) - 16.0;
+        // (a drawing of its own to measure with: nothing is shown until everything is placed)
+        let made = unsafe {
+            gfx.d2d_device
+                .CreateDeviceContext(windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .and_then(|dc| dc.cast())
+        };
+        let Ok(dc) = made else { return };
+        {
+            let Self { res, head, title, body, btns, icon, orig_ex, scale, .. } = &mut *self;
+            let p = RefCell::new(Painter::new(dc, gfx, res, *scale, 0.0, 0.0));
+            let st = |pt: f32, bold: bool| {
+                let s = TextStyle::new(pt, Color::white(1.0));
+                if bold {
+                    s.semibold()
+                } else {
+                    s
+                }
+            };
+            let high = |s: &str, pt: f32, bold: bool, w: f32| {
+                if s.is_empty() {
+                    0.0
+                } else {
+                    p.borrow_mut().measure_wrapped(s, &st(pt, bold), w).ceil()
+                }
+            };
+            let names: Vec<f32> =
+                btns.iter().map(|b| p.borrow_mut().measure(&b.label, &st(13.0, false).medium()).0.ceil()).collect();
+            let mut name_h =
+                |i: usize, w: f32| p.borrow_mut().measure_wrapped(&btns[i].label, &st(13.0, false).medium(), w);
+            self.plan = plan::plan(plan::Sizes {
+                icon: icon.is_some(),
+                text: &mut |w| {
+                    [high(head, HEAD_PT, false, w), high(title, TITLE_PT, true, w), high(body, BODY_PT, false, w)]
+                },
+                names: &names,
+                name_h: &mut name_h,
+                max_h,
+                rtl: *orig_ex & RTL != 0,
+            });
+        }
+        self.w = self.plan.w + 2.0 * MARGIN;
+        self.h = self.plan.h + 2.0 * MARGIN;
+        self.scroll_to = self.scroll_to.clamp(0.0, self.room());
+        self.scroll = self.scroll.clamp(0.0, self.room());
+    }
+
+    /// How far the words can scroll.
+    fn room(&self) -> f32 {
+        (self.plan.text_h - self.plan.view.h).max(0.0)
+    }
+
+    /// The window at its size with the card's middle at `centre`, the whole card on its screen.
     fn place(&mut self, centre: (i32, i32)) {
         let (pw, ph) = ((self.w * self.scale).ceil() as i32, (self.h * self.scale).ceil() as i32);
         let (mut x, mut y) = (centre.0 - pw / 2, centre.1 - ph / 2);
+        // (the room round the card, which only its shadow uses, may lie past the screen's edge)
+        let m = ((MARGIN - 8.0) * self.scale) as i32;
+        let on = if unsafe { IsWindowVisible(self.hwnd) }.as_bool() { self.hwnd } else { HWND(self.orig as _) };
+        if let Some(r) = work_area(on) {
+            x = x.clamp(r.left - m, (r.right - pw + m).max(r.left - m));
+            y = y.clamp(r.top - m, (r.bottom - ph + m).max(r.top - m));
+        }
         unsafe {
-            let mon = MonitorFromWindow(HWND(self.orig as _), MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let r = mi.rcWork;
-                x = x.clamp(r.left, (r.right - pw).max(r.left));
-                y = y.clamp(r.top, (r.bottom - ph).max(r.top));
-            }
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, pw, ph, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, None, x, y, pw, ph, SWP_NOACTIVATE | SWP_NOZORDER);
         }
         let _ = self.host.resize(pw, ph);
     }
 
-    /// How far it has come in (0 - 1) and gone (1 - 0) together, and whether it still moves.
-    fn k(&self) -> (f32, bool) {
-        let tin = (self.born.elapsed().as_secs_f32() / IN_S).min(1.0);
-        let ein = 1.0 - (1.0 - tin) * (1.0 - tin) * (1.0 - tin);
-        match self.leaving {
-            Some(at) => {
-                let t = (at.elapsed().as_secs_f32() / OUT_S).min(1.0);
-                (ein * (1.0 - t * t), t < 1.0)
-            }
-            None => (ein, tin < 1.0),
+    /// The window's place on the screen.
+    fn rect(&self) -> RECT {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
         }
+        r
+    }
+
+    /// Whether this alert's middle is within `d` px of `c`.
+    fn near(&self, c: (i32, i32), d: i32) -> bool {
+        let r = self.rect();
+        !self.motion.leaving() && ((r.left + r.right) / 2 - c.0).abs() < d && ((r.top + r.bottom) / 2 - c.1).abs() < d
+    }
+
+    /// Everything placed again, its middle where it was (its words changed, or it is on another screen).
+    fn refit(&mut self, gfx: &Gfx) {
+        let r = self.rect();
+        self.arrange(gfx);
+        self.place(((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+        self.draw(gfx);
+    }
+
+    /// Ask for frames until everything has settled.
+    fn tick(&mut self) {
+        if !self.ticking {
+            self.ticking = true;
+            self.last = Instant::now();
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
+            }
+        }
+    }
+
+    /// How button `i` should look now.
+    fn look(&self, i: usize) -> Look {
+        let on = self.btns.get(i).is_some_and(|b| b.on);
+        let is = |b: bool| if b { 1.0 } else { 0.0 };
+        let lit = on && self.hot == Some(i);
+        Look {
+            lit: is(lit),
+            held: is(lit && self.down == Some(i)),
+            main: is(on && self.main == Some(i) && self.front),
+            ring: is(on && self.ring == Some(i) && self.front),
+        }
+    }
+
+    /// p605: what the hidden box is like now: which button Return presses, where the keyboard is, which buttons can be
+    /// pressed, whether it is the window in front. Nothing here waits for the box's app.
+    fn sync(&mut self) {
+        let oh = HWND(self.orig as _);
+        for b in self.btns.iter_mut() {
+            b.on = can_press(oh, b.hwnd);
+        }
+        // (in a Windows box Return presses the button the keyboard is on, else the box's main one)
+        let focus = focus_in(oh).map_or(0, |f| f.0 as isize);
+        let on = self.btns.iter().position(|b| b.hwnd == focus);
+        let main = on.or_else(|| {
+            self.btns.iter().position(|b| unsafe { GetWindowLongW(HWND(b.hwnd as _), GWL_STYLE) } & 0x0F == 1)
+        });
+        if main.is_some() {
+            self.main = main;
+        }
+        if self.focus0 == 0 {
+            self.focus0 = focus;
+        }
+        // (the ring shows once the keyboard has moved it, as a Mac shows it to people who use the keyboard)
+        if focus != 0 && focus != self.focus0 {
+            self.ring = on;
+            self.focus0 = -1;
+        } else if self.focus0 == -1 && focus != 0 {
+            self.ring = on;
+        }
+        self.front = unsafe { GetForegroundWindow() } == oh;
+        self.letters = self.front
+            && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) } < 0
+            && !self.motion.leaving();
+    }
+
+    /// p605: over everything while its app is the one in use; when another app's window comes to the front, just over its
+    /// own box, so it goes behind with it (it used to stay over every app until it was answered).
+    fn level(&self) {
+        unsafe {
+            let oh = HWND(self.orig as _);
+            let fg = GetForegroundWindow();
+            let (mut a, mut b) = (0u32, 0u32);
+            GetWindowThreadProcessId(fg, Some(&mut a));
+            GetWindowThreadProcessId(oh, Some(&mut b));
+            // (a menu or panel of this app's own changes nothing)
+            if fg.is_invalid() || a == std::process::id() {
+                return;
+            }
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let top = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+            if a == b || top(oh) {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                return;
+            }
+            let over = GetWindow(oh, GW_HWNDPREV).ok();
+            if over == Some(self.hwnd) && !top(self.hwnd) {
+                return;
+            }
+            let after = over.filter(|h| !top(*h) && *h != self.hwnd).unwrap_or(HWND_NOTOPMOST);
+            let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, flags);
+        }
+    }
+
+    /// p605: the box's words or buttons changed while it is open (a count, a button's name): read again. False when it
+    /// has become more than an alert can show: the Windows box takes over again.
+    fn reread(&mut self, gfx: &Gfx) -> bool {
+        if self.task {
+            // (its words are in its panel, which is read once; its buttons can change)
+            for b in self.btns.iter_mut() {
+                let mut buf = [0u16; 256];
+                let n = unsafe { InternalGetWindowText(HWND(b.hwnd as _), &mut buf) }.max(0) as usize;
+                let raw = String::from_utf16_lossy(&buf[..n]);
+                let t = plain(&raw);
+                if !t.is_empty() {
+                    b.letter = letter_of(&raw).filter(|i| *i < t.len());
+                    b.danger = plan::danger(&t);
+                    b.label = t;
+                }
+            }
+            self.refit(gfx);
+            return true;
+        }
+        let r = match read_box(HWND(self.orig as _)) {
+            Ok(r) if r.task.is_none() => r,
+            // (it is closing)
+            Err(why) if why.is_empty() => return true,
+            Ok(_) => return false,
+            Err(why) => {
+                crate::log!("alerts: a box from {} changed: {why}", exe_name(HWND(self.orig as _)));
+                return false;
+            }
+        };
+        // (the buttons keep their places while they are the same ones)
+        let same = r.btns.len() == self.btns.len()
+            && r.btns.iter().all(|b| self.btns.iter().any(|o| o.hwnd == b.hwnd && o.id == b.id));
+        if same {
+            for b in r.btns {
+                if let Some(o) = self.btns.iter_mut().find(|o| o.hwnd == b.hwnd) {
+                    *o = b;
+                }
+            }
+        } else {
+            self.btns = r.btns;
+            self.looks = vec![Look::default(); self.btns.len()];
+            (self.hot, self.down, self.main, self.ring) = (None, None, None, None);
+            self.sync();
+        }
+        (self.head, self.title, self.body) = (r.head, r.title, r.body);
+        self.refit(gfx);
+        self.tick();
+        true
     }
 
     fn draw(&mut self, gfx: &Gfx) {
@@ -977,153 +1594,70 @@ impl Alert {
             Ok(v) => v,
             Err(_) => return,
         };
-        let (k, _) = self.k();
+        let (k, s, _) = self.motion.now();
         let dark = self.dark;
-        let ink = if dark { Color::white(0.94) } else { Color::rgba(0.0, 0.0, 0.0, 0.86) };
-        let grey = if dark { Color::white(0.60) } else { Color::rgba(0.0, 0.0, 0.0, 0.55) };
-        let title_st = TextStyle::new(13.5, ink).semibold().center().wrap().top();
-        let body_st = TextStyle::new(11.5, grey).center().wrap().top();
-        let inner = CARD_W - 2.0 * PAD;
-        let mut need_h;
-        let card_hh;
-        let mut hits = Vec::new();
+        let card = Rect::new(MARGIN, MARGIN, self.plan.w, self.plan.h);
+        let room = self.room();
+        let (ink, grey) = inks(dark);
         {
-            let scale = self.scale;
-            let Self { res, title, body, btns, icon, hot, down, w, .. } = &mut *self;
-            let mut p = Painter::new(dc, gfx, res, scale, 0.0, 0.0);
+            let Self { res, head, title, body, btns, icon, looks, plan, scroll, scale, orig_ex, letters, .. } =
+                &mut *self;
+            let mut p = Painter::new(dc, gfx, res, *scale, 0.0, 0.0);
             p.clear();
-            // the layout, from the top
-            let th = p.measure_wrapped(title, &title_st, inner).ceil();
-            let bh = if body.is_empty() { 0.0 } else { p.measure_wrapped(body, &body_st, inner).ceil() };
-            let stacked = btns.len() > 2;
-            let rows = if stacked { btns.len() } else { 1 };
-            let bt_h = rows as f32 * BTN_H + (rows as f32 - 1.0) * BTN_GAP;
-            let icon_h = if icon.is_some() { ICON + 12.0 } else { 0.0 };
-            let card_h = 20.0 + icon_h + th + if bh > 0.0 { 6.0 + bh } else { 0.0 } + 18.0 + bt_h + PAD;
-            need_h = card_h + 2.0 * MARGIN;
-            card_hh = card_h;
-            let card = Rect::new(MARGIN, MARGIN, CARD_W, card_h);
-            let (cx, cy) = (*w * 0.5, MARGIN + card_h * 0.5);
-            // macOS's alert: in from a touch bigger, fading in
-            p.set_local(1.0 + 0.06 * (1.0 - k), cx, cy, 0.0, 0.0);
+            p.set_local(s, card.cx(), card.cy(), 0.0, 0.0);
             p.alpha = k;
-            p.shadow(card, CARD_R, if dark { 0.55 } else { 0.30 });
-            p.fill_rounded(
-                card,
-                CARD_R,
-                // (see-through enough that the live blur behind it shows, as macOS's frosted alerts; the words still read)
-                if dark { Color::rgba(0.12, 0.12, 0.13, 0.56) } else { Color::rgba(0.98, 0.98, 0.99, 0.58) },
-            );
-            // a breath of light at the top of the glass, and a fine edge
-            if let Some(g) = p.path(|b| b.smooth_rounded_rect(card, CARD_R)) {
-                p.fill_geometry_vgrad(
-                    &g,
-                    card.y,
-                    card.bottom(),
-                    &[
-                        (0.0, Color::white(if dark { 0.06 } else { 0.25 })),
-                        (0.35, Color::white(0.0)),
-                        (1.0, Color::white(0.0)),
-                    ],
-                );
-            }
-            // p595: dark, the Control Center's rim (its light would not show on a light card)
-            if dark {
-                crate::menubar::cc_rim(&p, card, CARD_R);
-            } else {
-                p.stroke_rounded(card.inset(0.5), CARD_R - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.10));
-            }
-            let mut y = card.y + 20.0;
+            draw_card(&mut p, card, plan::CARD_R, dark);
             if let Some(img) = icon.as_ref() {
-                p.image(img, Rect::new(cx - ICON * 0.5, y, ICON, ICON), 0.0, 1.0);
-                y += ICON + 12.0;
+                p.image(img, plan.icon.translate(card.x, card.y), 0.0, 1.0);
             }
-            p.text(title, Rect::new(card.x + PAD, y, inner, th + 2.0), &title_st);
-            y += th;
-            if bh > 0.0 {
-                y += 6.0;
-                p.text(body, Rect::new(card.x + PAD, y, inner, bh + 2.0), &body_st);
-                y += bh;
+            // the words: from the leading edge, the title bold, the rest under it
+            let view = plan.view.translate(card.x, card.y);
+            let clip = room > 0.5;
+            if clip {
+                p.push_clip(view.inset_xy(-2.0, 0.0));
             }
-            y += 18.0;
-            // the buttons: capsules, the main one blue
-            let n = btns.len();
-            for (i, b) in btns.iter().enumerate() {
-                let r = if stacked {
-                    Rect::new(card.x + PAD, y + i as f32 * (BTN_H + BTN_GAP), inner, BTN_H)
-                } else {
-                    let bw = (inner - BTN_GAP * (n as f32 - 1.0)) / n as f32;
-                    Rect::new(card.x + PAD + i as f32 * (bw + BTN_GAP), y, bw, BTN_H)
-                };
-                let lit = *hot == Some(i);
-                let pressed = lit && *down == Some(i);
-                let (fill, txt) = if b.primary {
-                    let base = Color::rgba(0.0, 0.47, 1.0, 1.0);
-                    let f = if pressed {
-                        Color::rgba(0.0, 0.38, 0.86, 1.0)
-                    } else if lit {
-                        Color::rgba(0.12, 0.54, 1.0, 1.0)
-                    } else {
-                        base
-                    };
-                    (f, Color::white(1.0))
-                } else if dark {
-                    (
-                        Color::white(if pressed {
-                            0.24
-                        } else if lit {
-                            0.19
-                        } else {
-                            0.14
-                        }),
-                        Color::white(0.92),
-                    )
-                } else {
-                    (
-                        Color::rgba(
-                            0.0,
-                            0.0,
-                            0.0,
-                            if pressed {
-                                0.16
-                            } else if lit {
-                                0.11
-                            } else {
-                                0.07
-                            },
-                        ),
-                        Color::rgba(0.0, 0.0, 0.0, 0.85),
-                    )
-                };
-                p.fill_rounded(r, BTN_H * 0.5, fill);
-                if dark {
-                    // p595: the Control Center's rim on every button
-                    crate::menubar::cc_rim(&p, r, BTN_H * 0.5);
-                } else if b.primary {
-                    // (the glass's own light along the top of the blue)
-                    p.stroke_rounded(r.inset(0.5), BTN_H * 0.5 - 0.5, 1.0, Color::white(0.18));
+            for (t, r, pt, bold, c) in [
+                (&*head, plan.head, HEAD_PT, false, grey),
+                (&*title, plan.title, TITLE_PT, true, ink),
+                (&*body, plan.body, BODY_PT, false, grey),
+            ] {
+                let mut st = TextStyle::new(pt, c).wrap().top();
+                if bold {
+                    st = st.semibold();
                 }
-                let st = TextStyle::new(13.0, txt).medium().center();
-                p.text(&b.label, r, &st);
-                hits.push(r);
+                if *orig_ex & RTL != 0 {
+                    st = st.right();
+                }
+                p.text(t, r.translate(view.x, view.y - *scroll), &st);
+            }
+            if clip {
+                p.pop_clip();
+                // (words go under a fine line where there are more of them, and a scroll bar says how far)
+                let line = if dark { Color::white(0.14) } else { Color::black(0.12) };
+                let more = |d: f32| line.alpha((d / 12.0).clamp(0.0, 1.0));
+                p.fill_rect(Rect::new(card.x, view.y - 0.5, card.w, 1.0), more(*scroll));
+                p.fill_rect(Rect::new(card.x, view.bottom() - 0.5, card.w, 1.0), more(room - *scroll));
+                let bh = (view.h * view.h / plan.text_h).max(28.0);
+                let bar = Rect::new(card.right() - 8.0, view.y + (view.h - bh) * (*scroll / room), 4.0, bh);
+                p.fill_rounded(bar, 2.0, if dark { Color::white(0.34) } else { Color::black(0.30) });
+            }
+            for (i, b) in btns.iter().enumerate() {
+                let Some(r) = plan.btns.get(i).map(|r| r.translate(card.x, card.y)) else { continue };
+                let k = looks.get(i).copied().unwrap_or_default();
+                draw_button(&mut p, r, &b.label, k, b.on, b.danger, dark);
+                if *letters && b.on && !plan.wrap {
+                    underline(&mut p, r, b, k.main > 0.5 || dark);
+                }
             }
             p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
             p.alpha = 1.0;
         }
         let _ = self.host.end_draw();
-        need_h = need_h.ceil();
-        self.hits = hits;
-        // the live blur behind the card (Windows' own, as the menus have), grown and shrunk with the card as it comes and goes
+        // the live blur behind the card, grown and shrunk with the card as it comes and goes (exactly the card drawn above)
         let sc = self.scale;
-        let s = 1.0 + 0.06 * (1.0 - k);
-        // (exactly the card drawn above, not the window rounded up to a whole dip)
-        let (cw, ch) = (CARD_W * s, card_hh * s);
-        let (cx, cy) = (self.w * 0.5, MARGIN + card_hh * 0.5);
-        let card_px = Rect::new((cx - cw * 0.5) * sc, (cy - ch * 0.5) * sc, cw * sc, ch * sc);
-        self.host.set_backdrop_rounded(card_px, CARD_R * s * sc, k);
-        if (need_h - self.h).abs() > 0.5 {
-            self.h = need_h;
-        }
+        let (cw, ch) = (card.w * s, card.h * s);
+        let card_px = Rect::new((card.cx() - cw * 0.5) * sc, (card.cy() - ch * 0.5) * sc, cw * sc, ch * sc);
+        self.host.set_backdrop_rounded(card_px, plan::CARD_R * s * sc, k);
     }
 
     fn at(&self, lp: LPARAM) -> (f32, f32) {
@@ -1132,13 +1666,20 @@ impl Alert {
         (x / self.scale, y / self.scale)
     }
 
+    /// The button at a point (one that can be pressed now).
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.hits.iter().position(|r| r.contains(x, y))
+        let i = self.plan.btns.iter().position(|r| r.contains(x - MARGIN, y - MARGIN))?;
+        self.btns.get(i).filter(|b| b.on).map(|_| i)
     }
 
     /// Press button `i` in the hidden Windows box (the app gets the same answer as a click there).
     fn press(&mut self, i: usize) {
         let Some(b) = self.btns.get(i) else { return };
+        // (it may have been held back since it was drawn)
+        if !can_press(HWND(self.orig as _), b.hwnd) {
+            self.sync();
+            return;
+        }
         unsafe {
             if self.task {
                 // p580: a newer-style box's button is pressed as a screen reader presses it (Windows' accessibility
@@ -1148,7 +1689,7 @@ impl Alert {
                 // button itself is clicked. The alert waits to see the box close.
                 let (dlg, bh, label, id) = (self.orig, b.hwnd, b.label.clone(), b.id);
                 let started = std::thread::Builder::new().name("alert press".into()).spawn(move || {
-                    let how = match invoke_button(dlg, &label) {
+                    let how = match invoke_button(dlg, bh, &label) {
                         Ok(()) => "Windows' accessibility reader".to_string(),
                         Err(why) => {
                             let _ = PostMessageW(Some(HWND(bh as _)), BM_CLICK, WPARAM(0), LPARAM(0));
@@ -1160,18 +1701,62 @@ impl Alert {
                 if started.is_err() {
                     let _ = PostMessageW(Some(HWND(bh as _)), BM_CLICK, WPARAM(0), LPARAM(0));
                 }
-                self.pressed = Some((Instant::now(), i, false));
             } else {
                 let _ =
                     PostMessageW(Some(HWND(self.orig as _)), WM_COMMAND, WPARAM(b.id as u16 as usize), LPARAM(b.hwnd));
+                // (Help opens help and the box stays: so does the alert)
+                if b.id == 9 && self.btns.len() > 1 {
+                    return;
+                }
             }
-            SetTimer(Some(self.hwnd), T_ANIM, 15, None);
         }
-        self.leaving = Some(Instant::now());
+        self.pressed = Some((Instant::now(), i, false));
+        self.motion.leave();
+        self.tick();
+    }
+
+    /// The box after a press: true when the alert is done (it closed, or it stays open and must show again).
+    fn after_press(&mut self, at: Instant, i: usize, again: bool) -> bool {
+        let oh = HWND(self.orig as _);
+        if !unsafe { IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool() } {
+            return !self.motion.now().2;
+        }
+        let ms = at.elapsed().as_millis();
+        if self.task {
+            // p578: a task dialog: if it has not closed, its button itself is clicked (p580: the same button, never
+            // another way); if even that does not close it, the Windows box shows again (nobody is left stuck)
+            if ms > 700 && !again {
+                if let Some(b) = self.btns.get(i) {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(b.hwnd as _)), BM_CLICK, WPARAM(0), LPARAM(0));
+                    }
+                }
+                self.pressed = Some((at, i, true));
+                return false;
+            }
+            if ms <= 1800 {
+                return false;
+            }
+        } else {
+            // p605: a message box closes at once; one whose app is still busy with the answer is waited for (it used to
+            // flash up again after 0.14 s). One whose app has taken the answer and keeps it open shows again.
+            if ms < 400 {
+                return false;
+            }
+            if !answers(oh) && ms < 10_000 {
+                return false;
+            }
+        }
+        crate::log!(
+            "alerts: the box from {} stayed open after a press: it shows again as Windows draws it",
+            exe_name(oh)
+        );
+        true
     }
 
     /// Returns true when the alert is done and its window can go.
     fn message(&mut self, gfx: &Gfx, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, bool) {
+        let ok = (Some(LRESULT(0)), false);
         match msg {
             WM_ERASEBKGND => (Some(LRESULT(1)), false),
             WM_PAINT => {
@@ -1179,61 +1764,108 @@ impl Alert {
                     let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(self.hwnd), None);
                 }
                 self.draw(gfx);
-                (Some(LRESULT(0)), false)
+                ok
             }
             // never takes the focus from the Windows box (so the keyboard still answers it)
             WM_MOUSEACTIVATE => (Some(LRESULT(MA_NOACTIVATE as isize)), false),
+            WM_SYNC => {
+                match wp.0 as u32 {
+                    NAME => self.stale = true,
+                    FRONT => self.level(),
+                    _ => {}
+                }
+                self.sync();
+                self.tick();
+                ok
+            }
             WM_TIMER if wp.0 == T_WATCH => {
+                if let Some((at, i, again)) = self.pressed {
+                    return (ok.0, self.after_press(at, i, again));
+                }
                 // the Windows box went away by itself (the app closed it, or the keyboard answered it)
                 let oh = HWND(self.orig as _);
-                let alive = unsafe { IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool() };
-                // p578: a task dialog was pressed: done once it closes; if it has not, its button itself is
-                // pressed; if even that does not close it, the Windows box shows again (nobody is left stuck)
-                if let Some((t, i, again)) = self.pressed {
-                    if !alive {
-                        return (Some(LRESULT(0)), !self.k().1);
-                    }
-                    let ms = t.elapsed().as_millis();
-                    // (p580: still open: the button itself is clicked, the same button, never another way)
-                    if ms > 700 && !again {
-                        if let Some(b) = self.btns.get(i) {
-                            unsafe {
-                                let _ = PostMessageW(Some(HWND(b.hwnd as _)), BM_CLICK, WPARAM(0), LPARAM(0));
-                            }
-                        }
-                        self.pressed = Some((t, i, true));
-                    } else if ms > 1800 {
+                if !unsafe { IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool() } {
+                    self.motion.leave();
+                    self.tick();
+                    return ok;
+                }
+                if self.motion.leaving() {
+                    return ok;
+                }
+                // (a notice missed while the app was busy)
+                let before = (self.main, self.ring, self.front, self.letters);
+                let on: u32 = self.btns.iter().zip(0..).map(|(b, i)| (b.on as u32) << i).sum();
+                self.sync();
+                let now: u32 = self.btns.iter().zip(0..).map(|(b, i)| (b.on as u32) << i).sum();
+                if before != (self.main, self.ring, self.front, self.letters) || on != now {
+                    self.tick();
+                }
+                if before.2 != self.front {
+                    self.level();
+                }
+                // (a button went away: the box shows something else now)
+                let lost = |b: &Btn| !unsafe { IsWindowVisible(HWND(b.hwnd as _)) }.as_bool();
+                if self.btns.iter().any(lost) {
+                    if self.task {
                         crate::log!(
-                            "alerts: a press did not reach the box from {}: it shows again as Windows draws it",
+                            "alerts: the box from {} changed: it shows again as Windows draws it",
                             exe_name(oh)
                         );
-                        return (Some(LRESULT(0)), true);
+                        return (ok.0, true);
                     }
-                    return (Some(LRESULT(0)), false);
+                    self.stale = true;
                 }
-                if !alive && self.leaving.is_none() {
-                    self.leaving = Some(Instant::now());
-                    unsafe {
-                        SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-                    }
+                // (while its app is busy its words wait)
+                if self.stale && answers(oh) {
+                    self.stale = false;
+                    return (ok.0, !self.reread(gfx));
                 }
-                (Some(LRESULT(0)), false)
+                ok
             }
             WM_TIMER if wp.0 == T_ANIM => {
-                let (_, moving) = self.k();
+                let dt = self.last.elapsed().as_secs_f32().min(0.1);
+                self.last = Instant::now();
+                let (_, _, mut moving) = self.motion.now();
+                for i in 0..self.looks.len() {
+                    let to = self.look(i);
+                    moving |= self.looks[i].step(to, dt);
+                }
+                if (self.scroll_to - self.scroll).abs() > 0.3 {
+                    self.scroll = lerp(self.scroll_to, self.scroll, (-dt / 0.06).exp());
+                    moving = true;
+                } else {
+                    self.scroll = self.scroll_to;
+                }
                 self.draw(gfx);
                 if !moving {
+                    self.ticking = false;
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_ANIM);
                     }
-                    // p578: (a pressed task dialog: the watch says when it is done)
-                    if self.leaving.is_some() && self.pressed.is_none() {
-                        return (Some(LRESULT(0)), true);
+                    if self.motion.leaving() {
+                        let Some((at, i, again)) = self.pressed else { return (ok.0, true) };
+                        if self.after_press(at, i, again) {
+                            return (ok.0, true);
+                        }
+                        // (its app is still busy with the answer: nothing of the alert is in the way of the pointer)
+                        unsafe {
+                            let _ = ShowWindow(self.hwnd, SW_HIDE);
+                        }
                     }
                 }
-                (Some(LRESULT(0)), false)
+                ok
             }
             WM_MOUSEMOVE => {
+                if let Some((from, win)) = self.drag {
+                    let mut c = windows::Win32::Foundation::POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut c);
+                        let (x, y) = (win.0 + c.x - from.0, win.1 + c.y - from.1);
+                        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                        let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, flags);
+                    }
+                    return ok;
+                }
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1247,44 +1879,126 @@ impl Alert {
                     self.tracking = true;
                 }
                 let (x, y) = self.at(lp);
-                let h = self.hit(x, y);
+                // (while a button is held only that one answers: off it, it lets go; back on it, it is held again)
+                let h = self.hit(x, y).filter(|h| self.down.is_none_or(|d| d == *h));
                 if h != self.hot {
                     self.hot = h;
-                    self.draw(gfx);
+                    self.tick();
                 }
-                (Some(LRESULT(0)), false)
+                ok
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 if self.hot.take().is_some() {
-                    self.draw(gfx);
+                    self.tick();
                 }
-                (Some(LRESULT(0)), false)
+                ok
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN if !self.motion.leaving() => {
                 let (x, y) = self.at(lp);
                 self.down = self.hit(x, y);
                 self.hot = self.down;
-                self.draw(gfx);
-                (Some(LRESULT(0)), false)
+                let on_btn = self.plan.btns.iter().any(|r| r.contains(x - MARGIN, y - MARGIN));
+                if !on_btn && Rect::new(MARGIN, MARGIN, self.plan.w, self.plan.h).contains(x, y) {
+                    // (held by the card, it moves: what is behind it can be read before answering)
+                    let mut c = windows::Win32::Foundation::POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut c);
+                    }
+                    let r = self.rect();
+                    self.drag = Some(((c.x, c.y), (r.left, r.top)));
+                }
+                unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.hwnd);
+                }
+                self.tick();
+                ok
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.at(lp);
                 let h = self.hit(x, y);
                 let d = self.down.take();
-                if h.is_some() && h == d && self.leaving.is_none() {
+                let moved = self.drag.take().is_some();
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+                if h.is_some() && h == d && !self.motion.leaving() {
                     self.press(h.unwrap_or(0));
                 }
-                self.draw(gfx);
-                (Some(LRESULT(0)), false)
+                if moved {
+                    self.rescale(gfx);
+                }
+                self.hot = h;
+                self.tick();
+                ok
+            }
+            // (the pointer was taken away: nothing is pressed)
+            WM_CAPTURECHANGED => {
+                if self.down.take().is_some() || self.drag.take().is_some() {
+                    self.tick();
+                }
+                ok
+            }
+            WM_MOUSEWHEEL => {
+                let d = (wp.0 >> 16) as u16 as i16 as f32;
+                self.scroll_to = (self.scroll_to - d / 120.0 * 48.0).clamp(0.0, self.room());
+                if !crate::winset::animations() {
+                    self.scroll = self.scroll_to;
+                }
+                self.tick();
+                ok
+            }
+            // (the screen's scale changed, or the box is on another screen)
+            WM_DPICHANGED => {
+                if self.drag.is_none() {
+                    self.rescale(gfx);
+                }
+                ok
+            }
+            // (Windows went light or dark)
+            WM_SETTINGCHANGE => {
+                let dark = !light_mode();
+                if dark != self.dark {
+                    self.dark = dark;
+                    self.draw(gfx);
+                }
+                (None, false)
             }
             _ => (None, false),
         }
     }
+
+    /// Drawn at the scale of the screen it is on now.
+    fn rescale(&mut self, gfx: &Gfx) {
+        let s = scale_at(self.hwnd);
+        if (s - self.scale).abs() > 0.01 {
+            self.scale = s;
+            self.refit(gfx);
+        }
+    }
+}
+
+/// p605: the line under a button's access letter (shown while Alt is held: Alt and the letter press it).
+fn underline(p: &mut Painter, r: Rect, b: &Btn, white: bool) {
+    let Some((before, letter)) = b.letter.map(|i| (&b.label[..i], &b.label[i..])) else { return };
+    let Some(c) = letter.chars().next() else { return };
+    let st = TextStyle::new(13.0, Color::white(1.0)).medium();
+    let all = p.measure(&b.label, &st);
+    let x = r.cx() - all.0 * 0.5 + p.measure(before, &st).0;
+    let w = p.measure(&letter[..c.len_utf8()], &st).0;
+    let c = if white { Color::white(0.9) } else { Color::black(0.8) };
+    p.fill_rect(Rect::new(x, r.cy() + all.1 * 0.5 - 2.5, w, 1.0), c);
 }
 
 impl Drop for Alert {
     fn drop(&mut self) {
+        for h in self.hooks {
+            if h != 0 {
+                unsafe {
+                    let _ = UnhookWinEvent(HWINEVENTHOOK(h as _));
+                }
+            }
+        }
         // (the Windows box, if it is still there, shows again as it was)
         let oh = HWND(self.orig as _);
         if unsafe { IsWindow(Some(oh)).as_bool() } {
@@ -1310,6 +2024,7 @@ pub fn handle(gfx: &Gfx, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option
             let al = list.remove(i);
             drop(list);
             drop(al);
+            watch_front();
         }
         out
     })
@@ -1319,6 +2034,7 @@ pub fn handle(gfx: &Gfx, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option
 pub fn close_all() {
     let all: Vec<Alert> = ALERTS.with(|a| a.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
     drop(all);
+    watch_front();
     crate::openwith::close_all();
     // p579: and any box made invisible early shows again
     let early: Vec<isize> = EARLY.with(|e| e.borrow().iter().map(|(x, _)| *x).collect());
@@ -1389,6 +2105,23 @@ extern "system" fn alert_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::window::with_app(|a| a.alert_message(hwnd, msg, wp, lp)).flatten()
     }));
+    if msg == WM_LBUTTONDOWN {
+        // p605: a click on an alert gives its box the keyboard, as a click on the box would. (Asked for here, with
+        // nothing held: the app's other windows are told at once that the keyboard went elsewhere.)
+        let orig = ALERTS.with(|a| {
+            a.try_borrow()
+                .ok()
+                .and_then(|a| a.iter().find(|al| al.hwnd == hwnd).map(|al| (al.orig, al.motion.leaving())))
+        });
+        if let Some((orig, false)) = orig {
+            let oh = HWND(orig as _);
+            unsafe {
+                if GetForegroundWindow() != oh && IsWindow(Some(oh)).as_bool() {
+                    let _ = SetForegroundWindow(oh);
+                }
+            }
+        }
+    }
     match r {
         Ok(Some(v)) => v,
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

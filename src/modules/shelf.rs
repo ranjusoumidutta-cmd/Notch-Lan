@@ -455,6 +455,8 @@ pub struct Shelf {
     status: Option<(String, Instant, bool)>,
     has_key: bool,
     hwnd: Option<crate::util::SendHwnd>,
+    /// What Clear or a tile's x took off the shelf (with its place), for a moment.
+    undo: super::Undo<(usize, Item)>,
 }
 
 impl Shelf {
@@ -472,7 +474,26 @@ impl Shelf {
             status: None,
             has_key: false,
             hwnd: None,
+            undo: super::Undo::new(),
         }
+    }
+
+    /// Take everything off the shelf (the files themselves stay where they are).
+    fn clear(&mut self, ui: &mut Ui) {
+        self.undo.keep(ui.now, std::mem::take(&mut self.items).into_iter().enumerate().collect());
+        self.save();
+        ui.fx.layout_changed = true;
+    }
+
+    /// Put back what was just taken off, each file in its place.
+    fn put_back(&mut self, ui: &mut Ui) {
+        for (at, it) in self.undo.take(ui.now) {
+            if self.items.len() < MAX_ITEMS && !self.items.iter().any(|i| i.path.eq_ignore_ascii_case(&it.path)) {
+                self.items.insert(at.min(self.items.len()), it);
+            }
+        }
+        self.save();
+        ui.fx.layout_changed = true;
     }
 
     fn add(&mut self, paths: &[String], pop: bool) {
@@ -491,9 +512,10 @@ impl Shelf {
         self.save();
     }
 
-    fn remove(&mut self, idx: usize) {
+    fn remove(&mut self, idx: usize, now: Instant) {
         if idx < self.items.len() {
-            self.items.remove(idx);
+            let it = self.items.remove(idx);
+            self.undo.keep(now, vec![(idx, it)]);
             self.save();
         }
     }
@@ -699,6 +721,14 @@ impl Module for Shelf {
         }
     }
 
+    fn next_tick(&self) -> Option<Instant> {
+        self.undo.until()
+    }
+
+    fn on_tick(&mut self, cx: &mut Cx) {
+        self.undo.expire(cx.now);
+    }
+
     fn card(&self) -> Option<CardSize> {
         (!self.items.is_empty()).then_some(CardSize::Small)
     }
@@ -774,6 +804,11 @@ impl Module for Shelf {
             ui.p.dashed_rounded(zone.inset(1.5), 12.5, 1.6, tint.with_a(0.75));
             ui.ticks_sweep(Rect::new(zone.x + 16.0, zone.bottom() - 18.0, zone.w - 32.0, 10.0), accent);
         }
+        let clear = Rect::new(head.right() - 64.0, head.y, 64.0, 24.0);
+        let undo = self.undo.offered(ui.now);
+        if undo && super::undo_pill(ui, clear) {
+            return self.put_back(ui);
+        }
         if self.items.is_empty() {
             let msg =
                 if self.drop_hover { "Drop to park files here" } else { "Drag files onto the notch to park them" };
@@ -783,18 +818,14 @@ impl Module for Shelf {
 
         // header actions
         let bs = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        let clear = Rect::new(head.right() - 64.0, head.y + 1.0, 64.0, 22.0);
-        if ui.pill_button(clear, "Clear", None, bs) {
-            self.items.clear();
-            self.save();
-            ui.fx.layout_changed = true;
-            return;
+        if !undo && ui.pill_button(clear, "Clear", None, bs) {
+            return self.clear(ui);
         }
         let fill = self.items.len() as f32 / MAX_ITEMS as f32;
         let meter_right = if self.items.len() > 1 { clear.x - 96.0 - 10.0 } else { clear.x - 10.0 };
         ui.ticks(Rect::new(meter_right - 72.0, head.cy() - 5.0, 72.0, 10.0), fill, accent);
         if self.items.len() > 1 {
-            let all = Rect::new(clear.x - 96.0, head.y + 1.0, 90.0, 22.0);
+            let all = Rect::new(clear.x - 96.0, head.y, 90.0, 24.0);
             if drag_started(ui, all) {
                 ui.fx.drag_files = Some(self.paths());
             }
@@ -825,7 +856,7 @@ impl Module for Shelf {
             let name = Rect::new(tile.x + 4.0, th.bottom() + 6.0, tile.w - 8.0, 18.0);
             ui.p.text(&it.name, name, &TextStyle::new(11.5, palette::TEXT).center());
 
-            let x = Rect::new(tile.right() - 22.0, tile.y + 4.0, 18.0, 18.0);
+            let x = Rect::new(tile.right() - 25.0, tile.y + 3.0, 22.0, 22.0);
             let mut on_x = false;
             if hover {
                 on_x = ui.hovered(x);
@@ -840,7 +871,7 @@ impl Module for Shelf {
             }
         }
         if let Some(i) = remove {
-            self.remove(i);
+            self.remove(i, ui.now);
             ui.fx.layout_changed = true;
         }
     }
@@ -882,6 +913,10 @@ impl Shelf {
             ui.p.text("Drop to park files here", below, &TextStyle::new(15.0, tint).semibold().center());
             return;
         }
+        let undo = self.undo.offered(ui.now);
+        if undo && super::undo_chip(ui, head) {
+            return self.put_back(ui);
+        }
         if self.items.is_empty() {
             crate::alcove::empty(ui, below, Icon::Package, "Drag files onto the notch to park them");
             return;
@@ -915,13 +950,10 @@ impl Shelf {
             x += w + 8.0;
         }
         // actions on the right
-        let cw = crate::alcove::chip_w(ui, "Clear", None);
+        let cw = crate::alcove::chip_w(ui, "Clear", None).max(crate::alcove::chip_w(ui, "Undo", None));
         let clear = Rect::new(head.right() - cw, head.y + 2.0, cw, 28.0);
-        if crate::alcove::chip(ui, clear, "Clear", None, false) {
-            self.items.clear();
-            self.save();
-            ui.fx.layout_changed = true;
-            return;
+        if !undo && crate::alcove::chip(ui, clear, "Clear", None, false) {
+            return self.clear(ui);
         }
         if self.items.len() > 1 {
             let aw = crate::alcove::chip_w(ui, "Drag all", Some(Icon::Copy));
@@ -984,7 +1016,7 @@ impl Shelf {
                 &TextStyle::new(12.0, Color::white(0.9)).medium().center().wrap().top(),
             );
             ui.p.pop_clip();
-            let xb = Rect::new(t.right() - 26.0, t.y + 4.0, 20.0, 20.0);
+            let xb = Rect::new(t.right() - 28.0, t.y + 4.0, 24.0, 24.0);
             let mut on_x = false;
             if hover {
                 on_x = ui.hovered(xb);
@@ -1001,7 +1033,7 @@ impl Shelf {
         }
         ui.p.pop_clip();
         if let Some(i) = remove {
-            self.remove(i);
+            self.remove(i, ui.now);
             ui.fx.layout_changed = true;
         }
     }
@@ -1020,7 +1052,7 @@ impl Shelf {
             self.say("Can't find that folder", true);
             return;
         };
-        self.say(&format!("Copying to {to}..."), false);
+        self.say(&format!("Copying to {to}…"), false);
         let files = files.to_vec();
         let _ = std::thread::Builder::new().name("shelf-copy".into()).spawn(move || {
             for f in files {
@@ -1073,7 +1105,7 @@ impl Shelf {
             return;
         }
         self.busy += files.len();
-        self.say(&format!("Converting to {}...", fmt.to_ascii_uppercase()), false);
+        self.say(&format!("Converting to {}…", fmt.to_ascii_uppercase()), false);
         let _ = std::thread::Builder::new().name("shelf-convert".into()).spawn(move || {
             use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
             unsafe {
@@ -1168,7 +1200,7 @@ impl Shelf {
             ui.p.alpha = a0 * menu;
             if fmts.is_empty() {
                 ui.p.text(
-                    "Tap Set up converter on the Shelf page first",
+                    "Click Set up converter on the Shelf page first",
                     Rect::new(panel.x + 16.0, panel.y, panel.w - 32.0, panel.h),
                     &TextStyle::new(12.5, Color::white(0.8)).medium().center().wrap(),
                 );

@@ -106,6 +106,19 @@ pub fn active_timer() -> Option<(f32, u64)> {
         .map(|&(s, e)| (((e - t) as f32 / (e - s).max(1) as f32).clamp(0.0, 1.0), e - t))
 }
 
+/// The next reminders, soonest first, `n` at most: in how many seconds, and what (the running timers are not among them).
+pub fn upcoming(n: usize) -> Vec<(u64, String)> {
+    let t = now();
+    let timers = TIMERS.lock().map(|v| v.clone()).unwrap_or_default();
+    lock()
+        .items
+        .iter()
+        .filter(|i| i.0 > t && !timers.iter().any(|x| x.1.abs_diff(i.0) <= 1))
+        .take(n)
+        .map(|i| (i.0 - t, i.1.trim_start_matches("Reminder: ").to_string()))
+        .collect()
+}
+
 /// Anything that went off since the last call.
 pub fn take_fired() -> Vec<String> {
     std::mem::take(&mut lock().fired)

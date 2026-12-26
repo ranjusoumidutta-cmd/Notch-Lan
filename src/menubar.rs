@@ -52,6 +52,7 @@ use crate::config::MenubarCfg;
 use crate::gfx::image::decode;
 use crate::gfx::{Gfx, Icon, ImageData, Painter, Res, RimPic, TextStyle};
 use crate::host::Host;
+use crate::menu_fit::Scroll;
 use crate::procs::Proc;
 use crate::util::{app_dir, Color, Rect, SendHwnd};
 
@@ -61,6 +62,10 @@ const T_TICK: usize = 2;
 const T_POLL: usize = 4;
 const T_SAMPLE: usize = 5;
 const T_REVEAL: usize = 6;
+/// The next step of the password caret's fade (one shot at a time, only while a password is typed).
+const T_CARET: usize = 7;
+/// The password caret (see `ui::caret_clock`).
+const CARET_ID: u32 = 7;
 /// How long the pointer must rest on the top edge before a hidden bar comes back.
 const REVEAL_SECS: f32 = 0.6;
 /// Posted when another window came to the front.
@@ -141,13 +146,32 @@ static RADIO_FLIP: Mutex<[Option<(Instant, bool)>; 2]> = Mutex::new([None, None]
 const FLIP_S: f32 = 0.46;
 /// How long the knob takes to get across (it runs a touch past and back in that time).
 const MOVE_S: f32 = 0.34;
-/// When the rows of the Wi-Fi or Bluetooth menu last changed in number (they come in one after another then).
-static LIST_AT: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
+/// The rows of the open list, and their move when some come or go (see `list_move`).
+static LIST: Mutex<Option<ListMove>> = Mutex::new(None);
+/// "Animation effects" are off in Windows: the menus open, close and change in one step (read when a panel opens).
+static STILL: AtomicBool = AtomicBool::new(false);
+
+/// Windows' own setting for animations (Settings, Accessibility, Visual effects).
+fn animations_off() -> bool {
+    let mut on = BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && !on.as_bool()
+}
 /// How solid the blur behind the bar stays before it fades out (a part of its height).
 const BAR_SOLID: f32 = 0.35;
 
 /// A switch was flipped: its knob starts sliding to the other side.
 fn radio_flip(wifi: bool) {
+    if STILL.load(Ordering::Relaxed) {
+        return;
+    }
     let on = if wifi { WIFI_ON.load(Ordering::Relaxed) != 0 } else { BT_ON.load(Ordering::Relaxed) != 0 };
     if let Ok(mut g) = RADIO_FLIP.lock() {
         g[usize::from(!wifi)] = Some((Instant::now(), !on));
@@ -361,6 +385,24 @@ fn cc_light() -> f32 {
     f32::from_bits(CC_LIGHT.load(Ordering::Relaxed))
 }
 
+/// How dark the soft shade behind the Control Center's small words is over a light screen (over a dark one it is
+/// `gfx::TEXT_SHADE`, as always), and how strong its fainter words are there at least: 4.5 to 1 over a white page, for both.
+const CC_SHADE_LIT: f32 = 0.32;
+/// The same with the clear look off: that glass is frosted white.
+const CC_SHADE_FROST: f32 = 0.46;
+const CC_WORDS_LIT: f32 = 0.82;
+
+/// The shade behind the Control Center's small words now. (Middling screens need hardly more than dark ones: it comes in late.)
+fn cc_shade() -> f32 {
+    let lit = if clear_glass() { CC_SHADE_LIT } else { CC_SHADE_FROST };
+    crate::gfx::TEXT_SHADE + (lit - crate::gfx::TEXT_SHADE) * cc_light().powi(3)
+}
+
+/// White for the Control Center's fainter words: `a` strong over a dark screen, stronger the lighter it is behind them.
+fn cc_soft(a: f32) -> Color {
+    Color::white(a + (CC_WORDS_LIT - a).max(0.0) * cc_light())
+}
+
 fn cc_light_moving() -> bool {
     let Some(at) = CC_LOOK_AT.lock().ok().and_then(|g| *g) else { return false };
     at.elapsed().as_secs_f32() < 1.2 || (f32::from_bits(CC_LIGHT_TO.load(Ordering::Relaxed)) - cc_light()).abs() > 0.01
@@ -453,6 +495,70 @@ fn top_glow(p: &Painter, r: Rect, rad: f32) {
         );
     }
 }
+
+/// The light under the pointer on a piece of glass: it comes up softly, grows when the glass is pressed, and fades out where the
+/// pointer left it.
+struct Touch {
+    r: Rect,
+    /// How bright it is now, and how bright it is wanted.
+    v: f32,
+    to: f32,
+    /// Where the pointer last was on it, and when it was last drawn.
+    spot: (f32, f32),
+    at: Instant,
+}
+static TOUCH: Mutex<Vec<Touch>> = Mutex::new(Vec::new());
+
+/// Apple's interactive light, `to` bright now (0: the pointer is not on this glass). It always goes on from what shows, so it can
+/// turn round at any moment; glass without the light costs nothing.
+fn touch_light(p: &Painter, r: Rect, rad: f32, spread: f32, to: f32) {
+    let Ok(mut g) = TOUCH.lock() else { return };
+    let now = Instant::now();
+    let i = match g.iter().position(|e| (e.r.x - r.x).abs() + (e.r.y - r.y).abs() < 1.0) {
+        Some(i) => i,
+        None if to > 0.0 => {
+            // (lights of panels that closed are not kept)
+            g.retain(|e| e.at.elapsed().as_secs_f32() < 1.0);
+            g.push(Touch { r, v: 0.0, to, spot: (r.cx(), r.cy()), at: now });
+            g.len() - 1
+        }
+        None => return,
+    };
+    let e = &mut g[i];
+    let dt = now.saturating_duration_since(e.at).as_secs_f32();
+    // (not drawn for a while, its panel was closed: whatever light was left is long gone)
+    if dt > 0.4 && e.to <= 0.0 {
+        e.v = 0.0;
+    }
+    (e.r, e.to, e.at) = (r, to, now);
+    if let Some((x, y)) = crate::gfx::pointer().filter(|_| to > 0.0) {
+        e.spot = (x.clamp(r.x, r.right()), y.clamp(r.y, r.bottom()));
+    }
+    e.v += (to - e.v) * (1.0 - (-dt.min(0.05) / if to > e.v { 0.07 } else { 0.13 }).exp());
+    if (to - e.v).abs() < 0.004 {
+        e.v = to;
+    }
+    let (v, (x, y)) = (e.v, e.spot);
+    if v <= 0.0 && to <= 0.0 {
+        g.remove(i);
+        return;
+    }
+    drop(g);
+    p.glow_rounded(
+        r,
+        rad,
+        x,
+        y,
+        spread,
+        &[(0.0, Color::white(v)), (0.45, Color::white(v * 0.48)), (1.0, Color::white(0.0))],
+    );
+}
+
+/// A light under the pointer is still coming up or fading out (on glass that is still drawn).
+fn touch_moving() -> bool {
+    TOUCH.lock().map(|g| g.iter().any(|e| e.v != e.to && e.at.elapsed().as_secs_f32() < 0.2)).unwrap_or(false)
+}
+
 fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
     // (the clear look: Apple's rim, as measured: no shadow outside, a fine line of light, stronger over a light screen)
     if clear_glass() {
@@ -529,6 +635,11 @@ pub(crate) fn rim_scale() -> f32 {
 /// it (its "full rims", p568) instead of the thinner rim everything else had since 564. With the thick look off, the
 /// clear glass's thin dim edge, as the tiles have then.
 pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
+    // (a contrast theme: one plain, even, clearly visible edge)
+    if crate::host::contrast() {
+        p.stroke_rounded(r.inset(0.75), (rad - 0.75).max(0.0), 1.5, Color::white(0.85));
+        return;
+    }
     // (the Control Center itself draws with its full rims on: there it stays exactly as it is)
     let was = crate::gfx::full_rims();
     crate::gfx::set_full_rims(true);
@@ -606,6 +717,14 @@ fn glass_fill(p: &Painter, r: Rect, rad: f32) {
 /// Center).
 // p576: darker (0.10 let words and windows behind show through, as in the screenshot), as Apple's Wi-Fi menu
 const MENU_DARK: f32 = 0.34;
+/// The same over something white: with 0.34 white words on a menu over a white page came out near 3.5:1; this gives them
+/// more than the 4.5:1 small words need.
+const MENU_DARK_LIT: f32 = 0.40;
+
+/// A menu's dark now: more the lighter the screen is behind it.
+fn menu_dark() -> f32 {
+    MENU_DARK + (MENU_DARK_LIT - MENU_DARK) * glass_light()
+}
 
 /// The grey the clear glass is drawn toward over a dark screen (Apple's, as measured: near-black comes out at 42 of 255).
 const TINT_DARK: f32 = 0.47;
@@ -713,20 +832,94 @@ fn radio_lift(wifi: bool) -> f32 {
     s(el / 0.09) * (1.0 - s((el - MOVE_S + 0.04) / (FLIP_S - MOVE_S + 0.04)))
 }
 
-/// How long ago the rows of a switch menu changed in number (`n` is how many there are now).
-fn list_age(n: usize) -> f32 {
-    let Ok(mut g) = LIST_AT.lock() else { return 9.0 };
-    match *g {
-        Some((k, at)) if k == n => at.elapsed().as_secs_f32(),
-        old => {
-            *g = Some((n, Instant::now()));
-            if old.is_none() {
-                9.0
-            } else {
-                0.0
+/// How long a row that came into an open list takes to fade in.
+const ROW_IN_S: f32 = 0.24;
+
+/// A list whose rows come and go while it is open (networks found, "Other Networks" opened, a switch turned off). The
+/// rows above the change stay still, the ones below it ride on the panel's lower edge, and the new ones fade in in the
+/// room between as it opens.
+struct ListMove {
+    key: Panel,
+    rows: Vec<(u8, String)>,
+    /// How many rows at the top and at the end were there before the last change.
+    head: usize,
+    tail: usize,
+    /// The panel's height; it keeps its speed when the rows change again on the way.
+    h: Spring,
+    changed: Instant,
+    stepped: Instant,
+}
+
+impl ListMove {
+    fn moving(&self) -> bool {
+        // (a list that is not drawn any more, as another panel took its place, asks for no more frames)
+        self.stepped.elapsed().as_secs_f32() < 0.2
+            && (self.h.value != self.h.target || self.changed.elapsed().as_secs_f32() < ROW_IN_S + 0.15)
+    }
+}
+
+/// How many rows two lists share at their start and (not counting those) at their end.
+fn shared_ends(old: &[(u8, String)], new: &[(u8, String)]) -> (usize, usize) {
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - head;
+    let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    (head, tail)
+}
+
+/// The open list now: (the panel's height, rows still at the top, rows riding on the lower edge, seconds since the
+/// rows changed). `full` is the height all its rows need.
+fn list_move(key: Panel, items: &[It], full: f32) -> (f32, usize, usize, f32) {
+    let n = items.len();
+    let Ok(mut g) = LIST.lock() else { return (full, n, 0, 9.0) };
+    let kind = |m: &It| if m.sep { 255 } else { m.style };
+    // (a password being typed is never copied here)
+    let name = |m: &It| if m.style == 6 { "" } else { m.label.as_str() }.to_string();
+    let same = |a: &(u8, String), m: &It| a.0 == kind(m) && (m.style == 6 || a.1 == m.label);
+    let read = || items.iter().map(|m| (kind(m), name(m))).collect::<Vec<_>>();
+    let now = Instant::now();
+    let still = STILL.load(Ordering::Relaxed);
+    match g.as_mut() {
+        Some(l) if l.key == key && !still => {
+            if l.rows.len() != n {
+                let rows = read();
+                (l.head, l.tail) = shared_ends(&l.rows, &rows);
+                l.rows = rows;
+                l.changed = now;
+                l.stepped = now;
+            } else if l.rows.iter().zip(items).any(|(a, m)| !same(a, m)) {
+                l.rows = read();
             }
+            if l.h.target != full {
+                l.h.set_target(full);
+            }
+            l.h.step(now.duration_since(l.stepped).as_secs_f32().min(0.05));
+            l.stepped = now;
+            (l.h.value, l.head, l.tail, l.changed.elapsed().as_secs_f32())
+        }
+        _ => {
+            let long_ago = now.checked_sub(Duration::from_secs(9)).unwrap_or(now);
+            let h = Spring::new(full, 0.34, 1.0);
+            *g = Some(ListMove { key, rows: read(), head: n, tail: 0, h, changed: long_ago, stepped: now });
+            (full, n, 0, 9.0)
         }
     }
+}
+
+/// Where the open list is scrolled to, and when that was last drawn.
+static MENU_SCROLL: Mutex<(Scroll, Option<Instant>)> = Mutex::new((Scroll { at: 0.0, to: 0.0, max: 0.0 }, None));
+/// How far down the panels can reach (the bar's window, or the screen above the taskbar when that is less), as f32 bits.
+static MENU_FLOOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The height there is for a list that starts at `top`.
+fn menu_room(top: f32) -> f32 {
+    let floor = f32::from_bits(MENU_FLOOR.load(Ordering::Relaxed));
+    let floor = if floor > 0.0 { floor.min(WIN_H) } else { WIN_H };
+    (floor - 12.0 - top).max(4.0 * ROW_H)
+}
+
+fn menu_scroll_moving() -> bool {
+    let Ok(g) = MENU_SCROLL.lock() else { return false };
+    g.0.at != g.0.to && g.1.is_some_and(|t| t.elapsed().as_secs_f32() < 0.2)
 }
 
 /// Something in the switch menus is still moving.
@@ -782,14 +975,16 @@ fn menus_moving() -> bool {
         .lock()
         .map(|g| g.iter().flatten().any(|(at, _)| at.elapsed().as_secs_f32() < FLIP_S + 0.05))
         .unwrap_or(false);
-    let rows = LIST_AT.lock().map(|g| g.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 0.6)).unwrap_or(false);
+    let rows = LIST.lock().map(|g| g.as_ref().is_some_and(ListMove::moving)).unwrap_or(false);
     flip || rows
+        || menu_scroll_moving()
         || name_moving()
         || crate::toasts::moving()
         || cc_lift_moving()
         || crate::modules::widgets::jelly_moving()
         || cc_show_moving()
         || cc_jelly_moving()
+        || touch_moving()
         || PLAYER_ON.load(Ordering::Relaxed)
         || cc_light_moving()
 }
@@ -836,7 +1031,7 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
     let name = if mt.is_empty() { "Not Playing".to_string() } else { mt };
     let ty = art.bottom() + 18.0;
     p.text(&name, Rect::new(r.x + 28.0, ty, r.w - 56.0, 26.0), &TextStyle::new(19.0, white).semibold());
-    p.text(&ma, Rect::new(r.x + 28.0, ty + 26.0, r.w - 56.0, 22.0), &TextStyle::new(15.0, Color::white(0.6)).medium());
+    p.text(&ma, Rect::new(r.x + 28.0, ty + 26.0, r.w - 56.0, 22.0), &TextStyle::new(15.0, cc_soft(0.6)).medium());
     // how far it has played: a Liquid Glass slider (drag it to go to another part of the song)
     let tr = Rect::new(r.x + 28.0, ty + 64.0, r.w - 56.0, 6.0);
     let f = if dur > 0.5 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
@@ -864,16 +1059,12 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
         let s = s.max(0.0) as u32;
         format!("{}:{:02}", s / 60, s % 60)
     };
-    p.text(
-        &mmss(pos),
-        Rect::new(tr.x, tr.bottom() + 6.0, 80.0, 16.0),
-        &TextStyle::new(12.0, Color::white(0.55)).medium(),
-    );
+    p.text(&mmss(pos), Rect::new(tr.x, tr.bottom() + 6.0, 80.0, 16.0), &TextStyle::new(12.0, cc_soft(0.55)).medium());
     if dur > 0.5 {
         p.text(
             &format!("-{}", mmss(dur - pos)),
             Rect::new(tr.right() - 80.0, tr.bottom() + 6.0, 80.0, 16.0),
-            &TextStyle::new(12.0, Color::white(0.55)).medium().right(),
+            &TextStyle::new(12.0, cc_soft(0.55)).medium().right(),
         );
     }
     // back a song, play or pause, next song
@@ -1059,7 +1250,7 @@ fn draw_gallery26(
         p.text(
             "Everything is already in Control Center",
             Rect::new(area.x + 8.0, area.y + 8.0, area.w, 20.0),
-            &TextStyle::new(13.0, Color::white(0.55)),
+            &TextStyle::new(13.0, cc_soft(0.55)),
         );
     }
     let dims: Vec<(usize, usize)> = missing.iter().map(|&c| ctl_dims(c, gal_size(c))).collect();
@@ -1105,7 +1296,7 @@ fn draw_gallery26(
     p.text(
         "Click a control, or drag it to place it in Control Center",
         Rect::new(r.x + 22.0, foot, r.w - 150.0, 34.0),
-        &TextStyle::new(12.0, Color::white(0.58)),
+        &TextStyle::new(12.0, cc_soft(0.58)),
     );
     let done = Rect::new(r.right() - 22.0 - 84.0, foot + 3.0, 84.0, 28.0);
     let lit = hot == Some(Hit::DoneC);
@@ -1254,7 +1445,7 @@ fn draw_gallery(
         p.text(
             "Everything here is already in Control Center",
             Rect::new(area.x, area.y + 40.0, area.w, 20.0),
-            &TextStyle::new(13.0, Color::white(0.5)),
+            &TextStyle::new(13.0, cc_soft(0.5)),
         );
     }
     let cols = 4usize;
@@ -1283,7 +1474,7 @@ fn draw_gallery(
     p.text(
         "Click a control to add it to Control Center",
         Rect::new(area.x, foot, area.w - 100.0, 32.0),
-        &TextStyle::new(12.0, Color::white(0.55)),
+        &TextStyle::new(12.0, cc_soft(0.55)),
     );
     let done = Rect::new(r.right() - 18.0 - 86.0, foot + 1.0, 86.0, 30.0);
     p.fill_rounded(done, 15.0, if hot == Some(Hit::DoneC) { Color::rgba(0.25, 0.60, 1.0, 1.0) } else { BLUE });
@@ -1472,15 +1663,34 @@ const FONT: f32 = 17.9;
 const CAP_PAD: f32 = 12.5;
 /// Space between two titles (text edge to text edge).
 const TITLE_GAP: f32 = 28.0;
+/// The least the space shrinks to when the titles would run under the notch.
+const TITLE_GAP_MIN: f32 = 14.0;
 const ROW_H: f32 = 37.0;
 const SEP_H: f32 = 17.0;
-const PANEL_PAD: f32 = 5.0;
+/// Space around the rows of a menu, the same on all four sides (so the highlight's corners follow the panel's).
+const PANEL_PAD: f32 = 9.0;
 const PANEL_TOP: f32 = 41.0;
 const PANEL_R: f32 = 18.0;
-/// The menus: one panel of dark frosted glass with these corners (the macOS 27 look, in dark).
+/// The menus: one panel of dark frosted glass (the macOS 27 look, in dark).
 const MAC_MENUS: bool = true;
+/// The corners of a menu (p574: large, as asked for).
 const MENU_R: f32 = 34.0;
-const MENU_W: f32 = 280.0;
+/// The corners of a row's highlight: as near to concentric with the panel's as a row's height allows (a capsule). With
+/// `PANEL_PAD` around it, the first and the last row's highlight keep 6 from the panel's rounded corner (at a corner of
+/// 16 and an inset of 5 it was 0.3: they touched).
+const ROW_R: f32 = ROW_H * 0.5;
+/// A menu is as wide as its words need, between these two.
+const MENU_W: f32 = 230.0;
+const MENU_W_MAX: f32 = 560.0;
+/// Where the words of a row start, and how far from the panel's right edge its shortcut ends.
+const ROW_IN: f32 = 23.0;
+/// Where they start in a menu with check marks (in every row of it, ticked or not).
+const ROW_IN_CHECK: f32 = 45.0;
+/// Where they start behind a program's picture, and behind the round icon of a network or a device.
+const ROW_IN_PIC: f32 = 55.0;
+const ROW_IN_ROUND: f32 = 67.0;
+/// The least room between a row's words and its shortcut.
+const HINT_GAP: f32 = 30.0;
 /// The window is this tall, so a panel has room to open.
 const WIN_H: f32 = 840.0;
 /// The strip of the screen edge (device pixels) that wakes a hidden bar.
@@ -1503,6 +1713,8 @@ enum Act {
     Minimize,
     Zoom,
     Close,
+    /// Every window of the app in front closes.
+    QuitApp,
     Exit,
     /// Switch Wi-Fi (true) or Bluetooth (false); the panel stays open.
     Radio(bool),
@@ -1550,7 +1762,6 @@ struct It {
     sep: bool,
     /// Needs a second click (restart, shut down, log out).
     confirm: bool,
-    chevron: bool,
     /// Greyed out and not clickable.
     dim: bool,
     /// A check mark in front (Some) and whether it is ticked.
@@ -1558,7 +1769,8 @@ struct It {
     /// A picture in front.
     img: Option<ImageData>,
     /// 0 a plain row; the macOS 27 rows: 1 a bold title with a switch, 2 a small heading, 3 a network, 4 a bold
-    /// row with a chevron, 6 a password being typed (the letters are in `label`).
+    /// row with a chevron, 6 a password being typed (the letters are in `label`), 7 the menu's title with its value at
+    /// the right, 8 a line of information, 10 the same with a picture in front.
     style: u8,
 }
 
@@ -1569,7 +1781,6 @@ fn it(label: &str, hint: &str, act: Act) -> It {
         act,
         sep: false,
         confirm: false,
-        chevron: false,
         dim: false,
         check: None,
         img: None,
@@ -1582,6 +1793,24 @@ fn dim(label: &str) -> It {
 fn sure(label: &str, act: Act) -> It {
     It { confirm: true, ..it(label, "", act) }
 }
+/// The title of a menu, with its value at the right.
+fn title(label: &str, value: &str) -> It {
+    It { style: 7, hint: value.to_string(), ..dim(label) }
+}
+/// A small heading over the rows that belong together.
+fn heading(label: &str) -> It {
+    It { style: 2, ..dim(label) }
+}
+/// A line to read: it has no highlight, because a click on it does nothing.
+fn info(label: &str) -> It {
+    It { style: 8, ..dim(label) }
+}
+/// Something that went wrong, with a warning sign in front.
+fn warn(label: &str) -> It {
+    It { style: 11, ..dim(label) }
+}
+/// The note under a password while the network answers.
+const JOINING: &str = "Joining\u{2026}";
 fn sep() -> It {
     It { sep: true, ..it("", "", Act::None) }
 }
@@ -1618,7 +1847,7 @@ fn menu_items(i: usize, name: &str, app: &str, user: &str) -> Vec<It> {
             it("System Settings\u{2026}", "", run("ms-settings:")),
             it("Microsoft Store\u{2026}", "", run("ms-windows-store:")),
             sep(),
-            It { chevron: true, ..it("Recent Items", "", run("shell:recent")) },
+            it("Recent Items", "", run("shell:recent")),
             sep(),
             it("Force Quit\u{2026}", "", run("taskmgr.exe")),
             sep(),
@@ -1629,29 +1858,29 @@ fn menu_items(i: usize, name: &str, app: &str, user: &str) -> Vec<It> {
             it("Lock Screen", "", run("rundll32.exe user32.dll,LockWorkStation")),
             sure(&format!("Log Out {user}\u{2026}"), run("shutdown /l")),
             sep(),
-            it("Quit Notch (back to the Windows taskbar)", "", Act::Exit),
+            it("Quit Notch and Show Taskbar", "", Act::Exit),
         ],
         (1, _) => vec![
-            it(&format!("About {app}"), "", Act::None),
+            dim(&format!("About {app}")),
             sep(),
             it("Settings\u{2026}", "Ctrl+,", keys(true, false, false, VK_COMMA)),
             sep(),
             it(&format!("Hide {app}"), "", Act::Minimize),
             it("Hide Others", "", Act::WinKey(0x24)),
-            it("Show All", "", Act::None),
+            // (Windows' own key for it: Windows+Shift+M brings back what was minimized)
+            it("Show All", "", Act::Chord { ctrl: false, shift: true, alt: false, win: true, vk: b'M' as u16 }),
             sep(),
-            it(&format!("Quit {app}"), "Ctrl+Q", Act::Close),
+            it(&format!("Quit {app}"), "", Act::QuitApp),
         ],
         (_, "File") => vec![
             it("New Window", "Ctrl+N", ctrl(b'N')),
             it("New Tab", "Ctrl+T", ctrl(b'T')),
-            sep(),
             it("Open\u{2026}", "Ctrl+O", ctrl(b'O')),
+            sep(),
+            it("Close Window", "Alt+F4", Act::Close),
             it("Save", "Ctrl+S", ctrl(b'S')),
             sep(),
             it("Print\u{2026}", "Ctrl+P", ctrl(b'P')),
-            sep(),
-            it("Close Window", "Alt+F4", Act::Close),
         ],
         (_, "Edit") => vec![
             it("Undo", "Ctrl+Z", ctrl(b'Z')),
@@ -1692,12 +1921,7 @@ fn menu_items(i: usize, name: &str, app: &str, user: &str) -> Vec<It> {
             it("Next Tab", "Ctrl+Tab", keys(true, false, false, 0x09)),
             it("Previous Tab", "Ctrl+Shift+Tab", keys(true, true, false, 0x09)),
         ],
-        (_, "Window") => vec![
-            it("Minimize", "", Act::Minimize),
-            it("Zoom", "", Act::Zoom),
-            sep(),
-            it("Close Window", "", Act::Close),
-        ],
+        (_, "Window") => vec![it("Minimize", "", Act::Minimize), it("Zoom", "", Act::Zoom)],
         _ => vec![it("Help", "F1", keys(false, false, false, 0x70))],
     }
 }
@@ -2329,6 +2553,16 @@ impl Panel {
         )
     }
 
+    /// A menu that hangs from its title on the bar (not the Control Center's own menus and galleries).
+    fn is_menu(self) -> bool {
+        self.is_dropdown() && !matches!(self, Panel::Ctl(_) | Panel::AddCtl | Panel::ClockEdit)
+    }
+
+    /// A list of rows to pick from: the bar's menus and the menus of the Control Center's controls.
+    fn is_list(self) -> bool {
+        self.is_menu() || matches!(self, Panel::Ctl(c) if c != Ctl::Media)
+    }
+
     fn bar(self) -> Bar {
         match self {
             Panel::Menu(i) => Bar::Menu(i),
@@ -2403,6 +2637,20 @@ struct Lay {
     add: Rect,
 }
 
+/// Which keys an open panel holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Keys {
+    None,
+    /// Esc closes it.
+    Esc,
+    /// A list: the arrows, Home and End move the highlight, Return and Space pick.
+    List,
+}
+
+/// The first of the bar's hot key numbers, and the keys (Esc first).
+const KEY_ID: i32 = 0x4D40;
+const KEYS: [VIRTUAL_KEY; 9] = [VK_ESCAPE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_RETURN, VK_SPACE];
+
 /// What the app should do for the bar.
 pub enum BarCmd {
     Quit,
@@ -2450,6 +2698,8 @@ pub struct MenuBar {
     /// menu: no jump).
     pan_next: Option<Panel>,
     pan_to: f32,
+    /// The open menu came in place of another one (the pointer moved along the bar): it only fades in, quickly.
+    hop: bool,
     /// Dark words (the bar is over something light) on the left and the right.
     dark_l: bool,
     dark_r: bool,
@@ -2458,6 +2708,12 @@ pub struct MenuBar {
     hot: Option<Hit>,
     armed: Option<usize>,
     pressed: Option<Hit>,
+    /// The button went down on a title or in a menu and is still down: letting go over a row picks it.
+    slide: bool,
+    /// The keys the open panel holds (see `hold_keys`).
+    keys: Keys,
+    /// The list is being used with the keys: where the pointer was then (it has no say until it moves).
+    by_key: Option<(i32, i32)>,
     drag: Option<(Hit, Rect)>,
     drag_value: f32,
     volume: f32,
@@ -2500,6 +2756,10 @@ pub struct MenuBar {
     blur_a: f32,
     // the load readouts and the list of top programs
     cpu_prev: (u64, u64),
+    /// Something changed while none of the bar was in sight (it is drawn as it comes back), and whether a pop-up was on
+    /// the last picture (its going is always drawn).
+    stale: bool,
+    drew_toast: bool,
     procs_slot: crate::procs::Slot,
     procs_keep: Option<Arc<AtomicBool>>,
     snaps: u32,
@@ -2568,6 +2828,7 @@ impl MenuBar {
             pan_t: 0.0,
             pan_next: None,
             pan_to: 0.0,
+            hop: false,
             dark_l: false,
             dark_r: false,
             ticks: 0,
@@ -2575,6 +2836,9 @@ impl MenuBar {
             hot: None,
             armed: None,
             pressed: None,
+            slide: false,
+            keys: Keys::None,
+            by_key: None,
             drag: None,
             drag_value: 0.0,
             volume: 0.5,
@@ -2613,6 +2877,8 @@ impl MenuBar {
             live: false,
             blur_a: 0.0,
             cpu_prev: (0, 0),
+            stale: false,
+            drew_toast: false,
             procs_slot: Arc::new(Mutex::new(None)),
             procs_keep: None,
             snaps: 0,
@@ -2742,6 +3008,7 @@ impl MenuBar {
             let wpx = m.right - m.left;
             let hpx = (WIN_H * scale).ceil() as i32;
             let geom = (m.left, m.top, wpx, hpx);
+            MENU_FLOOR.store(((mi.rcWork.bottom - m.top) as f32 / scale).to_bits(), Ordering::Relaxed);
             if geom != self.win_px || (scale - self.scale).abs() > 0.0001 {
                 self.scale = scale;
                 self.win_w = wpx as f32 / scale;
@@ -2901,14 +3168,8 @@ impl MenuBar {
                 };
                 WIFI_ON.store(f(crate::sys::radio::is_on(RadioKind::WiFi)), Ordering::Relaxed);
                 BT_ON.store(f(crate::sys::radio::is_on(RadioKind::Bluetooth)), Ordering::Relaxed);
-                let theme = hidden_out(
-                    "reg",
-                    &["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"],
-                );
-                if let Some(t) = theme {
-                    if let Some(l) = t.lines().find(|l| l.contains("AppsUseLightTheme")) {
-                        DARK_ON.store(l.trim_end().ends_with("0x0") as i8, Ordering::Relaxed);
-                    }
+                if let Some(light) = apps_light_theme() {
+                    DARK_ON.store(!light as i8, Ordering::Relaxed);
                 }
             }
             if what & (P_NET | P_MEDIA) != 0 {
@@ -3049,6 +3310,8 @@ impl MenuBar {
         if !self.shown || self.win_px.2 == 0 {
             return;
         }
+        self.stale = false;
+        self.drew_toast = crate::toasts::active();
         let under = BAR_LIVE_ONLY && self.notch_over();
         // copies, so the painter (which borrows the resources) does not hold up reading the rest
         let (sc, win_w) = (self.scale, self.win_w);
@@ -3100,16 +3363,6 @@ impl MenuBar {
         // (a fifth of a Control Center button, 78 dips)
         crate::glasscap::set_clear_band(30.0 * self.scale);
         crate::glasscap::set_corner_extra(if self.cfg.cc_rims { 0.0 } else { 0.8 });
-        // (where the pointer is, for the highlights and the press glow)
-        {
-            let mut pt = POINT::default();
-            let ok = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
-                    && windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt).as_bool()
-            };
-            let s = self.scale.max(0.1);
-            crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / s, pt.y as f32 / s)));
-        }
         let (app, exe, kind) = (self.app_name.clone(), self.exe.clone(), self.kind);
         let (clock, battery, lang) = (self.clock.clone(), self.battery, self.lang.clone());
         let (notch_half, opacity) = (self.notch_half, self.cfg.opacity);
@@ -3160,6 +3413,13 @@ impl MenuBar {
         };
         let cc_zoom = if morph.is_some() {
             morph
+        } else if let Some(k) = self.pan.filter(|k| k.is_menu()) {
+            // a menu unfolds from its title: it grows down and out from the point under it, its top edge staying where it
+            // is (from a little larger, its top came down over the bar), and folds back the same way. Moving along the bar
+            // with a menu open, the next one only fades in, in its place
+            let ax = self.lay.items.iter().find(|(_, b)| *b == k.bar()).map_or(0.0, |(r, _)| r.cx());
+            let from = if self.hop || STILL.load(Ordering::Relaxed) { 0.0 } else { 0.06 };
+            Some((1.0 - from * (1.0 - e), ax, PANEL_TOP))
         } else if matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::Ctl(Ctl::Media)))
             || self.pan.is_some_and(|k| k.is_dropdown() && !matches!(k, Panel::AddCtl | Panel::ClockEdit))
         {
@@ -3193,6 +3453,16 @@ impl MenuBar {
                 return;
             }
         };
+        // (where the pointer is, for the highlights and the press glow)
+        {
+            let mut pt = POINT::default();
+            let ok = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                    && windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt).as_bool()
+            };
+            let s = self.scale.max(0.1);
+            crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / s, pt.y as f32 / s)));
+        }
         let mut lay = Lay::default();
         // the pieces of live blur of the pop-ups under the bar (volume, banners, the screenshot thumbnail)
         let toast_glass: Vec<(Rect, f32, f32)>;
@@ -3243,12 +3513,25 @@ impl MenuBar {
             let mut titles: Vec<String> = vec![app.clone()];
             titles.extend(names.iter().map(|n| n.to_string()));
             let mut title_x: Vec<(f32, f32)> = Vec::new();
+            // on a narrow screen they move closer together, and then a long app name is cut, so that they stay clear of the
+            // notch
+            let room = win_w * 0.5 - notch_half - x;
+            let rest: f32 = titles.iter().skip(1).map(|t| p.measure(t, &text_l).0.ceil()).sum();
+            let mut name_w = p.measure(&titles[0], &bold_l).0.ceil();
+            let mut keep = app.chars().count();
+            while keep > 6 && rest + name_w + titles.len() as f32 * TITLE_GAP_MIN > room {
+                keep -= 1;
+                titles[0] = clip(&app, keep);
+                name_w = p.measure(&titles[0], &bold_l).0.ceil();
+            }
+            let gap = title_gap(rest + name_w, titles.len(), room);
+            let pad = CAP_PAD.min(gap * 0.5 - 0.5);
             for (k, label) in titles.iter().enumerate() {
                 let st = if k == 0 { &bold_l } else { &text_l };
                 let tw = p.measure(label, st).0.ceil();
-                lay.items.push((Rect::new(x - CAP_PAD, CAP_Y, tw + 2.0 * CAP_PAD, CAP_H), Bar::Menu(k + 1)));
+                lay.items.push((Rect::new(x - pad, CAP_Y, tw + 2.0 * pad, CAP_H), Bar::Menu(k + 1)));
                 title_x.push((x, tw));
-                x += tw + TITLE_GAP;
+                x += tw + gap;
             }
             // the right side, from the clock inward
             let clock_w = p.measure(&clock, &text_r).0.ceil();
@@ -3273,12 +3556,17 @@ impl MenuBar {
             let cpur = put(Side::Cpu, load_w, 1.5, &mut lay);
             let more = put(Side::More, 39.0, 0.0, &mut lay);
 
-            // the capsule of the open item
+            // the capsule of the open item: there at once when it is pressed, and it fades away with its menu
+            let bar_a = p.alpha;
+            if self.open.is_none() {
+                p.alpha = bar_a * e;
+            }
             if let Some(pn) = pan {
                 if let Some((r, _)) = lay.items.iter().find(|(_, b)| *b == pn.bar()) {
                     capsule(&p, *r, if r.cx() < win_w * 0.5 { dark_l } else { dark_r });
                 }
             }
+            p.alpha = bar_a;
             // logo: your own picture, or a plain mark
             match &self.logo {
                 Some(img) => p.image(img, Rect::centered(31.0, cy, 15.0, 17.0), 0.0, 1.0),
@@ -3364,6 +3652,13 @@ impl MenuBar {
                 // p568: the Control Center's rims as they were before 564 (everything else keeps its thin rims)
                 crate::gfx::set_full_rims(matches!(pn, Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_)));
                 let capr = lay.items.iter().find(|(_, b)| *b == pn.bar()).map(|(r, _)| *r).unwrap_or_default();
+                // (small words on the tiles get a soft shade behind them; a menu has its own dark)
+                let menu = pn.is_dropdown() && !matches!(pn, Panel::AddCtl | Panel::ClockEdit);
+                p.shade = match pn {
+                    _ if menu => 0.0,
+                    Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_) => cc_shade(),
+                    _ => crate::gfx::TEXT_SHADE,
+                };
                 // it grows from the top and settles
                 let s = 0.90 + 0.10 * e;
                 let off = dy + (1.0 - e) * -10.0;
@@ -3434,7 +3729,8 @@ impl MenuBar {
                             lay.panel = behind.union(&gr);
                         }
                     } else {
-                        let (x, w, top) = drop_geom(pn, capr, win_w);
+                        let need = list_width(&mut p, items);
+                        let (x, w, top) = drop_geom(pn, capr, win_w, need);
                         // (as the Control Center: in from a little larger, settling as it fades in)
                         match cc_zoom {
                             Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
@@ -3442,7 +3738,7 @@ impl MenuBar {
                         }
                         p.alpha = fa;
                         draw_blurs(&mut p, &self.blurs, &cards, blur_a);
-                        let (panel, rows) = menu_list(&mut p, &mut lay, gmenus, x, top, w, items, hot, armed);
+                        let (panel, rows) = menu_list(&mut p, pn, &mut lay, gmenus, x, top, w, items, hot, armed);
                         for (r, k) in rows {
                             lay.hits.push((r, Hit::Row(k)));
                         }
@@ -3480,6 +3776,7 @@ impl MenuBar {
                     }
                 }
                 crate::gfx::set_full_rims(false);
+                p.shade = 0.0;
             }
             // the pop-ups under the bar: over everything, and still while the bar slides away
             p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
@@ -3610,7 +3907,7 @@ impl MenuBar {
                 }
             })
             .collect();
-        cc_light_follow(self.hwnd.0 as isize, styles.iter().any(|s| s & 15 == 8));
+        cc_light_follow(self.hwnd.0 as isize, styles.iter().any(|s| matches!(s & 15, 8 | 9)));
         // (the pop-ups' glass: the volume and brightness pop-up has the Control Center's frosted glass)
         let styles: Vec<u8> = styles.into_iter().chain(crate::toasts::glass_styles()).collect();
         self.host.set_glass_styles(&styles);
@@ -3630,6 +3927,15 @@ impl MenuBar {
         if menus_moving() {
             self.start_anim();
         }
+        if pan == Some(Panel::Wifi) {
+            if let Some(t) =
+                WIFI_PW.lock().ok().and_then(|g| g.as_ref().map(|w| crate::ui::caret_clock(CARET_ID, &w.1)))
+            {
+                unsafe {
+                    SetTimer(Some(self.hwnd), T_CARET, crate::ui::caret_wait_ms(t), None);
+                }
+            }
+        }
         self.menu_rows = list.as_ref().map_or(0, |l| l.len());
         self.lay = lay;
     }
@@ -3637,6 +3943,12 @@ impl MenuBar {
     /// Draw now, unless an animation is running: it draws every frame itself, and a second draw in between
     /// would make the frames uneven.
     fn redraw(&mut self, gfx: &Gfx) {
+        // (slid away, or put away for a full-screen app: the clock, the load and the app in front are not drawn unseen;
+        // whatever brings it back draws it)
+        if !self.anim_on && (self.hidden() || !self.shown) && !self.drew_toast && !crate::toasts::active() {
+            self.stale = true;
+            return;
+        }
         // (an animation that has stopped delivering frames does not hold back drawing)
         if !self.anim_on || self.last_tick.elapsed() > Duration::from_millis(100) {
             self.draw(gfx);
@@ -3651,11 +3963,16 @@ impl MenuBar {
         (x, y)
     }
 
+    /// The bar item at a place. The hair of room between two items belongs to the nearer one, and the first and the
+    /// last item reach the edges of the screen, so the corners can be hit without aiming.
     fn bar_at(&self, x: f32, y: f32) -> Option<Bar> {
         if !(0.0..=BAR_H + 1.0).contains(&y) {
             return None;
         }
-        self.lay.items.iter().find(|(r, _)| x >= r.x && x < r.right()).map(|(_, b)| *b)
+        let off = |r: &Rect| (r.x - x).max(x - r.right()).max(0.0);
+        let (r, b) = self.lay.items.iter().min_by(|a, b| off(&a.0).total_cmp(&off(&b.0)))?;
+        let edge = (*b == Bar::Menu(0) && x < r.x) || (*b == Bar::Side(Side::Clock) && x > r.x);
+        (edge || off(r) <= 2.0).then_some(*b)
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
@@ -3691,6 +4008,12 @@ impl MenuBar {
         self.open = pn;
         self.hot = None;
         self.armed = None;
+        if pn.is_some() {
+            STILL.store(animations_off(), Ordering::Relaxed);
+            if let Ok(mut g) = MENU_SCROLL.lock() {
+                *g = Default::default();
+            }
+        }
         if pn != Some(Panel::Wifi) && WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false) {
             if let Ok(mut g) = WIFI_PW.lock() {
                 *g = None;
@@ -3756,7 +4079,10 @@ impl MenuBar {
                     self.rims_for = None;
                     self.rim_a = 0.0;
                 }
-                if prev.is_none() {
+                if prev != Some(k) {
+                    self.hop = was && !swap && k.is_menu() && prev.is_some_and(Panel::is_menu);
+                }
+                if prev.is_none() || self.hop && prev != Some(k) {
                     self.pan_t = 0.0;
                 } else if was && prev != Some(k) && !swap {
                     // moving to the next panel: a short pop again
@@ -3799,8 +4125,11 @@ impl MenuBar {
         self.region = None;
         self.set_region();
         if pn.is_none() {
+            self.slide = false;
+            self.by_key = None;
             self.start_poll();
         }
+        self.hold_keys();
     }
 
     /// Frames come from a small thread that waits for the screen's refresh (so every frame lands on a vsync) and
@@ -3905,6 +4234,10 @@ impl MenuBar {
             self.pan_s.value = self.pan_t;
             self.pan_s.velocity = 0.0;
         }
+        let menu = self.pan.is_some_and(Panel::is_menu);
+        if self.hop && self.pan_t <= 0.0 && self.pan_to > 0.5 {
+            self.pan_s.set_params(0.12, 1.0);
+        }
         if self.pan_s.target != self.pan_to {
             // the Control Center and Focus open with a jelly spring (a small overshoot that settles, Liquid
             // Glass); the menus, and closing, glide without a wobble
@@ -3920,12 +4253,20 @@ impl MenuBar {
                 // (on the way to another panel: the old one goes softly first; p559: quickly, to or from the Control
                 // Center or the widgets)
                 self.pan_s.set_params(if QUICK_SWAP.load(Ordering::Relaxed) { 0.12 } else { 0.22 }, 1.0);
+            } else if menu {
+                // (a menu: a calm unfold, and a quicker way back; from wherever it is, at the speed it has)
+                let open = if self.hop { 0.12 } else { 0.26 };
+                self.pan_s.set_params(if self.pan_to > self.pan_t { open } else { 0.18 }, 1.0);
             } else {
                 self.pan_s.set_params(if self.pan_to > self.pan_t { 0.20 } else { 0.15 }, 1.0);
             }
             self.pan_s.set_target(self.pan_to);
         }
         self.pan_s.step(dt);
+        if menu && self.pan_next.is_none() && STILL.load(Ordering::Relaxed) {
+            self.pan_s.value = self.pan_to;
+            self.pan_s.velocity = 0.0;
+        }
         self.pan_s.value = self.pan_s.value.max(0.0);
         self.pan_t = self.pan_s.value.min(1.0);
         // p561: a panel whose glass is still being drawn waits to open (at most 0.15 s); then its glass and its contents
@@ -3959,6 +4300,9 @@ impl MenuBar {
         }
         if self.pan_t <= 0.0 && self.pan_to <= 0.0 && self.pan_next.is_none() {
             self.pan = None;
+            if let Ok(mut g) = LIST.lock() {
+                *g = None;
+            }
             self.cedit = false;
             self.wedit = false;
             self.region = None;
@@ -3979,6 +4323,18 @@ impl MenuBar {
         }
         self.draw(gfx);
         self.rim_start();
+        // (the highlight stays with the pointer while the rows scroll under it)
+        if self.by_key.is_none() && menu_scroll_moving() {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let (x, y) = ((pt.x - self.win_px.0) as f32 / self.scale, (pt.y - self.win_px.1) as f32 / self.scale);
+                let hot = self.hit_at(x, y).filter(|h| !matches!(h, Hit::Row(k) if !self.row_enabled(*k)));
+                if hot != self.hot {
+                    self.hot = hot;
+                    self.armed = None;
+                }
+            }
+        }
         if self.hide_t == self.hide_to
             && self.pan_t == self.pan_to
             && self.pan_s.value == self.pan_to
@@ -4306,6 +4662,121 @@ impl MenuBar {
         (x - self.win_w * 0.5).abs() >= self.notch_half
     }
 
+    /// While a panel is open it holds the keys it uses, and gives them back when it closes (or while a password is
+    /// typed). The bar never takes the keyboard from the app in front, so they are hot keys for as long as that.
+    fn hold_keys(&mut self) {
+        let typing = WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false);
+        let want = match self.open {
+            Some(_) if typing => Keys::None,
+            Some(p) if p.is_list() => Keys::List,
+            Some(_) => Keys::Esc,
+            None => Keys::None,
+        };
+        if want == self.keys {
+            return;
+        }
+        let count = |k: Keys| match k {
+            Keys::None => 0,
+            Keys::Esc => 1,
+            Keys::List => KEYS.len(),
+        };
+        let (had, has) = (count(self.keys), count(want));
+        for (i, vk) in KEYS.iter().enumerate() {
+            let id = KEY_ID + i as i32;
+            unsafe {
+                if i < had && i >= has {
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
+                } else if i >= had && i < has {
+                    // (a key another program holds is simply left to it)
+                    let _ = RegisterHotKey(Some(self.hwnd), id, HOT_KEY_MODIFIERS(0), vk.0 as u32);
+                }
+            }
+        }
+        self.keys = want;
+    }
+
+    /// A key while a panel is open.
+    fn key(&mut self, vk: VIRTUAL_KEY) {
+        let Some(pn) = self.open else { return };
+        if vk == VK_ESCAPE {
+            // (a control's size menu goes first)
+            if SIZE_MENU.lock().ok().and_then(|mut g| g.take()).is_none() {
+                self.open_panel(None);
+            }
+            return;
+        }
+        if !pn.is_list() {
+            return;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            self.by_key = Some((pt.x, pt.y));
+        }
+        match vk {
+            VK_LEFT | VK_RIGHT if pn.is_menu() => {
+                // the next menu along the bar, round the ends (the Control Center and the clock are no lists)
+                let mut bars: Vec<(f32, Panel)> = self
+                    .lay
+                    .items
+                    .iter()
+                    .filter_map(|(r, b)| Self::panel_of(*b).filter(|p| p.is_menu()).map(|p| (r.x, p)))
+                    .collect();
+                bars.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some(i) = bars.iter().position(|(_, p)| p.bar() == pn.bar()) {
+                    let n = bars.len();
+                    let j = if vk == VK_RIGHT { (i + 1) % n } else { (i + n - 1) % n };
+                    self.open_panel(Some(bars[j].1));
+                }
+            }
+            VK_LEFT => self.open_panel(Some(Panel::Control)),
+            VK_UP | VK_DOWN | VK_HOME | VK_END => {
+                let rows: Vec<usize> =
+                    self.items(pn).iter().enumerate().filter(|(_, m)| !m.dim && !m.sep).map(|(k, _)| k).collect();
+                let now = match self.hot {
+                    Some(Hit::Row(k)) => Some(k),
+                    _ => None,
+                };
+                if let Some(k) = next_row(&rows, now, vk) {
+                    self.hot = Some(Hit::Row(k));
+                    if now != Some(k) {
+                        self.armed = None;
+                    }
+                    self.reveal_row(k);
+                }
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(Hit::Row(k)) = self.hot {
+                    self.activate_row(k);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A row of a list too long for the screen comes into view.
+    fn reveal_row(&mut self, k: usize) {
+        let Some(pn) = self.open.filter(|k| k.is_dropdown()) else { return };
+        let items = self.items(pn);
+        let Some(row) = items.get(k) else { return };
+        let above: f32 = items[..k].iter().map(item_h).sum();
+        let full = 2.0 * PANEL_PAD + items.iter().map(item_h).sum::<f32>();
+        let room = menu_room(if matches!(pn, Panel::Ctl(_)) { CC_TOP } else { PANEL_TOP });
+        if let Ok(mut g) = MENU_SCROLL.lock() {
+            g.0.fit(full, room);
+            g.0.reveal(PANEL_PAD + above, PANEL_PAD + above + item_h(row), full.min(room));
+            g.1 = Some(Instant::now());
+        }
+        self.start_anim();
+    }
+
+    /// The highlight goes when the pointer leaves the list (never the one the keys put there).
+    fn unhover(&mut self) -> bool {
+        self.open.is_some() && self.by_key.is_none() && self.drag.is_none() && self.hot.take().is_some() && {
+            self.armed = None;
+            true
+        }
+    }
+
     /// Do what a row or a status item asks for.
     fn perform(&mut self, act: &Act) {
         let target = HWND(self.target as *mut _);
@@ -4330,9 +4801,8 @@ impl MenuBar {
                 let cmd = if IsZoomed(target).as_bool() { SC_RESTORE } else { SC_MAXIMIZE };
                 let _ = PostMessageW(Some(target), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
             },
-            Act::Close => unsafe {
-                let _ = PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
+            Act::Close => crate::closing::close_front(self.target),
+            Act::QuitApp => crate::closing::quit_front(self.target),
             Act::Exit => self.cmds.push(BarCmd::Quit),
             Act::Radio(wifi) => self.toggle_radio(*wifi),
             Act::App(path) => focus_or_launch(path),
@@ -4377,8 +4847,8 @@ impl MenuBar {
             Act::About => self.open_panel(Some(Panel::About)),
             Act::Join(name) => self.wifi_to(Some(name.clone())),
             Act::Leave => self.wifi_to(None),
-            Act::Quit(path) => stop_program(path, false),
-            Act::Restart(path) => stop_program(path, true),
+            Act::Quit(path) => crate::closing::stop_program(path, false),
+            Act::Restart(path) => crate::closing::stop_program(path, true),
         }
     }
 
@@ -4406,12 +4876,17 @@ impl MenuBar {
                 }
                 self.rows_changed();
                 self.pw_focus(true);
+                // (the field may open below the edge of a long list)
+                if let Some(k) = self.items(Panel::Wifi).iter().position(|m| m.style == 6) {
+                    self.reveal_row(k + 1);
+                }
             }
         }
     }
 
     /// While a password is typed the bar takes the keyboard (it never does otherwise); after, it gives it back.
     fn pw_focus(&mut self, on: bool) {
+        self.hold_keys();
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let na = WS_EX_NOACTIVATE.0 as isize;
@@ -4447,7 +4922,7 @@ impl MenuBar {
         let short = if net_auth(&name).0 == "wep" { pw.chars().count() < 5 } else { pw.chars().count() < 8 };
         if let Ok(mut g) = WIFI_PW.lock() {
             if let Some(p) = g.as_mut() {
-                p.2 = if short { "The password is too short".into() } else { "Joining\u{2026}".into() };
+                p.2 = if short { "The password is too short".into() } else { JOINING.into() };
             }
         }
         self.rows_changed();
@@ -4714,6 +5189,14 @@ impl MenuBar {
                 self.redraw(gfx);
                 Some(LRESULT(0))
             }
+            WM_HOTKEY => {
+                let i = wp.0 as i32 - KEY_ID;
+                if let Some(vk) = KEYS.get(i.max(0) as usize).filter(|_| i >= 0) {
+                    self.key(*vk);
+                    self.redraw(gfx);
+                }
+                Some(LRESULT(0))
+            }
             WM_FRONT => {
                 if self.shown && self.keep_top {
                     self.raise();
@@ -4757,6 +5240,18 @@ impl MenuBar {
                 let (x, y) = ((sx - self.win_px.0) as f32 / self.scale, (sy - self.win_px.1) as f32 / self.scale);
                 if crate::toasts::wheel(x, y, delta) {
                     self.take_toast_cmds();
+                    self.start_anim();
+                    return Some(LRESULT(0));
+                }
+                // a list longer than the screen scrolls
+                if self.open.is_some_and(Panel::is_dropdown)
+                    && self.lay.panel.contains(x, y)
+                    && MENU_SCROLL.lock().is_ok_and(|mut g| {
+                        g.1 = Some(Instant::now());
+                        g.0.wheel(delta / 120.0, 2.0 * ROW_H)
+                    })
+                {
+                    self.by_key = None;
                     self.start_anim();
                     return Some(LRESULT(0));
                 }
@@ -4840,6 +5335,14 @@ impl MenuBar {
                     self.start_anim();
                     return Some(LRESULT(0));
                 }
+                // (Windows also sends this when the pointer has not moved: then the keys keep the highlight)
+                if let Some(at) = self.by_key {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() && (pt.x, pt.y) == at {
+                        return Some(LRESULT(0));
+                    }
+                    self.by_key = None;
+                }
                 if let Some(cur) = self.open {
                     let mut redraw = false;
                     // moving along the bar opens the next panel
@@ -4871,14 +5374,22 @@ impl MenuBar {
             }
             MOUSELEAVE => {
                 self.tracking = false;
+                if self.unhover() {
+                    self.redraw(gfx);
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
+                // (not drawn while it was out of sight: its items are found where they are now)
+                if self.stale {
+                    self.draw(gfx);
+                }
                 let (x, y) = self.point(lp);
                 if let Ok(mut g) = PRESS_AT.lock() {
                     *g = Some((x, y, std::time::Instant::now()));
                 }
                 PRESS_DOWN.store(true, Ordering::Relaxed);
+                self.by_key = None;
                 if self.open.is_none() && crate::toasts::click(x, y) {
                     self.take_toast_cmds();
                     // (a slider being dragged keeps the mouse, even off the pop-up)
@@ -4907,6 +5418,7 @@ impl MenuBar {
                 if self.open.is_some() {
                     if let Some(h) = self.hit_at(x, y) {
                         self.pressed = Some(h);
+                        self.slide = matches!(h, Hit::Row(_)) && self.open.is_some_and(Panel::is_list);
                         if self.open == Some(Panel::Control) {
                             self.redraw(gfx);
                         }
@@ -4929,14 +5441,20 @@ impl MenuBar {
                     match self.bar_at(x, y) {
                         Some(b) => match Self::panel_of(b) {
                             // a second click on the open item closes it
-                            Some(pn) if Some(pn.bar()) != self.open.map(|k| k.bar()) => self.open_panel(Some(pn)),
+                            Some(pn) if Some(pn.bar()) != self.open.map(|k| k.bar()) => {
+                                self.open_panel(Some(pn));
+                                self.slide = true;
+                            }
                             _ => self.open_panel(None),
                         },
                         None => self.open_panel(None),
                     }
                 } else if let Some(b) = self.bar_at(x, y) {
                     match Self::panel_of(b) {
-                        Some(pn) => self.open_panel(Some(pn)),
+                        Some(pn) => {
+                            self.open_panel(Some(pn));
+                            self.slide = true;
+                        }
                         None => match b {
                             Bar::Side(Side::Input) => send_keys(false, false, false, true, 0x20),
                             _ => {}
@@ -4995,6 +5513,18 @@ impl MenuBar {
                     if h == Hit::Display {
                         self.brightness = self.drag_value;
                         self.cmds.push(BarCmd::Brightness((self.drag_value * 100.0).round() as u8));
+                    }
+                    self.redraw(gfx);
+                    return Some(LRESULT(0));
+                }
+                // press, slide and let go, as on a Mac: whatever row the button is let go over is picked, whether it went
+                // down on the title or on another row; let go away from the menu, it closes
+                let slid = std::mem::take(&mut self.slide);
+                if slid && self.open.is_some_and(Panel::is_list) {
+                    match self.hit_at(x, y) {
+                        Some(Hit::Row(k)) => self.activate_row(k),
+                        _ if y > BAR_H + 1.0 && !self.lay.panel.expand(10.0).contains(x, y) => self.open_panel(None),
+                        _ => {}
                     }
                     self.redraw(gfx);
                     return Some(LRESULT(0));
@@ -5107,10 +5637,38 @@ impl MenuBar {
                 }
                 Some(LRESULT(0))
             }
+            WM_TIMER if wp.0 == T_CARET => {
+                // (one shot: drawing sets the next one, only while a password is typed)
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_CARET);
+                }
+                if self.pan == Some(Panel::Wifi) && WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false) {
+                    self.redraw(gfx);
+                }
+                Some(LRESULT(0))
+            }
             WM_TIMER if wp.0 == T_POLL => {
+                if let Some(at) = self.by_key {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() && (pt.x, pt.y) != at {
+                        self.by_key = None;
+                    }
+                }
+                // a click elsewhere closes the panel at once (the bar's window sees those near it itself, not the ones
+                // further down the screen)
+                if self.open.is_some()
+                    && !self.slide
+                    && self.pressed.is_none()
+                    && self.drag.is_none()
+                    && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
+                    && !self.pointer_near()
+                {
+                    self.open_panel(None);
+                    self.redraw(gfx);
+                }
                 if self.hide_to > 0.5 {
                     self.stop_poll();
-                } else if self.drag.is_some() || self.pointer_near() {
+                } else if self.by_key.is_some() || self.drag.is_some() || self.pointer_near() {
                     self.away = None;
                 } else {
                     let since = *self.away.get_or_insert_with(Instant::now);
@@ -5136,7 +5694,7 @@ impl MenuBar {
             }
             WM_TIMER if wp.0 == T_TICK => {
                 self.ticks = self.ticks.wrapping_add(1);
-                // (every minute: each look starts a worker, and the theme is read by a small program)
+                // (every minute: each look starts a worker)
                 if self.ticks % 60 == 0 && !self.anim_on {
                     self.probe(P_RADIO);
                 }
@@ -5152,7 +5710,15 @@ impl MenuBar {
                 }
                 if fs_hidden == self.shown {
                     self.shown = !fs_hidden;
+                    // (a panel does not stay open out of sight: it would go on holding its keys)
+                    if fs_hidden && self.open.is_some() {
+                        self.open_panel(None);
+                    }
                     unsafe {
+                        // (what changed while it was put away)
+                        if self.stale && self.shown {
+                            self.draw(gfx);
+                        }
                         let _ = ShowWindow(self.hwnd, if fs_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     }
                 }
@@ -5215,8 +5781,8 @@ impl MenuBar {
                 return;
             }
             Act::Run(ref c) if c == WIFI_MORE_CMD => {
+                // (the row stays where it is, under the pointer, and keeps its highlight)
                 WIFI_MORE.fetch_xor(true, Ordering::Relaxed);
-                self.hot = None;
                 return;
             }
             Act::Back => {
@@ -5251,6 +5817,8 @@ impl MenuBar {
             _ => {}
         }
         self.open_panel(None);
+        // (the row picked keeps its highlight while the menu fades away)
+        self.hot = Some(Hit::Row(k));
         self.perform(&act);
     }
 
@@ -5278,13 +5846,13 @@ impl MenuBar {
                     // the network in use comes first
                     known.sort_by_key(|(n, _)| !is_here(n));
                     v.push(sep());
-                    v.push(It { style: 2, ..dim(if known.len() == 1 { "Known Network" } else { "Known Networks" }) });
+                    v.push(heading(if known.len() == 1 { "Known Network" } else { "Known Networks" }));
                     if !read {
-                        v.push(dim("Looking for networks\u{2026}"));
+                        v.push(info("Looking for networks\u{2026}"));
                     } else if known.is_empty() {
-                        v.push(dim("None nearby"));
+                        v.push(info("None nearby"));
                     }
-                    for (name, _) in known.iter().take(6) {
+                    for (name, _) in known.iter() {
                         let here = is_here(name);
                         let act = if here { Act::Leave } else { Act::Join(name.clone()) };
                         v.push(It { style: 3, check: Some(here), ..it(&clip(name, 24), "lock", act) });
@@ -5293,10 +5861,10 @@ impl MenuBar {
                     v.push(It { style: 4, check: Some(more), ..it("Other Networks", "", run(WIFI_MORE_CMD)) });
                     if more {
                         if read && others.is_empty() {
-                            v.push(dim("No other networks"));
+                            v.push(info("No other networks"));
                         }
                         let pw = WIFI_PW.lock().ok().and_then(|g| g.clone());
-                        for (name, _) in others.iter().take(8) {
+                        for (name, _) in others.iter() {
                             let lock = if net_auth(name).0 == "open" { "" } else { "lock" };
                             v.push(It {
                                 style: 3,
@@ -5307,7 +5875,7 @@ impl MenuBar {
                             if let Some((_, typed, note)) = pw.as_ref().filter(|p| p.0.as_str() == name.as_str()) {
                                 v.push(It { style: 6, ..it(typed, "", run(WIFI_PW_CMD)) });
                                 if !note.is_empty() {
-                                    v.push(dim(note));
+                                    v.push(if note == JOINING { info(note) } else { warn(note) });
                                 }
                                 v.push(it("Join", "", run(WIFI_GO_CMD)));
                                 v.push(it("Cancel", "", run(WIFI_STOP_CMD)));
@@ -5329,11 +5897,11 @@ impl MenuBar {
                     if let Some(mut devs) = devs {
                         devs.sort_by_key(|(_, c)| !*c);
                         v.push(sep());
-                        v.push(It { style: 2, ..dim("Devices") });
+                        v.push(heading("Devices"));
                         if devs.is_empty() {
-                            v.push(dim("No devices"));
+                            v.push(info("No devices"));
                         }
-                        for (name, connected) in devs.iter().take(8) {
+                        for (name, connected) in devs.iter() {
                             v.push(It {
                                 style: 5,
                                 check: Some(*connected),
@@ -5343,7 +5911,7 @@ impl MenuBar {
                     }
                 }
                 v.push(sep());
-                v.push(it("Connect a Device\u{2026}", "", run("ms-settings:connecteddevices")));
+                v.push(it("Connect Device\u{2026}", "", run("ms-settings:connecteddevices")));
                 v.push(it("Bluetooth Settings\u{2026}", "", run("ms-settings:bluetooth")));
                 v
             }
@@ -5375,9 +5943,8 @@ impl MenuBar {
                     format!("Battery Health: {health}% ({})", if health >= 80 { "Normal" } else { "Worn" })
                 };
                 // (as macOS 27's battery menu: the name with the charge, where the power comes from, then the energy mode)
-                let info = |s: &str| It { style: 8, ..dim(s) };
                 let mut v = vec![
-                    It { style: 7, hint: format!("{pct}%"), ..dim("Battery") },
+                    title("Battery", &format!("{pct}%")),
                     info(&format!("Power Source: {}", if ac { "Power Adapter" } else { "Battery" })),
                     info(&status),
                     info(&hl),
@@ -5386,16 +5953,16 @@ impl MenuBar {
                     v.push(info(&format!("Charge Cycles: {cycles}")));
                 }
                 v.push(sep());
-                v.push(It { style: 2, ..dim("Energy Mode") });
+                v.push(heading("Energy Mode"));
                 v.push(It { style: 9, ..it("Energy Saver", "", run("ms-settings:batterysaver")) });
                 v.push(sep());
                 v.push(it("Battery Settings\u{2026}", "", run("ms-settings:batterysaver")));
                 v
             }
             Panel::Tray => {
-                let mut v = vec![dim("Hidden Icons \u{b7} right-click for options"), sep()];
+                let mut v = vec![title("Hidden Icons", "Right-click for options"), sep()];
                 if self.tray.is_empty() {
-                    v.push(dim("No hidden icons found"));
+                    v.push(info("No hidden icons found"));
                 } else {
                     for (name, path, img) in &self.tray {
                         v.push(It { img: img.clone(), ..it(name, "", Act::App(path.clone())) });
@@ -5406,12 +5973,12 @@ impl MenuBar {
                 v
             }
             Panel::Cpu => {
-                let mut v = vec![dim(&format!("Processor \u{b7} {}% in use", CPU_PCT.load(Ordering::Relaxed))), sep()];
+                let mut v = vec![title("Processor", &format!("{}%", CPU_PCT.load(Ordering::Relaxed))), sep()];
                 if self.top_cpu.is_empty() {
-                    v.push(dim("Reading\u{2026}"));
+                    v.push(info("Reading\u{2026}"));
                 }
                 for (name, hint, img) in &self.top_cpu {
-                    v.push(It { img: img.clone(), ..it(name, hint, Act::None) });
+                    v.push(It { style: 10, img: img.clone(), hint: hint.clone(), ..dim(name) });
                 }
                 v.push(sep());
                 v.push(it("Open Task Manager", "", run("taskmgr.exe")));
@@ -5419,20 +5986,16 @@ impl MenuBar {
             }
             Panel::Ram => {
                 let head = if self.ram_sum.1 > 0 {
-                    format!(
-                        "Memory \u{b7} {} of {}",
-                        crate::procs::mem_text(self.ram_sum.0),
-                        crate::procs::mem_text(self.ram_sum.1)
-                    )
+                    format!("{} of {}", crate::procs::mem_text(self.ram_sum.0), crate::procs::mem_text(self.ram_sum.1))
                 } else {
-                    format!("Memory \u{b7} {}% in use", RAM_PCT.load(Ordering::Relaxed))
+                    format!("{}%", RAM_PCT.load(Ordering::Relaxed))
                 };
-                let mut v = vec![dim(&head), sep()];
+                let mut v = vec![title("Memory", &head), sep()];
                 if self.top_ram.is_empty() {
-                    v.push(dim("Reading\u{2026}"));
+                    v.push(info("Reading\u{2026}"));
                 }
                 for (name, hint, img) in &self.top_ram {
-                    v.push(It { img: img.clone(), ..it(name, hint, Act::None) });
+                    v.push(It { style: 10, img: img.clone(), hint: hint.clone(), ..dim(name) });
                 }
                 v.push(sep());
                 v.push(it("Open Task Manager", "", run("taskmgr.exe")));
@@ -5440,12 +6003,12 @@ impl MenuBar {
             }
             Panel::About => {
                 let a = ABOUT.lock().map(|g| g.clone()).unwrap_or_default();
-                let mut v = vec![dim("About This PC"), sep()];
+                let mut v = vec![title("About This PC", ""), sep()];
                 if a.is_empty() {
-                    v.push(dim("Reading\u{2026}"));
+                    v.push(info("Reading\u{2026}"));
                 }
                 for (k, val) in &a {
-                    v.push(it(&format!("{k}: {}", clip(val, 38)), "", Act::None));
+                    v.push(info(&format!("{k}: {}", clip(val, 38))));
                 }
                 v.push(sep());
                 v.push(it("More Info\u{2026}", "", run("ms-settings:about")));
@@ -5455,12 +6018,12 @@ impl MenuBar {
                 let (name, path) =
                     self.tray.get(self.tray_sel).map(|t| (t.0.clone(), tray_path(&t.1))).unwrap_or_default();
                 vec![
-                    dim(&clip(&name, 30)),
+                    title(&clip(&name, 30), ""),
                     sep(),
                     sure("Quit App", Act::Quit(path.clone())),
-                    it("Restart App", "", Act::Restart(path)),
+                    sure("Restart App", Act::Restart(path)),
                     sep(),
-                    it("Open in Tray Icon Settings\u{2026}", "", run("ms-settings:taskbar")),
+                    it("Tray Icon Settings\u{2026}", "", run("ms-settings:taskbar")),
                 ]
             }
             Panel::Ctl(c) => self.ctl_items(c),
@@ -5488,6 +6051,7 @@ impl MenuBar {
         self.pan = Some(pn);
         self.hot = None;
         self.armed = None;
+        self.hold_keys();
         if redo {
             self.relayout();
         }
@@ -5672,34 +6236,34 @@ impl MenuBar {
                 let on = WIFI_ON.load(Ordering::Relaxed);
                 let ssid = SSID.lock().map(|s| s.clone()).unwrap_or_default();
                 let head = if on == 0 {
-                    "Wi-Fi: Off".to_string()
+                    "Off".to_string()
                 } else if ssid.is_empty() {
-                    "Wi-Fi: Not Connected".to_string()
+                    "Not Connected".to_string()
                 } else {
-                    format!("Wi-Fi: {}", clip(&ssid, 24))
+                    clip(&ssid, 24)
                 };
-                v.push(dim(&head));
+                v.push(title("Wi-Fi", &head));
                 v.push(sep());
                 v.push(it(if on == 0 { "Turn Wi-Fi On" } else { "Turn Wi-Fi Off" }, "", Act::Radio(true)));
                 v.push(it("Network Connections", "", run("ncpa.cpl")));
             }
             Ctl::Bluetooth => {
                 let on = BT_ON.load(Ordering::Relaxed);
-                v.push(dim(if on == 0 { "Bluetooth: Off" } else { "Bluetooth: On" }));
+                v.push(title("Bluetooth", if on == 0 { "Off" } else { "On" }));
                 v.push(sep());
                 v.push(it(if on == 0 { "Turn Bluetooth On" } else { "Turn Bluetooth Off" }, "", Act::Radio(false)));
                 v.push(it("Bluetooth Devices", "", run("control.exe bthprops.cpl")));
             }
             Ctl::AirDrop => {
-                v.push(dim("Share with nearby devices"));
+                v.push(heading("Share with Nearby Devices"));
                 v.push(sep());
                 v.push(it("Nearby Sharing Options\u{2026}", "", run("ms-settings:crossdevice")));
             }
             Ctl::Media => {
                 let (mt, ma, playing) = MEDIA.lock().map(|m| m.clone()).unwrap_or_default();
-                v.push(dim(&if mt.is_empty() { "Not Playing".to_string() } else { clip(&mt, 30) }));
+                v.push(title(&if mt.is_empty() { "Not Playing".to_string() } else { clip(&mt, 30) }, ""));
                 if !ma.is_empty() {
-                    v.push(dim(&clip(&ma, 30)));
+                    v.push(info(&clip(&ma, 30)));
                 }
                 v.push(sep());
                 v.push(it(if playing { "Pause" } else { "Play" }, "", keys(false, false, false, 0xB3)));
@@ -5714,8 +6278,8 @@ impl MenuBar {
                 v.push(it("Widgets", "", Act::WinKey(0x57)));
             }
             Ctl::Cast => {
-                v.push(it("Connect to a Wireless Display", "", Act::WinKey(0x4B)));
-                v.push(it("Project to a Screen", "", Act::WinKey(0x50)));
+                v.push(it("Connect to Wireless Display", "", Act::WinKey(0x4B)));
+                v.push(it("Project to Screen", "", Act::WinKey(0x50)));
             }
             Ctl::Dark => {
                 let dark = DARK_ON.load(Ordering::Relaxed) == 1;
@@ -5723,16 +6287,16 @@ impl MenuBar {
                 v.push(It { check: Some(dark), ..it("Dark", "", Act::Dark(true)) });
             }
             Ctl::Shot => {
-                v.push(it("Capture a Region", "", chord(true, false, true, false, 0x53)));
-                v.push(it("Capture the Screen", "", keys(false, false, false, 0x2C)));
-                v.push(it("Capture the Window", "", keys(false, false, true, 0x2C)));
+                v.push(it("Capture Region", "", chord(true, false, true, false, 0x53)));
+                v.push(it("Capture Screen", "", keys(false, false, false, 0x2C)));
+                v.push(it("Capture Window", "", keys(false, false, true, 0x2C)));
                 v.push(sep());
                 v.push(it("Snipping Tool", "", run("snippingtool.exe")));
             }
             Ctl::Focus => {}
             Ctl::Display => {
                 let now = (self.brightness * 100.0).round() as i32;
-                v.push(dim(&format!("Brightness: {now}%")));
+                v.push(title("Brightness", &format!("{now}%")));
                 v.push(sep());
                 let near = [10, 25, 50, 75, 100].into_iter().min_by_key(|l: &i32| (l - now).abs()).unwrap_or(100);
                 for l in [10u8, 25, 50, 75, 100] {
@@ -5741,7 +6305,7 @@ impl MenuBar {
             }
             Ctl::Sound => {
                 let now = (self.volume * 100.0).round() as i32;
-                v.push(dim(&format!("Volume: {now}%")));
+                v.push(title("Volume", &format!("{now}%")));
                 v.push(sep());
                 let near = [0, 25, 50, 75, 100].into_iter().min_by_key(|l: &i32| (l - now).abs()).unwrap_or(100);
                 for l in [0u8, 25, 50, 75, 100] {
@@ -5754,20 +6318,20 @@ impl MenuBar {
             Ctl::Battery => {
                 match self.battery {
                     Some((pct, ac)) => {
-                        v.push(dim(&format!("Battery: {pct}%")));
-                        v.push(dim(&format!("Power Source: {}", if ac { "Power Adapter" } else { "Battery" })));
+                        v.push(title("Battery", &format!("{pct}%")));
+                        v.push(info(&format!("Power Source: {}", if ac { "Power Adapter" } else { "Battery" })));
                     }
-                    None => v.push(dim("No battery found")),
+                    None => v.push(info("No battery found")),
                 }
                 v.push(sep());
-                v.push(dim("Power Mode"));
+                v.push(heading("Power Mode"));
                 for (k, name) in ["Balanced", "Best Performance", "Battery Saver"].iter().enumerate() {
                     v.push(It { check: Some(self.power as usize == k), ..it(name, "", Act::Power(k as u8)) });
                 }
             }
             Ctl::Timer => {
                 if let Some((left, _)) = timer_state() {
-                    v.push(dim(&format!("{} left", mmss(left))));
+                    v.push(title("Timer", &format!("{} left", mmss(left))));
                     v.push(sep());
                 }
                 for (name, secs) in [
@@ -5800,7 +6364,7 @@ impl MenuBar {
             }
             Ctl::Record => {
                 v.push(it("Start or Stop Recording", "", chord(true, false, false, true, 0x52)));
-                v.push(it("Record the Last 30 Seconds", "", chord(true, false, false, true, 0x47)));
+                v.push(it("Record Last 30 Seconds", "", chord(true, false, false, true, 0x47)));
                 v.push(it("Open Game Bar", "", Act::WinKey(0x47)));
             }
             Ctl::Apps => {
@@ -5832,7 +6396,7 @@ impl MenuBar {
             }
             Ctl::Stopwatch => {
                 let (t, run) = stopwatch();
-                v.push(dim(&format!("Stopwatch: {}", mmss(t.floor()))));
+                v.push(title("Stopwatch", &mmss(t.floor())));
                 v.push(sep());
                 let start = if run {
                     "Stop"
@@ -5892,9 +6456,11 @@ impl Drop for MenuBar {
             let _ = KillTimer(Some(self.hwnd), T_TICK);
             let _ = KillTimer(Some(self.hwnd), T_POLL);
             let _ = KillTimer(Some(self.hwnd), T_SAMPLE);
-            if self.open.is_some() {
+            let _ = KillTimer(Some(self.hwnd), T_CARET);
+            if self.open.take().is_some() {
                 let _ = ReleaseCapture();
             }
+            self.hold_keys();
             if let Some(h) = self.hook.take() {
                 let _ = UnhookWinEvent(h);
             }
@@ -6014,18 +6580,78 @@ fn bglass(lay: &mut Lay, r: Rect, rad: f32) {
     lay.glass.push((r, rad, 1.0));
 }
 
-/// Where a dropdown sits: left edge, width and top.
-fn drop_geom(pn: Panel, capr: Rect, win_w: f32) -> (f32, f32, f32) {
-    let (x, w, top) = match pn {
-        Panel::Menu(i) => (capr.x + 8.0, if i == 0 { 478.0 } else { MENU_W }, PANEL_TOP),
-        Panel::Wifi | Panel::Bluetooth => (capr.x + 8.0, 372.0, PANEL_TOP),
-        Panel::About => (capr.x + 8.0, 420.0, PANEL_TOP),
-        Panel::Battery => (capr.x + 8.0, 372.0, PANEL_TOP),
-        Panel::Tray | Panel::TrayMenu | Panel::Cpu | Panel::Ram => (capr.x + 8.0, 340.0, PANEL_TOP),
-        Panel::Ctl(_) => (win_w - 18.0 - 290.0, 290.0, CC_TOP),
-        _ => (capr.x + 8.0, MENU_W, PANEL_TOP),
+/// Where a dropdown sits: left edge, width and top. `need` is the width its words ask for (see `list_width`). Its left
+/// edge is the left edge of its title's capsule.
+fn drop_geom(pn: Panel, capr: Rect, win_w: f32, need: f32) -> (f32, f32, f32) {
+    let least = match pn {
+        Panel::Wifi | Panel::Bluetooth | Panel::Battery => 372.0,
+        Panel::About => 420.0,
+        Panel::Tray | Panel::TrayMenu | Panel::Cpu | Panel::Ram => 340.0,
+        Panel::Ctl(_) => 290.0,
+        _ => MENU_W,
     };
-    (x.min(win_w - w - 6.0).max(4.0), w, top)
+    let w = need.clamp(least, MENU_W_MAX).ceil();
+    let (x, top) = match pn {
+        Panel::Ctl(_) => (win_w - 18.0 - w, CC_TOP),
+        _ => (capr.x, PANEL_TOP),
+    };
+    (x.min(win_w - w - 6.0).max(6.0), w, top)
+}
+
+/// Where the words of a row start, from the panel's left edge: one column for the whole menu when any of its rows can
+/// be ticked.
+fn row_in(m: &It, checks: bool) -> f32 {
+    if m.style == 10 || m.img.is_some() || matches!(m.act, Act::App(_)) {
+        ROW_IN_PIC
+    } else if checks && m.act != Act::Back {
+        ROW_IN_CHECK
+    } else {
+        ROW_IN
+    }
+}
+
+fn has_checks(items: &[It]) -> bool {
+    items.iter().any(|m| m.style == 0 && m.check.is_some())
+}
+
+/// The space between the titles: as it is meant while they fit in `room`, tighter when they do not. `words` is the width
+/// of all `n` titles together.
+fn title_gap(words: f32, n: usize, room: f32) -> f32 {
+    ((room - words) / n.max(1) as f32).clamp(TITLE_GAP_MIN, TITLE_GAP)
+}
+
+/// How wide a menu has to be for its longest row: words, the gap, and the shortcut at the right.
+/// The room of the warning sign in front of its words.
+const WARN_IN: f32 = 27.0;
+
+fn list_width(p: &mut Painter, items: &[It]) -> f32 {
+    let st = row_styles();
+    let bold = st.item.semibold();
+    let checks = has_checks(items);
+    let mut w = 0.0f32;
+    for m in items.iter().filter(|m| !m.sep) {
+        let (words, inset, after) = match m.style {
+            1 => (&bold, ROW_IN, 94.0),
+            2 => (&st.head, ROW_IN, ROW_IN),
+            3 | 5 => (&st.item, ROW_IN_ROUND, 44.0),
+            4 => (&bold, ROW_IN, 48.0),
+            6 => continue,
+            7 => (&bold, ROW_IN, ROW_IN),
+            8 => (&st.info, ROW_IN, ROW_IN),
+            11 => (&st.item, ROW_IN + WARN_IN, ROW_IN),
+            9 => (&st.item, ROW_IN_ROUND, ROW_IN),
+            _ => (&st.item, row_in(m, checks), ROW_IN),
+        };
+        let mut lw = p.measure(&m.label, words).0;
+        if m.confirm {
+            lw = lw.max(p.measure(CONFIRM, words).0);
+        }
+        if !m.hint.is_empty() && m.style != 3 {
+            lw += HINT_GAP + p.measure(&m.hint, &st.hint).0;
+        }
+        w = w.max(inset + lw.ceil() + after);
+    }
+    w
 }
 
 /// Wi-Fi is drawn from pieces around the bottom point: a ring segment pointing up, `half` radians each side.
@@ -6065,23 +6691,41 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
-/// The three kinds of words in a menu row.
+/// The kinds of words in a menu row.
 struct RowSt {
     item: TextStyle,
     dim: TextStyle,
     hint: TextStyle,
+    /// A small heading.
+    head: TextStyle,
+    /// A line of information.
+    info: TextStyle,
 }
+
+/// What a row that needs a second click says after the first.
+const CONFIRM: &str = "Click Again to Confirm";
 
 fn row_styles() -> RowSt {
     RowSt {
         item: TextStyle::new(FONT, Color::white(0.96)).medium(),
         dim: TextStyle::new(FONT, Color::white(0.40)).medium(),
-        hint: TextStyle::new(FONT, Color::white(0.45)).medium(),
+        hint: TextStyle::new(FONT, Color::white(0.70)).medium(),
+        head: TextStyle::new(FONT * 0.86, Color::white(0.70)).semibold(),
+        info: TextStyle::new(FONT * 0.94, Color::white(0.80)).medium(),
     }
 }
 
-/// One row of a menu inside the panel or card that starts at `x`: its highlight, picture or check, words, hint
-/// and arrow. `lit` is the color of the highlight under the pointer (it turns red while a click is awaited).
+/// The picture in front of a program's row (a plain tile for one without a picture, so the rows of a group match).
+fn row_pic(p: &mut Painter, x: f32, r: Rect, m: &It) {
+    let at = Rect::centered(x + 34.0, r.cy(), 22.0, 22.0);
+    if let Some(img) = &m.img {
+        p.image(img, at, 5.0, 1.0);
+    } else if m.style == 10 || matches!(m.act, Act::App(_)) {
+        p.fill_rounded(at, 5.0, Color::white(0.18));
+    }
+}
+
+/// One row of a menu inside the panel or card that starts at `x`: its highlight, picture or check, words and hint. `lit` is the color of the highlight under the pointer (it turns red while a click is awaited).
 #[allow(clippy::too_many_arguments)]
 fn menu_row(
     p: &mut Painter,
@@ -6094,6 +6738,7 @@ fn menu_row(
     armed: Option<usize>,
     lit: Color,
     rad: f32,
+    checks: bool,
 ) {
     if m.style != 0 {
         styled_row(p, st, x, r, m, on, lit, rad);
@@ -6102,30 +6747,28 @@ fn menu_row(
     if on && !m.dim {
         p.fill_rounded(r, rad, if armed == Some(k) { Color::rgba(0.80, 0.20, 0.20, 1.0) } else { lit });
     }
-    let label = if armed == Some(k) { "Click again to confirm".to_string() } else { m.label.clone() };
+    let label = if armed == Some(k) { CONFIRM } else { m.label.as_str() };
     let words = if m.dim { &st.dim } else { &st.item };
-    let tx = if m.img.is_some() {
-        x + 52.0
-    } else if m.check.is_some() {
-        x + 37.0
-    } else {
-        x + 19.0
-    };
-    if let Some(img) = &m.img {
-        p.image(img, Rect::centered(x + 30.0, r.cy(), 22.0, 22.0), 5.0, 1.0);
-    }
-    p.text(&label, Rect::new(tx, r.y - 4.0, r.w - (tx - x) - 8.0, r.h + 8.0), words);
+    let tx = x + row_in(m, checks);
+    row_pic(p, x, r, m);
+    p.text(label, Rect::new(tx, r.y - 4.0, r.right() - tx - 8.0, r.h + 8.0), words);
     if m.check == Some(true) {
-        p.icon(Icon::Check, Rect::centered(x + 25.0, r.cy(), 15.0, 15.0), Color::white(0.96));
+        p.icon(Icon::Check, Rect::centered(x + 30.5, r.cy(), 15.0, 15.0), Color::white(0.96));
     }
-    if !m.hint.is_empty() {
-        let hs = if on { TextStyle::new(FONT, Color::white(0.85)).medium() } else { st.hint };
-        p.text(&m.hint, Rect::new(r.x, r.y - 4.0, r.w - 10.0, r.h + 8.0), &hs.right());
+    if !m.hint.is_empty() && armed != Some(k) {
+        let hs = if on && !m.dim { TextStyle::new(FONT, Color::white(0.90)).medium() } else { st.hint };
+        p.text(&m.hint, Rect::new(r.x, r.y - 4.0, r.w - (ROW_IN - PANEL_PAD), r.h + 8.0), &hs.right());
     }
-    if m.chevron {
-        let (cx, cy) = (r.right() - 18.0, r.cy());
-        p.line(cx - 3.0, cy - 5.0, cx + 2.0, cy, 2.0, Color::white(0.85));
-        p.line(cx + 2.0, cy, cx - 3.0, cy + 5.0, 2.0, Color::white(0.85));
+}
+
+/// The row a key goes to, of those that can be picked (`rows`, from the top): it stops at both ends.
+fn next_row(rows: &[usize], now: Option<usize>, vk: VIRTUAL_KEY) -> Option<usize> {
+    match (vk, now) {
+        (VK_HOME, _) | (VK_DOWN, None) => rows.first().copied(),
+        (VK_END, _) | (VK_UP, None) => rows.last().copied(),
+        (VK_DOWN, Some(k)) => rows.iter().copied().find(|&r| r > k).or(now),
+        (_, Some(k)) => rows.iter().rev().copied().find(|&r| r < k).or(now),
+        _ => now,
     }
 }
 
@@ -6151,7 +6794,7 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
     if on && !m.dim && m.style != 1 && m.style != 6 {
         p.fill_rounded(r, rad, lit);
     }
-    let tx = x + 19.0;
+    let tx = x + ROW_IN;
     match m.style {
         1 => {
             p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 90.0, r.h + 8.0), &bold);
@@ -6163,7 +6806,7 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             let kc = kpos.clamp(0.0, 1.0);
             // p576: on whole screen pixels, with a knob 22 tall 2 in from the edge (its outline was soft and chipped)
             let tr = crate::modules::widgets::px_snap(
-                Rect::new(r.right() - 12.0 - 54.0, r.cy() - 13.0, 54.0, 26.0),
+                Rect::new(r.right() - (ROW_IN - PANEL_PAD) - 54.0, r.cy() - 13.0, 54.0, 26.0),
                 p.scale,
             );
             let mix = |a: f32, b: f32| a + (b - a) * kc;
@@ -6182,14 +6825,10 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             );
         }
         2 => {
-            p.text(
-                &m.label,
-                Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0),
-                &TextStyle::new(FONT * 0.86, Color::white(0.52)).semibold(),
-            );
+            p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0), &st.head);
         }
         3 | 5 => {
-            let (cx, cy) = (x + 35.0, r.cy());
+            let (cx, cy) = (x + 39.0, r.cy());
             let here = m.check == Some(true);
             // (the one in use: a white circle with a blue symbol, so it stands out)
             p.fill_circle(cx, cy, 17.0, if here { Color::white(0.97) } else { Color::white(0.16) });
@@ -6198,7 +6837,7 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
                 Rect::centered(cx, cy, 19.0, 19.0),
                 if here { BLUE } else { Color::white(0.97) },
             );
-            p.text(&m.label, Rect::new(x + 64.0, r.y - 4.0, r.w - 64.0 - 40.0, r.h + 8.0), &st.item);
+            p.text(&m.label, Rect::new(x + ROW_IN_ROUND, r.y - 4.0, r.w - ROW_IN_ROUND - 30.0, r.h + 8.0), &st.item);
             if m.hint == "lock" {
                 p.icon(Icon::Lock, Rect::centered(r.right() - 20.0, cy, 15.0, 15.0), Color::white(0.62));
             }
@@ -6212,37 +6851,49 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             let dots = "\u{2022}".repeat(n.min(32));
             let tr = Rect::new(f.x + 12.0, f.y - 4.0, f.w - 24.0, f.h + 8.0);
             if n == 0 {
-                p.text("Password", tr, &st.dim);
+                p.text("Password", tr, &TextStyle::new(FONT, Color::white(0.62)).medium());
             } else {
                 p.text(&dots, tr, &st.item);
             }
             let w = if n == 0 { 0.0 } else { p.measure(&dots, &st.item).0 };
             let cx = (f.x + 12.0 + w + 1.0).min(f.right() - 10.0);
-            p.fill_rounded(Rect::new(cx, f.cy() - 8.0, 1.6, 16.0), 0.8, BLUE);
+            // (it fades softly in and out, as every caret of the app, and stays lit while typing)
+            let lit = crate::ui::caret_level(crate::ui::caret_clock(CARET_ID, &m.label));
+            p.fill_rounded(Rect::new(cx, f.cy() - 8.0, 1.6, 16.0), 0.8, BLUE.alpha(lit));
         }
         7 => {
             // a title with its value at the right (the battery and its charge)
             p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0), &bold);
             p.text(
                 &m.hint,
-                Rect::new(r.x, r.y - 4.0, r.w - 12.0, r.h + 8.0),
+                Rect::new(r.x, r.y - 4.0, r.w - (ROW_IN - PANEL_PAD), r.h + 8.0),
                 &TextStyle::new(FONT, Color::white(0.80)).medium().right(),
             );
         }
         8 => {
             // a line of information
-            p.text(
-                &m.label,
-                Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0),
-                &TextStyle::new(FONT * 0.94, Color::white(0.78)).medium(),
-            );
+            p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0), &st.info);
+        }
+        11 => {
+            // what went wrong: a warning sign, then the words as bright as any row's
+            let (cx, cy) = (tx + 9.0, r.cy());
+            p.fill_circle(cx, cy, 9.0, Color::rgba(1.0, 0.62, 0.04, 1.0));
+            p.line(cx, cy - 4.6, cx, cy + 1.0, 2.0, Color::black(0.85));
+            p.fill_circle(cx, cy + 4.4, 1.25, Color::black(0.85));
+            p.text(&m.label, Rect::new(tx + WARN_IN, r.y - 4.0, r.w - 30.0 - WARN_IN, r.h + 8.0), &st.item);
+        }
+        10 => {
+            // a program and what it uses
+            row_pic(p, x, r, m);
+            p.text(&m.label, Rect::new(x + ROW_IN_PIC, r.y - 4.0, r.w - ROW_IN_PIC, r.h + 8.0), &st.item);
+            p.text(&m.hint, Rect::new(r.x, r.y - 4.0, r.w - (ROW_IN - PANEL_PAD), r.h + 8.0), &st.hint.right());
         }
         9 => {
             // the energy mode: a round grey icon with a battery in it
-            let (cx, cy) = (x + 35.0, r.cy());
+            let (cx, cy) = (x + 39.0, r.cy());
             p.fill_circle(cx, cy, 17.0, Color::white(0.16));
             crate::gfx::icons::battery(p, Rect::centered(cx, cy, 20.0, 10.0), 0.3, false, Color::white(0.92));
-            p.text(&m.label, Rect::new(x + 64.0, r.y - 4.0, r.w - 74.0, r.h + 8.0), &st.item);
+            p.text(&m.label, Rect::new(x + ROW_IN_ROUND, r.y - 4.0, r.w - ROW_IN_ROUND, r.h + 8.0), &st.item);
         }
         _ => {
             p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 50.0, r.h + 8.0), &bold);
@@ -6262,6 +6913,7 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
 /// A dropdown: panel, then rows. Returns the panel and the rows that can be clicked (rect, index).
 fn dropdown(
     p: &mut Painter,
+    key: Panel,
     x: f32,
     top: f32,
     w: f32,
@@ -6273,11 +6925,26 @@ fn dropdown(
     for m in items {
         h += item_h(m);
     }
+    let full = h;
+    let (h, head, tail, age) = list_move(key, items, full);
+    let tail_from = items.len() - tail.min(items.len());
+    // (how far the rows at the end are from their place, riding on the lower edge)
+    let shift = h - full;
+    // (a list longer than the screen stops above its lower edge, and its rows scroll)
+    let room = menu_room(top);
+    let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
+        let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
+        g.0.fit(full, room);
+        g.0.step(dt, STILL.load(Ordering::Relaxed));
+        g.1 = Some(Instant::now());
+        g.0
+    });
+    let h = h.min(room);
     // p576: on whole screen pixels, so its outline and rim are crisp
     let panel = crate::modules::widgets::px_snap(Rect::new(x, top, w, h), p.scale);
     if clear_glass() {
         // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
-        p.fill_rounded(panel, MENU_R, Color::black(MENU_DARK));
+        p.fill_rounded(panel, MENU_R, Color::black(menu_dark()));
         glass_skin_bare(p, panel, MENU_R);
     } else {
         p.fill_rounded(panel.inset(-1.5), MENU_R + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
@@ -6300,35 +6967,55 @@ fn dropdown(
         }
     }
     // (Apple's interactive light: a soft glow under the pointer across the menu, brighter while it is pressed)
-    if let Some((lx, ly)) = crate::gfx::pointer() {
-        if lx > panel.x && lx < panel.right() && ly > panel.y && ly < panel.bottom() {
-            let k = if PRESS_DOWN.load(Ordering::Relaxed) { 0.26 } else { 0.12 };
-            p.glow_rounded(panel, MENU_R, lx, ly, 150.0, &[(0.0, Color::white(k)), (1.0, Color::white(0.0))]);
-        }
-    }
+    let on = crate::gfx::pointer().is_some_and(|(x, y)| panel.contains(x, y));
+    let press = if PRESS_DOWN.load(Ordering::Relaxed) { 0.26 } else { 0.12 };
+    touch_light(p, panel, MENU_R, 150.0, if on { press } else { 0.0 });
     let st = row_styles();
-    let mut y = top + PANEL_PAD;
+    let checks = has_checks(items);
+    let mut y = top + PANEL_PAD - scroll.at;
     let mut rows = Vec::new();
-    // in the Wi-Fi and Bluetooth menus the rows under the switch come in one after another when they change
-    let fade_age = items.first().filter(|m| m.style == 1).map(|_| list_age(items.len()));
+    // (the rows fade out at an edge there is more behind)
+    let soft = scroll.max > 0.0 && {
+        let (a, b) = scroll.edges();
+        p.push_fade_clip(panel, a, b)
+    };
+    // where the rows riding on the lower edge begin: the new ones show in the room above it
+    let floor = top - scroll.at + full - PANEL_PAD - items[tail_from..].iter().map(item_h).sum::<f32>() + shift;
     let base_a = p.alpha;
     for (k, m) in items.iter().enumerate() {
+        let rh = item_h(m);
+        let mut ry = y;
+        y += rh;
         p.alpha = base_a;
-        if let Some(age) = fade_age.filter(|_| k > 0) {
-            let t = ((age - 0.035 * k as f32) / 0.26).clamp(0.0, 1.0);
-            p.alpha = base_a * (1.0 - (1.0 - t) * (1.0 - t));
+        if k >= tail_from {
+            ry += shift;
+        } else if k >= head {
+            let t = ((age - 0.02 * (k - head).min(6) as f32) / ROW_IN_S).clamp(0.0, 1.0);
+            let room = ((floor - ry) / rh * 2.0 - 1.0).clamp(0.0, 1.0);
+            p.alpha = base_a * (1.0 - (1.0 - t) * (1.0 - t)) * room;
+            if p.alpha <= 0.004 {
+                continue;
+            }
         }
-        if m.sep {
-            p.fill_rounded(Rect::new(x + 16.0, y + SEP_H * 0.5 - 0.5, w - 32.0, 1.0), 0.5, Color::white(0.10));
-            y += SEP_H;
+        if ry + rh <= panel.y || ry >= panel.bottom() {
             continue;
         }
-        let r = Rect::new(x + 6.0, y, w - 12.0, item_h(m));
-        y += r.h;
-        menu_row(p, &st, x, r, m, k, hot == Some(Hit::Row(k)), armed, Color::rgba(0.03, 0.39, 0.85, 1.0), 16.0);
-        if !m.dim {
-            rows.push((r, k));
+        if m.sep {
+            let line = Rect::new(x + ROW_IN, ry + SEP_H * 0.5 - 0.5, w - 2.0 * ROW_IN, 1.0);
+            p.fill_rounded(line, 0.5, Color::white(0.15));
+            continue;
         }
+        let r = Rect::new(x + PANEL_PAD, ry, w - 2.0 * PANEL_PAD, rh);
+        let on = hot == Some(Hit::Row(k));
+        menu_row(p, &st, x, r, m, k, on, armed, Color::rgba(0.03, 0.39, 0.85, 1.0), ROW_R, checks);
+        if !m.dim {
+            // (only the part in view can be clicked)
+            let (a, b) = (r.y.max(panel.y), r.bottom().min(panel.bottom()));
+            rows.push((Rect::new(r.x, a, r.w, b - a), k));
+        }
+    }
+    if soft {
+        p.pop_round_clip();
     }
     p.alpha = base_a;
     (panel, rows)
@@ -6365,6 +7052,7 @@ fn dropdown_glass(
         }
     }
     let st = row_styles();
+    let checks = has_checks(items);
     let mut rows = Vec::new();
     let mut y = top;
     let mut panel = Rect::new(x, top, w, 0.0);
@@ -6376,7 +7064,7 @@ fn dropdown_glass(
             let r = Rect::new(x + 6.0, ry, w - 12.0, ROW_H);
             ry += ROW_H;
             let m = &items[k];
-            menu_row(p, &st, x, r, m, k, hot == Some(Hit::Row(k)), armed, Color::white(0.20), ROW_H * 0.5);
+            menu_row(p, &st, x, r, m, k, hot == Some(Hit::Row(k)), armed, Color::white(0.20), ROW_H * 0.5, checks);
             if !m.dim {
                 rows.push((r, k));
             }
@@ -6391,6 +7079,7 @@ fn dropdown_glass(
 #[allow(clippy::too_many_arguments)]
 fn menu_list(
     p: &mut Painter,
+    key: Panel,
     lay: &mut Lay,
     cards: bool,
     x: f32,
@@ -6403,7 +7092,7 @@ fn menu_list(
     if cards && !MAC_MENUS {
         dropdown_glass(p, lay, x, top, w, items, hot, armed)
     } else {
-        let out = dropdown(p, x, top, w, items, hot, armed);
+        let out = dropdown(p, key, x, top, w, items, hot, armed);
         glass(lay, out.0, MENU_R);
         // p567: the lists have the Control Center's liquid glass (the app's own clear blur with rich colour, bending
         // what is behind at the edge), not only Windows' plain blur
@@ -6578,7 +7267,7 @@ fn draw_ctl(
     let white = Color::white(0.97);
     // (Apple's sizes, as measured on its Control Center)
     let title = TextStyle::new(14.5, white).semibold();
-    let subst = TextStyle::new(12.5, Color::white(if cc26() { 0.78 } else { 0.55 })).medium();
+    let subst = TextStyle::new(12.5, cc_soft(if cc26() { 0.78 } else { 0.55 })).medium();
     let own = own_hit(c);
     let hov = !edit && hot.is_some() && (hot == Some(Hit::Tile(i)) || hot == own);
     // (Sound and Display as wide cards: Apple's gentler corners, not a capsule)
@@ -6610,19 +7299,8 @@ fn draw_ctl(
         None
     };
     tile(p, lay, r, rad, hov);
-    // (Apple's interactive light on a tile under the pointer)
-    if hov {
-        if let Some((lx, ly)) = crate::gfx::pointer() {
-            p.glow_rounded(
-                r,
-                rad,
-                lx.clamp(r.x, r.right()),
-                ly.clamp(r.y, r.bottom()),
-                r.w.max(r.h) * 0.9,
-                &[(0.0, Color::white(0.14)), (1.0, Color::white(0.0))],
-            );
-        }
-    }
+    // (Apple's interactive light on a tile under the pointer: it comes and goes softly)
+    touch_light(p, r, rad, r.w.max(r.h) * 0.9, if hov { 0.14 } else { 0.0 });
     // iOS 27: the symbols and words come in one row after another as the panel opens (the glass comes with the panel)
     {
         let e_in = f32::from_bits(FOCUS_T.load(Ordering::Relaxed));
@@ -6907,11 +7585,15 @@ fn draw_control(
         pill(p, lay, add, "Add Control", lit(Hit::AddCtl), Hit::AddCtl);
         pill(p, lay, done, "Done", lit(Hit::DoneC), Hit::DoneC);
         lay.add = add;
+        // (straight on the clear gap between the tiles, which nothing darkens: over a light screen it needs more shade)
+        let was = p.shade;
+        p.shade += (0.62 - p.shade).max(0.0) * cc_light().powi(3);
         p.text(
             "Click to resize \u{b7} Drag to move",
             Rect::new(x0, y + 34.0, 362.5, 24.0),
-            &TextStyle::new(14.0, Color::white(0.5)).medium().center(),
+            &TextStyle::new(14.0, cc_soft(0.5)).medium().center(),
         );
+        p.shade = was;
         end = y + 58.0;
     } else {
         pill(p, lay, Rect::new(x0 + 112.5, y, 137.5, 28.5), "Edit Controls", lit(Hit::EditControls), Hit::EditControls);
@@ -6968,11 +7650,7 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
                     Rect::new(tr.x, r.y + 6.0, tr.w, 24.0),
                     &TextStyle::new(16.0, white).semibold().center(),
                 );
-                p.text(
-                    subs[k],
-                    Rect::new(tr.x, r.y + 26.0, tr.w, 18.0),
-                    &TextStyle::new(11.5, Color::white(0.55)).center(),
-                );
+                p.text(subs[k], Rect::new(tr.x, r.y + 26.0, tr.w, 18.0), &TextStyle::new(11.5, cc_soft(0.55)).center());
             }
             for d in 0..3 {
                 p.fill_circle(r.right() - 36.0 + d as f32 * 7.0, r.cy(), 1.9, Color::white(0.85));
@@ -7506,6 +8184,26 @@ fn hidden_out(prog: &str, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
 }
 
+/// Whether Windows' apps are set to light (None: the setting is not there). Read right here: a program (`reg`) was
+/// started for it every minute.
+fn apps_light_theme() -> Option<bool> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let (mut v, mut size) = (0u32, 4u32);
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+    .then_some(v != 0)
+}
+
 /// The name of the Wi-Fi network this PC is joined to ("" when none; reads the English `netsh` output).
 fn read_ssid() -> String {
     hidden_out("netsh", &["wlan", "show", "interfaces"])
@@ -7643,22 +8341,6 @@ fn join_new_network(name: &str, pw: &str) -> bool {
     }
     let _ = hidden_out("netsh", &["wlan", "delete", "profile", &format!("name={name}")]);
     false
-}
-
-/// Close a program by its file name, and start it again when asked (on a worker thread).
-fn stop_program(path: &str, again: bool) {
-    let path = path.to_string();
-    let _ = std::thread::Builder::new().name("bar-stop".into()).spawn(move || {
-        let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
-        if !file.to_ascii_lowercase().ends_with(".exe") {
-            return;
-        }
-        let _ = hidden_out("taskkill", &["/IM", &file, "/F"]);
-        if again {
-            std::thread::sleep(Duration::from_millis(900));
-            crate::sys::shell_open(&path);
-        }
-    });
 }
 
 /// The tray icons from `reg query ... NotifyIconSettings /s`: the hidden ones (all of them when none is hidden),

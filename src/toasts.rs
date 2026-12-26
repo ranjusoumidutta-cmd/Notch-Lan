@@ -55,6 +55,20 @@ impl Life {
         let b = 1.0 - ease(t_out);
         Some(a.min(b))
     }
+    /// It stays until `leave`; one already on its way out comes back from where it is, without a jump.
+    fn stay(&mut self, leave: Instant) {
+        let now = Instant::now();
+        if now > self.leave {
+            self.come_back(self.k().unwrap_or(0.0));
+        }
+        self.leave = leave;
+    }
+    /// Coming in as if it were already there by `k` (0 - 1).
+    fn come_back(&mut self, k: f32) {
+        let now = Instant::now();
+        let t = 1.0 - (1.0 - k.clamp(0.0, 1.0)).cbrt();
+        self.born = now.checked_sub(Duration::from_secs_f32(t * IN)).unwrap_or(now);
+    }
     /// Sliding or fading right now (frames are needed).
     fn moving(&self) -> bool {
         let now = Instant::now();
@@ -184,11 +198,7 @@ pub fn hud(kind: u8, frac: f32, muted: bool, title: &str) {
                     h.title = title.to_string();
                 }
                 // (still on screen: it stays longer; while it was going, it comes back)
-                if now > h.life.leave {
-                    h.life = Life::new(HUD_HOLD);
-                } else {
-                    h.life.leave = now + Duration::from_secs_f32(HUD_HOLD);
-                }
+                h.life.stay(now + Duration::from_secs_f32(HUD_HOLD));
             }
             _ => {
                 *g = Some(Hud {
@@ -249,7 +259,7 @@ fn draw_hud(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f32
     let over = crate::gfx::pointer().is_some_and(|(px, py)| full.contains(px, py));
     let dragging = HUD_DRAG.load(Relaxed);
     if (over || dragging || mixer_alive()) && now < h.life.leave + Duration::from_secs_f32(OUT * 0.5) {
-        h.life.leave = h.life.leave.max(now + Duration::from_secs_f32(0.8));
+        h.life.stay(h.life.leave.max(now + Duration::from_secs_f32(0.8)));
         kick_at(h.life.leave + Duration::from_secs_f32(OUT + 0.02));
     }
     let Some(k) = h.life.k() else {
@@ -260,7 +270,7 @@ fn draw_hud(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f32
     let dt = now.duration_since(h.tick).as_secs_f32().min(0.05);
     h.tick = now;
     h.shown += (h.target - h.shown) * (1.0 - (-dt / 0.07).exp());
-    if (h.target - h.shown).abs() < 0.002 {
+    if (h.target - h.shown).abs() < 0.002 || crate::anim::still() {
         h.shown = h.target;
     }
     h.knob_to = if over || dragging { 1.0 } else { 0.0 };
@@ -269,7 +279,7 @@ fn draw_hud(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f32
     h.slash = ease_to(h.slash, slash_to, dt, 0.08);
     h.lift = ease_to(h.lift, if dragging { 1.0 } else { 0.0 }, dt, 0.10);
     // (it hardly grows: the glass forms in place, its warp growing as it comes and fading as it goes)
-    let s = 0.96 + 0.04 * k;
+    let s = settled(0.96, k);
     let r = Rect::centered(full.cx(), full.cy(), w * s, hh * s);
     let rad = r.h * 0.5;
     glass.push((r, rad, k));
@@ -318,10 +328,20 @@ fn draw_hud(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f32
     r
 }
 
+/// How big a pop-up is while it comes and goes: from `from` up to its full size as `k` goes from 0 to 1. With Windows'
+/// animation effects off it only fades.
+fn settled(from: f32, k: f32) -> f32 {
+    if crate::anim::still() {
+        1.0
+    } else {
+        from + (1.0 - from) * k
+    }
+}
+
 /// `v` moved toward `to` over `dt` seconds (time constant `tau`), landing on it once close.
 fn ease_to(v: f32, to: f32, dt: f32, tau: f32) -> f32 {
     let n = v + (to - v) * (1.0 - (-dt / tau).exp());
-    if (to - n).abs() < 0.004 {
+    if (to - n).abs() < 0.004 || crate::anim::still() {
         to
     } else {
         n
@@ -501,7 +521,8 @@ struct MixerCard {
     apps: Vec<(String, String, f32, bool, Option<ImageData>)>,
     life: Life,
     away: Option<Instant>,
-    /// How much each slider's glass knob shows (0 the master, then the apps), where each is going, and the last frame.
+    /// How lit each pill is (under the pointer or dragged): the apps, then from 5 the outputs; where each is going, and
+    /// the last frame.
     knob: [f32; 10],
     knob_to: [f32; 10],
     tick: Instant,
@@ -558,11 +579,18 @@ fn toggle_mixer() {
                 kick();
                 return;
             }
-            _ => {
+            old => {
+                // (still fading out: it comes back from there, with what it showed)
+                let (k, outputs, apps) = match old {
+                    Some(m) => (m.life.k(), std::mem::take(&mut m.outputs), std::mem::take(&mut m.apps)),
+                    None => (None, Vec::new(), Vec::new()),
+                };
+                let mut life = Life::new(3600.0);
+                life.come_back(k.unwrap_or(0.0));
                 *g = Some(MixerCard {
-                    outputs: Vec::new(),
-                    apps: Vec::new(),
-                    life: Life::new(3600.0),
+                    outputs,
+                    apps,
+                    life,
                     away: None,
                     knob: [0.0; 10],
                     knob_to: [0.0; 10],
@@ -686,24 +714,6 @@ fn mixer_press(x: f32, y: f32) -> bool {
         mixer_drag(x);
         return true;
     }
-    // an output's name: it is used
-    if let Some(i) = outs.iter().position(|r| r.contains(x, y)) {
-        let id = MIXER.lock().ok().and_then(|mut g| {
-            g.as_mut().and_then(|m| {
-                let id = m.outputs.get(i).map(|o| o.0.clone());
-                if id.is_some() {
-                    for (n, o) in m.outputs.iter_mut().enumerate() {
-                        o.2 = n == i;
-                    }
-                }
-                id
-            })
-        });
-        if let Some(id) = id {
-            crate::modules::osd::use_output(id);
-            kick();
-        }
-    }
     true
 }
 
@@ -764,7 +774,7 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
     let row = pill_h + gap;
     let apps_n = m.apps.len().min(5);
     let devs_n = m.outputs.len().min(4);
-    let apps_h = if apps_n == 0 { 40.0 } else { row * apps_n as f32 };
+    let apps_h = if apps_n == 0 { 8.0 } else { row * apps_n as f32 };
     let devs_h = if devs_n == 0 { 40.0 } else { row * devs_n as f32 };
     let h = 62.0 + apps_h + 36.0 + devs_h + 6.0 + 32.0 + 32.0 + 10.0;
     let full = Rect::new(win_w - 16.0 - w, y, w, h);
@@ -780,9 +790,15 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
             kick_at(now + Duration::from_secs_f32(OUT + 0.02));
         }
     }
+    let dt = now.duration_since(m.tick).as_secs_f32().min(0.05);
     m.tick = now;
+    let drag = MIX_DRAG.load(Relaxed);
+    // (a pill that went, its app closed, leaves no light behind)
+    for i in (apps_n..5).chain(5 + devs_n..10) {
+        (m.knob[i], m.knob_to[i]) = (0.0, 0.0);
+    }
     // (like the pop-up, it hardly grows: its glass forms in place)
-    let s = 0.97 + 0.03 * k;
+    let s = settled(0.97, k);
     let r = Rect::new(full.cx() - w * s * 0.5, y, w * s, h * s);
     let rad = 24.0 * s;
     glass.push((r, rad, k));
@@ -801,18 +817,22 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
     let x = r.x + 14.0 * s;
     let iw = r.w - 28.0 * s;
     let title = TextStyle::new(18.0 * s, Color::white(0.98)).semibold();
-    let sub = TextStyle::new(13.0 * s, Color::white(0.55)).medium();
+    let sub = TextStyle::new(13.0 * s, Color::white(0.72)).medium();
     let name_st = TextStyle::new(17.0 * s, Color::white(0.97)).semibold();
     let pct_st = TextStyle::new(15.0 * s, Color::white(0.80)).semibold().right();
-    let grey = TextStyle::new(13.0 * s, Color::white(0.55)).medium().right();
+    let grey = TextStyle::new(13.0 * s, Color::white(0.72)).medium().right();
     let item = TextStyle::new(15.0 * s, Color::white(0.94)).medium();
-    let faint = TextStyle::new(14.0 * s, Color::white(0.50)).medium();
+    let faint = TextStyle::new(14.0 * s, Color::white(0.72)).medium();
     let pt = crate::gfx::pointer();
     let hot = |t: Rect| pt.is_some_and(|(px, py)| t.contains(px, py));
     // one pill: a dark track, a grey fill from the left up to the level (straight at its end), and what it is on top
-    let pill = |p: &mut Painter, t: Rect, level: f32| {
+    // (`lit`: under the pointer or dragged, it brightens a little)
+    let pill = |p: &mut Painter, t: Rect, level: f32, lit: f32| {
         let pr = t.h * 0.5;
         p.fill_rounded(t, pr, Color::black(0.42));
+        if lit > 0.004 {
+            p.fill_rounded(t, pr, Color::white(0.08 * lit));
+        }
         if level > 0.004 {
             let fw = 6.0 * s + level.clamp(0.0, 1.0) * (t.w - 12.0 * s);
             // (full fills the whole pill, its round end too)
@@ -827,19 +847,21 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
     let playing = match n {
         0 => "No apps playing audio".to_string(),
         1 => "1 app playing audio".to_string(),
+        _ if n > apps_n => format!("{n} apps playing audio, {apps_n} shown"),
         _ => format!("{n} apps playing audio"),
     };
     p.text(&playing, Rect::new(x, r.y + 36.0 * s, iw, 18.0 * s), &sub);
     let mut cy = r.y + 62.0 * s;
     let mut app_zones = Vec::new();
     if m.apps.is_empty() {
-        p.text("No apps are playing sound", Rect::new(x, cy, iw, 40.0 * s), &faint);
-        cy += 40.0 * s;
+        cy += 8.0 * s;
     }
-    for (_, name, level, muted, img) in m.apps.iter().take(5) {
+    for (i, (_, name, level, muted, img)) in m.apps.iter().take(5).enumerate() {
         let t = Rect::new(x, cy, iw, pill_h * s);
         let lv = if *muted { 0.0 } else { *level };
-        pill(p, t, lv);
+        m.knob_to[i] = if drag == 2 + i || (drag == 0 && hot(t)) { 1.0 } else { 0.0 };
+        m.knob[i] = ease_to(m.knob[i], m.knob_to[i], dt, 0.09);
+        pill(p, t, lv, m.knob[i]);
         let ir = Rect::new(t.x + 13.0 * s, t.cy() - 14.0 * s, 28.0 * s, 28.0 * s);
         match img {
             // (the dock's own picture for the app when it has one, otherwise the launcher's clear glass icon)
@@ -851,7 +873,8 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
             }
         }
         p.text(name, Rect::new(ir.right() + 12.0 * s, t.y, t.w - 130.0 * s, t.h), &name_st);
-        p.text(&format!("{:.0}%", lv * 100.0), Rect::new(t.right() - 90.0 * s, t.y, 74.0 * s, t.h), &pct_st);
+        let pct = if *muted { "Muted".to_string() } else { format!("{:.0}%", lv * 100.0) };
+        p.text(&pct, Rect::new(t.right() - 90.0 * s, t.y, 74.0 * s, t.h), &pct_st);
         app_zones.push(t);
         cy += row * s;
     }
@@ -866,9 +889,11 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
         p.text("Looking for outputs…", Rect::new(x, cy, iw, 40.0 * s), &faint);
         cy += 40.0 * s;
     }
-    for (_, name, on, level) in m.outputs.iter().take(4) {
+    for (i, (_, name, on, level)) in m.outputs.iter().take(4).enumerate() {
         let t = Rect::new(x, cy, iw, pill_h * s);
-        pill(p, t, *level);
+        m.knob_to[5 + i] = if drag == 100 + i || (drag == 0 && hot(t)) { 1.0 } else { 0.0 };
+        m.knob[5 + i] = ease_to(m.knob[5 + i], m.knob_to[5 + i], dt, 0.09);
+        pill(p, t, *level, m.knob[5 + i]);
         let lname = name.to_lowercase();
         let ic = if lname.contains("head") || lname.contains("buds") || lname.contains("airpods") {
             Icon::Headphones
@@ -1015,14 +1040,22 @@ pub fn draw(p: &mut Painter, win_w: f32, bar_h: f32) -> Vec<(Rect, f32, f32)> {
     let mix_r = draw_mixer(p, win_w, y, &mut glass, &mut styles);
     let y = if mix_r.h > 0.0 { mix_r.bottom() + 10.0 } else { y };
     // -- the screenshot thumbnail ------------------------------------------------------------------
-    if let Ok(g) = SHOT.lock() {
-        if let Some(s) = g.as_ref() {
+    if let Ok(mut g) = SHOT.lock() {
+        if let Some(s) = g.as_mut() {
+            // (under the pointer it stays, comes back if it was going, and lights up)
+            let shot = HITS.lock().map(|g| *g).unwrap_or_default();
+            let over = shot.w > 0.0 && crate::gfx::pointer().is_some_and(|(px, py)| shot.contains(px, py));
+            let now = Instant::now();
+            if over && s.life.k().is_some() && s.life.leave < now + Duration::from_secs_f32(0.5) {
+                s.life.stay(now + Duration::from_secs_f32(1.5));
+                kick_at(s.life.leave);
+            }
             if let Some(k) = s.life.k() {
                 let iw = s.img.width.max(1) as f32;
                 let ih = s.img.height.max(1) as f32;
                 let w = 220.0;
                 let h = (w * ih / iw).clamp(90.0, 180.0);
-                let r = Rect::new(win_w - w - 14.0 + 60.0 * (1.0 - k), y, w, h);
+                let r = Rect::new(win_w - w - 14.0 + 60.0 * (1.0 - settled(0.0, k)), y, w, h);
                 glass.push((r, 12.0, k));
                 styles.push(0);
                 p.alpha = base * k;
@@ -1038,7 +1071,10 @@ pub fn draw(p: &mut Painter, win_w: f32, bar_h: f32) -> Vec<(Rect, f32, f32)> {
                 p.push_clip(r);
                 p.image(&s.img, fit, 12.0, 1.0);
                 p.pop_clip();
-                p.stroke_rounded(r.inset(0.5), 11.5, 1.0, Color::white(0.55));
+                if over {
+                    p.fill_rounded(r, 12.0, Color::white(0.10));
+                }
+                p.stroke_rounded(r.inset(0.5), 11.5, 1.0, Color::white(if over { 0.9 } else { 0.55 }));
                 hit = r;
             }
         }

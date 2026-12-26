@@ -59,6 +59,103 @@ pub fn reset_wheel_taken() {
     WHEEL_TAKEN.with(|t| t.set(false));
 }
 
+// -- a window that draws with this layer (Settings): its keyboard stops, reduced motion, and when it draws next ------
+// All of it is off (and costs one comparison) while anything else draws.
+
+/// What a keyboard stop is: something to press, a box to type in, a slider (its place, 0 - 1) or a choice of a few
+/// (how many there are, and which is chosen).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum StopKind {
+    Press,
+    Text,
+    Slide(f32),
+    Pick(usize, Option<usize>),
+}
+
+/// A control the keyboard can reach: where it answers the pointer, and the shape its focus ring goes round.
+#[derive(Clone, Copy, Debug)]
+pub struct Stop {
+    pub r: Rect,
+    pub ring: Rect,
+    pub radius: f32,
+    pub kind: StopKind,
+}
+
+thread_local! {
+    static STOPS: RefCell<Option<Vec<Stop>>> = const { RefCell::new(None) };
+    static STILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Milliseconds until the window wants its next drawing (None: this window does not keep such a clock).
+    static WAKE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Start gathering the controls that are drawn (see `stops_take`).
+pub fn stops_begin() {
+    STOPS.with(|s| *s.borrow_mut() = Some(Vec::new()));
+}
+
+/// The controls drawn since `stops_begin`, or since this was last asked. `more`: go on gathering.
+pub fn stops_take(more: bool) -> Vec<Stop> {
+    STOPS.with(|s| std::mem::replace(&mut *s.borrow_mut(), more.then(Vec::new))).unwrap_or_default()
+}
+
+/// A control is at `r`. `Ui::clicked` calls it for everything that can be clicked; a control that is more than
+/// something to press says so just before that.
+pub fn stop(r: Rect, radius: f32, kind: StopKind) {
+    STOPS.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return };
+        if r.x < -10_000.0 || r.w < 1.0 {
+            return;
+        }
+        let within = |a: Rect, b: Rect| {
+            a.x >= b.x - 0.5 && a.y >= b.y - 0.5 && a.right() <= b.right() + 0.5 && a.bottom() <= b.bottom() + 0.5
+        };
+        if let Some(l) = v.last_mut() {
+            // (part of the control just named, or the same one again)
+            if within(r, l.r) {
+                return;
+            }
+            // (its own, larger, clickable area)
+            let centred = (l.r.cx() - r.cx()).abs() < 1.0 && (l.r.cy() - r.cy()).abs() < 1.0;
+            if kind == StopKind::Press && (l.kind != StopKind::Press || centred) && within(l.r, r) {
+                l.r = r;
+                return;
+            }
+        }
+        v.push(Stop { r, ring: r, radius, kind });
+    });
+}
+
+/// Nothing glides or springs while this is on (Windows' animation effects are off, in the window being drawn).
+pub fn set_still(on: bool) {
+    STILL.with(|s| s.set(on));
+}
+
+pub fn still() -> bool {
+    STILL.with(|s| s.get())
+}
+
+/// The window being drawn can wait for a set time and then draw once (a caret, a message that goes away).
+pub fn wakes_begin() {
+    WAKE.with(|w| w.set(Some(u32::MAX)));
+}
+
+/// How long the window may wait before it draws again (None: until something happens).
+pub fn wakes_take() -> Option<u32> {
+    WAKE.with(|w| w.replace(None)).filter(|&ms| ms < u32::MAX)
+}
+
+/// Draw again in `ms`. False when the window being drawn keeps no such clock.
+pub fn wake_in(ms: u32) -> bool {
+    WAKE.with(|w| match w.get() {
+        Some(t) => {
+            w.set(Some(t.min(ms.max(10))));
+            true
+        }
+        None => false,
+    })
+}
+
 thread_local! {
     /// Values that are gliding towards a target (see `Ui::glide`): key → (shown, last touched).
     static GLIDE: RefCell<HashMap<u64, (f32, Instant)>> = RefCell::new(HashMap::new());
@@ -118,8 +215,17 @@ impl Glow {
 }
 
 /// An instant safely in the past (never underflows right after boot).
-fn long_ago(now: Instant) -> Instant {
+pub fn long_ago(now: Instant) -> Instant {
     now.checked_sub(std::time::Duration::from_secs(60)).unwrap_or(now)
+}
+
+/// When a digit that changes now starts to turn: with Windows' animation effects off it is there at once.
+fn roll_start(now: Instant) -> Instant {
+    if crate::anim::still() {
+        long_ago(now)
+    } else {
+        now
+    }
 }
 
 /// How long one flip takes (seconds): slow enough to read, quick enough to keep up.
@@ -413,6 +519,7 @@ impl<'p, 'a> Ui<'p, 'a> {
     }
 
     pub fn clicked(&mut self, r: Rect) -> bool {
+        stop(r, 8.0, StopKind::Press);
         if !self.interactive {
             return false;
         }
@@ -555,18 +662,15 @@ impl<'p, 'a> Ui<'p, 'a> {
         self.glow(rr, style.radius);
         let s = r.w.min(r.h) * style.icon_scale * (1.0 - 0.14 * p) * (1.0 + 0.03 * h);
         self.p.icon(icon, r.center_square(s), style.fg);
+        stop(r, style.radius.min(r.h * 0.5), StopKind::Press);
         self.clicked(r)
     }
 
     /// Capsule button with a text label (and optional leading icon).
     pub fn pill_button(&mut self, r: Rect, label: &str, icon: Option<Icon>, style: ButtonStyle) -> bool {
-        let hover = self.hovered(r);
-        let pressed = self.pressed(r);
-        if hover {
-            self.hot = true;
-        }
-        let bg = if hover { style.hover_bg } else { style.bg };
-        let rr = if pressed { r.inset(2.0) } else { r };
+        let (h, p) = self.touch(r, "pill-button");
+        let bg = style.bg.lerp(style.hover_bg, h);
+        let rr = r.inset(2.0 * p);
         self.p.fill_rounded(rr, style.radius.min(r.h * 0.5), bg);
         self.glow(rr, style.radius.min(r.h * 0.5));
         let ts = TextStyle::new((r.h * 0.42).clamp(10.0, 15.0), style.fg).medium().center();
@@ -582,6 +686,7 @@ impl<'p, 'a> Ui<'p, 'a> {
             }
             None => self.p.text(label, r, &ts),
         }
+        stop(r, style.radius.min(r.h * 0.5), StopKind::Press);
         self.clicked(r)
     }
 
@@ -598,6 +703,10 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     pub fn glide(&mut self, key: u64, target: f32) -> f32 {
         let now = self.now;
+        if still() {
+            self.glide_set(key, target);
+            return target;
+        }
         let (v, moving) = GLIDE.with(|m| {
             let mut m = m.borrow_mut();
             if m.len() > 512 {
@@ -607,7 +716,7 @@ impl<'p, 'a> Ui<'p, 'a> {
             // a long gap (idle) still starts the glide gently instead of snapping
             let dt = now.saturating_duration_since(e.1).as_secs_f32().min(1.0 / 30.0);
             e.1 = now;
-            if (target - e.0).abs() < 0.0015 {
+            if (target - e.0).abs() < 0.0015 || crate::anim::still() {
                 e.0 = target;
             } else {
                 e.0 += (target - e.0) * (1.0 - (-dt / GLIDE_TAU).exp());
@@ -624,6 +733,10 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// no overshoot, lower = bouncier; `response` is the rough period in seconds). Costs nothing at rest.
     pub fn spring(&mut self, key: u64, target: f32, response: f32, damping: f32) -> f32 {
         let now = self.now;
+        if still() {
+            SPRING.with(|m| m.borrow_mut().insert(key, (target, 0.0, now)));
+            return target;
+        }
         let w = std::f32::consts::TAU / response.max(0.05);
         let (v, moving) = SPRING.with(|m| {
             let mut m = m.borrow_mut();
@@ -640,7 +753,7 @@ impl<'p, 'a> Ui<'p, 'a> {
                 e.1 += a * h;
                 e.0 += e.1 * h;
             }
-            let moving = (target - e.0).abs() > 0.002 || e.1.abs() > 0.02;
+            let moving = ((target - e.0).abs() > 0.002 || e.1.abs() > 0.02) && !crate::anim::still();
             if !moving {
                 e.0 = target;
                 e.1 = 0.0;
@@ -674,7 +787,7 @@ impl<'p, 'a> Ui<'p, 'a> {
             if e.0 != digit {
                 e.1 = e.0;
                 e.0 = digit;
-                e.2 = now;
+                e.2 = roll_start(now);
             }
             e.3 = now;
             (e.0, e.1, now.saturating_duration_since(e.2).as_secs_f32() / FLIP_SECS)
@@ -751,11 +864,11 @@ impl<'p, 'a> Ui<'p, 'a> {
                 }
                 for j in 0..len {
                     if a.get(j) != b.get(j) {
-                        e.4[j] = now;
+                        e.4[j] = roll_start(now);
                     }
                 }
                 e.1 = std::mem::replace(&mut e.0, digits.to_string());
-                e.2 = now;
+                e.2 = roll_start(now);
             }
             e.3 = now;
             let marks: Vec<f32> = e.4.iter().map(|t| now.saturating_duration_since(*t).as_secs_f32()).collect();
@@ -869,7 +982,7 @@ impl<'p, 'a> Ui<'p, 'a> {
             if e.0 != digit {
                 e.1 = e.0;
                 e.0 = digit;
-                e.2 = now;
+                e.2 = roll_start(now);
             }
             e.3 = now;
             (e.0, e.1, now.saturating_duration_since(e.2).as_secs_f32() / ROLL_SECS)
@@ -1461,9 +1574,11 @@ impl<'p, 'a> Ui<'p, 'a> {
         if hover {
             self.hot = true;
         }
+        // (the light under the pointer comes up and fades out softly)
+        let h = if interactive { self.glide(rect_key(r, "card"), hover as u8 as f32) } else { 0.0 };
         if look_alcove() {
             // a soft grey tile, no border
-            self.p.fill_rounded(r, 20.0, Color::white(if hover { 0.11 } else { 0.07 }));
+            self.p.fill_rounded(r, 20.0, Color::white(0.07 + 0.04 * h));
             if interactive {
                 self.glow(r, 20.0);
             }
@@ -1471,19 +1586,19 @@ impl<'p, 'a> Ui<'p, 'a> {
         }
         if look_tuna() {
             // a soft tile with a faint rim, like the launcher's
-            self.p.fill_rounded(r, 20.0, Color::white(if hover { 0.09 } else { 0.05 }));
-            self.p.stroke_rounded(r.inset(0.5), 19.5, 1.0, Color::white(if hover { 0.14 } else { 0.08 }));
+            self.p.fill_rounded(r, 20.0, Color::white(0.05 + 0.04 * h));
+            self.p.stroke_rounded(r.inset(0.5), 19.5, 1.0, Color::white(0.08 + 0.06 * h));
             return interactive && self.clicked(r);
         }
         if look_bloom() {
             // a bordered, translucent group card
-            self.p.fill_rounded(r, 18.0, Color::white(if hover { 0.08 } else { 0.04 }));
+            self.p.fill_rounded(r, 18.0, Color::white(0.04 + 0.04 * h));
             self.p.stroke_rounded(r.inset(0.5), 18.0, 1.0, Color::white(0.1));
             return interactive && self.clicked(r);
         }
         // flat on black: no background until hovered
-        if hover {
-            self.p.fill_rounded(r, 18.0, Color::white(0.05));
+        if h > 0.002 {
+            self.p.fill_rounded(r, 18.0, Color::white(0.05 * h));
         }
         interactive && self.clicked(r)
     }
@@ -1491,10 +1606,11 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// Flat list row: no background, a hairline underneath and a soft
     /// highlight when hovered, or `tint` for the row that is in use.
     pub fn row_bg(&mut self, row: Rect, hover: bool, tint: Option<Color>) {
+        let h = self.glide(rect_key(row, "row-bg"), hover as u8 as f32);
         if look_alcove() {
             let fill = match tint {
                 Some(t) => t,
-                None => Color::white(if hover { 0.11 } else { 0.07 }),
+                None => Color::white(0.07 + 0.04 * h),
             };
             self.p.fill_rounded(row, 14.0, fill);
             self.glow(row, 14.0);
@@ -1507,8 +1623,8 @@ impl<'p, 'a> Ui<'p, 'a> {
                     self.p.stroke_rounded(row.inset(0.5), 15.5, 1.0, tuna_rim());
                 }
                 None => {
-                    if hover {
-                        self.p.fill_rounded(row, 16.0, Color::white(0.07));
+                    if h > 0.002 {
+                        self.p.fill_rounded(row, 16.0, Color::white(0.07 * h));
                     }
                 }
             }
@@ -1517,7 +1633,7 @@ impl<'p, 'a> Ui<'p, 'a> {
         if look_bloom() {
             let fill = match tint {
                 Some(t) => t,
-                None => Color::white(if hover { 0.08 } else { 0.04 }),
+                None => Color::white(0.04 + 0.04 * h),
             };
             self.p.fill_rounded(row, 14.0, fill);
             self.p.stroke_rounded(row.inset(0.5), 14.0, 1.0, Color::white(0.08));
@@ -1526,8 +1642,8 @@ impl<'p, 'a> Ui<'p, 'a> {
         match tint {
             Some(t) => self.p.fill_rounded(row, 14.0, t),
             None => {
-                if hover {
-                    self.p.fill_rounded(row, 14.0, Color::white(0.05));
+                if h > 0.002 {
+                    self.p.fill_rounded(row, 14.0, Color::white(0.05 * h));
                 }
                 self.p.fill_rect(
                     Rect::new(row.x + 12.0, row.bottom() - 0.5, (row.w - 24.0).max(0.0), 1.0),
@@ -1561,10 +1677,4 @@ pub fn epoch_secs() -> f32 {
     use std::sync::OnceLock;
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f32()
-}
-
-/// 0..1 with eased ends, so a segment fills in softly instead of snapping.
-fn smooth01(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }

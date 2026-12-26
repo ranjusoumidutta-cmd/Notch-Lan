@@ -125,7 +125,7 @@ pub fn home(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>], large: Option
         cards.push((i, 1.0));
     }
     if cards.is_empty() {
-        let st = TextStyle::new(13.0, Color::white(0.55)).medium().center();
+        let st = TextStyle::new(13.0, crate::util::palette::TEXT_DIM).medium().center();
         ui.p.text("Scroll or swipe to look through the pages", r, &st);
         return;
     }

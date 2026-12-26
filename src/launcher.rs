@@ -51,6 +51,7 @@ use crate::sys::{self, clip, dragdrop};
 use crate::util::{app_dir, Color, Rect, SendHwnd};
 
 pub(crate) mod mac27;
+mod steps;
 
 const CLASS: PCWSTR = w!("DynamicNotch.Launcher");
 const T_ANIM: usize = 1;
@@ -653,6 +654,8 @@ pub struct Launcher {
     host: Host,
     res: Res,
     cfg: LauncherCfg,
+    /// p605: the launcher's own animation setting (`cfg.animate` is this and Windows' own setting together).
+    animate_set: bool,
     /// Taking input (false while it fades out).
     open: bool,
     /// The window is on screen (also while it fades out).
@@ -780,6 +783,7 @@ impl Launcher {
             host,
             res,
             cfg: LauncherCfg::default(),
+            animate_set: true,
             open: false,
             visible: false,
             mode: Mode::Search,
@@ -858,7 +862,9 @@ impl Launcher {
     }
 
     pub fn configure(&mut self, cfg: LauncherCfg) {
+        self.animate_set = cfg.animate;
         self.cfg = cfg;
+        self.cfg.animate &= windows_animates();
     }
 
     /// The idle timer ran out: the app should drop the launcher.
@@ -1112,6 +1118,11 @@ impl Launcher {
     fn show(&mut self, gfx: &Gfx, ui_scale: f32, focus: bool) {
         // asked again while it was still fading out: the window is already there
         let again = self.visible;
+        // (turned off or on in Windows since the last time)
+        self.cfg.animate = self.animate_set && windows_animates();
+        if again && !self.open && self.mac27_on() {
+            self.anim = mac27::open_turn(self.anim, false);
+        }
         if !again {
             crate::haptic::tick();
         }
@@ -1242,7 +1253,12 @@ impl Launcher {
         if !self.open {
             return;
         }
+        if self.mac27_on() {
+            self.anim = mac27::open_turn(self.anim, true);
+        }
         self.open = false;
+        // (put away: what Siri waits to be allowed to do for it is a no)
+        self.sp.ask_deny();
         mac27::note_hidden();
         self.flashing = false;
         unwatch_clicks();
@@ -1936,6 +1952,7 @@ impl Launcher {
     fn changed(&mut self) {
         self.run_err = false;
         self.sp.cat = None;
+        self.sp.picked = false;
         if self.mac27_on() && self.sp_tool_changed() {
             return;
         }
@@ -2893,12 +2910,20 @@ impl Launcher {
                 self.sp_click(gfx, lp);
                 Some(LRESULT(0))
             }
+            WM_RBUTTONUP if self.open && self.mac27_on() => {
+                self.sp_context(gfx, lp);
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL if self.open && self.mac27_on() && self.timer_on() => {
                 self.sp_tool_wheel(gfx, wp);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL if self.open && self.sp_grid_on() => {
                 self.sp_grid_wheel(wp);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL if self.open && self.mac27_on() && !self.mac27_card() => {
+                self.sp_list_wheel(gfx, wp);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL if self.open && self.mac27_card() => {
@@ -3188,7 +3213,11 @@ impl Launcher {
                 }
                 if self.open {
                     let (sel, top) = (self.sel, self.top);
-                    self.search();
+                    // (p605: a category on show is filled again as itself: it became the most used apps before)
+                    if !self.sp_cat_again() {
+                        self.search();
+                        self.sp_filter();
+                    }
                     self.sel = sel.min(self.hits.len().saturating_sub(1));
                     self.top = top.min(self.hits.len().saturating_sub(VIS));
                     self.draw(gfx);
@@ -4106,6 +4135,20 @@ struct WinView<'a> {
     /// How far the row is scrolled, in cards.
     scroll: f32,
     pop: f32,
+}
+
+/// p605: Windows' own "Animation effects" (Settings, Accessibility, Visual effects) are on.
+pub(crate) fn windows_animates() -> bool {
+    let mut on = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    on.as_bool()
 }
 
 /// Is the Alt key down right now?

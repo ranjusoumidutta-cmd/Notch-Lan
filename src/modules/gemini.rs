@@ -408,7 +408,7 @@ impl Gemini {
             ui.fx.layout_changed = true;
         }
         if let Some(e) = &self.key_error {
-            ui.p.text(e, Rect::new(row.x, row.bottom() + 14.0, row.w, 16.0), &TextStyle::new(12.0, palette::RED));
+            ui.p.text(e, Rect::new(row.x, row.bottom() + 14.0, row.w, 16.0), &TextStyle::new(12.0, palette::RED_TEXT));
         }
         let quiet = ButtonStyle::default().fg(palette::TEXT_DIM);
         if ui.pill_button(
@@ -451,7 +451,7 @@ impl Gemini {
                 self.submit();
             }
         }
-        let quiet = ButtonStyle::default().scale(0.55).fg(Color::white(0.38));
+        let quiet = ButtonStyle::default().scale(0.55).fg(palette::TEXT_FAINT);
         if self.response().is_some() {
             x -= sz;
             if ui.icon_button(at(x), Icon::Refresh, quiet) {
@@ -540,7 +540,7 @@ impl Gemini {
             ui.p.text(
                 "Ask anything",
                 Rect::new(area.x, area.cy() - 22.0, area.w, 30.0),
-                &TextStyle::new(22.0, Color::white(0.30)).semibold().display().center(),
+                &TextStyle::new(22.0, palette::TEXT_FAINT).semibold().display().center(),
             );
             ui.p.text(
                 "Enter to send",
@@ -614,7 +614,7 @@ impl Gemini {
                     }
                     Kind::Error => {
                         if let Some(e) = &self.error {
-                            ui.p.text(e, Rect::new(col_x, y, col_w, h), &answer.color(palette::RED));
+                            ui.p.text(e, Rect::new(col_x, y, col_w, h), &answer.color(palette::RED_TEXT));
                         }
                     }
                     Kind::Working => ui.ticks_sweep(Rect::new(col_x, y + 2.0, 90.0, 8.0), Color::white(0.9)),
@@ -666,7 +666,7 @@ impl Gemini {
             ui.p.text(
                 e,
                 Rect::new(row.x + 8.0, row.bottom() + 6.0, row.w - 16.0, 18.0),
-                &TextStyle::new(12.0, palette::RED),
+                &TextStyle::new(12.0, palette::RED_TEXT),
             );
         }
         let lw = crate::alcove::chip_w(ui, "Get a free key", Some(Icon::Link));
@@ -870,7 +870,7 @@ impl Gemini {
                             }
                             Kind::Error => {
                                 if let Some(e) = &self.error {
-                                    ui.p.text(e, inner, &answer.color(palette::RED));
+                                    ui.p.text(e, inner, &answer.color(palette::RED_TEXT));
                                 }
                             }
                             _ => {

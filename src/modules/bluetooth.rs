@@ -161,6 +161,8 @@ pub struct Bluetooth {
     busy: Option<String>,
     status: Option<(String, Instant, bool)>,
     settings_hint: bool,
+    /// The paired device whose bin was clicked, and when: a second click on "Remove" takes it off the PC.
+    ask: Option<(String, Instant)>,
     radio_on: Option<bool>,
     problem: Option<String>,
     scroll: f32,
@@ -183,6 +185,7 @@ impl Bluetooth {
             busy: None,
             status: None,
             settings_hint: false,
+            ask: None,
             radio_on: None,
             problem: None,
             scroll: 0.0,
@@ -400,6 +403,7 @@ impl Module for Bluetooth {
             scroll(ui, area, &mut self.scroll, content_h);
             ui.p.push_clip(area);
             let mut action: Option<Ctl> = None;
+            let (mut ask, mut cancel, mut held) = (None, false, false);
             for (i, f) in self.found.iter().enumerate() {
                 let row = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H - 6.0);
                 if row.bottom() < area.y || row.y > area.bottom() {
@@ -408,6 +412,8 @@ impl Module for Bluetooth {
                 let live = f.connected || self.devices.values().any(|d| d.name == f.name);
                 let rh = ui.hovered(row);
                 ui.row_bg(row, rh, None);
+                let asking = self.asking(&f.id, rh);
+                held |= asking.is_some();
                 ui.p.icon(
                     f.kind.icon(),
                     Rect::new(row.x + 10.0, row.cy() - 9.0, 18.0, 18.0).translate(if al { 5.0 } else { 0.0 }, 0.0),
@@ -421,7 +427,9 @@ impl Module for Bluetooth {
                     Rect::new(row.x + 38.0, row.y + 4.0, text_w, 16.0),
                     &TextStyle::new(13.0, palette::TEXT).medium(),
                 );
-                let sub = if live {
+                let sub = if asking.is_some() {
+                    "Remove it? You would have to pair it again".to_string()
+                } else if live {
                     match self.battery_of(&f.name) {
                         Some(b) => format!("Connected · {b}%"),
                         None => "Connected".to_string(),
@@ -434,9 +442,9 @@ impl Module for Bluetooth {
                 ui.p.text(
                     &sub,
                     Rect::new(row.x + 38.0, row.y + 20.0, text_w, 12.0),
-                    &TextStyle::new(10.5, if live { palette::GREEN } else { palette::TEXT_FAINT }),
+                    &TextStyle::new(10.5, if live && asking.is_none() { palette::GREEN } else { palette::TEXT_FAINT }),
                 );
-                if live {
+                if live && asking.is_none() {
                     if let Some(b) = self.battery_of(&f.name) {
                         let sw = ui.p.measure(&sub, &TextStyle::new(10.5, palette::GREEN)).0;
                         let gx = row.x + 38.0 + sw + 8.0;
@@ -459,6 +467,15 @@ impl Module for Bluetooth {
                 let busy_here = self.busy.as_deref() == Some(f.id.as_str());
                 if busy_here {
                     ui.progress_indeterminate(Rect::new(btn.x + 10.0, btn.cy() - 1.5, btn.w - 20.0, 3.0), accent);
+                } else if let Some(ready) = asking {
+                    let red = ButtonStyle::filled(Color::white(0.14)).fg(palette::RED_TEXT);
+                    if ui.pill_button(btn, "Remove", None, red) {
+                        if ready {
+                            action = Some(Ctl::Remove(f.id.clone()));
+                        }
+                    } else if ui.clicked(row) && ready {
+                        cancel = true;
+                    }
                 } else {
                     // no buttons: the row is the control and shows its action as a quiet word on hover
                     let word = match (live, f.paired, rh) {
@@ -480,7 +497,7 @@ impl Module for Bluetooth {
                             ButtonStyle::default().scale(0.55).fg(palette::TEXT_FAINT),
                         );
                     if remove {
-                        action = Some(Ctl::Remove(f.id.clone()));
+                        ask = Some(f.id.clone());
                     } else if ui.clicked(row) {
                         action = Some(if live {
                             Ctl::Disconnect(f.id.clone())
@@ -493,6 +510,10 @@ impl Module for Bluetooth {
                 }
             }
             ui.p.pop_clip();
+            if ask.is_some() || cancel {
+                ui.animate();
+            }
+            self.asked(ask, cancel || !held);
             if let Some(a) = action {
                 self.busy = match &a {
                     Ctl::Pair(id) | Ctl::Connect(id) | Ctl::Disconnect(id) | Ctl::Remove(id) => Some(id.clone()),
@@ -1057,7 +1078,7 @@ fn pair(id: &str) -> (bool, String) {
         let r = info.Pairing().map_err(es)?.PairAsync().map_err(es)?.join().map_err(es)?;
         let st = r.Status().map_err(es)?;
         Ok(if st == DevicePairingResultStatus::Paired || st == DevicePairingResultStatus::AlreadyPaired {
-            (true, "Paired. Tap Connect to use it.".to_string())
+            (true, "Paired. Click Connect to use it.".to_string())
         } else if st == DevicePairingResultStatus::AuthenticationFailure {
             (false, "Pairing failed: wrong code".to_string())
         } else if st == DevicePairingResultStatus::AuthenticationTimeout {
@@ -1202,6 +1223,23 @@ mod tests {
 }
 
 impl Bluetooth {
+    /// Whether "Remove" is asked for the device `id` (the pointer still on its row or card), and whether a click counts
+    /// yet: the second half of a double click on the bin must not.
+    fn asking(&self, id: &str, over: bool) -> Option<bool> {
+        let (_, at) = self.ask.as_ref().filter(|(a, _)| over && a == id)?;
+        Some(at.elapsed() > Duration::from_millis(400))
+    }
+
+    /// The bin of a device was clicked (ask), or the question is answered or left alone (the pointer went elsewhere).
+    fn asked(&mut self, id: Option<String>, over: bool) {
+        if over {
+            self.ask = None;
+        }
+        if let Some(id) = id {
+            self.ask = Some((id, Instant::now()));
+        }
+    }
+
     /// Alcove: a status strip, then the devices as soft cards, two to a row.
     fn draw_alcove(&mut self, ui: &mut Ui, r: Rect) {
         // one quiet white instead of blue: a connected device is a lit card with a white badge
@@ -1222,7 +1260,7 @@ impl Bluetooth {
             ),
         };
         if hint_on {
-            head_text.push_str("  \u{b7}  tap for Windows settings");
+            head_text.push_str("  \u{b7}  click for Windows settings");
         }
         if live_status.is_none() && self.status.is_some() {
             self.status = None;
@@ -1272,6 +1310,7 @@ impl Bluetooth {
         let off = crate::alcove::scroll_x(ui, area, self.found.len() as f32 * (cw + gap) - gap, "bt-scroll");
         ui.p.push_clip(area);
         let mut action: Option<Ctl> = None;
+        let (mut ask, mut cancel, mut held) = (None, false, false);
         for (i, f) in self.found.iter().enumerate() {
             let card = Rect::new(area.x + i as f32 * (cw + gap) - off, area.y, cw, area.h);
             if card.right() < area.x - 4.0 || card.x > area.right() + 4.0 {
@@ -1283,6 +1322,8 @@ impl Bluetooth {
                 ui.hot = true;
             }
             crate::alcove::net_card(ui, card, hover, live);
+            let asking = self.asking(&f.id, hover);
+            held |= asking.is_some();
             let ic = Rect::centered(card.x + 38.0, card.y + 38.0, 44.0, 44.0);
             crate::alcove::net_badge(ui, ic, live, 600 + i);
             ui.p.icon(f.kind.icon(), ic.inset(12.0), if live { palette::INK } else { Color::white(0.85) });
@@ -1301,6 +1342,8 @@ impl Bluetooth {
                     },
                     Color::white(0.9),
                 )
+            } else if asking.is_some() {
+                ("You'd pair it again".to_string(), palette::TEXT_DIM)
             } else if f.paired {
                 ("Paired".to_string(), palette::TEXT_DIM)
             } else {
@@ -1320,6 +1363,18 @@ impl Bluetooth {
                 ui.animate();
                 continue;
             }
+            if let Some(ready) = asking {
+                let w = crate::alcove::chip_w(ui, "Remove", None);
+                let b = Rect::new(card.right() - 14.0 - w, card.y + 24.0, w, 28.0);
+                if crate::alcove::chip(ui, b, "Remove", None, true) {
+                    if ready {
+                        action = Some(Ctl::Remove(f.id.clone()));
+                    }
+                } else if ui.clicked(card) && ready {
+                    cancel = true;
+                }
+                continue;
+            }
             let remove = f.paired
                 && hover
                 && !live
@@ -1330,7 +1385,7 @@ impl Bluetooth {
                     false,
                 );
             if remove {
-                action = Some(Ctl::Remove(f.id.clone()));
+                ask = Some(f.id.clone());
             } else if ui.clicked(card) && ui.hovered(area) {
                 action = Some(if live {
                     Ctl::Disconnect(f.id.clone())
@@ -1343,6 +1398,10 @@ impl Bluetooth {
         }
         crate::alcove::fade_cut_cards(ui);
         ui.p.pop_clip();
+        if ask.is_some() || cancel {
+            ui.animate();
+        }
+        self.asked(ask, cancel || !held);
         if let Some(a) = action {
             self.busy = match &a {
                 Ctl::Pair(id) | Ctl::Connect(id) | Ctl::Disconnect(id) | Ctl::Remove(id) => Some(id.clone()),

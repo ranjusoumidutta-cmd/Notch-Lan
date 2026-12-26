@@ -163,7 +163,8 @@ pub mod palette {
     use super::Color;
     pub const TEXT: Color = Color::white(1.0);
     pub const TEXT_DIM: Color = Color::white(0.62);
-    pub const TEXT_FAINT: Color = Color::white(0.40);
+    /// The quietest text that still reads on every dark surface here (4.8:1 on a lit row of the open notch).
+    pub const TEXT_FAINT: Color = Color::white(0.54);
     /// Dark text/icons on a white ("active") control.
     pub const INK: Color = Color::hex(0x0E0E10);
     #[allow(dead_code)]
@@ -175,6 +176,9 @@ pub mod palette {
     pub const RED: Color = Color::hex(0xFF453A);
     pub const YELLOW: Color = Color::hex(0xFFD60A);
     pub const BLUE: Color = Color::hex(0x007AFF);
+    /// The blue and the red of small words: the ones above are for fills and icons and too dark to read small.
+    pub const BLUE_TEXT: Color = Color::hex(0x6CB4FF);
+    pub const RED_TEXT: Color = Color::hex(0xFF7A72);
     pub const TEAL: Color = Color::hex(0x64D2FF);
     pub const PURPLE: Color = Color::hex(0xBF5AF2);
     pub const PINK: Color = Color::hex(0xFF375F);

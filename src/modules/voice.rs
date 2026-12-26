@@ -241,7 +241,7 @@ impl Voice {
                 None if dotenv::get(stt::KEY_VAR).is_none() => {
                     ("Dictation".into(), format!("Add {}=… to your .env file to enable it", stt::KEY_VAR))
                 }
-                None => ("Dictation".into(), format!("Tap {hk} to start and stop, or hold it while you talk")),
+                None => ("Dictation".into(), format!("Press {hk} to start and stop, or hold it while you talk")),
             },
         }
     }
@@ -478,7 +478,8 @@ impl Module for Voice {
         let tx = btn.right() + 14.0;
         let meter_w = if recording { 150.0 } else { 0.0 };
         let tw = r.right() - tx - meter_w - 8.0;
-        let title_color = if self.error.is_some() && self.phase == Phase::Idle { palette::RED } else { palette::TEXT };
+        let title_color =
+            if self.error.is_some() && self.phase == Phase::Idle { palette::RED_TEXT } else { palette::TEXT };
         ui.p.text(&title, Rect::new(tx, btn.y + 4.0, tw, 22.0), &TextStyle::new(15.0, title_color).semibold());
         ui.p.text(&sub, Rect::new(tx, btn.y + 26.0, tw, 18.0), &TextStyle::new(12.0, palette::TEXT_DIM));
         if recording {

@@ -160,8 +160,12 @@ impl Module for Downloads {
         let all = self.all();
         let first = all.first()?;
         let (left, right) = match first.progress {
-            Some(p) => (Slot::Ring(Some(p), palette::BLUE), Slot::Text(format!("{:.0}%", p * 100.0), palette::BLUE)),
-            None => (Slot::Icon(Icon::Download, palette::BLUE), Slot::Text(speed_text(first.speed), palette::BLUE)),
+            Some(p) => {
+                (Slot::Ring(Some(p), palette::BLUE), Slot::Text(format!("{:.0}%", p * 100.0), palette::BLUE_TEXT))
+            }
+            None => {
+                (Slot::Icon(Icon::Download, palette::BLUE), Slot::Text(speed_text(first.speed), palette::BLUE_TEXT))
+            }
         };
         Some(Activity { priority: 30, left, right, wing: 2.1, page: Some(ID) })
     }

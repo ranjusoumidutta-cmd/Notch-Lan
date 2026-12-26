@@ -15,10 +15,10 @@ use std::time::Instant;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 
-use super::{Focus, Settings, ROW_GAP, ROW_H};
+use super::{Focus, Part, Settings, ROW_GAP, ROW_H};
 use crate::gfx::TextStyle;
-use crate::modules::widgets::{segmented, slider, switch};
-use crate::ui::Ui;
+use crate::modules::widgets::{segmented, slider, slider_shown, switch};
+use crate::ui::{gkey, Stop, StopKind, Ui};
 use crate::util::{palette, Color, Rect};
 use crate::winnative::{self, job, ready, Entry, Job};
 use crate::winset::{self, About, Touchpad};
@@ -78,22 +78,22 @@ enum G {
 type Item = (usize, &'static str, G, u32, &'static str);
 
 const OURS: [Item; 16] = [
-    (0, "General", G::Gear, 0x8E8E93, "startup hover fullscreen update version config"),
-    (1, "Look & Feel", G::Palette, 0xFF9F0A, "appearance blur shadow opacity size font"),
+    (0, "General", G::Gear, 0x8E8E93, "startup hover fullscreen update version config bubbles dial idle pill hidden monitor greeting name hello font"),
+    (1, "Look & Feel", G::Palette, 0xFF9F0A, "appearance blur shadow opacity size font width bounce animation speed accent colour color clock frame rate icons island hot corners top bar menu bar weather genie position"),
     (6, "Notch", G::Notch, 0x1C1C1E, "closed notch clock battery"),
     (2, "Home", G::House, 0x0A84FF, "home page widgets"),
     (3, "Modules", G::Dots, 0x34C759, "features on off"),
     (7, "Tabs", G::List, 0x30B0C7, "order"),
-    (12, "Widgets", G::Tiles, 0x5E5CE6, "desktop widgets"),
+    (12, "Widgets", G::Tiles, 0x5E5CE6, "desktop widgets glass clock size position"),
     (4, "Weather", G::Weather, 0x32ADE6, "city units forecast"),
     (5, "Siri & AI", G::Orb, 0x1C1C1E, "gemini ai key model groq voice"),
-    (13, "Launcher", G::Magnifier, 0x8E8E93, "spotlight search ask"),
+    (13, "Launcher", G::Magnifier, 0x8E8E93, "spotlight search ask blur darkness size tint light siri orb results"),
     (14, "Control Center", G::Toggles, 0x8E8E93, "tiles"),
-    (8, "Desktop & Dock", G::Dock, 0x1C1C1E, "dock magnification icons"),
-    (9, "Liquid Glass", G::Drop, 0x64D2FF, "glass refraction rim blur"),
+    (8, "Desktop & Dock", G::Dock, 0x1C1C1E, "dock magnification icons taskbar hide auto-hide size rim switcher alt tab blur"),
+    (9, "Liquid Glass", G::Drop, 0x64D2FF, "glass refraction rim blur edge bend fringe frost highlight shadow glow snell screenshots power"),
     (15, "Tint", G::Circles, 0xFF375F, "colour color accent"),
     (10, "Shortcuts", G::Command, 0x8E8E93, "combos hotkeys keys"),
-    (11, "Radial Menu", G::Ring, 0xAF52DE, "radial wheel"),
+    (11, "Radial Menu", G::Ring, 0xAF52DE, "radial wheel slices apps win+m"),
 ];
 
 const WINDOWS: [Item; 22] = [
@@ -126,6 +126,30 @@ const WINDOWS: [Item; 22] = [
     (121, "Date & Time", G::Clock, 0x8E8E93, "clock time zone 24 hour region"),
     (122, "About This PC", G::Windows, 0x8E8E93, "system processor memory graphics windows version rename"),
 ];
+
+/// Pages inside other pages: the search finds them too (page, name, the words it is also found by).
+const INNER: [(usize, &str, &str); 14] = [
+    (301, "Known Networks", "wifi forget saved password"),
+    (302, "Printers & Scanners", "print default printer"),
+    (304, "VPN", "private network connect"),
+    (305, "Proxy", "server address"),
+    (306, "Fonts", "typeface installed families"),
+    (308, "Volume Mixer", "sound each app"),
+    (309, "Screen Saver", "preview idle"),
+    (311, "Update History", "installed failed updates"),
+    (312, "Gestures", "three four fingers swipe tap trackpad"),
+    (313, "Clean Up", "recycle bin temporary files space delete"),
+    (314, "Installed Apps", "uninstall remove programs"),
+    (316, "Login Items", "startup open at login"),
+    (317, "Default Apps", "browser mail opens files links"),
+    (318, "Time Zone", "clock region"),
+];
+
+/// Does every word of the search `q` sit in a page's name or its other words?
+fn found(q: &str, name: &str, words: &str) -> bool {
+    let name = name.to_lowercase();
+    q.split_whitespace().all(|w| name.contains(w) || words.contains(w))
+}
 
 fn name_of(page: usize) -> &'static str {
     if page == 200 {
@@ -432,11 +456,15 @@ impl Lay {
     }
     /// A small grey line of explanation under a group.
     fn note(&mut self, ui: &mut Ui, text: &str) {
-        let st = TextStyle::new(11.5, palette::TEXT_FAINT);
-        ui.p.text(text, Rect::new(self.x + 4.0, self.y + 2.0, self.w - 8.0, 18.0), &st);
-        self.y += 24.0;
+        let st = TextStyle::new(11.5, super::FAINT).wrap();
+        let h = ui.p.measure_wrapped(text, &st, self.w - 8.0).max(16.0);
+        ui.p.text(text, Rect::new(self.x + 4.0, self.y + 3.0, self.w - 8.0, h), &st);
+        self.y += h + 8.0;
     }
 }
+
+/// The blue of the page that is open: white words on it are easy to read (5.3:1).
+const BLUE: u32 = 0x0064E1;
 
 fn hex(c: u32) -> Color {
     Color::hex(c)
@@ -458,21 +486,26 @@ fn info(ui: &mut Ui, row: Rect, text: &str, v: &str) {
 
 /// A row with a switch; true when it is flipped.
 fn sw(ui: &mut Ui, row: Rect, text: &str, on: bool) -> bool {
-    super::label(ui, row, text);
+    super::label_in(ui, row, text, row.w - 80.0);
     let r = Rect::new(row.right() - 58.0, row.y, 48.0, row.h);
     let accent = ui.accent;
     switch(ui, r, on, accent)
 }
 
-/// A row with a slider (0..1); the new value when it is let go.
-fn sl(ui: &mut Ui, row: Rect, text: &str, frac: f32, shown: &str) -> Option<f32> {
+fn percent(v: f32) -> String {
+    format!("{:.0}%", v * 100.0)
+}
+
+/// A row with a slider (0..1); the new value when it is let go. `words` says a place on it in words: they follow the
+/// knob while it is moved.
+fn sl(ui: &mut Ui, row: Rect, text: &str, frac: f32, words: impl Fn(f32) -> String) -> Option<f32> {
     super::label(ui, row, text);
+    let r = Rect::new(row.right() - 70.0 - 196.0, row.cy() - 12.0, 186.0, 24.0);
     ui.p.text(
-        shown,
-        Rect::new(row.right() - 62.0, row.y, 50.0, row.h),
+        &words(slider_shown(ui, r, frac)),
+        Rect::new(row.right() - 74.0, row.y, 62.0, row.h),
         &TextStyle::new(12.0, palette::TEXT_DIM).right(),
     );
-    let r = Rect::new(row.right() - 62.0 - 196.0, row.cy() - 12.0, 186.0, 24.0);
     let accent = ui.accent;
     slider(ui, r, frac, accent)
 }
@@ -491,11 +524,11 @@ fn link(ui: &mut Ui, row: Rect, text: &str, detail: &str) -> bool {
     let hov = ui.hovered(row);
     if hov {
         ui.hot = true;
-        ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(0.04));
+        row_light(ui, row);
     }
     super::label(ui, row, text);
     let (cx, cy) = (row.right() - 18.0, row.cy());
-    let c = palette::TEXT_FAINT;
+    let c = super::FAINT;
     ui.p.line(cx - 3.0, cy - 5.0, cx + 2.0, cy, 1.6, c);
     ui.p.line(cx + 2.0, cy, cx - 3.0, cy + 5.0, 1.6, c);
     if !detail.is_empty() {
@@ -508,26 +541,70 @@ fn link(ui: &mut Ui, row: Rect, text: &str, detail: &str) -> bool {
     ui.clicked(row)
 }
 
+/// The light on a row that can be clicked: faint under the pointer, stronger while it is pressed.
+fn row_light(ui: &mut Ui, row: Rect) {
+    let a = if ui.pressed(row) { 0.10 } else { 0.04 };
+    ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(a));
+}
+
 /// Apple's push button (grey, a lighter top edge). True when clicked.
 pub(super) fn button(ui: &mut Ui, r: Rect, text: &str) -> bool {
-    let hov = ui.hovered(r);
+    button_of(ui, r, text, None, true, false)
+}
+
+/// The same with a small icon, or that can't be pressed now (`on` false: fainter, and it does not answer), or blue
+/// (`main`: the one thing going on).
+pub(super) fn button_of(
+    ui: &mut Ui,
+    r: Rect,
+    text: &str,
+    icon: Option<crate::gfx::Icon>,
+    on: bool,
+    main: bool,
+) -> bool {
+    let hov = on && ui.hovered(r);
     if hov {
         ui.hot = true;
     }
-    let down = ui.pressed(r);
-    let fill = Color::white(if down {
-        0.26
-    } else if hov {
-        0.21
+    let down = on && ui.pressed(r);
+    let ink = if main {
+        crate::gfx::flipped(Color::white(1.0))
+    } else if on {
+        palette::TEXT
     } else {
-        0.17
-    });
-    ui.p.fill_rounded(r, 7.0, fill);
-    if let Some(g) = ui.p.path(|b| b.rounded_rect(r, 7.0, false)) {
-        ui.p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.07)), (0.5, Color::white(0.0))]);
+        palette::TEXT.with_a(0.36)
+    };
+    if main {
+        ui.p.fill_rounded(r, 7.0, if down { hex(0x0050B4) } else { hex(BLUE) });
+    } else {
+        let a = match (on, down, hov) {
+            (false, ..) => 0.07,
+            (_, true, _) => 0.26,
+            (_, _, true) => 0.21,
+            _ => 0.17,
+        };
+        ui.p.fill_rounded(r, 7.0, Color::white(a));
+        if on {
+            if let Some(g) = ui.p.path(|b| b.rounded_rect(r, 7.0, false)) {
+                ui.p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.07)), (0.5, Color::white(0.0))]);
+            }
+        }
+        ui.p.stroke_rounded(r.inset(0.5), 6.5, 1.0, Color::white(0.06));
     }
-    ui.p.stroke_rounded(r.inset(0.5), 6.5, 1.0, Color::white(0.06));
-    ui.p.text(text, r, &TextStyle::new(13.0, palette::TEXT).center());
+    let st = TextStyle::new(13.0, ink);
+    match icon {
+        Some(ic) => {
+            let (tw, _) = ui.p.measure(text, &st);
+            let x = r.cx() - (tw + 20.0) * 0.5;
+            ui.p.icon(ic, Rect::new(x, r.cy() - 7.0, 14.0, 14.0), ink);
+            ui.p.text(text, Rect::new(x + 20.0, r.y, (r.right() - x - 22.0).max(4.0), r.h), &st);
+        }
+        None => ui.p.text(text, r.inset_xy(4.0, 0.0), &st.center()),
+    }
+    if !on {
+        return false;
+    }
+    crate::ui::stop(r, 7.0, StopKind::Press);
     ui.clicked(r)
 }
 
@@ -536,7 +613,7 @@ fn btn(ui: &mut Ui, row: Rect, text: &str, label: &str) -> bool {
     super::label(ui, row, text);
     let st = TextStyle::new(13.0, palette::TEXT);
     let (tw, _) = ui.p.measure(label, &st);
-    let r = Rect::new(row.right() - 12.0 - (tw + 28.0), row.y + 6.0, tw + 28.0, row.h - 12.0);
+    let r = Rect::new(row.right() - 12.0 - (tw + 28.0), row.y + 5.0, tw + 28.0, row.h - 10.0);
     button(ui, r, label)
 }
 
@@ -583,6 +660,11 @@ impl Settings {
         self.picker = false;
         self.radial_slot = None;
         self.sys_h = 0.0;
+        self.side_show = true;
+        self.act = None;
+        self.slide_t0 = None;
+        // (from a control that went with the old page, Tab goes on at the new one's first)
+        self.kb = self.kb.map(|id| if id.0 == Part::Page { (Part::Page, 0, 0) } else { id });
         if self.recording {
             self.recording = false;
             crate::lowkeys::cancel_capture();
@@ -607,6 +689,7 @@ impl Settings {
         if self.tab >= 100 && self.sys.as_ref().is_none_or(|s| s.page != self.tab) {
             self.sys = Some(Sys::read(self.tab, String::new()));
         }
+        self.stops.clear();
         let side = Rect::new(r.x, r.y, SIDE_W.min(r.w * 0.34), r.h);
         self.sidebar(ui, side);
 
@@ -615,37 +698,52 @@ impl Settings {
         let hb = Rect::new(main.x + 8.0, main.y + 9.0, 64.0, 28.0);
         ui.p.fill_rounded(hb, 14.0, Color::white(0.07));
         ui.p.stroke_rounded(hb.inset(0.5), 13.5, 1.0, Color::white(0.07));
+        let mut step = 0;
         for (k, dir) in [(0usize, -1i32), (1, 1)] {
             let b = Rect::new(hb.x + k as f32 * 32.0, hb.y, 32.0, hb.h);
             let can = if dir < 0 { self.hpos > 0 } else { self.hpos + 1 < self.hist.len() };
             if can && ui.hovered(b) {
                 ui.hot = true;
-                ui.p.fill_rounded(b.inset(2.0), 12.0, Color::white(0.08));
+                let a = if ui.pressed(b) { 0.16 } else { 0.08 };
+                ui.p.fill_rounded(b.inset(2.0), 12.0, Color::white(a));
             }
-            let c = if can { palette::TEXT } else { palette::TEXT_FAINT.with_a(0.35) };
+            let c = if can { palette::TEXT } else { super::FAINT.with_a(0.35) };
             let (x, y) = (b.cx() + if dir < 0 { 2.0 } else { -2.0 }, b.cy());
             let d = if dir < 0 { -4.5 } else { 4.5 };
-            ui.p.line(x - d * 0.0, y - 6.5, x + d, y, 1.8, c);
+            ui.p.line(x, y - 6.5, x + d, y, 1.8, c);
             ui.p.line(x + d, y, x, y + 6.5, 1.8, c);
-            if can && ui.clicked(b) {
-                self.hpos = (self.hpos as i32 + dir) as usize;
-                let to = self.hist[self.hpos];
-                self.go(ui, to, false);
+            if can {
+                crate::ui::stop(b.inset(1.0), 13.0, StopKind::Press);
+                if ui.clicked(b) {
+                    step = dir;
+                }
             }
+        }
+        if step != 0 {
+            self.step(ui, step);
         }
         let title = match self.sys.as_ref().and_then(|s| sub_name(self.tab, &s.sel)) {
             Some(t) => t,
             None => name_of(self.tab).to_string(),
         };
-        ui.p.text(
-            &title,
-            Rect::new(hb.right() + 14.0, main.y, main.w - 100.0, HEAD_H),
-            &TextStyle::new(15.0, palette::TEXT).semibold(),
-        );
+        let st = TextStyle::new(15.0, palette::TEXT).semibold();
+        let tr = Rect::new(hb.right() + 14.0, main.y, main.right() - hb.right() - 22.0, HEAD_H);
+        ui.p.text(&title, tr, &st);
+        let tw = ui.p.measure(&title, &st).0.min(tr.w);
+        let told = self.status.as_ref().map(|s| s.1);
+        self.message(ui, Rect::new(tr.x + tw + 20.0, tr.y, (tr.w - tw - 20.0).max(0.0), HEAD_H));
+        for st in crate::ui::stops_take(true) {
+            self.keep_stop(ui, Part::Head, st, main.x, main.y);
+        }
+        super::TITLE.with(|t| {
+            if *t.borrow() != title {
+                *t.borrow_mut() = title;
+            }
+        });
 
         // --- the page ---
         let pw = main.w.min(PAGE_MAX + 40.0) - 40.0;
-        let page = Rect::new(main.x + (main.w - pw) * 0.5, main.y + HEAD_H + 8.0, pw, main.h - HEAD_H - 8.0 - 22.0);
+        let page = Rect::new(main.x + (main.w - pw) * 0.5, main.y + HEAD_H + 8.0, pw, main.h - HEAD_H - 8.0);
         let content_h = if self.tab >= 100 { self.sys_h } else { super::tab_rows(self.tab) * (ROW_H + ROW_GAP) };
         let long = content_h > page.h + 0.5;
         let was_live = ui.interactive;
@@ -662,6 +760,8 @@ impl Settings {
             self.scroll = 0.0;
             0.0
         };
+        (self.view_h, self.content_h) = (page.h, content_h);
+        self.scroll_bar(ui, false, page.inset_xy(-20.0, 0.0), shown, content_h + 12.0);
         ui.p.push_clip(page.inset_xy(-20.0, 0.0));
         ui.interactive = was_live && ui.input.mouse.is_some_and(|(x, y)| page.inset_xy(-20.0, 0.0).contains(x, y));
         let body = Rect::new(page.x, page.y - shown + 2.0, page.w, content_h.max(page.h));
@@ -678,6 +778,19 @@ impl Settings {
         } else {
             self.old_page(ui, body);
         }
+        // the controls, in reading order, and the ring round the one the keyboard is on
+        let first = self.stops.len();
+        for st in crate::ui::stops_take(true) {
+            self.keep_stop(ui, Part::Page, st, body.x, body.y);
+        }
+        let v = &mut self.stops[first..];
+        v.sort_by_key(|(id, _)| id.2);
+        let mut i = 0;
+        while i < v.len() {
+            let n = v[i..].iter().take_while(|(id, _)| id.2 - v[i].0 .2 < 9).count().max(1);
+            v[i..i + n].sort_by_key(|(id, _)| id.1);
+            i += n;
+        }
         ui.p.pop_clip();
         ui.interactive = was_live;
         // (the rows moved or changed: draw once more, so their boxes sit under them)
@@ -686,16 +799,135 @@ impl Settings {
             ROWS_NOW.with(|n| ROWS_LAST.with(|l| *l.borrow_mut() = n.borrow().clone()));
             ui.animate();
         }
+        // (the page had something to say after the header was drawn)
+        if self.status.as_ref().map(|s| s.1) != told {
+            ui.animate();
+        }
+    }
 
-        // --- the status line under the page ---
-        let foot = Rect::new(page.x, main.bottom() - 22.0, page.w, 22.0);
-        if let Some((text, at, good)) = self.status.clone() {
-            if at.elapsed() < std::time::Duration::from_secs(4) {
-                let col = if good { palette::GREEN } else { palette::ORANGE };
-                ui.p.text(&text, foot, &TextStyle::new(11.5, col).right());
-            } else {
-                self.status = None;
+    /// Remember a control for the keyboard (its place is under the top of its part), and draw its ring if it is the
+    /// one the keyboard is on.
+    fn keep_stop(&mut self, ui: &mut Ui, part: Part, s: Stop, ox: f32, oy: f32) {
+        let id = (part, (s.r.x - ox).round() as i32, (s.r.cy() - oy).round() as i32);
+        // (a box being typed in has its own ring)
+        if self.kb_show && self.kb == Some(id) && s.kind != StopKind::Text {
+            ui.p.stroke_rounded(s.ring.inset(-2.5), s.radius + 2.5, 2.5, super::RING);
+        }
+        self.stops.push((id, s));
+    }
+
+    /// What was just done, or what went wrong, at the end of the header: always in sight, beside what it is about. It
+    /// goes away by itself (an error stays longer), and Undo is with it when the change can be put back.
+    fn message(&mut self, ui: &mut Ui, r: Rect) {
+        let Some((text, at, good)) = self.status.clone() else { return };
+        let life = if self.undo.is_some() {
+            10.0
+        } else if good {
+            4.0
+        } else {
+            9.0
+        };
+        let left = life - at.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            self.status = None;
+            self.undo = None;
+            return;
+        }
+        const FADE: f32 = 0.25;
+        let still = crate::ui::still();
+        let a = if still { 1.0 } else { (left / FADE).min(1.0) };
+        if a < 1.0 {
+            ui.animate();
+        } else {
+            let wait = if still { left } else { left - FADE };
+            crate::ui::wake_in((wait * 1000.0) as u32 + 5);
+        }
+        let mut right = r.right();
+        let undo = self.undo.is_some() && right - r.x > 120.0;
+        if undo {
+            let b = Rect::new(right - 60.0, r.cy() - 13.0, 60.0, 26.0);
+            if button(ui, b, "Undo") {
+                self.undo_now(ui);
+                return;
             }
+            right = b.x - 10.0;
+        }
+        let st = TextStyle::new(12.0, palette::TEXT.with_a(a));
+        let room = right - r.x - 22.0;
+        if room < 40.0 {
+            return;
+        }
+        // (a long one takes a second line)
+        let tw = ui.p.measure(&text, &st).0;
+        let w = (tw + 1.0).min(room);
+        let st = if tw > room { st.wrap() } else { st };
+        ui.p.text(&text, Rect::new(right - w, r.y, w, r.h), &st);
+        // a tick or an exclamation mark: not told by its colour alone
+        let (cx, cy) = (right - w - 13.0, r.cy());
+        let flip = crate::gfx::grey_flip();
+        crate::gfx::set_grey_flip(false);
+        let c = Color::white(a);
+        ui.p.fill_circle(cx, cy, 7.0, hex(if good { 0x248A3D } else { 0xC93400 }).with_a(a));
+        if good {
+            ui.p.line(cx - 3.0, cy + 0.2, cx - 0.9, cy + 2.4, 1.6, c);
+            ui.p.line(cx - 0.9, cy + 2.4, cx + 3.2, cy - 2.6, 1.6, c);
+        } else {
+            ui.p.line(cx, cy - 3.6, cx, cy + 0.8, 1.7, c);
+            ui.p.fill_circle(cx, cy + 3.3, 1.0, c);
+        }
+        crate::gfx::set_grey_flip(flip);
+    }
+
+    /// The thin bar at the end of a list that is longer than its place: it shows while the pointer is over the list
+    /// or it scrolls, and can be dragged; a click over or under it goes one view further.
+    fn scroll_bar(&mut self, ui: &mut Ui, side: bool, area: Rect, shown: f32, content: f32) {
+        let max = content - area.h;
+        if ui.input.down.is_none() {
+            self.bar_drag = None;
+        }
+        if max <= 0.5 {
+            return;
+        }
+        let tag = if side { "settings-side" } else { "settings-scroll" };
+        let h = (area.h * area.h / content).max(32.0);
+        let room = area.h - 8.0 - h;
+        let y = area.y + 4.0 + room * (shown / max).clamp(0.0, 1.0);
+        let col = Rect::new(area.right() - 11.0, area.y, 11.0, area.h);
+        let to = if side { &mut self.side_scroll } else { &mut self.scroll };
+        let (press, mouse) = (ui.input.down, ui.input.mouse);
+        if let (Some((px, py)), None, true) = (press, self.bar_drag, ui.interactive) {
+            if col.contains(px, py) && py >= y && py <= y + h {
+                self.bar_drag = Some((side, py - y));
+            }
+        }
+        let held = self.bar_drag.filter(|d| d.0 == side);
+        if let (Some((_, grab)), Some((_, my))) = (held, mouse) {
+            *to = ((my - grab - area.y - 4.0) / room.max(1.0) * max).clamp(0.0, max);
+            let v = *to;
+            ui.glide_set(gkey(tag, 0), v);
+            ui.animate();
+        } else if let Some(((_, py), (ux, uy))) = ui.input.click {
+            // (not for the end of a drag)
+            if col.contains(ux, uy) && (uy < y || uy > y + h) && (uy - py).abs() < 4.0 {
+                *to += if uy < y { -area.h * 0.9 } else { area.h * 0.9 };
+                ui.animate();
+            }
+        }
+        let moving = (*to - shown).abs() > 0.5;
+        let over = ui.interactive && mouse.is_some_and(|(x, y)| area.contains(x, y));
+        let on_bar = ui.interactive && mouse.is_some_and(|(x, y)| col.contains(x, y));
+        let want = if held.is_some() {
+            0.6
+        } else if on_bar {
+            0.5
+        } else if over || moving {
+            0.32
+        } else {
+            0.0
+        };
+        let a = ui.glide(gkey(tag, 7), want);
+        if a > 0.01 {
+            ui.p.fill_rounded(Rect::new(col.x + 3.0, y, 5.0, h), 2.5, Color::white(a));
         }
     }
 
@@ -707,17 +939,26 @@ impl Settings {
         // the search field
         let f = Rect::new(side.x + 10.0, side.y + 10.0, side.w - 20.0, 30.0);
         ui.p.fill_rounded(f, 9.0, Color::white(0.075));
-        let focused = self.focus == Focus::Find;
+        let focused = self.focus == Focus::Find && super::ACTIVE.with(|a| a.get());
         if focused {
-            ui.p.stroke_rounded(f.inset(-1.5), 10.5, 3.0, Color::hex(0x0A84FF).with_a(0.55));
+            ui.p.stroke_rounded(f.inset(-1.5), 10.5, 3.0, super::RING);
         }
         let (mx, my) = (f.x + 16.0, f.cy() - 1.0);
         ui.p.stroke_circle(mx, my, 4.6, 1.5, palette::TEXT_DIM);
         ui.p.line(mx + 3.4, my + 3.4, mx + 6.6, my + 6.6, 1.6, palette::TEXT_DIM);
-        let tr = Rect::new(f.x + 28.0, f.y, f.w - 36.0, f.h);
-        if self.find.draw_bare(ui, tr, "Search", focused, 13.0) || ui.clicked(f) {
+        let clear = Rect::new(f.right() - 27.0, f.y + 3.0, 24.0, f.h - 6.0);
+        let has = !self.find.is_empty();
+        let tr = Rect::new(f.x + 28.0, f.y, f.w - if has { 58.0 } else { 36.0 }, f.h);
+        let into = self.find.draw_bare(ui, tr, "Search", focused, 13.0) || ui.clicked(f);
+        if has && self.clear_cross(ui, clear) {
+            self.find.clear();
+            self.focus = Focus::Find;
+        } else if into {
             self.focus = Focus::Find;
             ui.fx.keyboard_focus = Some(true);
+        }
+        if let Some(s) = crate::ui::stops_take(true).first().copied() {
+            self.stops.push(((Part::Search, 0, 0), s));
         }
         let q = self.find.text().trim().to_lowercase();
 
@@ -725,7 +966,7 @@ impl Settings {
         let list = Rect::new(side.x, f.bottom() + 8.0, side.w, side.bottom() - f.bottom() - 12.0);
         let mut rows: Vec<Option<(usize, &'static str, G, u32)>> = Vec::new();
         let mut heads: Vec<(usize, &'static str)> = Vec::new();
-        let hit = |i: &Item| q.is_empty() || i.1.to_lowercase().contains(&q) || i.4.contains(&q);
+        let hit = |i: &Item| found(&q, i.1, i.4);
         if q.is_empty() {
             rows.push(Some((200, "", G::Person, 0)));
         }
@@ -740,6 +981,18 @@ impl Settings {
                 rows.push(Some((i.0, i.1, i.2, i.3)));
             }
         }
+        // (while searching, the pages inside pages too, each with its own page's symbol)
+        let inner: Vec<_> = INNER.iter().filter(|i| !q.is_empty() && found(&q, i.1, i.2)).collect();
+        if !inner.is_empty() {
+            heads.push((rows.len(), "More"));
+            rows.push(None);
+            for i in inner {
+                if let Some(up) = WINDOWS.iter().find(|w| w.0 == parent(i.0)) {
+                    rows.push(Some((i.0, i.1, up.2, up.3)));
+                }
+            }
+        }
+        self.side_pages = rows.iter().flatten().map(|v| v.0).collect();
         // (the account's row is taller)
         let hgt = |r: &Option<(usize, &str, G, u32)>| match r {
             Some((200, ..)) => 52.0,
@@ -747,6 +1000,23 @@ impl Settings {
             None => 28.0,
         };
         let total: f32 = rows.iter().map(hgt).sum::<f32>() + 8.0;
+        let tab = self.tab;
+        let is_open = |page: usize| if q.is_empty() { page == parent(tab) } else { page == tab };
+        if std::mem::take(&mut self.side_show) {
+            // the page that was opened some other way (an arrow key, back, a link) comes into view in the list
+            let mut y = 0.0;
+            for r in &rows {
+                let h = hgt(r);
+                if r.as_ref().is_some_and(|v| is_open(v.0)) {
+                    if y - 30.0 < self.side_scroll {
+                        self.side_scroll = y - 30.0;
+                    } else if y + h + 8.0 > self.side_scroll + list.h {
+                        self.side_scroll = y + h + 8.0 - list.h;
+                    }
+                }
+                y += h;
+            }
+        }
         let shown = if total > list.h {
             crate::alcove::scroll_rows(ui, list, &mut self.side_scroll, total, ITEM_H, "settings-side")
         } else {
@@ -756,6 +1026,14 @@ impl Settings {
         if q != self.last_find {
             self.last_find = q.clone();
             self.side_scroll = 0.0;
+        }
+        self.scroll_bar(ui, true, list, shown, total);
+        if rows.is_empty() {
+            let r = Rect::new(side.x + 16.0, list.y + 24.0, side.w - 32.0, 20.0);
+            ui.p.text("No Results", r, &TextStyle::new(13.0, palette::TEXT).semibold().center());
+            let r = Rect::new(r.x, r.bottom() + 2.0, r.w, 32.0);
+            let st = TextStyle::new(11.5, super::FAINT).wrap().center();
+            ui.p.text("Check the spelling, or try another word.", r, &st);
         }
         ui.p.push_clip(list);
         let live = ui.interactive;
@@ -775,17 +1053,28 @@ impl Settings {
                     ui.p.text(
                         title,
                         Rect::new(side.x + 20.0, y + 8.0, side.w - 30.0, h - 8.0),
-                        &TextStyle::new(11.0, palette::TEXT_FAINT).semibold(),
+                        &TextStyle::new(11.0, super::FAINT).semibold(),
                     );
                 }
                 Some((page, name, g, col)) => {
                     let it = Rect::new(side.x + 10.0, y + 1.0, side.w - 20.0, h - 2.0);
-                    let on = *page == parent(self.tab);
+                    let open = is_open(*page);
+                    // (blue in the window in front, grey behind other windows)
+                    let on = open && super::ACTIVE.with(|a| a.get());
                     if on {
-                        ui.p.fill_rounded(it, 8.0, Color::hex(0x0A84FF));
+                        ui.p.fill_rounded(it, 8.0, hex(BLUE));
+                    } else if open {
+                        ui.p.fill_rounded(it, 8.0, Color::white(0.14));
                     } else if ui.hovered(it) {
                         ui.hot = true;
-                        ui.p.fill_rounded(it, 8.0, Color::white(0.06));
+                        let a = if ui.pressed(it) { 0.12 } else { 0.06 };
+                        ui.p.fill_rounded(it, 8.0, Color::white(a));
+                    }
+                    if open && self.kb_show && matches!(self.kb, Some((Part::List, ..))) {
+                        let flip = crate::gfx::grey_flip();
+                        crate::gfx::set_grey_flip(flip && !on);
+                        ui.p.stroke_rounded(it.inset(1.5), 6.5, 2.0, Color::white(0.85));
+                        crate::gfx::set_grey_flip(flip);
                     }
                     if *page == 200 {
                         self.account_row(ui, it, on);
@@ -806,6 +1095,7 @@ impl Settings {
                     }
                     if ui.clicked(it) {
                         self.go(ui, *page, true);
+                        self.side_show = false;
                     }
                 }
             }
@@ -814,6 +1104,27 @@ impl Settings {
         ui.interactive = live;
         ui.p.pop_clip();
         self.find_first = first;
+        // (the list is one place for Tab; the arrows move in it)
+        crate::ui::stops_take(true);
+        if !rows.is_empty() {
+            let s = Stop { r: list, ring: list, radius: 8.0, kind: StopKind::Press };
+            self.stops.push(((Part::List, 0, 0), s));
+        }
+    }
+
+    /// The small round cross that empties the search field. True when clicked.
+    fn clear_cross(&mut self, ui: &mut Ui, r: Rect) -> bool {
+        let hov = ui.hovered(r);
+        let (x, y) = (r.cx(), r.cy());
+        ui.p.fill_circle(x, y, 7.0, Color::white(if hov { 0.62 } else { 0.45 }));
+        let c = crate::gfx::flipped(Color::hex(0x2A2A2A));
+        let flip = crate::gfx::grey_flip();
+        crate::gfx::set_grey_flip(false);
+        ui.p.line(x - 2.5, y - 2.5, x + 2.5, y + 2.5, 1.5, c);
+        ui.p.line(x + 2.5, y - 2.5, x - 2.5, y + 2.5, 1.5, c);
+        crate::gfx::set_grey_flip(flip);
+        ui.hot |= hov;
+        ui.clicked(r)
     }
 
     /// The account at the top of the sidebar: the Windows user, with a round picture of their first letter.
@@ -837,9 +1148,9 @@ impl Settings {
             &TextStyle::new(15.0, Color::white(1.0)).semibold().center(),
         );
         let (a, b) = if on {
-            (Color::white(1.0), Color::white(0.8))
+            (Color::white(1.0), Color::white(0.9))
         } else if flip {
-            (Color::black(0.88), Color::black(0.5))
+            (Color::black(0.88), Color::black(0.6))
         } else {
             (Color::white(1.0), Color::white(0.55))
         };
@@ -861,7 +1172,9 @@ fn waiting(ui: &mut Ui, l: &mut Lay, text: &str) {
     super::label(ui, row, text);
     let t = WAIT_T0.with(|t0| ui.now.duration_since(*t0)).as_secs_f32();
     for k in 0..3 {
-        let a = 0.25 + 0.5 * (((t * 3.0 - k as f32 * 0.5).sin() + 1.0) * 0.5);
+        // (steady while Windows' animations are off)
+        let wave = if crate::ui::still() { 0.5 } else { ((t * 3.0 - k as f32 * 0.5).sin() + 1.0) * 0.5 };
+        let a = 0.25 + 0.5 * wave;
         ui.p.fill_circle(row.right() - 40.0 + k as f32 * 9.0, row.cy(), 2.4, palette::TEXT_DIM.with_a(a));
     }
     ui.animate_slow();
@@ -891,7 +1204,7 @@ fn tick(ui: &mut Ui, row: Rect) {
 fn pick(ui: &mut Ui, row: Rect, text: &str, detail: &str, chosen: bool) -> bool {
     if ui.hovered(row) {
         ui.hot = true;
-        ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(0.04));
+        row_light(ui, row);
     }
     super::label(ui, row, text);
     if !detail.is_empty() {
@@ -916,7 +1229,7 @@ fn btns(ui: &mut Ui, row: Rect, text: &str, labels: &[&str]) -> Option<usize> {
     for (i, lb) in labels.iter().enumerate().rev() {
         let (tw, _) = ui.p.measure(lb, &st);
         let w = tw + 26.0;
-        let r = Rect::new(x - w, row.y + 6.0, w, row.h - 12.0);
+        let r = Rect::new(x - w, row.y + 5.0, w, row.h - 10.0);
         if button(ui, r, lb) {
             hit = Some(i);
         }
@@ -948,7 +1261,7 @@ fn icon_row(ui: &mut Ui, row: Rect, s: &mut Sys, path: &str, name: &str, detail:
         ui.p.text(
             detail,
             Rect::new(tx, row.y + row.h * 0.52, row.w * 0.6, row.h * 0.45),
-            &TextStyle::new(10.5, palette::TEXT_FAINT),
+            &TextStyle::new(10.5, super::FAINT),
         );
     }
     group_row(row);
@@ -956,10 +1269,13 @@ fn icon_row(ui: &mut Ui, row: Rect, s: &mut Sys, path: &str, name: &str, detail:
 }
 
 /// Ask a question (Yes or No) without stopping the window: on a thread of its own (in the app's macOS-style alert).
-fn confirm(title: &str, text: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
+pub(super) fn confirm(title: &str, text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO,
+    };
     let (t, m) = (HSTRING::from(title), HSTRING::from(text));
-    unsafe { MessageBoxW(None, &m, &t, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES }
+    // (each of these takes something away: Enter pressed without reading says No)
+    unsafe { MessageBoxW(None, &m, &t, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) == IDYES }
 }
 
 /// Change a list that was read (so a switch shows its new state at once).
@@ -986,7 +1302,7 @@ const CAPS: [(&str, &str); 4] = [
 ];
 
 /// The page a page belongs to (its sidebar item).
-fn parent(page: usize) -> usize {
+pub(super) fn parent(page: usize) -> usize {
     match page {
         301 => 101,
         302 => 102,
@@ -1050,6 +1366,10 @@ impl Settings {
 
     /// Run something slow on a thread; its word is shown when it is done, and the page is read again.
     fn act(s: &mut Sys, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        if s.act.is_some() {
+            // (one at a time: a second click does not ask or start it twice)
+            return;
+        }
         s.act = Some(job(f));
     }
 
@@ -1058,16 +1378,11 @@ impl Settings {
         super::label(ui, row, text);
         let st = TextStyle::new(13.0, palette::TEXT);
         let (tw, _) = ui.p.measure(label, &st);
-        let b = Rect::new(row.right() - 12.0 - (tw + 26.0), row.y + 6.0, tw + 26.0, row.h - 12.0);
+        let b = Rect::new(row.right() - 12.0 - (tw + 26.0), row.y + 5.0, tw + 26.0, row.h - 10.0);
         let f = Rect::new(row.x + row.w * 0.36, row.y + 5.0, b.x - 10.0 - (row.x + row.w * 0.36), row.h - 10.0);
         let focus = if pw { Focus::SysPw } else { Focus::SysText };
         let on = self.focus == focus;
-        let accent = ui.accent;
-        let clicked = if pw {
-            self.syspw.draw_round(ui, f, hint, accent, on, 7.0)
-        } else {
-            self.sysf.draw_round(ui, f, hint, accent, on, 7.0)
-        };
+        let clicked = super::field_box(ui, if pw { &mut self.syspw } else { &mut self.sysf }, f, hint, on);
         if clicked {
             self.focus = focus;
             ui.fx.keyboard_focus = Some(true);
@@ -1141,7 +1456,7 @@ impl Settings {
                                     &TextStyle::new(13.0, palette::TEXT),
                                 );
                                 group_row(row);
-                                let b = Rect::new(row.right() - 112.0, row.y + 6.0, 100.0, row.h - 12.0);
+                                let b = Rect::new(row.right() - 112.0, row.y + 5.0, 100.0, row.h - 10.0);
                                 if button(ui, b, "Disconnect") {
                                     Self::act(&mut s, || {
                                         if winnative::wifi_disconnect() {
@@ -1161,7 +1476,7 @@ impl Settings {
                                 let row = l.row();
                                 if ui.hovered(row) {
                                     ui.hot = true;
-                                    ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(0.04));
+                                    row_light(ui, row);
                                 }
                                 wifi_bars(ui, row, e.n);
                                 ui.p.text(
@@ -1642,7 +1957,7 @@ impl Settings {
                 l.head(ui, "Brightness");
                 match crate::modules::osd::brightness_now() {
                     Some(b) => {
-                        if let Some(v) = sl(ui, l.row(), "Brightness", b, &format!("{:.0}%", b * 100.0)) {
+                        if let Some(v) = sl(ui, l.row(), "Brightness", b, percent) {
                             crate::modules::osd::set_brightness((v * 100.0).round() as u8);
                         }
                     }
@@ -1691,7 +2006,7 @@ impl Settings {
                 l.head(ui, "Output");
                 match crate::modules::osd::volume_now() {
                     Some(v) => {
-                        if let Some(nv) = sl(ui, l.row(), "Output volume", v, &format!("{:.0}%", v * 100.0)) {
+                        if let Some(nv) = sl(ui, l.row(), "Output volume", v, percent) {
                             crate::modules::osd::set_volume(ui.bus, nv);
                         }
                     }
@@ -1702,7 +2017,7 @@ impl Settings {
                 if let Some(v) = got(&s.list2) {
                     if let Some(d) = v.iter().find(|e| e.on == Some(true)) {
                         let f = d.n as f32 / 100.0;
-                        if let Some(nv) = sl(ui, l.row(), "Input volume", f, &format!("{:.0}%", f * 100.0)) {
+                        if let Some(nv) = sl(ui, l.row(), "Input volume", f, percent) {
                             let key = d.key.clone();
                             edit(&s.list2, &key, |e| e.n = (nv * 100.0).round() as i64);
                             std::thread::spawn(move || {
@@ -1727,7 +2042,7 @@ impl Settings {
                     Some(v) => {
                         for e in v {
                             let f = e.n as f32 / 100.0;
-                            if let Some(nv) = sl(ui, l.row(), &e.name, f, &format!("{:.0}%", f * 100.0)) {
+                            if let Some(nv) = sl(ui, l.row(), &e.name, f, percent) {
                                 let key = e.key.clone();
                                 edit(&s.list, &key, |x| x.n = (nv * 100.0).round() as i64);
                                 let pid: u32 = key.parse().unwrap_or(0);
@@ -2030,19 +2345,14 @@ impl Settings {
             115 => {
                 l.head(ui, "Key repeat");
                 let fr = s.krate as f32 / 31.0;
-                if let Some(v) = sl(
-                    ui,
-                    l.row(),
-                    "Repeat rate",
-                    fr,
-                    if s.krate > 24 {
-                        "Fast"
-                    } else if s.krate > 10 {
-                        "Medium"
-                    } else {
-                        "Slow"
-                    },
-                ) {
+                if let Some(v) = sl(ui, l.row(), "Repeat rate", fr, |v| {
+                    match (v * 31.0).round() as u32 {
+                        25.. => "Fast",
+                        11.. => "Medium",
+                        _ => "Slow",
+                    }
+                    .to_string()
+                }) {
                     winset::set_key_rate((v * 31.0).round() as u32);
                     reread = true;
                 }
@@ -2057,7 +2367,9 @@ impl Settings {
                     reread = true;
                 }
                 let fb = (s.blink.clamp(200, 1200) - 200) as f32 / 1000.0;
-                if let Some(v) = sl(ui, l.row(), "Text cursor blink", 1.0 - fb, &format!("{} ms", s.blink)) {
+                if let Some(v) =
+                    sl(ui, l.row(), "Text cursor blink", 1.0 - fb, |v| format!("{:.0} ms", 200.0 + (1.0 - v) * 1000.0))
+                {
                     winset::set_caret_blink(200 + ((1.0 - v) * 1000.0).round() as u32);
                     reread = true;
                 }
@@ -2091,23 +2403,24 @@ impl Settings {
             116 => {
                 l.head(ui, "Mouse");
                 let f = (s.mouse_speed - 1) as f32 / 19.0;
-                if let Some(v) = sl(ui, l.row(), "Tracking speed", f, &s.mouse_speed.to_string()) {
+                if let Some(v) = sl(ui, l.row(), "Tracking speed", f, |v| format!("{:.0}", 1.0 + v * 19.0)) {
                     winset::set_mouse_speed(1 + (v * 19.0).round() as u32);
                     reread = true;
                 }
-                if let Some(v) = sl(
-                    ui,
-                    l.row(),
-                    "Scrolling speed",
-                    (s.wheel.clamp(1, 20) - 1) as f32 / 19.0,
-                    &format!("{} lines", s.wheel),
-                ) {
+                if let Some(v) = sl(ui, l.row(), "Scrolling speed", (s.wheel.clamp(1, 20) - 1) as f32 / 19.0, |v| {
+                    match 1 + (v * 19.0).round() as u32 {
+                        1 => "1 line".to_string(),
+                        n => format!("{n} lines"),
+                    }
+                }) {
                     winset::set_wheel_lines(1 + (v * 19.0).round() as u32);
                     reread = true;
                 }
                 let dc = winnative::double_click_ms();
                 let fdc = 1.0 - (dc.clamp(200, 900) - 200) as f32 / 700.0;
-                if let Some(v) = sl(ui, l.row(), "Double-click speed", fdc, &format!("{dc} ms")) {
+                if let Some(v) =
+                    sl(ui, l.row(), "Double-click speed", fdc, |v| format!("{:.0} ms", 200.0 + (1.0 - v) * 700.0))
+                {
                     winnative::set_double_click_ms(200 + ((1.0 - v) * 700.0).round() as u32);
                 }
                 if sw(ui, l.row(), "Pointer acceleration", s.accel) {
@@ -2120,7 +2433,9 @@ impl Settings {
                 }
                 l.head(ui, "Pointer");
                 let ps = winnative::pointer_size();
-                if let Some(v) = sl(ui, l.row(), "Pointer size", (ps - 1) as f32 / 14.0, &ps.to_string()) {
+                if let Some(v) =
+                    sl(ui, l.row(), "Pointer size", (ps - 1) as f32 / 14.0, |v| format!("{:.0}", 1.0 + v * 14.0))
+                {
                     winnative::set_pointer_size(1 + (v * 14.0).round() as u32);
                 }
             }
@@ -2144,7 +2459,7 @@ impl Settings {
                         l.note(ui, "Natural: the content follows your fingers, as on a Mac.");
                         l.head(ui, "Point & Click");
                         if let Some(v) =
-                            sl(ui, l.row(), "Tracking speed", t.speed() as f32 / 20.0, &t.speed().to_string())
+                            sl(ui, l.row(), "Tracking speed", t.speed() as f32 / 20.0, |v| format!("{:.0}", v * 20.0))
                         {
                             let n = (v * 20.0).round() as u32;
                             change = Some(Box::new(move |p| p.set_speed(n)));
@@ -2234,12 +2549,16 @@ impl Settings {
                     reread = true;
                 }
                 let ts = winnative::text_scale();
-                if let Some(v) = sl(ui, l.row(), "Text size", (ts - 100) as f32 / 125.0, &format!("{ts}%")) {
+                if let Some(v) = sl(ui, l.row(), "Text size", (ts - 100) as f32 / 125.0, |v| {
+                    format!("{}%", 100 + (v * 125.0 / 5.0).round() as u32 * 5)
+                }) {
                     winnative::set_text_scale(100 + (v * 125.0 / 5.0).round() as u32 * 5);
                     self.say("Text size saved: some apps show it after you sign in again", true);
                 }
                 let cw = winnative::caret_width();
-                if let Some(v) = sl(ui, l.row(), "Text cursor thickness", (cw - 1) as f32 / 9.0, &format!("{cw} px")) {
+                if let Some(v) = sl(ui, l.row(), "Text cursor thickness", (cw - 1) as f32 / 9.0, |v| {
+                    format!("{:.0} px", 1.0 + v * 9.0)
+                }) {
                     winnative::set_caret_width(1 + (v * 9.0).round() as u32);
                 }
                 let hc = winnative::high_contrast();
@@ -2391,7 +2710,7 @@ impl Settings {
                             }
                             if ui.hovered(row) {
                                 ui.hot = true;
-                                ui.p.fill_rounded(row.inset_xy(2.0, 0.0), 8.0, Color::white(0.04));
+                                row_light(ui, row);
                             }
                             icon_row(ui, row, &mut s, &e.path, &e.name, &e.detail);
                             if e.n > 0 {
@@ -2792,7 +3111,7 @@ fn lock_glyph(ui: &mut Ui, cx: f32, cy: f32) {
 
 fn chevron(ui: &mut Ui, row: Rect) {
     let (cx, cy) = (row.right() - 18.0, row.cy());
-    let c = palette::TEXT_FAINT;
+    let c = super::FAINT;
     ui.p.line(cx - 3.0, cy - 5.0, cx + 2.0, cy, 1.6, c);
     ui.p.line(cx + 2.0, cy, cx - 3.0, cy + 5.0, 1.6, c);
 }

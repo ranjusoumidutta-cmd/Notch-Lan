@@ -343,16 +343,12 @@ impl Module for Timer {
         {
             let b = half.translate(i as f32 * half.w, 0.0).inset(2.0);
             let sel = self.mode == *m;
-            if sel {
-                ui.p.fill_rounded(b, 12.0, Color::white(0.16));
-            }
+            let (h, _) = ui.touch(b, "timer-mode");
+            ui.p.fill_rounded(b, 12.0, Color::white(if sel { 0.16 } else { 0.08 * h }));
             let st = TextStyle::new(12.0, if sel { palette::TEXT } else { palette::TEXT_DIM }).medium().center();
             ui.p.text(label, b, &st);
             if ui.clicked(b) {
                 self.mode = *m;
-            }
-            if ui.hovered(b) {
-                ui.hot = true;
             }
         }
 
@@ -426,7 +422,9 @@ impl Module for Timer {
                     }
                 }
                 let minus = Rect::new(plus.right() + 8.0, by, bh, bh);
-                if round(ui, minus, Icon::Minus, 0.6) && !self.timer_active() {
+                if self.timer_active() || self.total <= Duration::from_secs(60) {
+                    round_off(ui, minus, Icon::Minus, 0.6);
+                } else if round(ui, minus, Icon::Minus, 0.6) {
                     self.total = self.total.saturating_sub(Duration::from_secs(60)).max(Duration::from_secs(60));
                 }
 
@@ -439,7 +437,7 @@ impl Module for Timer {
                 for (i, m) in self.presets.clone().iter().take(8).enumerate() {
                     let (cxi, cyi) = ((i % cols) as f32, (i / cols) as f32);
                     let b = Rect::new(right.x + cxi * (cw + gap), right.y + 16.0 + cyi * (ch + gap), cw, ch);
-                    let label = if *m >= 60 { format!("{}h", m / 60) } else { format!("{m} min") };
+                    let label = if *m >= 60 && *m % 60 == 0 { format!("{} h", m / 60) } else { format!("{m} min") };
                     if if al {
                         crate::alcove::chip(ui, b, &label, None, false)
                     } else {
@@ -490,6 +488,13 @@ fn round(ui: &mut Ui, r: Rect, icon: Icon, scale: f32) -> bool {
     } else {
         ui.icon_button(r, icon, ButtonStyle::filled(Color::white(0.1)).scale(scale))
     }
+}
+
+/// The same button while it can do nothing: faint, and it does not light up.
+fn round_off(ui: &mut Ui, r: Rect, icon: Icon, scale: f32) {
+    let s = r.w.min(r.h) * if crate::ui::look_alcove() { 0.5 } else { scale };
+    ui.p.fill_circle(r.cx(), r.cy(), r.w.min(r.h) * 0.5, Color::white(0.05));
+    ui.p.icon(icon, r.center_square(s), Color::white(0.28));
 }
 
 #[cfg(test)]

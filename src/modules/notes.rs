@@ -87,7 +87,7 @@ impl Module for Notes {
         ui.p.icon(Icon::Edit, Rect::new(inner.x, r.cy() - 8.0, 16.0, 16.0), palette::YELLOW);
         let text = match self.items.first() {
             Some(n) => n.clone(),
-            None => "Tap to add a note".to_string(),
+            None => "Click to add a note".to_string(),
         };
         let col = if self.items.is_empty() { palette::TEXT_DIM } else { palette::TEXT };
         ui.p.text(&text, Rect::new(inner.x + 24.0, r.y, inner.w - 24.0, r.h), &TextStyle::new(12.0, col));

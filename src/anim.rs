@@ -5,7 +5,22 @@
 //! (1.0 = critically damped, < 1.0 = bouncy).  Integration uses fixed
 //! sub-steps so the motion is identical at 60, 120 or 240 Hz.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 const SUBSTEP: f32 = 1.0 / 480.0;
+
+/// Windows' own "Animation effects" are off: the notch, its pages and the pop-ups change in one step.
+static STILL: AtomicBool = AtomicBool::new(false);
+
+/// True while Windows' "Animation effects" are off.
+pub fn still() -> bool {
+    STILL.load(Ordering::Relaxed)
+}
+
+/// Set from Windows' setting at the start and whenever Windows says its settings changed.
+pub fn set_still(on: bool) {
+    STILL.store(on, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
@@ -89,6 +104,14 @@ impl Spring {
         self.pending_p = None;
     }
 
+    /// Go straight to where it is heading (a delayed target too). Returns true when that moved it.
+    pub fn finish(&mut self) -> bool {
+        let to = self.pending.map_or(self.target, |(t, _)| t);
+        let moved = self.value != to;
+        self.snap(to);
+        moved
+    }
+
     /// Advance the simulation. Returns true while still moving.
     pub fn step(&mut self, dt: f32) -> bool {
         let mut dt = dt.clamp(0.0, 0.1);
@@ -160,6 +183,16 @@ mod tests {
         assert_eq!(s.target, 0.0);
         s.step(0.06);
         assert_eq!(s.target, 1.0);
+    }
+
+    #[test]
+    fn finish_lands_on_a_delayed_target() {
+        let mut s = Spring::unit(0.0, 0.2, 1.0);
+        s.set_target_delayed(1.0, 0.1);
+        assert!(s.finish());
+        assert_eq!((s.value, s.target), (1.0, 1.0));
+        assert!(!s.finish());
+        assert!(!s.step(0.1));
     }
 }
 

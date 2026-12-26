@@ -313,7 +313,7 @@ impl Media {
     /// Progress (0..1) of the cover flip after a track change, while it runs.
     fn flip(&self) -> Option<f32> {
         let t = self.changed_at?.elapsed().as_secs_f32() / FLIP_SECS;
-        (t < 1.0 && crate::ui::look_alcove()).then_some(t)
+        (t < 1.0 && crate::ui::look_alcove() && !crate::anim::still()).then_some(t)
     }
 
     /// How long a paused player stays on the notch. A browser tab that paused (leaving YouTube
@@ -800,7 +800,7 @@ impl Module for Media {
         let dt = ui.now.saturating_duration_since(self.spin_at).as_secs_f32().min(0.1);
         self.spin_at = ui.now;
         self.last_draw = Some(ui.now);
-        if self.playing() {
+        if self.playing() && !crate::anim::still() {
             // one slow, calm turn every 16 seconds
             self.spin = (self.spin + dt * std::f32::consts::TAU / 16.0) % std::f32::consts::TAU;
         }
@@ -809,7 +809,7 @@ impl Module for Media {
         let t = self
             .changed_at
             .map(|at| ui.now.saturating_duration_since(at).as_secs_f32() / SWITCH_SECS)
-            .filter(|t| *t < 1.0);
+            .filter(|t| *t < 1.0 && !crate::anim::still());
         let (dip, old_a, new_a, old_dy, new_dy) = match t {
             Some(t) => {
                 ui.animate();

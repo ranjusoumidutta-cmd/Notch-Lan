@@ -60,6 +60,8 @@ pub struct Snip {
     /// pointer.
     wins: Vec<Rect>,
     hover: Option<Rect>,
+    /// The last try could not be made into a picture: the hint says so.
+    failed: bool,
 }
 
 impl Snip {
@@ -86,6 +88,7 @@ impl Snip {
             held_pic: None,
             wins: Vec::new(),
             hover: None,
+            failed: false,
         })
     }
 
@@ -149,6 +152,7 @@ impl Snip {
             self.wins = pickable_windows(m.left, m.top, wpx, hpx, self.scale);
             self.hover = self.wins.iter().find(|r| r.contains(self.at.0, self.at.1)).copied();
             self.down = false;
+            self.failed = false;
             self.open = true;
             self.result = None;
             self.draw(gfx);
@@ -213,8 +217,14 @@ impl Snip {
             }
         }
         self.result = png_encode(w as u32, h as u32, &px);
+        if self.result.is_none() {
+            // it stays open and says so, instead of going away as if it had worked
+            crate::log!("snip: the area could not be made into a picture ({w}x{h})");
+            self.failed = true;
+            return;
+        }
         // the area stays on screen while Siri looks at it (not the whole screen: there is nothing round it)
-        if self.result.is_some() && (w, h) != (sw, sh) {
+        if (w, h) != (sw, sh) {
             self.hold(x, y, w, h);
         } else {
             self.close();
@@ -387,6 +397,7 @@ impl Snip {
                         // no area: the whole screen
                         let (w, h) = (self.win_px.2.max(0) as usize, self.win_px.3.max(0) as usize);
                         self.finish(0, 0, w, h);
+                        self.draw(gfx);
                     }
                     _ => {}
                 }
@@ -426,10 +437,10 @@ impl Snip {
                             (r.w * k).round() as usize,
                             (r.h * k).round() as usize,
                         );
-                        if self.held {
-                            self.draw(gfx);
-                        }
+                        self.draw(gfx);
                     }
+                    // a long thin drag: nothing to see in it, aim again (it is not a click on the window)
+                    Some(r) if dragged(r) => self.draw(gfx),
                     // a click without a drag: the window under the pointer (or aim again when there is none)
                     _ => match self.hover {
                         Some(r) => {
@@ -440,9 +451,7 @@ impl Snip {
                                 (r.w * k).round() as usize,
                                 (r.h * k).round() as usize,
                             );
-                            if self.held {
-                                self.draw(gfx);
-                            }
+                            self.draw(gfx);
                         }
                         None => self.draw(gfx),
                     },
@@ -474,6 +483,7 @@ impl Snip {
         let (mx, my) = self.at;
         let held = if self.held { Some((self.held_blur.clone(), self.held_pic.clone())) } else { None };
         let hover = self.hover;
+        let failed = self.failed;
         {
             let mut p = Painter::new(dc, gfx, &mut self.res, self.scale, 0.0, 0.0);
             p.clear();
@@ -484,7 +494,7 @@ impl Snip {
                 p.image(&img, screen, 0.0, 1.0);
                 let veil = Color::rgba(0.0, 0.0, 0.02, 0.46);
                 match sel {
-                    Some(r) if r.w > 0.5 && r.h > 0.5 => {
+                    Some(r) if dragged(r) => {
                         // the veil in four pieces around the chosen area, which stays bright
                         p.fill_rounded(Rect::new(0.0, 0.0, sw, r.y), 0.0, veil);
                         p.fill_rounded(Rect::new(0.0, r.bottom(), sw, (sh - r.bottom()).max(0.0)), 0.0, veil);
@@ -540,7 +550,11 @@ impl Snip {
                         }
                         // a hint, at the top of the screen
                         let st = TextStyle::new(13.0, Color::white(0.94)).center();
-                        let hint = "Click a window or drag over what Siri should look at   \u{b7}   Enter takes the whole screen   \u{b7}   Esc cancels";
+                        let hint = if failed {
+                            "This part of the screen could not be captured. Try again, or press Esc to cancel"
+                        } else {
+                            "Click a window or drag over what Siri should look at   \u{b7}   Enter takes the whole screen   \u{b7}   Esc cancels"
+                        };
                         let (tw, _) = p.measure(hint, &st);
                         let cap = Rect::new((sw - tw - 40.0) * 0.5, 36.0, tw + 40.0, 36.0);
                         p.fill_rounded(cap, 18.0, Color::rgba(0.07, 0.07, 0.09, 0.90));
@@ -548,13 +562,16 @@ impl Snip {
                         p.text(hint, cap, &st);
                     }
                 }
-                // the crosshair: two fine lines through the pointer, with a gap round it
-                let line = Color::white(0.62);
+                // the crosshair: two fine lines through the pointer, with a gap round it (white on a soft dark line, so it
+                // shows over a white window as well)
                 let gap = 7.0;
-                p.line(0.0, my, (mx - gap).max(0.0), my, 1.0, line);
-                p.line(mx + gap, my, sw, my, 1.0, line);
-                p.line(mx, 0.0, mx, (my - gap).max(0.0), 1.0, line);
-                p.line(mx, my + gap, mx, sh, 1.0, line);
+                for (w, line) in [(3.0, Color::black(0.30)), (1.0, Color::white(0.90))] {
+                    p.line(0.0, my, (mx - gap).max(0.0), my, w, line);
+                    p.line(mx + gap, my, sw, my, w, line);
+                    p.line(mx, 0.0, mx, (my - gap).max(0.0), w, line);
+                    p.line(mx, my + gap, mx, sh, w, line);
+                }
+                p.stroke_circle(mx, my, 2.0, 2.6, Color::black(0.35));
                 p.stroke_circle(mx, my, 2.0, 1.2, Color::white(0.95));
             }
         }
@@ -563,6 +580,11 @@ impl Snip {
         }
         self.res.end_frame();
     }
+}
+
+/// The button was dragged far enough to mean an area, not a click.
+fn dragged(r: Rect) -> bool {
+    r.w.max(r.h) >= MIN_SIDE
 }
 
 /// The held area, drawn: the blurred screen, a light shade over it, and the chosen area sharp on top with a soft

@@ -1,7 +1,7 @@
 //! The radial menu: press Win+M and a round menu of your apps opens around the pointer. Two rings of
 //! eight slots (the inner ring first, both clockwise from the top). Moving the pointer slides a white
 //! highlight from slice to slice on springs, a click opens the app, and the menu pops open and shrinks
-//! away again.
+//! away again. The arrow keys move it too (Tab goes round), Enter opens the app and Esc puts the menu away.
 //!
 //! Cost: nothing exists until the hotkey is pressed for the first time. While it is closed there is no
 //! timer and no drawing; while it is open the 15 ms timer runs only as long as something moves.
@@ -27,6 +27,7 @@ use windows::UI::Composition::Compositor;
 use crate::config::RadialCfg;
 use crate::gfx::{Gfx, Icon, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
+use crate::quick::Rest;
 use crate::util::{Color, Rect};
 
 use geom::*;
@@ -43,6 +44,12 @@ const SPRING_K: f32 = 900.0;
 const SPRING_C: f32 = 52.0;
 /// Keep the pointer in one direction this long (seconds) and that app opens, no click needed.
 const DWELL: f32 = 0.8;
+/// Spring of the disc's size: it settles in about 0.28 s, a hair past its size (about 1%).
+const POP_K: f32 = 400.0;
+const POP_C: f32 = 33.0;
+/// The size it opens from and the size it shrinks to.
+const POP_FROM: f32 = 0.55;
+const POP_TO: f32 = 0.75;
 
 /// Pure geometry and springs (no Windows in here, so it can be tested anywhere).
 mod geom {
@@ -127,10 +134,31 @@ mod geom {
         }
     }
 
-    /// Opening: a touch past full size at the end (0 to 1; p569: about 1%, calmer).
-    pub fn ease_back(t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0) - 1.0;
-        1.0 + 1.6 * t * t * t + 0.6 * t * t
+    /// The slot an arrow key goes to: from where the highlight is (`from`; none: the middle), the nearest filled one that
+    /// way (`ax`, `ay`: the arrow's direction). None: there is nothing further that way.
+    pub fn toward_slot(
+        from: Option<usize>,
+        ax: f32,
+        ay: f32,
+        single: bool,
+        filled: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let at = |i: usize| {
+            let (r0, r1) = radii(i, single);
+            polar(0.0, 0.0, (r0 + r1) * 0.5, slot_angle(i))
+        };
+        let (fx, fy) = from.map_or((0.0, 0.0), at);
+        (0..SLOTS)
+            .filter(|&i| Some(i) != from && filled(i))
+            .filter_map(|i| {
+                let (x, y) = at(i);
+                let (dx, dy) = (x - fx, y - fy);
+                // how far along the arrow, and how far beside it
+                let (on, off) = (dx * ax + dy * ay, (dx * ay - dy * ax).abs());
+                (on > 8.0).then_some((i, on + off * 2.0))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
     }
 
     pub fn ease_out(t: f32) -> f32 {
@@ -202,10 +230,21 @@ mod geom {
 
         #[test]
         fn eases() {
-            assert!((ease_back(1.0) - 1.0).abs() < 1e-6);
-            assert!(ease_back(0.0).abs() < 1e-6);
-            assert!(ease_back(0.8) > 1.0);
             assert!((ease_out(1.0) - 1.0).abs() < 1e-6);
+        }
+
+        #[test]
+        fn arrows() {
+            let inner = |i: usize| i < 8;
+            // from the middle: straight up, right, down, left
+            for (ax, ay, want) in [(0.0, -1.0, 0), (1.0, 0.0, 2), (0.0, 1.0, 4), (-1.0, 0.0, 6)] {
+                assert_eq!(toward_slot(None, ax, ay, true, inner), Some(want));
+            }
+            // round the ring, and on to the outer one
+            assert_eq!(toward_slot(Some(0), 1.0, 0.0, true, inner), Some(1));
+            assert_eq!(toward_slot(Some(2), 1.0, 0.0, true, inner), None);
+            assert_eq!(toward_slot(Some(2), 1.0, 0.0, false, |_| true), Some(10));
+            assert_eq!(toward_slot(None, 1.0, 0.0, true, |_| false), None);
         }
     }
 }
@@ -214,29 +253,58 @@ mod geom {
 struct Pal {
     /// The glass disc.
     tint: Color,
-    /// The slice under the pointer.
+    /// The slice under the pointer, and the fine line round it.
     hl: Color,
+    ring: Color,
     ink: Color,
+    /// Behind the name in the middle: dark enough for white words over a white page (5.4:1).
     pill: Color,
 }
 
 /// Classic: light frosted glass. Tuna: Tuna's dark mode, smoked glass with a dark blue selection.
-/// `glass`: 0 = a solid tint, 1 = clear glass.
-fn pal(tuna: bool, glass: f32) -> Pal {
+/// `glass`: 0 = a solid tint, 1 = clear glass. `behind`: how bright the screen behind the menu is (0 to 1): on a light one
+/// the highlight and the signs are dark, or a white slice would not show at all.
+fn pal(tuna: bool, glass: f32, behind: f32) -> Pal {
+    let a = if tuna { 0.85 } else { 0.30 } * (1.0 - glass);
+    let light = behind * (1.0 - a) + if tuna { 0.06 } else { 1.0 } * a > LIGHT_FROM;
+    let ring = if light { Color::black(0.55) } else { Color::white(0.72) };
+    let ink = if light { Color::black(0.82) } else { Color::white(0.92) };
+    let pill = Color::black(0.60);
     if tuna {
         Pal {
             tint: Color::hex(0x0E1013).alpha(0.85 * (1.0 - glass)),
             hl: Color::hex(0x2A6A9A).alpha(0.55),
-            ink: Color::white(0.92),
-            pill: Color::hex(0x000000).alpha(0.30),
+            ring,
+            ink,
+            pill,
         }
     } else {
         Pal {
             tint: Color::white(0.30 * (1.0 - glass)),
-            hl: Color::white(0.22),
-            ink: Color::white(0.92),
-            pill: Color::hex(0x000000).alpha(0.22),
+            hl: if light { Color::black(0.16) } else { Color::white(0.22) },
+            ring,
+            ink,
+            pill,
         }
+    }
+}
+
+/// From this brightness on (0 to 1) black shows better on the glass than white.
+const LIGHT_FROM: f32 = 0.60;
+
+/// How bright a copied piece of the screen is on the whole (0 to 1), from a few hundred of its pixels.
+fn brightness(img: &ImageData) -> f32 {
+    let n = img.pixels.len() / 4;
+    let (mut sum, mut k) = (0.0f32, 0.0f32);
+    for i in (0..n).step_by((n / 400).max(1)) {
+        let p = &img.pixels[i * 4..i * 4 + 3];
+        sum += 0.0722 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.2126 * p[2] as f32;
+        k += 255.0;
+    }
+    if k > 0.0 {
+        sum / k
+    } else {
+        0.0
     }
 }
 
@@ -297,7 +365,19 @@ pub struct Radial {
     win_px: (i32, i32, i32, i32),
     /// 0 = gone, 1 = fully open.
     anim: f32,
+    /// The disc's size (1 = full), on a spring of its own.
+    pop: Sp,
     hover: Option<usize>,
+    /// The highlight was put there with the keyboard: nothing opens by itself.
+    by_key: bool,
+    /// The slice the button went down on.
+    press: Option<usize>,
+    /// Where the pointer lay when the menu opened.
+    rest: Rest,
+    /// Windows' animations are off.
+    still: bool,
+    /// How bright the screen behind is (0 to 1).
+    behind: f32,
     hl: Hl,
     timer_on: bool,
     tracking: bool,
@@ -332,7 +412,13 @@ impl Radial {
             scale: 1.0,
             win_px: (0, 0, 0, 0),
             anim: 0.0,
+            pop: Sp::at(POP_FROM),
             hover: None,
+            by_key: false,
+            press: None,
+            rest: Rest::default(),
+            still: false,
+            behind: 0.0,
             hl: Hl { a: Sp::at(0.0), r0: Sp::at(IN0), r1: Sp::at(IN1), ta: 0.0, tr0: IN0, tr1: IN1, alpha: 0.0 },
             timer_on: false,
             tracking: false,
@@ -405,11 +491,16 @@ impl Radial {
         }
         let again = self.visible;
         self.hover = None;
+        self.by_key = false;
+        self.press = None;
+        self.rest = Rest::here();
+        self.still = crate::quick::still();
         self.hl.alpha = 0.0;
         self.open = true;
         self.visible = true;
         if !again {
             self.anim = 0.0;
+            self.pop = Sp::at(if self.still { 1.0 } else { POP_FROM });
             // the screen behind the disc, copied before the window shows (so it does not photograph itself)
             if let Some(old) = self.blur_img.take() {
                 self.res.forget(old.id);
@@ -418,6 +509,7 @@ impl Radial {
             let d = (disc * 2.0 * self.scale).ceil() as i32;
             let (x, y, side, _) = self.win_px;
             self.blur_img = crate::launcher::capture_blur(x + (side - d) / 2, y + (side - d) / 2, d, d, self.cfg.blur);
+            self.behind = self.blur_img.as_ref().map_or(0.0, brightness);
         }
         unsafe {
             if !again {
@@ -443,6 +535,7 @@ impl Radial {
             return;
         }
         self.open = false;
+        self.press = None;
         self.kick();
     }
 
@@ -476,14 +569,15 @@ impl Radial {
         let open_to = if self.open { 1.0 } else { 0.0 };
         let alpha_to = if self.hover.is_some() { 1.0 } else { 0.0 };
         self.anim != open_to
+            || self.open && !self.pop.settled(1.0, 0.0005)
             || self.hl.moving()
             || self.hl.alpha != alpha_to
-            || self.prog() < 1.0 && self.hover.is_some() && self.open
+            || self.prog() < 1.0 && self.hover.is_some() && !self.by_key && self.open
     }
 
     /// How far the hold on the slice under the pointer has come (0 to 1; at 1 the app opens).
     fn prog(&self) -> f32 {
-        if self.open && self.hover.is_some() {
+        if self.open && self.hover.is_some() && !self.by_key {
             (self.dwell_since.elapsed().as_secs_f32() / DWELL).min(1.0)
         } else {
             0.0
@@ -495,8 +589,18 @@ impl Radial {
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
         let open_to = if self.open { 1.0 } else { 0.0 };
-        let dur = if self.open { 0.28 } else { 0.14 };
+        let dur = if self.still {
+            0.12
+        } else if self.open {
+            0.28
+        } else {
+            0.14
+        };
         self.anim = toward(self.anim, open_to, dt / dur);
+        // the size goes on from where it is, so closing it while it opens never jumps
+        if !self.still {
+            self.pop.step(if self.open { 1.0 } else { POP_TO }, dt, POP_K, POP_C);
+        }
         let h = &mut self.hl;
         h.a.step(h.ta, dt, SPRING_K, SPRING_C);
         h.r0.step(h.tr0, dt, SPRING_K, SPRING_C);
@@ -505,13 +609,55 @@ impl Radial {
         h.alpha = toward(h.alpha, alpha_to, dt / 0.12);
         // held long enough on one slice: open it
         if let (true, Some(i)) = (self.open && self.prog() >= 1.0, self.hover) {
-            if let Some(Some(s)) = self.slots.get(i) {
-                let target = s.target.clone();
-                self.hide();
-                crate::hotkeys::open_target(&target, &self.search_url);
-            }
+            self.launch(i);
         }
         self.needs_anim()
+    }
+
+    /// Open the app of slot `i`, and put the menu away.
+    fn launch(&mut self, i: usize) {
+        if let Some(Some(s)) = self.slots.get(i) {
+            let target = s.target.clone();
+            self.hide();
+            crate::hotkeys::open_target(&target, &self.search_url);
+        }
+    }
+
+    /// A key: the arrows go to the slice that way, Tab (with Shift: back) goes round, Enter or Space opens the app.
+    fn key(&mut self, vk: VIRTUAL_KEY) {
+        let to = match vk {
+            VK_ESCAPE => {
+                self.hide();
+                return;
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(i) = self.hover {
+                    self.launch(i);
+                }
+                return;
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                let (ax, ay) = match vk {
+                    VK_LEFT => (-1.0, 0.0),
+                    VK_RIGHT => (1.0, 0.0),
+                    VK_UP => (0.0, -1.0),
+                    _ => (0.0, 1.0),
+                };
+                toward_slot(self.hover, ax, ay, self.single, |i| self.filled(i))
+            }
+            VK_TAB => {
+                let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                let step = if back { SLOTS - 1 } else { 1 };
+                let from = self.hover.unwrap_or(if back { 0 } else { SLOTS - 1 });
+                (1..=SLOTS).map(|n| (from + n * step) % SLOTS).find(|&i| self.filled(i))
+            }
+            _ => return,
+        };
+        if to.is_some() {
+            self.rest = Rest::here();
+            self.set_hover(to);
+            self.by_key = true;
+        }
     }
 
     /// The window goes around the pointer (moved in if it would stick out of the screen).
@@ -551,6 +697,7 @@ impl Radial {
         (x as f32 / s - SIDE * 0.5, y as f32 / s - SIDE * 0.5)
     }
 
+    /// The slice under the pointer lights up at once, but only a pointer that was moved can open it by staying there.
     fn hover_at_cursor(&mut self) {
         let mut pt = POINT::default();
         unsafe {
@@ -559,6 +706,7 @@ impl Radial {
         let (x, y, _, _) = self.win_px;
         let (dx, dy) = self.rel(pt.x - x, pt.y - y);
         self.set_hover(hit_in(dx, dy, self.single).filter(|&i| self.filled(i)));
+        self.by_key = true;
     }
 
     fn set_hover(&mut self, h: Option<usize>) {
@@ -574,7 +722,7 @@ impl Radial {
             hl.ta = a;
             hl.tr0 = r0;
             hl.tr1 = r1;
-            if hl.alpha < 0.02 {
+            if hl.alpha < 0.02 || self.still {
                 // nothing is showing yet: it appears in place instead of flying in from where it was
                 hl.a = Sp::at(a);
                 hl.r0 = Sp::at(r0);
@@ -595,9 +743,7 @@ impl Radial {
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_KEYDOWN | WM_SYSKEYDOWN if self.open => {
-                if wp.0 as u16 == VK_ESCAPE.0 {
-                    self.hide();
-                }
+                self.key(VIRTUAL_KEY(wp.0 as u16));
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE if self.open => {
@@ -614,26 +760,49 @@ impl Radial {
                     }
                 }
                 let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+                if self.rest.resting() {
+                    return Some(LRESULT(0));
+                }
                 let (dx, dy) = self.rel(x, y);
-                self.set_hover(hit_in(dx, dy, self.single).filter(|&i| self.filled(i)));
+                let over = hit_in(dx, dy, self.single).filter(|&i| self.filled(i));
+                if self.by_key {
+                    // the pointer takes over from the keyboard: the time it stays there counts from now
+                    self.by_key = false;
+                    self.dwell_since = Instant::now();
+                    self.kick();
+                }
+                self.set_hover(over);
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                self.set_hover(None);
+                if !self.by_key {
+                    self.set_hover(None);
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN if self.open => {
+                let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+                let (dx, dy) = self.rel(x, y);
+                self.press = hit_in(dx, dy, self.single).filter(|&i| self.filled(i));
+                self.by_key = false;
+                self.set_hover(self.press);
+                self.draw(gfx);
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP if self.open => {
                 let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
                 let (dx, dy) = self.rel(x, y);
+                let press = self.press.take();
                 match hit_in(dx, dy, self.single) {
+                    // (let go somewhere else than where the button went down: nothing opens)
                     Some(i) => {
-                        if let Some(Some(s)) = self.slots.get(i) {
-                            let target = s.target.clone();
-                            self.hide();
-                            crate::hotkeys::open_target(&target, &self.search_url);
+                        if press == Some(i) {
+                            self.launch(i);
                         }
+                        self.draw(gfx);
                     }
+                    None if press.is_some() => self.draw(gfx),
                     // the empty middle or the edge: put it away
                     None => self.hide(),
                 }
@@ -677,13 +846,15 @@ impl Radial {
         };
         let c = SIDE * 0.5;
         let t = self.anim.clamp(0.0, 1.0);
-        // opening: grows from 55% and settles softly (p569: calmer); closing: shrinks to 75% while it fades
-        let pop = if self.open { 0.55 + 0.45 * ease_back(t) } else { 0.75 + 0.25 * ease_out(t) };
+        // opening: grows from 55% and settles softly (p569: calmer); closing: shrinks towards 75% while it fades
+        let pop = self.pop.x.max(0.1);
         let fade = ease_out((t * 1.8).min(1.0));
         let disc = if self.single { SINGLE1 + 2.0 } else { OUT1 };
         // the slices and pictures appear a moment after the disc
         let content = ease_out(((t - 0.3) / 0.5).clamp(0.0, 1.0));
-        let pl = pal(self.cfg.tuna, self.cfg.glass);
+        let pl = pal(self.cfg.tuna, self.cfg.glass, self.behind);
+        let press = self.press.filter(|&i| self.hover == Some(i));
+        let empty = !self.slots.iter().any(|s| s.is_some());
         let prog = self.prog();
         let single = self.single;
         self.load_icons();
@@ -711,7 +882,17 @@ impl Radial {
                 let sw = (HW * r0 * 0.9).min(k);
                 if let Some(g) = p.path(|b| sector(b, c, c, r0, r1, hl.a.x, HW, sw.min(10.0))) {
                     // it gets stronger while the pointer is held there
-                    p.fill_geometry(&g, pl.hl.with_a((pl.hl.a * (1.0 + 1.2 * prog)).min(1.0) * hl.alpha));
+                    let more = 1.0 + if press.is_some() { 1.2 } else { 1.2 * prog };
+                    p.fill_geometry(&g, pl.hl.with_a((pl.hl.a * more).min(1.0) * hl.alpha));
+                }
+                // a fine line round it, so it shows on any screen (and for the keyboard)
+                let cr = sw.min(10.0);
+                if let Some(g) = p.path(|b| {
+                    sector(b, c, c, r0, r1, hl.a.x, HW, cr);
+                    let w = 1.5;
+                    sector_in(b, c, c, r0 + w, r1 - w, hl.a.x, HW, w, (cr - w * 0.5).max(1.0));
+                }) {
+                    p.fill_geometry(&g, pl.ring.alpha(hl.alpha));
                 }
             }
 
@@ -722,13 +903,15 @@ impl Radial {
                 let (r0, r1) = radii(i, single);
                 let (mx, my) = polar(c, c, (r0 + r1) * 0.5, slot_angle(i));
                 let ink = pl.ink;
-                let size = if single {
-                    66.0
-                } else if i < 8 {
-                    50.0
-                } else {
-                    58.0
-                };
+                // (it sinks a little while the button is down on it)
+                let size = if press == Some(i) { 0.92 } else { 1.0 }
+                    * if single {
+                        66.0
+                    } else if i < 8 {
+                        50.0
+                    } else {
+                        58.0
+                    };
                 let top = my - size * 0.5;
                 let ir = Rect::new(mx - size * 0.5, top, size, size);
                 match icons.get(i).and_then(|o| o.as_ref()) {
@@ -753,6 +936,16 @@ impl Radial {
                 p.fill_rounded(pill, 13.0, pl.pill);
                 p.text(&label, pill, &st);
             }
+            // no apps yet: say what to do instead of an empty disc
+            if empty {
+                p.alpha = fade * content;
+                let card = Rect::centered(c, c, 214.0, 58.0);
+                p.fill_rounded(card, 18.0, pl.pill);
+                let st = TextStyle::new(13.0, Color::white(0.96)).semibold().center();
+                p.text("No Apps Yet", Rect::new(card.x, card.y + 9.0, card.w, 20.0), &st);
+                let st = TextStyle::new(12.0, Color::white(0.92)).center();
+                p.text("Add them in Settings, Radial tab", Rect::new(card.x, card.y + 29.0, card.w, 20.0), &st);
+            }
             p.reset_local();
         }
         if let Err(err) = self.host.end_draw() {
@@ -774,46 +967,92 @@ impl Drop for Radial {
     }
 }
 
+/// One piece of a slice's outline: where it ends, and how it gets there.
+#[derive(Clone, Copy)]
+enum Seg {
+    Line((f32, f32)),
+    /// Radius, clockwise.
+    Arc((f32, f32), f32, bool),
+    Curve((f32, f32), (f32, f32), (f32, f32)),
+}
+
+impl Seg {
+    fn end(self) -> (f32, f32) {
+        match self {
+            Seg::Line(e) | Seg::Arc(e, _, _) | Seg::Curve(_, _, e) => e,
+        }
+    }
+}
+
 /// One slice of a ring, with rounded corners: from radius `r0` to `r1`, centred on angle `a`, half
-/// of its angle `hw`, corners rounded by `c`.
+/// of its angle `hw`, corners rounded by `c`. Clockwise.
 #[allow(clippy::too_many_arguments)]
 fn sector(b: &crate::gfx::PathBuilder, cx: f32, cy: f32, r0: f32, r1: f32, a: f32, hw: f32, c: f32) {
-    let c0 = c.min((r1 - r0) * 0.4).min(r0 * hw * 0.9).max(0.5);
+    let (start, segs) = sector_segs(cx, cy, r0, r1, a, hw, hw, c);
+    b.move_to(start.0, start.1);
+    for s in segs {
+        match s {
+            Seg::Line(e) => b.line_to(e.0, e.1),
+            Seg::Arc(e, r, cw) => b.arc_to(e.0, e.1, r, cw),
+            Seg::Curve(p, q, e) => b.cubic_to(p.0, p.1, q.0, q.1, e.0, e.1),
+        }
+    }
+    b.close();
+}
+
+/// The same the other way round and `w` further in at its straight sides: it punches a hole, so the two together are a line
+/// of that width round the slice.
+#[allow(clippy::too_many_arguments)]
+fn sector_in(b: &crate::gfx::PathBuilder, cx: f32, cy: f32, r0: f32, r1: f32, a: f32, hw: f32, w: f32, c: f32) {
+    let (start, segs) = sector_segs(cx, cy, r0, r1, a, hw - w / r0.max(1.0), hw - w / r1.max(1.0), c);
+    b.move_to(start.0, start.1);
+    for i in (0..segs.len()).rev() {
+        let e = if i == 0 { start } else { segs[i - 1].end() };
+        match segs[i] {
+            Seg::Line(_) => b.line_to(e.0, e.1),
+            Seg::Arc(_, r, cw) => b.arc_to(e.0, e.1, r, !cw),
+            Seg::Curve(p, q, _) => b.cubic_to(q.0, q.1, p.0, p.1, e.0, e.1),
+        }
+    }
+    b.close();
+}
+
+/// The outline of a slice: where it starts and its eight pieces. `h0` and `h1` are half its angle at the inner and at the
+/// outer radius.
+#[allow(clippy::too_many_arguments)]
+fn sector_segs(cx: f32, cy: f32, r0: f32, r1: f32, a: f32, h0: f32, h1: f32, c: f32) -> ((f32, f32), [Seg; 8]) {
+    let c0 = c.min((r1 - r0) * 0.4).min(r0 * h0 * 0.9).max(0.5);
     // p593: Apple's smooth corners: each corner reaches further along its edges (as room allows) and its curve holds
     // closer to the corner, so it eases in with no sudden start
-    let c = (c0 * (1.0 + crate::gfx::SMOOTHING)).min((r1 - r0) * 0.5).min(r0 * hw * 0.95).max(c0);
+    let c = (c0 * (1.0 + crate::gfx::SMOOTHING)).min((r1 - r0) * 0.5).min(r0 * h0 * 0.95).max(c0);
     let k = (2.0 / 3.0 + 0.297 * (c / c0 - 1.0)).clamp(2.0 / 3.0, 0.85);
-    let (a0, a1) = (a - hw, a + hw);
     let (d1, d0) = (c / r1, c / r0);
+    // how far the side has come from the inner end to the outer one (its angle changes a touch when the ends differ)
+    let side = |r: f32| h0 + (h1 - h0) * ((r - r0) / (r1 - r0).max(0.1));
     let pt = |r: f32, an: f32| polar(cx, cy, r, an);
     let corner = |s: (f32, f32), v: (f32, f32), e: (f32, f32)| {
-        b.cubic_to(
-            s.0 + (v.0 - s.0) * k,
-            s.1 + (v.1 - s.1) * k,
-            e.0 + (v.0 - e.0) * k,
-            e.1 + (v.1 - e.1) * k,
-            e.0,
-            e.1,
-        );
+        Seg::Curve((s.0 + (v.0 - s.0) * k, s.1 + (v.1 - s.1) * k), (e.0 + (v.0 - e.0) * k, e.1 + (v.1 - e.1) * k), e)
     };
-    let start = pt(r1, a0 + d1);
-    b.move_to(start.0, start.1);
-    let p = pt(r1, a1 - d1);
-    b.arc_to(p.0, p.1, r1, true);
-    let e = pt(r1 - c, a1);
-    corner(p, pt(r1, a1), e);
-    let p = pt(r0 + c, a1);
-    b.line_to(p.0, p.1);
-    let e = pt(r0, a1 - d0);
-    corner(p, pt(r0, a1), e);
-    let p = pt(r0, a0 + d0);
-    b.arc_to(p.0, p.1, r0, false);
-    let e = pt(r0 + c, a0);
-    corner(p, pt(r0, a0), e);
-    let p = pt(r1 - c, a0);
-    b.line_to(p.0, p.1);
-    corner(p, pt(r1, a0), start);
-    b.close();
+    let (hi, lo) = (side(r1 - c), side(r0 + c));
+    let start = pt(r1, a - h1 + d1);
+    let p1 = pt(r1, a + h1 - d1);
+    let p2 = pt(r1 - c, a + hi);
+    let p3 = pt(r0 + c, a + lo);
+    let p4 = pt(r0, a + h0 - d0);
+    let p5 = pt(r0, a - h0 + d0);
+    let p6 = pt(r0 + c, a - lo);
+    let p7 = pt(r1 - c, a - hi);
+    let segs = [
+        Seg::Arc(p1, r1, true),
+        corner(p1, pt(r1, a + h1), p2),
+        Seg::Line(p3),
+        corner(p3, pt(r0, a + h0), p4),
+        Seg::Arc(p5, r0, false),
+        corner(p5, pt(r0, a - h0), p6),
+        Seg::Line(p7),
+        corner(p7, pt(r1, a - h1), start),
+    ];
+    (start, segs)
 }
 
 /// The picture of an app, the way the dock finds it: a .png in the dock-icons folder (named after the app or

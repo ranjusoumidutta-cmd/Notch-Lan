@@ -8,12 +8,12 @@ use std::any::Any;
 use std::time::Instant;
 
 use super::gemini;
-use super::widgets::{chip, segmented, slider, switch, toml_str, TextField};
+use super::widgets::{chip, segmented, slider, slider_shown, switch, toml_str, TextField};
 use super::{Cx, Key, Module, ModuleId, SystemEvent};
 use crate::config::{self, Config};
 use crate::gfx::{Icon, TextStyle};
 use crate::sys::{dotenv, shell_open};
-use crate::ui::{ButtonStyle, Ui};
+use crate::ui::{ButtonStyle, Input, Stop, StopKind, Ui};
 use crate::updater;
 use crate::util::{app_dir, palette, Color, Rect, SendHwnd};
 
@@ -25,6 +25,10 @@ const ROW_H: f32 = 36.0;
 const ROW_GAP: f32 = 4.0;
 const TAB_H: f32 = 32.0;
 const FOOT_H: f32 = 22.0;
+/// Small helping words: grey, and still readable (at least 4.8:1 on this window's boxes, dark and light).
+const FAINT: Color = Color::white(0.56);
+/// Whatever the keyboard is on has a ring of this colour (at least 3:1 on the window, dark and light).
+const RING: Color = Color::rgba(0.039, 0.518, 1.0, 0.9);
 const MAX_HOME: usize = 4;
 const MAX_NOTCH: usize = 3;
 
@@ -128,6 +132,91 @@ enum Update {
     Failed(String),
 }
 
+/// What the keyboard (or a mouse's side buttons) asks of the window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Nav {
+    /// Tab, or Shift+Tab.
+    Next {
+        back: bool,
+    },
+    /// Space or Enter.
+    Press,
+    Esc,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Back,
+    Forward,
+    Find,
+    Undo,
+}
+
+thread_local! {
+    /// What was asked since the last drawing (the page acts on it as it draws).
+    static NAVS: std::cell::RefCell<Vec<Nav>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static TITLE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn nav(n: Nav) {
+    NAVS.with(|v| v.borrow_mut().push(n));
+}
+
+/// Is the window the one in front (its chosen page is blue then, and grey behind other windows)?
+pub fn set_active(on: bool) {
+    ACTIVE.with(|a| a.set(on));
+}
+
+/// What the window's title bar says: the page that is open.
+pub fn window_title() -> String {
+    let t = TITLE.with(|t| t.borrow().clone());
+    if t.is_empty() {
+        "Settings".into()
+    } else {
+        format!("{t} \u{2013} Settings")
+    }
+}
+
+/// The parts of the window the keyboard goes round, in order.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Search,
+    List,
+    Head,
+    Page,
+}
+
+/// A control as the keyboard remembers it: its part of the window and its place there (however far it is scrolled).
+type StopId = (Part, i32, i32);
+
+/// What to do to a control once it is where it can be clicked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Press,
+    /// Choose this one of a few.
+    Pick(usize, usize),
+    /// Put the slider here.
+    Slide(f32),
+}
+
+/// Something just changed that can be put back: the settings as they were.
+type Before = Vec<(String, String, String)>;
+
+/// A saved key that is about to be removed (asked first: a removed key can't be brought back).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SavedKey {
+    Gemini,
+    Groq,
+    Tavily,
+    Cloudflare,
+    OpenRouter,
+}
+
 pub struct Settings {
     tab: usize,
     update: Update,
@@ -190,6 +279,31 @@ pub struct Settings {
     syspw: TextField,
     sys_enter: bool,
     next_sel: String,
+    /// The controls drawn last time, in reading order, with where each is; the one the keyboard is on, and whether
+    /// its ring shows (it does once the keyboard is used, until the pointer is).
+    stops: Vec<(StopId, Stop)>,
+    kb: Option<StopId>,
+    kb_show: bool,
+    /// What the keyboard is about to do to a control, where that was last time (it waits for a page to stop
+    /// scrolling), and since when.
+    act: Option<(StopId, Act)>,
+    act_at: Option<Rect>,
+    act_t0: Instant,
+    /// A slider moved with the arrows is put there when they rest.
+    slide_t0: Option<Instant>,
+    /// A key went to a text box since the last drawing.
+    typed: bool,
+    /// The pages the sidebar lists, in order, and whether to bring the open one into view there.
+    side_pages: Vec<usize>,
+    side_show: bool,
+    view_h: f32,
+    content_h: f32,
+    /// The scroll bar being dragged ("page" or the sidebar's) and where on it the pointer took hold.
+    bar_drag: Option<(bool, f32)>,
+    /// What the last change can be put back to, and since when that is offered.
+    undo: Option<Before>,
+    /// "Remove this key?", being asked.
+    asking: Option<(crate::winnative::Job<bool>, SavedKey)>,
 }
 
 impl Settings {
@@ -244,11 +358,106 @@ impl Settings {
             syspw: TextField::new(64).masked(),
             sys_enter: false,
             next_sel: String::new(),
+            stops: Vec::new(),
+            kb: None,
+            kb_show: false,
+            act: None,
+            act_at: None,
+            act_t0: Instant::now(),
+            slide_t0: None,
+            typed: false,
+            side_pages: Vec::new(),
+            side_show: false,
+            view_h: 0.0,
+            content_h: 0.0,
+            bar_drag: None,
+            undo: None,
+            asking: None,
         }
     }
 
     fn say(&mut self, text: &str, good: bool) {
         self.status = Some((text.to_string(), Instant::now(), good));
+        self.undo = None;
+    }
+
+    /// Say what was changed, and offer to put it back (Undo, or Ctrl+Z).
+    fn say_undo(&mut self, text: &str, before: Before) {
+        self.say(text, true);
+        self.undo = Some(before);
+    }
+
+    fn undo_now(&mut self, ui: &mut Ui) {
+        if let Some(before) = self.undo.take() {
+            for (section, key, value) in before {
+                put(ui, &section, &key, value);
+            }
+            self.say("Put back", true);
+        }
+    }
+
+    /// Ask before a saved key is removed (on a thread of its own, so the window goes on drawing).
+    fn ask_remove(&mut self, which: SavedKey) {
+        if self.asking.is_some() {
+            return;
+        }
+        let name = match which {
+            SavedKey::Gemini => "Gemini",
+            SavedKey::Groq => "Groq",
+            SavedKey::Tavily => "Tavily",
+            SavedKey::Cloudflare => "Cloudflare",
+            SavedKey::OpenRouter => "OpenRouter",
+        };
+        let job = crate::winnative::job(move || {
+            sys_pages::confirm(
+                &format!("Remove the saved {name} key?"),
+                &format!("Siri can't use {name} until you paste a key again."),
+            )
+        });
+        self.asking = Some((job, which));
+    }
+
+    /// The answer came: remove the key, or leave it.
+    fn asked(&mut self, ui: &mut Ui) {
+        let Some((job, which)) = &self.asking else { return };
+        let Some(yes) = crate::winnative::ready(job) else {
+            ui.animate_slow();
+            return;
+        };
+        let which = *which;
+        self.asking = None;
+        if !yes {
+            return;
+        }
+        match which {
+            SavedKey::Gemini => {
+                dotenv::set_saved(gemini::KEY_VAR, "");
+                self.has_key = dotenv::get_saved_first(gemini::KEY_VAR).is_some();
+                ui.bus.to_module("gemini", gemini::KeyChanged);
+                self.say("Gemini key removed", true);
+            }
+            SavedKey::Groq => {
+                dotenv::set_saved(crate::sys::stt::KEY_VAR, "");
+                self.has_gkey = dotenv::get_saved_first(crate::sys::stt::KEY_VAR).is_some();
+                self.say("Groq key removed", true);
+            }
+            SavedKey::Tavily => {
+                dotenv::set_saved("TAVILY_API_KEY", "");
+                self.has_tkey = dotenv::get_saved_first("TAVILY_API_KEY").is_some();
+                self.say("Tavily key removed", true);
+            }
+            SavedKey::Cloudflare => {
+                dotenv::set_saved(dotenv::CF_ACCOUNT_VAR, "");
+                dotenv::set_saved(dotenv::CF_TOKEN_VAR, "");
+                self.has_cfkey = false;
+                self.say("Cloudflare key removed", true);
+            }
+            SavedKey::OpenRouter => {
+                dotenv::set_saved(dotenv::OR_KEY_VAR, "");
+                self.has_orkey = false;
+                self.say("OpenRouter key removed", true);
+            }
+        }
     }
 
     fn sync_fields(&mut self) {
@@ -402,7 +611,7 @@ fn order_row(ui: &mut Ui, row: Rect, ids: &[String], names: &[(&str, &str)], col
                 ui.hot = true;
                 ui.p.fill_rounded(a, a.h * 0.5, Color::white(0.14));
             }
-            let col = if can { palette::TEXT } else { palette::TEXT_FAINT.with_a(0.4) };
+            let col = if can { palette::TEXT } else { FAINT.with_a(0.4) };
             ui.p.text(if dir < 0 { "‹" } else { "›" }, a, &TextStyle::new(17.0, col).medium().center());
             if can && ui.clicked(a) {
                 let mut next = ids.to_vec();
@@ -571,9 +780,49 @@ fn dock_row(body: Rect, n: usize, page: u8) -> Rect {
 }
 
 fn label(ui: &mut Ui, row: Rect, text: &str) {
+    label_in(ui, row, text, row.w * 0.5);
+}
+
+/// A row's words in the `room` its control leaves. An explanation in brackets goes on a small second line, so nothing
+/// is cut off: "Dynamic Island (floating, instead of the notch)".
+fn label_in(ui: &mut Ui, row: Rect, text: &str, room: f32) {
     // p590: every row sits in a rounded group, as in Apple's System Settings (drawn under the rows)
     sys_pages::group_row(row);
-    ui.p.text(text, Rect::new(row.x + 12.0, row.y, row.w * 0.5, row.h), &TextStyle::new(13.0, palette::TEXT));
+    let st = TextStyle::new(13.0, palette::TEXT);
+    let x = row.x + 12.0;
+    let two = text
+        .strip_suffix(')')
+        .and_then(|t| t.split_once(" ("))
+        .filter(|(_, note)| note.len() > 14 || ui.p.measure(text, &st).0 > room);
+    let Some((name, note)) = two else {
+        ui.p.text(text, Rect::new(x, row.y, room, row.h), &st);
+        return;
+    };
+    let mut note = note.to_string();
+    if let Some(first) = note.get(..1) {
+        let up = first.to_uppercase();
+        note.replace_range(..1, &up);
+    }
+    ui.p.text(name, Rect::new(x, row.y + 2.0, room, 18.0), &st);
+    ui.p.text(&note, Rect::new(x, row.y + 18.0, room, 15.0), &TextStyle::new(11.0, FAINT));
+}
+
+/// A push button of the window's one kind (see `sys_pages::button`), in the middle of `r`'s height. Grey words in
+/// `style` (`FAINT`) mean it can't be pressed now; a blue `style` is the one thing going on.
+fn push(ui: &mut Ui, r: Rect, text: &str, icon: Option<Icon>, style: ButtonStyle) -> bool {
+    let b = Rect::new(r.x, r.cy() - 13.0, r.w, 26.0);
+    sys_pages::button_of(ui, b, text, icon, style.fg != FAINT, style.bg.b > style.bg.r + 0.2)
+}
+
+/// A text box of the window's one kind, in the middle of `r`'s height, with a blue ring while it is typed in.
+fn field_box(ui: &mut Ui, f: &mut TextField, r: Rect, hint: &str, focused: bool) -> bool {
+    let b = Rect::new(r.x, r.cy() - 13.0, r.w, 26.0);
+    // (no caret, and nothing to draw for it, while the window is behind others)
+    let focused = focused && ACTIVE.with(|a| a.get());
+    if focused {
+        ui.p.stroke_rounded(b.inset(-1.5), 8.5, 3.0, RING);
+    }
+    f.draw_round(ui, b, hint, RING, focused, 7.0)
 }
 
 fn label_row(ui: &mut Ui, row: Rect, text: &str) {
@@ -581,7 +830,7 @@ fn label_row(ui: &mut Ui, row: Rect, text: &str) {
 }
 
 fn toggle_row(ui: &mut Ui, row: Rect, text: &str, on: bool, section: &str, key: &str) {
-    label(ui, row, text);
+    label_in(ui, row, text, row.w - 80.0);
     let sw = Rect::new(row.right() - 56.0, row.y, 48.0, row.h);
     let accent = ui.accent;
     if switch(ui, sw, on, accent) {
@@ -600,17 +849,63 @@ fn slider_row(
     section: &str,
     key: &str,
 ) {
-    label(ui, row, text);
-    ui.p.text(
-        &shown,
-        Rect::new(row.right() - 54.0, row.y, 46.0, row.h),
-        &TextStyle::new(12.0, palette::TEXT_DIM).right(),
-    );
+    label_in(ui, row, text, row.w - 54.0 - 176.0 - 20.0);
     let sl = Rect::new(row.right() - 54.0 - 176.0, row.cy() - 12.0, 164.0, 24.0);
     let frac = ((val - lo) / (hi - lo)).clamp(0.0, 1.0);
+    // (the number follows the knob while it is moved)
+    let now = slider_shown(ui, sl, frac);
+    let shown = if (now - frac).abs() > 0.004 { number_like(&shown, val, lo + now * (hi - lo), hi) } else { shown };
+    ui.p.text(
+        &shown,
+        Rect::new(row.right() - 62.0, row.y, 52.0, row.h),
+        &TextStyle::new(12.0, palette::TEXT_DIM).right(),
+    );
     let accent = ui.accent;
     if let Some(f) = slider(ui, sl, frac, accent) {
         put(ui, section, key, format!("{:.2}", lo + f * (hi - lo)));
+    }
+}
+
+/// `now` written the way `shown` writes `val` ("85%" for 0.85, "1.4\u{d7}", "+120"): as many decimals, the same unit.
+fn number_like(shown: &str, val: f32, now: f32, hi: f32) -> String {
+    let sign = shown.starts_with('+');
+    let digits = shown.trim_start_matches('+');
+    let end = digits.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(digits.len());
+    let (num, unit) = digits.split_at(end);
+    let Ok(n) = num.parse::<f32>() else {
+        // ("Default", "Everywhere": a word in place of a number)
+        return if hi <= 1.0 { format!("{:.0}%", now * 100.0) } else { format!("{now:.1}") };
+    };
+    let decimals = num.split_once('.').map_or(0, |(_, d)| d.len());
+    let guess = if unit == "%" { 100.0 } else { 1.0 };
+    let ratio = if val.abs() > 0.02 { n / val } else { guess };
+    // (a hundredth or a five-hundredth: how the settings write their percentages)
+    let times = [1.0f32, 100.0, 500.0]
+        .into_iter()
+        .min_by(|a, b| (a / ratio).ln().abs().total_cmp(&(b / ratio).ln().abs()))
+        .filter(|_| ratio > 0.0)
+        .unwrap_or(guess);
+    let v = now * times;
+    if sign {
+        format!("{v:+.decimals$}{unit}")
+    } else {
+        format!("{v:.decimals$}{unit}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number_like;
+
+    #[test]
+    fn numbers_follow_the_knob() {
+        assert_eq!(number_like("85%", 0.85, 0.5, 1.0), "50%");
+        assert_eq!(number_like("50%", 0.1, 0.2, 0.2), "100%");
+        assert_eq!(number_like("0%", 0.0, 0.3, 1.0), "30%");
+        assert_eq!(number_like("1.4\u{d7}", 1.4, 2.0, 2.5), "2.0\u{d7}");
+        assert_eq!(number_like("+0", 0.0, 120.0, 800.0), "+120");
+        assert_eq!(number_like("-40", -40.0, 12.0, 800.0), "12");
+        assert_eq!(number_like("Default", 0.0, 0.4, 1.0), "40%");
     }
 }
 
@@ -638,6 +933,11 @@ impl Module for Settings {
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         match ev {
+            // (a widget's menu asks for the Widgets page)
+            SystemEvent::Command { verb, args } if verb == "settings_page" => {
+                self.pending_go = args.first().and_then(|a| a.parse().ok());
+                cx.fx.redraw = true;
+            }
             SystemEvent::ConfigReloaded => {
                 self.cfg = cx.cfg.clone();
                 self.sync_fields();
@@ -682,6 +982,7 @@ impl Module for Settings {
     }
 
     fn on_key(&mut self, key: Key, cx: &mut Cx) {
+        self.typed = true;
         let enter = match self.focus {
             Focus::City => self.city.key(key, self.hwnd),
             Focus::Name => self.name.key(key, self.hwnd),
@@ -790,7 +1091,294 @@ impl Module for Settings {
         if let Some(p) = self.pending_go.take() {
             self.go(ui, p, true);
         }
-        self.mac_page(ui, r);
+        self.asked(ui);
+        if ui.input.down.is_some() || ui.input.click.is_some() {
+            // the pointer is used: the ring goes, and Tab goes on from what was clicked
+            self.kb_show = false;
+            if let Some((_, (x, y))) = ui.input.click {
+                // (beside every control: the page, so the arrows scroll it)
+                let on = self.stops.iter().rev().find(|(_, s)| s.r.contains(x, y)).map(|(id, _)| *id);
+                self.kb = on.or(Some((Part::Page, 0, 0)));
+            }
+        }
+        // (a control pressed with the keyboard is clicked in its middle, so it does just what a click does)
+        let at = self.navigate(ui);
+        let made = Input { mouse: at, click: at.map(|p| (p, p)), ..Default::default() };
+        if at.is_some() {
+            ui.animate();
+        }
+        crate::ui::stops_begin();
+        let mut inner = Ui {
+            p: &mut *ui.p,
+            input: if at.is_some() { &made } else { ui.input },
+            fx: &mut *ui.fx,
+            cfg: ui.cfg,
+            bus: ui.bus,
+            now: ui.now,
+            accent: ui.accent,
+            hot: ui.hot,
+            interactive: ui.interactive || at.is_some(),
+        };
+        self.mac_page(&mut inner, r);
+        ui.hot = inner.hot;
+        crate::ui::stops_take(false);
+    }
+}
+
+/// The keyboard: Tab and Shift+Tab go round the search field, the list of pages, back and forward and the page's
+/// controls; the arrows move in the list, along a slider or a choice; Space or Enter presses.
+impl Settings {
+    fn navigate(&mut self, ui: &mut Ui) -> Option<(f32, f32)> {
+        let typed = std::mem::take(&mut self.typed);
+        let navs = NAVS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        if self.recording {
+            // (the keys are being recorded for a shortcut)
+            return None;
+        }
+        let slides = |n: &Nav| matches!(n, Nav::Left | Nav::Right | Nav::Home | Nav::End);
+        if let (Some((_, act)), false) = (self.act, navs.is_empty()) {
+            // the last key's press still waits to be carried out: that first, then these (a slider's own keys go on
+            // moving it)
+            if !matches!(act, Act::Slide(_)) || navs.iter().any(|n| !slides(n)) {
+                self.slide_t0 = None;
+                NAVS.with(|v| drop(v.borrow_mut().splice(0..0, navs)));
+                ui.animate();
+                return self.fire(ui);
+            }
+        }
+        let mut navs = navs.into_iter();
+        while let Some(n) = navs.next() {
+            let text = typed || self.focus != Focus::None;
+            match n {
+                Nav::Back => self.step(ui, -1),
+                Nav::Forward => self.step(ui, 1),
+                Nav::Find => {
+                    self.focus = Focus::Find;
+                    self.find.key(Key::SelectAll, self.hwnd);
+                    self.kb = Some((Part::Search, 0, 0));
+                }
+                Nav::Undo if !text => self.undo_now(ui),
+                Nav::Undo => {}
+                Nav::Esc => self.escape(),
+                Nav::PageUp => self.scroll -= self.view_h - 40.0,
+                Nav::PageDown => self.scroll += self.view_h - 40.0,
+                Nav::Next { back } => self.tab_on(back, false),
+                Nav::Down if self.focus == Focus::Find => {
+                    // from the search field into what it found
+                    self.focus = Focus::None;
+                    self.in_list(ui, Nav::Home);
+                }
+                _ if text => {}
+                Nav::Press => {
+                    if let Some((id, s)) = self.on_stop() {
+                        if s.kind == StopKind::Press && id.0 != Part::List {
+                            self.set_act(id, Act::Press);
+                        }
+                    }
+                }
+                Nav::Left | Nav::Right => self.sideways(n),
+                Nav::Up | Nav::Down | Nav::Home | Nav::End => match self.on_stop() {
+                    Some((_, s)) if matches!(s.kind, StopKind::Slide(_)) && slides(&n) => self.sideways(n),
+                    Some((id, _)) if id.0 != Part::List => match n {
+                        Nav::Home => self.scroll = 0.0,
+                        Nav::End => self.scroll = self.content_h,
+                        _ => self.tab_on(n == Nav::Up, true),
+                    },
+                    // (nothing has the ring: the arrows go to what was clicked last, the list or the page)
+                    _ if self.kb.is_some_and(|id| id.0 != Part::List) => match n {
+                        Nav::Home => self.scroll = 0.0,
+                        Nav::End => self.scroll = self.content_h,
+                        Nav::Up => self.scroll -= ROW_H + ROW_GAP,
+                        _ => self.scroll += ROW_H + ROW_GAP,
+                    },
+                    _ => self.in_list(ui, n),
+                },
+            }
+            if self.act.is_some() && navs.len() > 0 {
+                NAVS.with(|v| v.borrow_mut().extend(navs));
+                ui.animate();
+                break;
+            }
+        }
+        self.fire(ui)
+    }
+
+    /// The control the keyboard is on, if it is still there.
+    fn on_stop(&self) -> Option<(StopId, Stop)> {
+        let id = self.kb.filter(|_| self.kb_show)?;
+        self.stops.iter().find(|(i, _)| *i == id).copied()
+    }
+
+    fn set_act(&mut self, id: StopId, act: Act) {
+        self.act = Some((id, act));
+        self.act_at = None;
+        self.act_t0 = Instant::now();
+    }
+
+    /// Tab: on to the next control (`row`: the first one of another row, for the up and down arrows).
+    fn tab_on(&mut self, back: bool, row: bool) {
+        if self.stops.is_empty() {
+            return;
+        }
+        let n = self.stops.len();
+        let was = self.kb.and_then(|id| self.stops.iter().position(|(i, _)| *i == id));
+        let mut i = match (was, self.kb) {
+            (Some(i), _) if back => (i + n - 1) % n,
+            (Some(i), _) => (i + 1) % n,
+            // (it went away: the one nearest to where it was)
+            (None, Some(id)) => self
+                .stops
+                .iter()
+                .position(|(s, _)| s.0 == id.0 && (s.2, s.1) >= (id.2, id.1))
+                .unwrap_or(if back { n - 1 } else { 0 }),
+            (None, None) => {
+                if back {
+                    n - 1
+                } else {
+                    0
+                }
+            }
+        };
+        if let (true, Some(w)) = (row, was) {
+            let (part, _, y) = self.stops[w].0;
+            let same = |k: usize| self.stops[k].0 .0 == part && (self.stops[k].0 .2 - y).abs() < 9;
+            while same(i) && i != w {
+                i = if back { (i + n - 1) % n } else { (i + 1) % n };
+            }
+        }
+        let (id, s) = self.stops[i];
+        self.focus = Focus::None;
+        self.kb = Some(id);
+        self.kb_show = true;
+        match id.0 {
+            Part::Search => self.focus = Focus::Find,
+            Part::List => self.side_show = true,
+            Part::Head => {}
+            Part::Page => {
+                self.reveal(id, s.r.h);
+                if s.kind == StopKind::Text {
+                    // (a box is typed in as soon as the keyboard is on it)
+                    self.set_act(id, Act::Press);
+                }
+            }
+        }
+    }
+
+    /// Scroll the page so this control shows.
+    fn reveal(&mut self, id: StopId, h: f32) {
+        let y = id.2 as f32;
+        if y < 60.0 {
+            self.scroll = 0.0;
+        } else if y - 16.0 < self.scroll {
+            self.scroll = y - 16.0;
+        } else if y + h + 16.0 > self.scroll + self.view_h {
+            self.scroll = y + h + 16.0 - self.view_h;
+        }
+    }
+
+    /// The arrows on the control the keyboard is on.
+    fn sideways(&mut self, n: Nav) {
+        let Some((id, s)) = self.on_stop() else { return };
+        let on = matches!(n, Nav::Right | Nav::End);
+        match s.kind {
+            StopKind::Slide(v) => {
+                let v = match n {
+                    Nav::Home => 0.0,
+                    Nav::End => 1.0,
+                    _ => (v + if on { 0.05 } else { -0.05 }).clamp(0.0, 1.0),
+                };
+                super::widgets::hold_value(crate::ui::rect_key(s.r, "slider-hold"), v);
+                self.set_act(id, Act::Slide(v));
+                self.slide_t0 = Some(Instant::now());
+            }
+            StopKind::Pick(n, sel) => {
+                let i = match sel {
+                    Some(i) if on => (i + 1).min(n.saturating_sub(1)),
+                    Some(i) => i.saturating_sub(1),
+                    None => 0,
+                };
+                if Some(i) != sel {
+                    self.set_act(id, Act::Pick(i, n.max(1)));
+                }
+            }
+            _ if id.0 != Part::List => self.tab_on(!on, false),
+            _ => {}
+        }
+    }
+
+    /// The arrows in the list of pages: the next page opens at once.
+    fn in_list(&mut self, ui: &mut Ui, n: Nav) {
+        self.kb = Some((Part::List, 0, 0));
+        self.kb_show = true;
+        self.side_show = true;
+        let v = &self.side_pages;
+        let Some(last) = v.len().checked_sub(1) else { return };
+        let now = v.iter().position(|&p| p == sys_pages::parent(self.tab));
+        let i = match (n, now) {
+            (Nav::End, _) => last,
+            (Nav::Up, Some(i)) => i.saturating_sub(1),
+            (Nav::Down, Some(i)) => (i + 1).min(last),
+            _ => 0,
+        };
+        let page = v[i];
+        self.go(ui, page, true);
+    }
+
+    /// Esc: closes the menu of apps, else empties the search field, else leaves the box being typed in (what was
+    /// typed and not saved goes back to what is saved).
+    fn escape(&mut self) {
+        if self.picker {
+            self.picker = false;
+            self.radial_slot = None;
+            self.focus = Focus::None;
+        } else if self.focus == Focus::Find && !self.find.is_empty() {
+            self.find.clear();
+        } else if self.focus != Focus::None {
+            self.focus = Focus::None;
+            self.syspw.clear();
+            self.sync_fields();
+        } else {
+            self.kb_show = false;
+        }
+    }
+
+    /// Where to click for what the keyboard asked, once that control has stopped moving under the page's scrolling.
+    fn fire(&mut self, ui: &mut Ui) -> Option<(f32, f32)> {
+        let (id, act) = self.act?;
+        if self.slide_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.25) {
+            ui.animate_slow();
+            return None;
+        }
+        let stop = self.stops.iter().find(|(i, _)| *i == id).map(|(_, s)| *s);
+        let Some(s) = stop.filter(|_| self.act_t0.elapsed().as_secs_f32() < 2.0) else {
+            self.act = None;
+            self.slide_t0 = None;
+            return None;
+        };
+        let was = self.act_at.replace(s.r);
+        if was.is_none_or(|w| (w.x - s.r.x).abs() + (w.y - s.r.y).abs() > 0.5) {
+            ui.animate();
+            return None;
+        }
+        self.act = None;
+        self.slide_t0 = None;
+        let x = match act {
+            Act::Press => s.r.cx(),
+            Act::Pick(i, n) => s.r.x + s.r.w * (i as f32 + 0.5) / n as f32,
+            Act::Slide(v) => super::widgets::slider_x(s.r, v),
+        };
+        Some((x, s.r.cy()))
+    }
+
+    /// A page back or forward.
+    fn step(&mut self, ui: &mut Ui, dir: i32) {
+        let to = self.hpos as i32 + dir;
+        if to < 0 || to as usize >= self.hist.len() {
+            return;
+        }
+        self.hpos = to as usize;
+        let page = self.hist[self.hpos];
+        self.go(ui, page, false);
     }
 }
 
@@ -874,11 +1462,11 @@ impl Settings {
         label(ui, row, "Say hello to");
         let save = Rect::new(row.right() - 70.0, row.y + 2.0, 64.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 190.0, row.y + 2.0, 190.0, row.h - 4.0);
-        if self.name.draw(ui, field, "Your name", accent, self.focus == Focus::Name) {
+        if field_box(ui, &mut self.name, field, "Your name", self.focus == Focus::Name) {
             self.focus = Focus::Name;
             ui.fx.keyboard_focus = Some(true);
         }
-        if ui.pill_button(save, "Save", None, ButtonStyle::inverted()) {
+        if push(ui, save, "Save", None, ButtonStyle::inverted()) {
             let v = self.name.text().trim().to_string();
             put(ui, "greeting", "name", toml_str(&v));
             self.say("Name saved", true);
@@ -906,19 +1494,21 @@ impl Settings {
         let w = (row.w - 16.0) / 3.0;
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
         let b = |k: f32| Rect::new(row.x + k * (w + 8.0), row.y + 2.0, w, row.h - 4.0);
-        if ui.pill_button(b(0.0), "Edit config file", Some(Icon::File), style) {
+        if push(ui, b(0.0), "Edit config file", Some(Icon::File), style) {
             let path = config::config_path();
             if !path.exists() {
                 let _ = std::fs::write(&path, config::DEFAULT_TEMPLATE);
             }
             shell_open(&path.to_string_lossy());
         }
-        if ui.pill_button(b(1.0), "Open data folder", Some(Icon::Folder), style) {
+        if push(ui, b(1.0), "Open data folder", Some(Icon::Folder), style) {
             shell_open(&app_dir().to_string_lossy());
         }
-        if ui.pill_button(b(2.0), "Reset home", Some(Icon::Refresh), style) {
+        if push(ui, b(2.0), "Reset home", Some(Icon::Refresh), style) {
             let d = crate::config::HomeCfg::default();
+            let old = list_value(&self.cfg.home.widgets);
             put(ui, "home", "widgets", list_value(&d.widgets));
+            self.say_undo("Home page reset", vec![("home".into(), "widgets".into(), old)]);
         }
 
         // updates: only ever checked when this button is pressed
@@ -953,7 +1543,7 @@ impl Settings {
             Rect::new(row.x + 90.0, row.y, (btn.x - row.x - 100.0).max(40.0), row.h),
             &TextStyle::new(11.5, palette::TEXT_DIM).right(),
         );
-        if !action.is_empty() && ui.pill_button(btn, &action, None, ButtonStyle::inverted()) {
+        if !action.is_empty() && push(ui, btn, &action, None, ButtonStyle::inverted()) {
             match &self.update {
                 Update::Available { installer: Some(url), .. } => {
                     updater::install(url, ui.bus);
@@ -1293,7 +1883,7 @@ impl Settings {
                     }
                     None if next.len() < MAX_HOME => next.push(id.to_string()),
                     None => {
-                        self.status = Some((format!("Only {MAX_HOME} fit. Remove one first."), Instant::now(), false));
+                        self.say(&format!("Only {MAX_HOME} fit. Remove one first."), false);
                         continue;
                     }
                 }
@@ -1303,11 +1893,7 @@ impl Settings {
         // reorder what is chosen
         let oy = top + 2.0 * (ch + gap) + 6.0;
         if chosen.len() > 1 {
-            ui.p.text(
-                "Order",
-                Rect::new(body.x + 2.0, oy, 200.0, 16.0),
-                &TextStyle::new(11.5, palette::TEXT_FAINT).semibold(),
-            );
+            ui.p.text("Order", Rect::new(body.x + 2.0, oy, 200.0, 16.0), &TextStyle::new(11.5, FAINT).semibold());
             if let Some(next) = order_row(ui, Rect::new(body.x, oy + 20.0, body.w, 32.0), &chosen, &HOME_CHOICES, 4) {
                 put(ui, "home", "widgets", list_value(&next));
             }
@@ -1336,11 +1922,11 @@ impl Settings {
         label(ui, row, "City");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
-        if self.city.draw(ui, field, "e.g. Berlin or Springfield, IL", accent, self.focus == Focus::City) {
+        if field_box(ui, &mut self.city, field, "e.g. Berlin or Springfield, IL", self.focus == Focus::City) {
             self.focus = Focus::City;
             ui.fx.keyboard_focus = Some(true);
         }
-        if ui.pill_button(save, "Save", None, ButtonStyle::inverted()) {
+        if push(ui, save, "Save", None, ButtonStyle::inverted()) {
             let v = self.city.text().trim().to_string();
             put(ui, "weather", "city", toml_str(&v));
             self.say("City saved", true);
@@ -1360,7 +1946,7 @@ impl Settings {
         ui.p.text(
             "Forecasts come from open-meteo.com. No account or key needed.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
     }
 
@@ -1372,7 +1958,7 @@ impl Settings {
             self.wdrag = false;
         }
         ui.p.text(
-            "Switch a widget on and pick its size, or drag its icon onto the desktop. Drag them around there afterwards.",
+            "Switch a widget on and pick its size, or drag its icon onto the desktop. There, drag it anywhere or right-click it.",
             Rect::new(body.x + 2.0, body.y, body.w, 18.0),
             &TextStyle::new(12.0, palette::TEXT_DIM),
         );
@@ -1424,16 +2010,13 @@ impl Settings {
         }
         let row = row_rect(body, crate::desk::CHOICES.len() + 1);
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        if ui.pill_button(
-            Rect::new(row.x, row.y + 2.0, 190.0, row.h - 4.0),
-            "Reset positions",
-            Some(Icon::Refresh),
-            style,
-        ) {
+        if push(ui, Rect::new(row.x, row.y + 2.0, 190.0, row.h - 4.0), "Reset positions", Some(Icon::Refresh), style) {
             for s in specs.iter_mut() {
                 s.x = crate::desk::AUTO;
                 s.y = crate::desk::AUTO;
             }
+            let old = crate::desk::list_value(&crate::desk::parse_items(&self.cfg.desk.items));
+            self.say_undo("Widget positions reset", vec![("desk".into(), "items".into(), old)]);
             changed = true;
         }
         if changed {
@@ -1558,7 +2141,7 @@ impl Settings {
                     }
                     None if next.len() < MAX_NOTCH => next.push(id.to_string()),
                     None => {
-                        self.status = Some((format!("Only {MAX_NOTCH} fit. Remove one first."), Instant::now(), false));
+                        self.say(&format!("Only {MAX_NOTCH} fit. Remove one first."), false);
                         continue;
                     }
                 }
@@ -1568,11 +2151,7 @@ impl Settings {
         // reorder what is chosen
         let oy = top + 2.0 * (ch + gap) + 6.0;
         if chosen.len() > 1 {
-            ui.p.text(
-                "Order",
-                Rect::new(body.x + 2.0, oy, 200.0, 16.0),
-                &TextStyle::new(11.5, palette::TEXT_FAINT).semibold(),
-            );
+            ui.p.text("Order", Rect::new(body.x + 2.0, oy, 200.0, 16.0), &TextStyle::new(11.5, FAINT).semibold());
             if let Some(next) = order_row(ui, Rect::new(body.x, oy + 20.0, body.w, 32.0), &chosen, &NOTCH_CHOICES, 4) {
                 put(ui, "notch", "widgets", list_value(&next));
             }
@@ -1580,7 +2159,7 @@ impl Settings {
         ui.p.text(
             "They show while nothing is playing. With the pill style they appear when you hover it.",
             Rect::new(body.x + 2.0, oy + 58.0, body.w, 18.0),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
     }
 
@@ -2264,40 +2843,43 @@ impl Settings {
         }
         let b = row_rect(body, 23);
         let style = ButtonStyle::filled(Color::white(0.07)).fg(palette::TEXT_DIM);
-        if ui.pill_button(Rect::new(b.x, b.y, 190.0, b.h), "Reset to defaults", None, style) {
-            for (key, v) in [
-                ("edge_width", d.edge_width),
-                ("pull", d.pull),
-                ("bend", d.bend),
-                ("strength", d.strength),
-                ("corner", d.corner),
-                ("fringe", d.fringe),
-                ("softness", d.softness),
-                ("middle", d.middle),
-                ("middle_warp", d.middle_warp),
-                ("middle_blur", d.middle_blur),
-                ("fade_amount", d.fade_amount),
-                ("fade_start", d.fade_start),
-                ("glow_in", d.glow_in),
-                ("live_ms", d.live_ms),
-                ("melt", d.melt),
-                ("sharpen_at", d.sharpen_at),
-                ("sharp_zone", d.sharp_zone),
-                ("edge_light", d.edge_light),
-                ("tint", d.tint),
-                ("readable", d.readable),
-                ("fan", d.fan),
-                ("stretch_len", d.stretch_len),
-                ("snell_ior", d.snell_ior),
-                ("snell_thick", d.snell_thick),
-                ("snell_round", d.snell_round),
-                ("light_angle", d.light_angle),
-                ("light_dir", d.light_dir),
-                ("light_width", d.light_width),
-                ("glow_amount", d.glow_amount),
+        if push(ui, Rect::new(b.x, b.y, 190.0, b.h), "Reset to defaults", None, style) {
+            let mut before: Before = Vec::new();
+            for (key, v, now) in [
+                ("edge_width", d.edge_width, g.edge_width),
+                ("pull", d.pull, g.pull),
+                ("bend", d.bend, g.bend),
+                ("strength", d.strength, g.strength),
+                ("corner", d.corner, g.corner),
+                ("fringe", d.fringe, g.fringe),
+                ("softness", d.softness, g.softness),
+                ("middle", d.middle, g.middle),
+                ("middle_warp", d.middle_warp, g.middle_warp),
+                ("middle_blur", d.middle_blur, g.middle_blur),
+                ("fade_amount", d.fade_amount, g.fade_amount),
+                ("fade_start", d.fade_start, g.fade_start),
+                ("glow_in", d.glow_in, g.glow_in),
+                ("live_ms", d.live_ms, g.live_ms),
+                ("melt", d.melt, g.melt),
+                ("sharpen_at", d.sharpen_at, g.sharpen_at),
+                ("sharp_zone", d.sharp_zone, g.sharp_zone),
+                ("edge_light", d.edge_light, g.edge_light),
+                ("tint", d.tint, g.tint),
+                ("readable", d.readable, g.readable),
+                ("fan", d.fan, g.fan),
+                ("stretch_len", d.stretch_len, g.stretch_len),
+                ("snell_ior", d.snell_ior, g.snell_ior),
+                ("snell_thick", d.snell_thick, g.snell_thick),
+                ("snell_round", d.snell_round, g.snell_round),
+                ("light_angle", d.light_angle, g.light_angle),
+                ("light_dir", d.light_dir, g.light_dir),
+                ("light_width", d.light_width, g.light_width),
+                ("glow_amount", d.glow_amount, g.glow_amount),
             ] {
                 put(ui, "glass", key, format!("{v:.2}"));
+                before.push(("glass".into(), key.into(), format!("{now:.2}")));
             }
+            self.say_undo("Glass reset to its defaults", before);
         }
     }
 
@@ -2315,13 +2897,15 @@ impl Settings {
         let rows = order.len().div_ceil(4) as f32;
         let by = top + rows * 40.0 + 6.0;
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        if ui.pill_button(Rect::new(body.x, by, 170.0, 30.0), "Reset order", Some(Icon::Refresh), style) {
+        if push(ui, Rect::new(body.x, by, 170.0, 30.0), "Reset order", Some(Icon::Refresh), style) {
+            let old = list_value(&self.cfg.tabs.order);
             put(ui, "tabs", "order", "[]".to_string());
+            self.say_undo("Tab order reset", vec![("tabs".into(), "order".into(), old)]);
         }
         ui.p.text(
             "Tabs for modules you switched off are hidden.",
             Rect::new(body.x + 182.0, by, body.w - 182.0, 30.0),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
     }
 
@@ -2424,7 +3008,7 @@ impl Settings {
         ui.p.text(
             "Your own hotkeys. Click the keys button, press the keys, then choose what to open.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_DIM),
+            &TextStyle::new(11.5, palette::TEXT_DIM).wrap(),
         );
         let row = row_rect(body, 1);
         let add = Rect::new(row.right() - 64.0, row.y + 2.0, 64.0, row.h - 4.0);
@@ -2438,7 +3022,7 @@ impl Settings {
         } else {
             (self.combo_keys.clone(), ButtonStyle::filled(Color::white(0.10)))
         };
-        if ui.pill_button(kb, &text, Some(Icon::Keyboard), style) {
+        if push(ui, kb, &text, Some(Icon::Keyboard), style) {
             if rec {
                 self.recording = false;
                 crate::lowkeys::cancel_capture();
@@ -2449,11 +3033,12 @@ impl Settings {
                 crate::lowkeys::start_capture(self.hwnd.hwnd());
             }
         }
-        if self.combo_target.draw(ui, tf, "Apps menu, or a folder or link", accent, self.focus == Focus::ComboTarget) {
+        if field_box(ui, &mut self.combo_target, tf, "Apps menu, or a folder or link", self.focus == Focus::ComboTarget)
+        {
             self.focus = Focus::ComboTarget;
             ui.fx.keyboard_focus = Some(true);
         }
-        if ui.pill_button(apps, "Apps", Some(Icon::Grid), ButtonStyle::filled(Color::white(0.10))) {
+        if push(ui, apps, "Apps", Some(Icon::Grid), ButtonStyle::filled(Color::white(0.10))) {
             self.picker = !self.picker;
             self.focus = Focus::None;
             ui.fx.keyboard_focus = Some(false);
@@ -2461,7 +3046,7 @@ impl Settings {
                 self.load_apps();
             }
         }
-        if ui.pill_button(add, "Add", None, ButtonStyle::inverted()) {
+        if push(ui, add, "Add", None, ButtonStyle::inverted()) {
             if let Some(list) = self.add_combo() {
                 put(ui, "combos", "items", list_value(&list));
             }
@@ -2479,7 +3064,7 @@ impl Settings {
             ui.p.text(
                 "No combos yet. Example: Win+B opens your default browser.",
                 Rect::new(row.x + 2.0, row.y, row.w, row.h),
-                &TextStyle::new(11.5, palette::TEXT_FAINT),
+                &TextStyle::new(11.5, FAINT).wrap(),
             );
         }
         for (i, item) in items.iter().enumerate().take(12) {
@@ -2498,25 +3083,22 @@ impl Settings {
                 let mut next = items.clone();
                 next.remove(i);
                 put(ui, "combos", "items", list_value(&next));
+                let old = vec![("combos".into(), "items".into(), list_value(&items))];
+                self.say_undo("Shortcut removed", old);
             }
         }
     }
 
     /// The menu of all apps (and the default browser): search, scroll, click one.
-    fn picker_menu(&mut self, ui: &mut Ui, body: Rect, accent: Color) {
+    fn picker_menu(&mut self, ui: &mut Ui, body: Rect, _accent: Color) {
         let row = row_rect(body, 2);
         let close = Rect::new(row.right() - 84.0, row.y + 2.0, 84.0, row.h - 4.0);
         let find = Rect::new(row.x, row.y + 2.0, close.x - 8.0 - row.x, row.h - 4.0);
-        if self.combo_find.draw(ui, find, "Search your apps", accent, self.focus == Focus::ComboFind) {
+        if field_box(ui, &mut self.combo_find, find, "Search your apps", self.focus == Focus::ComboFind) {
             self.focus = Focus::ComboFind;
             ui.fx.keyboard_focus = Some(true);
         }
-        if ui.pill_button(
-            close,
-            "Close",
-            Some(Icon::Close),
-            ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM),
-        ) {
+        if push(ui, close, "Close", Some(Icon::Close), ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM)) {
             self.picker = false;
             self.radial_slot = None;
             self.focus = Focus::None;
@@ -2557,11 +3139,7 @@ impl Settings {
         }
         if !self.apps_loaded {
             let r = Rect::new(area.x, area.y + pitch, area.w, ROW_H);
-            ui.p.text(
-                "Loading your apps…",
-                Rect::new(r.x + 12.0, r.y, r.w, r.h),
-                &TextStyle::new(12.0, palette::TEXT_FAINT),
-            );
+            ui.p.text("Loading your apps…", Rect::new(r.x + 12.0, r.y, r.w, r.h), &TextStyle::new(12.0, FAINT));
         }
         ui.p.pop_clip();
         ui.interactive = was_live;
@@ -2625,7 +3203,7 @@ impl Settings {
         ui.p.text(
             "Pick an app for each slice. The inner ring comes first; both run clockwise from the top.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_DIM),
+            &TextStyle::new(11.5, palette::TEXT_DIM).wrap(),
         );
         const POS: [&str; 8] =
             ["top", "top right", "right", "bottom right", "bottom", "bottom left", "left", "top left"];
@@ -2639,7 +3217,7 @@ impl Settings {
             let choose = Rect::new(row.right() - 36.0 - 8.0 - 96.0, row.y + 2.0, 96.0, row.h - 4.0);
             let x = row.x + 190.0;
             let (shown, color) = if item.is_empty() {
-                ("Empty", palette::TEXT_FAINT)
+                ("Empty", FAINT)
             } else if name.is_empty() {
                 (item, palette::TEXT_DIM)
             } else {
@@ -2650,7 +3228,7 @@ impl Settings {
                 Rect::new(x, row.y, (choose.x - 8.0 - x).max(10.0), row.h),
                 &TextStyle::new(12.0, color),
             );
-            if ui.pill_button(choose, "Choose", Some(Icon::Grid), ButtonStyle::filled(Color::white(0.10))) {
+            if push(ui, choose, "Choose", Some(Icon::Grid), ButtonStyle::filled(Color::white(0.10))) {
                 self.radial_slot = Some(i);
                 self.picker = true;
                 self.scroll = 0.0;
@@ -2665,6 +3243,7 @@ impl Settings {
                     let mut next = apps.clone();
                     next[i].clear();
                     put(ui, "radial", "apps", list_value(&next));
+                    self.say_undo("App removed", vec![("radial".into(), "apps".into(), list_value(&apps))]);
                 }
             }
         }
@@ -2672,21 +3251,19 @@ impl Settings {
 
     fn gemini(&mut self, ui: &mut Ui, body: Rect) {
         let _accent = ui.accent;
-        let blue = Color::hex(0x4285F4);
 
         let row = row_rect(body, 0);
         label(ui, row, "API key");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         let hint = if self.has_key { "Saved. Paste a new key to replace it" } else { "Paste your key (AIza…)" };
-        if self.key.draw(ui, field, hint, blue, self.focus == Focus::Key) {
+        if field_box(ui, &mut self.key, field, hint, self.focus == Focus::Key) {
             self.focus = Focus::Key;
             ui.fx.keyboard_focus = Some(true);
         }
         let can = !self.key.is_empty();
-        let style =
-            if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
-        if ui.pill_button(save, "Save", None, style) && can {
+        let style = if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(FAINT) };
+        if push(ui, save, "Save", None, style) && can {
             let bus = ui.bus.clone();
             self.save_key(&bus);
             self.focus = Focus::None;
@@ -2697,11 +3274,11 @@ impl Settings {
         label(ui, row, "Model");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
-        if self.model.draw(ui, field, "gemini-4-hydrogen", blue, self.focus == Focus::Model) {
+        if field_box(ui, &mut self.model, field, "gemini-4-hydrogen", self.focus == Focus::Model) {
             self.focus = Focus::Model;
             ui.fx.keyboard_focus = Some(true);
         }
-        if ui.pill_button(save, "Save", None, ButtonStyle::inverted()) {
+        if push(ui, save, "Save", None, ButtonStyle::inverted()) {
             let v = self.model.text().trim().to_string();
             if !v.is_empty() {
                 put(ui, "gemini", "model", toml_str(&v));
@@ -2713,25 +3290,21 @@ impl Settings {
 
         let row = row_rect(body, 2);
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        if ui.pill_button(Rect::new(row.x, row.y + 2.0, 170.0, row.h - 4.0), "Get a free key", Some(Icon::Link), style)
-        {
+        if push(ui, Rect::new(row.x, row.y + 2.0, 170.0, row.h - 4.0), "Get a free key", Some(Icon::Link), style) {
             shell_open("https://aistudio.google.com/apikey");
         }
         if self.has_key
-            && ui.pill_button(
+            && push(
+                ui,
                 Rect::new(row.x + 178.0, row.y + 2.0, 150.0, row.h - 4.0),
                 "Remove saved key",
                 Some(Icon::Trash),
                 style,
             )
         {
-            dotenv::set_saved(gemini::KEY_VAR, "");
-            self.has_key = dotenv::get_saved_first(gemini::KEY_VAR).is_some();
-            ui.bus.to_module("gemini", gemini::KeyChanged);
-            self.say("Saved key removed", true);
+            self.ask_remove(SavedKey::Gemini);
         }
 
-        let orange = Color::hex(0xF55036);
         let row = row_rect(body, 3);
         label(ui, row, "Groq key");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
@@ -2741,14 +3314,13 @@ impl Settings {
         } else {
             "Paste your key (gsk_\u{2026}); several keys: separate with commas"
         };
-        if self.gkey.draw(ui, field, hint, orange, self.focus == Focus::GKey) {
+        if field_box(ui, &mut self.gkey, field, hint, self.focus == Focus::GKey) {
             self.focus = Focus::GKey;
             ui.fx.keyboard_focus = Some(true);
         }
         let can = !self.gkey.is_empty();
-        let style =
-            if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
-        if ui.pill_button(save, "Save", None, style) && can {
+        let style = if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(FAINT) };
+        if push(ui, save, "Save", None, style) && can {
             self.save_gkey();
             self.focus = Focus::None;
             ui.fx.keyboard_focus = Some(false);
@@ -2758,11 +3330,11 @@ impl Settings {
         label(ui, row, "Groq model");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
-        if self.gmodel.draw(ui, field, "openai/gpt-oss-20b", orange, self.focus == Focus::GModel) {
+        if field_box(ui, &mut self.gmodel, field, "openai/gpt-oss-20b", self.focus == Focus::GModel) {
             self.focus = Focus::GModel;
             ui.fx.keyboard_focus = Some(true);
         }
-        if ui.pill_button(save, "Save", None, ButtonStyle::inverted()) {
+        if push(ui, save, "Save", None, ButtonStyle::inverted()) {
             let v = self.gmodel.text().trim().to_string();
             if !v.is_empty() {
                 put(ui, "gemini", "groq_model", toml_str(&v));
@@ -2774,25 +3346,19 @@ impl Settings {
 
         let row = row_rect(body, 5);
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        if ui.pill_button(
-            Rect::new(row.x, row.y + 2.0, 190.0, row.h - 4.0),
-            "Get a free Groq key",
-            Some(Icon::Link),
-            style,
-        ) {
+        if push(ui, Rect::new(row.x, row.y + 2.0, 190.0, row.h - 4.0), "Get a free Groq key", Some(Icon::Link), style) {
             shell_open("https://console.groq.com/keys");
         }
         if self.has_gkey
-            && ui.pill_button(
+            && push(
+                ui,
                 Rect::new(row.x + 198.0, row.y + 2.0, 170.0, row.h - 4.0),
                 "Remove Groq key",
                 Some(Icon::Trash),
                 style,
             )
         {
-            dotenv::set_saved(crate::sys::stt::KEY_VAR, "");
-            self.has_gkey = dotenv::get_saved_first(crate::sys::stt::KEY_VAR).is_some();
-            self.say("Saved Groq key removed", true);
+            self.ask_remove(SavedKey::Groq);
         }
 
         // the order Siri asks its services in (the arrows move one earlier or later)
@@ -2806,10 +3372,9 @@ impl Settings {
         let row = row_rect(body, 7);
         ui.p.text(
             "Siri asks them in this order (OR = OpenRouter); when one is busy or used up, the next answers. Keys stay on this PC.",Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
 
-        let blue = Color::hex(0x4F7CFF);
         let row = row_rect(body, 8);
         label(ui, row, "Web search key");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
@@ -2819,14 +3384,13 @@ impl Settings {
         } else {
             "Paste your Tavily key (tvly-\u{2026})"
         };
-        if self.tkey.draw(ui, field, hint, blue, self.focus == Focus::TKey) {
+        if field_box(ui, &mut self.tkey, field, hint, self.focus == Focus::TKey) {
             self.focus = Focus::TKey;
             ui.fx.keyboard_focus = Some(true);
         }
         let can = !self.tkey.is_empty();
-        let style =
-            if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
-        if ui.pill_button(save, "Save", None, style) && can {
+        let style = if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(FAINT) };
+        if push(ui, save, "Save", None, style) && can {
             self.save_tkey();
             self.focus = Focus::None;
             ui.fx.keyboard_focus = Some(false);
@@ -2834,32 +3398,27 @@ impl Settings {
 
         let row = row_rect(body, 9);
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        if ui.pill_button(
-            Rect::new(row.x, row.y + 2.0, 200.0, row.h - 4.0),
-            "Get a free Tavily key",
-            Some(Icon::Link),
-            style,
-        ) {
+        if push(ui, Rect::new(row.x, row.y + 2.0, 200.0, row.h - 4.0), "Get a free Tavily key", Some(Icon::Link), style)
+        {
             shell_open("https://app.tavily.com");
         }
         if self.has_tkey
-            && ui.pill_button(
+            && push(
+                ui,
                 Rect::new(row.x + 208.0, row.y + 2.0, 180.0, row.h - 4.0),
                 "Remove Tavily key",
                 Some(Icon::Trash),
                 style,
             )
         {
-            dotenv::set_saved("TAVILY_API_KEY", "");
-            self.has_tkey = dotenv::get_saved_first("TAVILY_API_KEY").is_some();
-            self.say("Saved Tavily key removed", true);
+            self.ask_remove(SavedKey::Tavily);
         }
 
         let row = row_rect(body, 10);
         ui.p.text(
             "Siri searches the web with Tavily. When its free credits run out, gpt-oss-120b searches with Groq instead.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         toggle_row(
@@ -2873,11 +3432,10 @@ impl Settings {
         let row = row_rect(body, 12);
         ui.p.text(
             "Siri looks at your screen only when a question is about it, or when you press the screen button in the bar.",Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         // Cloudflare Workers AI: account ID and API token in one box
-        let cf_col = Color::hex(0xF6821F);
         let row = row_rect(body, 13);
         label(ui, row, "Cloudflare");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
@@ -2887,21 +3445,21 @@ impl Settings {
         } else {
             "Account ID, a space, then your API token"
         };
-        if self.cfkey.draw(ui, field, hint, cf_col, self.focus == Focus::CfKey) {
+        if field_box(ui, &mut self.cfkey, field, hint, self.focus == Focus::CfKey) {
             self.focus = Focus::CfKey;
             ui.fx.keyboard_focus = Some(true);
         }
         let can = !self.cfkey.is_empty();
-        let style =
-            if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
-        if ui.pill_button(save, "Save", None, style) && can {
+        let style = if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(FAINT) };
+        if push(ui, save, "Save", None, style) && can {
             self.save_cfkey();
             self.focus = Focus::None;
             ui.fx.keyboard_focus = Some(false);
         }
         let row = row_rect(body, 14);
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        if ui.pill_button(
+        if push(
+            ui,
             Rect::new(row.x, row.y + 2.0, 210.0, row.h - 4.0),
             "Open Cloudflare dashboard",
             Some(Icon::Link),
@@ -2910,41 +3468,37 @@ impl Settings {
             shell_open("https://dash.cloudflare.com/profile/api-tokens");
         }
         if self.has_cfkey
-            && ui.pill_button(
+            && push(
+                ui,
                 Rect::new(row.x + 218.0, row.y + 2.0, 190.0, row.h - 4.0),
                 "Remove Cloudflare key",
                 Some(Icon::Trash),
                 style,
             )
         {
-            dotenv::set_saved(dotenv::CF_ACCOUNT_VAR, "");
-            dotenv::set_saved(dotenv::CF_TOKEN_VAR, "");
-            self.has_cfkey = false;
-            self.say("Saved Cloudflare key removed", true);
+            self.ask_remove(SavedKey::Cloudflare);
         }
         let row = row_rect(body, 15);
         ui.p.text(
             "Free: 10,000 neurons a day. Siri asks Cloudflare (gpt-oss) when Groq is busy or used up.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         // OpenRouter: one key for its free model and a paid one
-        let or_col = Color::hex(0x6467F2);
         let row = row_rect(body, 16);
         label(ui, row, "OpenRouter key");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         let hint =
             if self.has_orkey { "Saved. Paste a new key to replace it" } else { "Paste your key (sk-or-\u{2026})" };
-        if self.orkey.draw(ui, field, hint, or_col, self.focus == Focus::OrKey) {
+        if field_box(ui, &mut self.orkey, field, hint, self.focus == Focus::OrKey) {
             self.focus = Focus::OrKey;
             ui.fx.keyboard_focus = Some(true);
         }
         let can = !self.orkey.is_empty();
-        let style =
-            if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
-        if ui.pill_button(save, "Save", None, style) && can {
+        let style = if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(FAINT) };
+        if push(ui, save, "Save", None, style) && can {
             self.save_orkey();
             self.focus = Focus::None;
             ui.fx.keyboard_focus = Some(false);
@@ -2953,11 +3507,11 @@ impl Settings {
         label(ui, row, "OpenRouter paid model");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
-        if self.ormodel.draw(ui, field, "anthropic/claude-haiku-5.5", or_col, self.focus == Focus::OrModel) {
+        if field_box(ui, &mut self.ormodel, field, "anthropic/claude-haiku-5.5", self.focus == Focus::OrModel) {
             self.focus = Focus::OrModel;
             ui.fx.keyboard_focus = Some(true);
         }
-        if ui.pill_button(save, "Save", None, ButtonStyle::inverted()) {
+        if push(ui, save, "Save", None, ButtonStyle::inverted()) {
             let v = self.ormodel.text().trim().to_string();
             if !v.is_empty() {
                 put(ui, "gemini", "or_model", toml_str(&v));
@@ -2968,31 +3522,26 @@ impl Settings {
         }
         let row = row_rect(body, 18);
         let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
-        if ui.pill_button(
-            Rect::new(row.x, row.y + 2.0, 200.0, row.h - 4.0),
-            "Get an OpenRouter key",
-            Some(Icon::Link),
-            style,
-        ) {
+        if push(ui, Rect::new(row.x, row.y + 2.0, 200.0, row.h - 4.0), "Get an OpenRouter key", Some(Icon::Link), style)
+        {
             shell_open("https://openrouter.ai/keys");
         }
         if self.has_orkey
-            && ui.pill_button(
+            && push(
+                ui,
                 Rect::new(row.x + 208.0, row.y + 2.0, 190.0, row.h - 4.0),
                 "Remove OpenRouter key",
                 Some(Icon::Trash),
                 style,
             )
         {
-            dotenv::set_saved(dotenv::OR_KEY_VAR, "");
-            self.has_orkey = false;
-            self.say("Saved OpenRouter key removed", true);
+            self.ask_remove(SavedKey::OpenRouter);
         }
         let row = row_rect(body, 19);
         ui.p.text(
             "OR free: Nemotron 3.5 Lightning ($0; 50 a day, 1,000 once you have bought $10 of credit). OR paid: spends your credit.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         // p591: Siri may run commands on the PC, each one only after Allow is pressed on it
@@ -3008,7 +3557,7 @@ impl Settings {
         ui.p.text(
             "Siri shows you each command first and runs it only when you press Allow.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         // p604: which orb Siri listens with
@@ -3024,7 +3573,7 @@ impl Settings {
         ui.p.text(
             "A glass ball half full of light; as you talk its surface rolls into a rainbow wave. Off: the classic orb.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
-            &TextStyle::new(11.5, palette::TEXT_FAINT),
+            &TextStyle::new(11.5, FAINT).wrap(),
         );
     }
 }

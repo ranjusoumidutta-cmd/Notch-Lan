@@ -180,6 +180,10 @@ struct Gpu {
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
     frost_in: Cell<bool>,
+    /// The frosted picture and the same with its bright light rolled off (Direct2D's own effects), and which is set now.
+    frosted_img: ID2D1Image,
+    toned_img: ID2D1Image,
+    tone_in: Cell<bool>,
     origin: (i32, i32),
     /// The live picture's buffer as Direct2D draws into it (made once: buffer 0 is always the one to draw into).
     target: ID2D1Bitmap1,
@@ -375,7 +379,7 @@ static TAHOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 pub fn set_tahoe(on: bool) {
     if TAHOE.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
         SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+        redo();
     }
 }
 
@@ -386,7 +390,7 @@ static ONE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Turns the one-pass shader on or off.
 pub fn set_one_pass(on: bool) {
     if ONE_PASS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
-        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+        redo();
     }
 }
 
@@ -399,7 +403,7 @@ static TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Turns lighter mode on or off.
 pub fn set_lite(on: bool) {
     if LITE.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
-        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+        redo();
     }
 }
 
@@ -520,14 +524,30 @@ pub fn set_window_look(hwnd: isize, look: Option<[f32; 3]>) {
     }
 }
 
+/// Windows' "Animation effects" are off: glass fades but nothing in it moves (no swell, no bend growing in, no light travelling
+/// with the pointer), whatever the settings above say.
+static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the glass whether Windows' animations are off.
+pub fn set_still(on: bool) {
+    STILL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn still() -> bool {
+    STILL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How much glass swells when it is pressed (1 = as designed, 0 = not at all).
 pub fn jelly() -> f32 {
+    if still() {
+        return 0.0;
+    }
     f32::from_bits(JELLY_K.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The highlights on the glass take their light from the pointer.
 pub fn light_follow() -> bool {
-    LIGHT_FOLLOW.load(std::sync::atomic::Ordering::Relaxed)
+    LIGHT_FOLLOW.load(std::sync::atomic::Ordering::Relaxed) && !still()
 }
 
 fn blur_k() -> f32 {
@@ -603,8 +623,10 @@ fn group_blur(hwnd: isize) -> f32 {
 
 /// How much of the refraction shows for a piece that is `op` of the way in (materialize: it grows in as the glass appears).
 fn mat_factor(op: f32) -> f32 {
-    if MATERIALIZE.load(std::sync::atomic::Ordering::Relaxed) {
-        op.clamp(0.0, 1.0).powf(0.6)
+    if MATERIALIZE.load(std::sync::atomic::Ordering::Relaxed) && !still() {
+        // (it starts softly and settles softly: before, it began at full speed, a jump in the first frame)
+        let t = op.clamp(0.0, 1.0).powf(0.6);
+        t * t * (3.0 - 2.0 * t)
     } else {
         1.0
     }
@@ -617,6 +639,24 @@ const FROST: f32 = 0.085;
 const FROST_SOFT: f32 = 8.0;
 /// How much detail is only grain (a plain wallpaper's, a video's): below it, no frost at all.
 const FROST_FLOOR: f32 = 0.10;
+
+/// Bright light behind the glass is turned down, only as far as its white words need over a white page or a bright sky:
+/// brightness up to `TONE_START` stays as it is, and white comes out at `TONE_WHITE` (big words and symbols then stand out
+/// more than 3 to 1; small words get the rest from the soft shade behind them, `Painter::shade`, and menus from their own
+/// dark). Dark and middling pictures behind keep their life: nothing is laid over them.
+const TONE_START: f32 = 0.25;
+const TONE_WHITE: f32 = 0.63;
+
+/// Whether bright light behind a piece is rolled off: the glass that carries words and symbols of its own (the Control
+/// Center, menus, the dock, the widgets, the pop-ups). The launcher darkens itself over a light screen already; the orbs'
+/// balls and the gaps between the buttons show what is behind them as it is.
+fn tone_on(style: u8) -> bool {
+    matches!(style & 15, 8 | 9)
+}
+
+fn tone() -> [f32; 4] {
+    crate::glassfx::tone_numbers(TONE_START, TONE_WHITE)
+}
 
 /// Whether a piece gets the frost: the clear look's glass (the Control Center, the dock, the widgets, the pop-ups).
 fn frost_on(style: u8) -> bool {
@@ -766,15 +806,30 @@ pub fn flush() {
 /// A shape was kept while it resized: draw again soon, so the exact one follows.
 static REDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Asks for that redraw. (The drawing thread sleeps until it is told: it used to look for this 20 times a second, for as
+/// long as the app ran.)
+fn redo() {
+    REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+    WAKE_CV.notify_one();
+}
+
 fn glass_redraw() {
+    let asked = || REDO.load(std::sync::atomic::Ordering::Relaxed);
     loop {
         {
             let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
-            while !*w && !REDO.load(std::sync::atomic::Ordering::Relaxed) {
-                w = match WAKE_CV.wait_timeout(w, std::time::Duration::from_millis(50)) {
-                    Ok(r) => r.0,
-                    Err(p) => p.into_inner().0,
-                };
+            if !*w && !asked() {
+                while !*w && !asked() {
+                    w = WAKE_CV.wait(w).unwrap_or_else(|p| p.into_inner());
+                }
+                // (only asked for by the way: a moment later, together with what else changes until then)
+                if !*w {
+                    w = match WAKE_CV.wait_timeout(w, std::time::Duration::from_millis(25)) {
+                        Ok(r) => r.0,
+                        Err(p) => p.into_inner().0,
+                    };
+                }
             }
             *w = false;
         }
@@ -1307,7 +1362,22 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         frosted.SetInputCount(2)?;
         frosted.SetInput(0, &output(&sum)?, true);
         frosted.SetInput(1, &frost_img, true);
-        fade.SetInput(0, &output(&frosted)?, true);
+        let frosted_img = output(&frosted)?;
+        fade.SetInput(0, &frosted_img, true);
+        // (without the one-pass shader: the light rolled off by a table, the same curve; only in the way of the glass that
+        // wants it)
+        let toned = dc.CreateEffect(&CLSID_D2D1TableTransfer)?;
+        {
+            let t = tone();
+            let table: Vec<u8> =
+                (0..=64).flat_map(|i| crate::glassfx::tone_at(&t, i as f32 / 64.0).to_le_bytes()).collect();
+            for i in [0u32, 2, 4] {
+                let _ = toned.SetValue(i, D2D1_PROPERTY_TYPE_BLOB, &table);
+            }
+            let _ = toned.SetValue(7, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes());
+        }
+        toned.SetInput(0, &frosted_img, true);
+        let toned_img = output(&toned)?;
         let out = output(&fade)?;
         // (the one-pass shader: the same picture from one small program on the graphics card, when this PC can make it)
         let one = crate::glassfx::make(&d2d, &dc).and_then(|fx| {
@@ -1365,6 +1435,9 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 frost_img,
                 no_frost,
                 frost_in: Cell::new(true),
+                frosted_img: frosted_img.clone(),
+                toned_img: toned_img.clone(),
+                tone_in: Cell::new(false),
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
@@ -1607,7 +1680,7 @@ pub fn glass_shot() -> Option<std::path::PathBuf> {
         }
     }
     SHOT_PAUSE.store(false, Relaxed);
-    REDO.store(true, Relaxed);
+    redo();
     let (w, h, px) = pic?;
     let dir = std::env::var_os("USERPROFILE")
         .map(|p| std::path::PathBuf::from(p).join("Pictures"))
@@ -1679,7 +1752,7 @@ static SEE_WIDGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub fn see_widgets(on: bool) {
     if SEE_WIDGETS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
         diag(format_args!("the widgets {} the glass's picture", if on { "come into" } else { "leave" }));
-        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+        redo();
     }
 }
 
@@ -1689,7 +1762,7 @@ static GLASS_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Turns the live glass on or off for everything but the desktop widgets.
 pub fn set_glass_all(on: bool) {
     if GLASS_ALL.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
-        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+        redo();
     }
 }
 
@@ -1748,7 +1821,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 8], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 9], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -1864,7 +1937,7 @@ struct Geo {
     /// p604: how many times smaller than the screen it is drawn
     d: f32,
     crop: usize,
-    nums: [f32; 8],
+    nums: [f32; 9],
     hwnd: isize,
     /// p558: which time it was put where it is
     gen: u32,
@@ -1984,7 +2057,7 @@ fn draw_in(
             // p601: only zooming: the shape it has, stretched (the exact one is made once it holds still)
             let zoom = p.maps.as_ref().and_then(|m| zoom_of(m, &key, &p.shape, p.style));
             if zoom.is_some() {
-                REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+                redo();
             }
             // (while it resizes, the shape is kept for 45 ms before it is made again: only the size differs, and making it
             // is costly; the exact shape follows a moment after it settles)
@@ -1993,7 +2066,7 @@ fn draw_in(
                     m.key != key && m.key[3..] == key[3..] && m.made.elapsed() < std::time::Duration::from_millis(45)
                 });
             if recent {
-                REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+                redo();
             }
             if !recent && p.maps.as_ref().map_or(true, |m| m.key != key) {
                 p.maps = None;
@@ -2035,6 +2108,7 @@ fn draw_in(
                 bottom: (s1.3 - s0.1) / (d * z.1),
             };
             let frost = f32::from(u8::from(frost_on(p.style)));
+            let tone = f32::from(u8::from(tone_on(p.style)));
             // (a piece with a look of its own: its tint and saturation; else the settings')
             let (t_hue, t_k, t_sat) = match looks.iter().find(|e| e.0 == p.hwnd) {
                 Some(e) => (e.1[0], e.1[1], e.1[2]),
@@ -2058,7 +2132,7 @@ fn draw_in(
                 d,
                 z,
                 crop: m.crop.as_raw() as usize,
-                nums: [m.blur * group_blur(p.hwnd), t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
+                nums: [m.blur * group_blur(p.hwnd), t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow, tone],
                 hwnd: p.hwnd,
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
@@ -2227,7 +2301,7 @@ fn draw_in(
             }
             let single = geo.len() == 1;
             let job = |g: &Geo| {
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow] = g.nums;
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_tone] = g.nums;
                 let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
                 let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
                 // (the light blur under a fading piece is never stronger than the piece's own)
@@ -2247,6 +2321,15 @@ fn draw_in(
                         fx.SetInput(2, src, true);
                     }
                     gpu.frost_in.set(want);
+                }
+                // (bright light behind it rolled off, or not)
+                let want = m_tone > 0.5;
+                if gpu.tone_in.get() != want {
+                    gpu.fade.SetInput(0, if want { &gpu.toned_img } else { &gpu.frosted_img }, true);
+                    if let Some((fx, _)) = gpu.one.as_ref() {
+                        crate::glassfx::set_tone_on(fx, want.then(tone));
+                    }
+                    gpu.tone_in.set(want);
                 }
                 let mk = mat_factor(m_op);
                 for (ch, b) in gpu.bends.iter().enumerate() {
@@ -2379,7 +2462,7 @@ fn draw_in(
                 Drawn { pieces: pieces_now, looks: set, back: dirty, front: Some(Vec::new()) }
             } else {
                 // (not shown yet, the graphics card was busy: the buffer keeps the newest picture, and it is shown in a moment)
-                REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+                redo();
                 Drawn {
                     pieces: pieces_now,
                     looks: set,
@@ -2902,7 +2985,7 @@ unsafe extern "system" fn display_settled(_h: HWND, _m: u32, _id: usize, _t: u32
             stop_capture();
         }
     }
-    REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    redo();
     DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     flush();
 }
@@ -3509,7 +3592,7 @@ unsafe extern "system" fn st_scan(_h: HWND, _m: u32, _id: usize, _t: u32) {
                 }
             }
             b.order = want;
-            REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+            redo();
         }
     }
     // (closed outside the locks)
