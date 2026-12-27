@@ -550,7 +550,11 @@ impl Module for Media {
                 // the Alcove page only moves the ring and the clock, so 10 frames a second do (the cover
                 // flip and the lyrics ask for their own frames)
                 let calm = self.page_view && self.flip().is_none() && self.ly_at.elapsed() > Duration::from_millis(700);
-                return Some(Instant::now() + Duration::from_millis(if calm { 100 } else { 40 }));
+                // (p612: the page itself asks for its 30 slow frames a second while it plays; these came on top)
+                let calm_ms = if crate::anim::still() { 250 } else { 1000 };
+                let tick = Instant::now() + Duration::from_millis(if calm { calm_ms } else { 40 });
+                // (a change that waits to settle is not kept waiting)
+                return Some(self.pending.as_ref().map_or(tick, |(t, _)| (*t + SETTLE).max(Instant::now()).min(tick)));
             }
             if self.snap.playing {
                 return Some(Instant::now() + Duration::from_millis(500));
@@ -701,7 +705,7 @@ impl Module for Media {
         let ac = self.accent();
         let bc = ty + line * 0.5;
         for i in 0..4 {
-            let h = if playing {
+            let h = if playing && !crate::anim::still() {
                 4.0 + 10.0 * (0.5 + 0.5 * (t * (4.0 + i as f32 * 1.7) + i as f32 * 2.0).sin())
             } else {
                 4.0
@@ -713,18 +717,11 @@ impl Module for Media {
         let yb = row1.bottom() + 14.0;
         let lw = 36.0;
         let bar = Rect::new(col.x + lw + 4.0, yb - 3.0, (col.w - 2.0 * (lw + 4.0)).max(20.0), 6.0);
-        let frac = if dur > 0.0 { (pos / dur) as f32 } else { 0.0 };
         let hit = bar.inset_xy(-4.0, -9.0);
-        let hover = self.snap.can_seek && dur > 0.0 && ui.hovered(hit);
+        let pos = self.scrub(ui, bar, hit, pos, dur);
+        let frac = if dur > 0.0 { (pos / dur) as f32 } else { 0.0 };
+        let hover = self.snap.can_seek && dur > 0.0 && (ui.hovered(hit) || ui.drag_along(bar, hit).is_some());
         ui.scrubber(bar, frac, hover);
-        if self.snap.can_seek && dur > 0.0 {
-            if let Some(f) = ui.clicked_at(hit) {
-                let target = f as f64 * dur;
-                self.snap.position = target;
-                self.stamp = Instant::now();
-                self.send(Cmd::Seek(target));
-            }
-        }
         if dur > 0.0 {
             let ts = TextStyle::new(11.0, palette::TEXT_FAINT).display();
             ui.p.text(&format_duration(pos), Rect::new(col.x, yb - 7.0, lw, 14.0), &ts);
@@ -776,7 +773,7 @@ impl Module for Media {
             self.draw_lyrics(ui, Rect::new(lx + 28.0 * (1.0 - kl), r.y, (r.right() - lx).max(60.0), r.h), pos);
             ui.p.alpha = a0;
         }
-        if playing {
+        if playing && !crate::anim::still() {
             // the times and the line move on by themselves
             ui.animate_slow();
         }
@@ -855,18 +852,11 @@ impl Module for Media {
         let pos = self.position();
         let dur = self.snap.duration;
         let bar = Rect::new(col.x + 4.0, bar_y, col.w - 8.0, 6.0);
-        let frac = if dur > 0.0 { (pos / dur) as f32 } else { 0.0 };
         let hit = bar.inset_xy(-4.0, -9.0);
-        let hover = self.snap.can_seek && dur > 0.0 && ui.hovered(hit);
+        let pos = self.scrub(ui, bar, hit, pos, dur);
+        let frac = if dur > 0.0 { (pos / dur) as f32 } else { 0.0 };
+        let hover = self.snap.can_seek && dur > 0.0 && (ui.hovered(hit) || ui.drag_along(bar, hit).is_some());
         ui.scrubber(bar, frac, hover);
-        if self.snap.can_seek && dur > 0.0 {
-            if let Some(f) = ui.clicked_at(hit) {
-                let target = f as f64 * dur;
-                self.snap.position = target;
-                self.stamp = Instant::now();
-                self.send(Cmd::Seek(target));
-            }
-        }
         // transport row: times on the sides, controls in the middle (below the scrubber)
         let cy = col.bottom() - 17.0;
         if dur > 0.0 {
@@ -934,6 +924,31 @@ fn draw_heart(ui: &mut Ui, r: Rect, c: Color) {
 // ---------------------------------------------------------------------------
 
 impl Media {
+    /// p612: the line of the song is taken hold of and dragged: it and the times follow the pointer (also when that
+    /// strays off it), and the song goes there when it is let go. Returns the place to show.
+    fn scrub(&mut self, ui: &mut Ui, bar: Rect, hit: Rect, pos: f64, dur: f64) -> f64 {
+        if !self.snap.can_seek || dur <= 0.0 {
+            return pos;
+        }
+        if let Some(f) = ui.drag_along(bar, hit) {
+            ui.hot = true;
+            ui.scrub_set(bar, f);
+            return f as f64 * dur;
+        }
+        match ui.input.click {
+            Some((press, let_go)) if ui.interactive && hit.contains(press.0, press.1) => {
+                let f = ((let_go.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                ui.scrub_set(bar, f);
+                let target = f as f64 * dur;
+                self.snap.position = target;
+                self.stamp = Instant::now();
+                self.send(Cmd::Seek(target));
+                target
+            }
+            _ => pos,
+        }
+    }
+
     /// Two lines of the song: the one being sung and the next, scrolling up as it moves on.
     fn draw_lyrics(&mut self, ui: &mut Ui, area: Rect, pos: f64) {
         let idx = self.lyrics.partition_point(|(t, _)| *t <= pos + 0.25).saturating_sub(1);

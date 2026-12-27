@@ -48,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::widgets::scroll;
 use crate::gfx::{Icon, ImageData, TextStyle};
+use crate::popmenu::Item;
 use crate::ui::{ButtonStyle, Ui};
 use crate::util::{palette, truncate_chars, Color, Rect};
 
@@ -98,12 +99,30 @@ pub fn fb_at(x: f32, y: f32) -> Option<usize> {
 pub fn fb_menu(owner: HWND, idx: usize) {
     let Some(f) = FALLBACK.lock().ok().and_then(|f| f.get(idx).cloned()) else { return };
     let name = if f.tip.trim().is_empty() { f.name.clone() } else { f.tip.trim().to_string() };
-    let cmd = unsafe {
+    // p612: the app's own glass menu; Windows' plain one only if that cannot be shown
+    let items = vec![
+        Item::row(1, &format!("Open {name}"), Icon::Plus),
+        Item::row(2, "Close Its Windows", Icon::Minus),
+        Item::gap(),
+        Item::row(3, "End Task", Icon::Close).red(),
+    ];
+    let cmd = crate::popmenu::track(items).map_or_else(|| plain_menu(owner, &name), |c| c as i32);
+    match cmd {
+        1 => open_fb(&f),
+        2 => close_fb(&f),
+        3 => end_fb(&f),
+        _ => {}
+    }
+}
+
+/// The same menu as Windows draws one.
+fn plain_menu(owner: HWND, name: &str) -> i32 {
+    unsafe {
         let menu = CreatePopupMenu().unwrap_or_default();
         for (id, text) in [
             (1usize, format!("Open {}", name.replace('&', "&&"))),
-            (2, "Close its windows".to_string()),
-            (3, "End task".to_string()),
+            (2, "Close Its Windows".to_string()),
+            (3, "End Task".to_string()),
         ] {
             let t: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
             let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(t.as_ptr()));
@@ -116,12 +135,6 @@ pub fn fb_menu(owner: HWND, idx: usize) {
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         c.0
-    };
-    match cmd {
-        1 => open_fb(&f),
-        2 => close_fb(&f),
-        3 => end_fb(&f),
-        _ => {}
     }
 }
 
@@ -686,7 +699,7 @@ impl TrayList {
         let cols = (((area.w + GAP) / (TILE + GAP)).floor() as usize).max(1);
         let rows = all.len().div_ceil(cols);
         let content_h = if rows == 0 { 0.0 } else { rows as f32 * (TILE + GAP) - GAP };
-        scroll(ui, area, &mut self.off, content_h);
+        let off = scroll(ui, area, &mut self.off, content_h);
 
         let mut note: Option<String> = None;
         let mut hits: Vec<Rect> = Vec::new();
@@ -700,7 +713,7 @@ impl TrayList {
             for (k, t) in all.iter().enumerate() {
                 let tile = Rect::new(
                     x0 + (k % cols) as f32 * (TILE + GAP),
-                    area.y + (k / cols) as f32 * (TILE + GAP) - self.off,
+                    area.y + (k / cols) as f32 * (TILE + GAP) - off,
                     TILE,
                     TILE,
                 );
@@ -728,8 +741,9 @@ impl TrayList {
                     Tile::Reg(f) => f.img.as_ref(),
                 };
                 if let Some(img) = img_of {
-                    let pad = 9.0 + press * 2.0;
-                    ui.p.image(img, tile.inset(pad), 0.0, 1.0);
+                    let was = ui.press_begin(tile, press);
+                    ui.p.image(img, tile.inset(9.0), 0.0, 1.0);
+                    ui.press_end(was);
                 }
                 if ui.clicked(tile) {
                     match t {

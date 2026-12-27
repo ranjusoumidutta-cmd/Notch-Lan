@@ -3,7 +3,7 @@
 //! Notes are short single-line texts kept in `%APPDATA%\DynamicNotch\notes.txt`
 //! (one per line, newest first). Click a note to copy it.
 
-use super::widgets::{scroll, TextField};
+use super::widgets::{row_id, scroll, Rows, TextField};
 use super::{CardSize, Cx, Key, Module, ModuleId, Peek};
 use crate::gfx::{Icon, TextStyle};
 use crate::sys::clip;
@@ -21,11 +21,21 @@ pub struct Notes {
     input: TextField,
     hwnd: SendHwnd,
     scroll: f32,
+    rows: Rows,
+    /// p612: a note that was thrown away, for a moment (it was gone for good).
+    undo: super::Undo<(usize, String)>,
 }
 
 impl Notes {
     pub fn new() -> Self {
-        Self { items: Vec::new(), input: TextField::new(300), hwnd: SendHwnd(0), scroll: 0.0 }
+        Self {
+            items: Vec::new(),
+            input: TextField::new(300),
+            hwnd: SendHwnd(0),
+            scroll: 0.0,
+            rows: Rows::default(),
+            undo: super::Undo::new(),
+        }
     }
 
     fn path() -> std::path::PathBuf {
@@ -69,6 +79,14 @@ impl Module for Notes {
     fn start(&mut self, cx: &mut Cx) {
         self.hwnd = cx.hwnd;
         self.load();
+    }
+
+    fn next_tick(&self) -> Option<std::time::Instant> {
+        self.undo.until()
+    }
+
+    fn on_tick(&mut self, cx: &mut Cx) {
+        self.undo.expire(cx.now);
     }
 
     fn glance(&self) -> Option<(Icon, String)> {
@@ -123,12 +141,22 @@ impl Module for Notes {
         let can = !self.input.is_empty();
         let style =
             if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
-        let pressed = if al {
-            crate::alcove::chip(ui, add, "Add", Some(Icon::Plus), can)
-        } else {
-            ui.pill_button(add, "Add", Some(Icon::Plus), style)
+        // just after a note was thrown away "Undo" stands where "Add" does (unless one is being written)
+        let undo = !can && self.undo.offered(ui.now);
+        let pressed = match (undo, al) {
+            (true, true) => crate::alcove::chip(ui, add, "Undo", None, false),
+            (true, false) => super::undo_pill(ui, add),
+            (false, true) => crate::alcove::chip(ui, add, "Add", Some(Icon::Plus), can),
+            (false, false) => ui.pill_button(add, "Add", Some(Icon::Plus), style),
         };
-        if pressed && can {
+        if pressed && undo {
+            for (i, t) in self.undo.take(ui.now) {
+                self.items.insert(i.min(self.items.len()), t);
+            }
+            self.items.truncate(MAX_NOTES);
+            self.save();
+            ui.fx.layout_changed = true;
+        } else if pressed && can {
             self.add();
             ui.fx.layout_changed = true;
         }
@@ -142,15 +170,20 @@ impl Module for Notes {
             }
             return;
         }
-        scroll(ui, area, &mut self.scroll, self.items.len() as f32 * ROW_H);
+        let off = scroll(ui, area, &mut self.scroll, self.items.len() as f32 * ROW_H);
+        let items = &self.items;
+        self.rows.place(ui, items.len(), ROW_H, |i| row_id(&items[i]));
         ui.p.push_clip(area);
+        let base = ui.p.alpha;
         let mut delete: Option<usize> = None;
         let mut copied: Option<String> = None;
         for (i, n) in self.items.iter().enumerate() {
-            let row = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H - 6.0);
+            let (y, shows) = self.rows.at(i);
+            let row = Rect::new(area.x, area.y + y - off, area.w, ROW_H - 6.0);
             if row.bottom() < area.y || row.y > area.bottom() {
                 continue;
             }
+            ui.p.alpha = base * shows;
             let trash = Rect::new(row.right() - 30.0, row.cy() - 12.0, 24.0, 24.0);
             let body = Rect::new(row.x, row.y, row.w - 36.0, row.h);
             let hit = if al {
@@ -171,10 +204,13 @@ impl Module for Notes {
                 delete = Some(i);
             }
         }
+        ui.p.alpha = base;
         ui.p.pop_clip();
         if let Some(i) = delete {
-            self.items.remove(i);
+            let gone = self.items.remove(i);
+            self.undo.keep(ui.now, vec![(i, gone)]);
             self.save();
+            ui.animate();
         }
         if let Some(t) = copied {
             clip::set_text(self.hwnd.hwnd(), &t);

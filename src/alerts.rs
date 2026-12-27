@@ -59,9 +59,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
-use crate::anim::lerp;
+use crate::anim::{lerp, Spring};
 use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle, WORDS_BLUE, WORDS_BLUE_HELD, WORDS_BLUE_LIT};
 use crate::host::Host;
+use crate::motion::{Scroll, LEAVE, QUICK, SMOOTH};
 use crate::util::{Color, Rect};
 
 pub(crate) mod plan;
@@ -72,7 +73,6 @@ const DLG_START: u32 = 0x0010;
 const DLG_END: u32 = 0x0011;
 /// p577: a window appeared (Windows' own number)
 const SHOWN: u32 = 0x8002;
-const T_ANIM: usize = 1;
 const T_WATCH: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -174,9 +174,8 @@ struct Alert {
     focus0: isize,
     front: bool,
     letters: bool,
-    /// the words scrolled (dips), and where to
-    scroll: f32,
-    scroll_to: f32,
+    /// the words scrolled (dips)
+    scroll: Scroll,
     /// the box's words changed: they are read again at the next look
     stale: bool,
     /// Windows' notices about this box while it is open
@@ -190,49 +189,67 @@ struct Alert {
 
 /// p605: an alert's coming and going: it fades in as it grows the last bit to its size, and fades out where it is. It can
 /// turn round at any moment without a jump. With Windows' animations off it only fades.
+/// p612: on springs that go by the screen's own frames, in the app's one pace (`motion`): no frame is uneven, and it keeps
+/// its speed when it turns round.
 pub(crate) struct Motion {
-    born: Instant,
-    /// when it began to go, and how it looked then
-    left: Option<(Instant, f32, f32)>,
+    /// how solid it is (0 - 1), and its size (1: its own)
+    a: Spring,
+    s: Spring,
+    going: bool,
     still: bool,
 }
 
 impl Motion {
     pub(crate) fn new() -> Self {
-        Self { born: Instant::now(), left: None, still: !crate::winset::animations() }
+        let mut m = Self {
+            a: Spring::unit(0.0, QUICK.0, QUICK.1),
+            s: Spring::unit(1.0, SMOOTH.0, SMOOTH.1),
+            going: false,
+            still: !crate::winset::animations(),
+        };
+        m.start();
+        m
     }
     /// It comes in from now (what was made ready before it shows takes nothing from it).
     pub(crate) fn start(&mut self) {
-        self.born = Instant::now();
+        self.going = false;
+        self.a.snap(0.0);
+        self.s.snap(if self.still { 1.0 } else { 0.94 });
+        self.a.set_params(QUICK.0, QUICK.1);
+        self.s.set_params(SMOOTH.0, SMOOTH.1);
+        self.a.set_target(1.0);
+        self.s.set_target(1.0);
     }
     pub(crate) fn leave(&mut self) {
-        if self.left.is_none() {
-            let (a, s, _) = self.now();
-            self.left = Some((Instant::now(), a, s));
+        if !self.going {
+            self.going = true;
+            self.a.set_params(LEAVE.0, LEAVE.1);
+            self.s.set_params(LEAVE.0, LEAVE.1);
+            self.a.set_target(0.0);
+            // (a hair smaller as it goes, from whatever size it has: one that has barely come does not grow on its way out)
+            let to = (self.s.value - 0.025).max(0.94);
+            self.s.set_target(if self.still { 1.0 } else { to });
         }
     }
     pub(crate) fn leaving(&self) -> bool {
-        self.left.is_some()
+        self.going
     }
     /// How solid it is (0 - 1), its size (1: its own), and whether it still moves.
     pub(crate) fn now(&self) -> (f32, f32, bool) {
-        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
-        if let Some((at, a, s)) = self.left {
-            let t = (at.elapsed().as_secs_f32() / if self.still { 0.12 } else { 0.18 }).min(1.0);
-            let e = smooth(t);
-            return (a * (1.0 - e), if self.still { 1.0 } else { lerp(s, s * 0.975, e) }, t < 1.0);
+        let gone = self.going && self.a.value <= 0.0;
+        let moving = !gone && (self.a.value != self.a.target || self.s.value != self.s.target);
+        (self.a.value.clamp(0.0, 1.0), self.s.value, moving)
+    }
+    /// One frame. True while it still moves.
+    pub(crate) fn step(&mut self, dt: f32) -> bool {
+        self.a.step(dt);
+        self.s.step(dt);
+        // (the last hundredth is not seen: what goes is gone then)
+        if self.going && self.a.value < 0.01 {
+            self.a.snap(0.0);
+            self.s.finish();
         }
-        let t = self.born.elapsed().as_secs_f32();
-        if self.still {
-            return (smooth((t / 0.12).min(1.0)), 1.0, t < 0.12);
-        }
-        // (a spring that does not run past its mark)
-        let w = std::f32::consts::TAU / 0.32;
-        let far = (1.0 + w * t) * (-w * t).exp();
-        if far < 0.004 && t > 0.16 {
-            return (1.0, 1.0, false);
-        }
-        (smooth((t / 0.16).min(1.0)), 1.0 - 0.06 * far, true)
+        self.now().2
     }
 }
 
@@ -249,9 +266,12 @@ impl Look {
     /// `dt` seconds nearer to `to`; true while it still moves.
     pub(crate) fn step(&mut self, to: Look, dt: f32) -> bool {
         let mut moving = false;
+        // (p612: what answers the hand is there at once and goes softly, as everywhere in the app)
+        let tau = |v: f32, t: f32, up: f32, down: f32| if t > v { up } else { down };
+        let (lit, held) = (tau(self.lit, to.lit, 0.018, 0.06), tau(self.held, to.held, 0.016, 0.055));
         for (v, t, tau) in [
-            (&mut self.lit, to.lit, 0.045),
-            (&mut self.held, to.held, 0.03),
+            (&mut self.lit, to.lit, lit),
+            (&mut self.held, to.held, held),
             (&mut self.main, to.main, 0.06),
             (&mut self.ring, to.ring, 0.04),
         ] {
@@ -314,6 +334,9 @@ pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bo
     if !on {
         p.alpha *= 0.40;
     }
+    // p612: held down, it gives a little (nothing grows or shrinks with Windows' animations off)
+    let give = if crate::anim::still() { 1.0 } else { crate::motion::press_scale(r.w.max(r.h), k.held) };
+    let local = p.push_scale(give, r.cx(), r.cy());
     let rad = (r.h * 0.5).min(plan::BTN_H * 0.5);
     let plain = |a: f32| if dark { Color::white(a) } else { Color::black(a) };
     let (rest, lit, held) = if dark { (0.09, 0.04, 0.05) } else { (0.08, 0.04, 0.05) };
@@ -345,6 +368,7 @@ pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bo
     } else {
         p.text(label, r, &st);
     }
+    p.pop_local(local);
     p.alpha = was;
 }
 
@@ -1268,8 +1292,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         focus0: focus_in(oh).map_or(0, |f| f.0 as isize),
         front: true,
         letters: false,
-        scroll: 0.0,
-        scroll_to: 0.0,
+        scroll: Scroll::new(),
         stale: false,
         hooks: watch_box(oh),
         task: task.is_some(),
@@ -1412,8 +1435,7 @@ impl Alert {
         }
         self.w = self.plan.w + 2.0 * MARGIN;
         self.h = self.plan.h + 2.0 * MARGIN;
-        self.scroll_to = self.scroll_to.clamp(0.0, self.room());
-        self.scroll = self.scroll.clamp(0.0, self.room());
+        self.scroll.fit(self.room());
     }
 
     /// How far the words can scroll.
@@ -1466,9 +1488,7 @@ impl Alert {
         if !self.ticking {
             self.ticking = true;
             self.last = Instant::now();
-            unsafe {
-                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-            }
+            crate::pacer::beat(self.hwnd);
         }
     }
 
@@ -1618,6 +1638,7 @@ impl Alert {
             }
             // the words: from the leading edge, the title bold, the rest under it
             let view = plan.view.translate(card.x, card.y);
+            let scroll = scroll.at(view.h);
             let clip = room > 0.5;
             if clip {
                 p.push_clip(view.inset_xy(-2.0, 0.0));
@@ -1634,17 +1655,18 @@ impl Alert {
                 if *orig_ex & RTL != 0 {
                     st = st.right();
                 }
-                p.text(t, r.translate(view.x, view.y - *scroll), &st);
+                p.text(t, r.translate(view.x, view.y - scroll), &st);
             }
             if clip {
                 p.pop_clip();
                 // (words go under a fine line where there are more of them, and a scroll bar says how far)
                 let line = if dark { Color::white(0.14) } else { Color::black(0.12) };
                 let more = |d: f32| line.alpha((d / 12.0).clamp(0.0, 1.0));
-                p.fill_rect(Rect::new(card.x, view.y - 0.5, card.w, 1.0), more(*scroll));
-                p.fill_rect(Rect::new(card.x, view.bottom() - 0.5, card.w, 1.0), more(room - *scroll));
+                p.fill_rect(Rect::new(card.x, view.y - 0.5, card.w, 1.0), more(scroll));
+                p.fill_rect(Rect::new(card.x, view.bottom() - 0.5, card.w, 1.0), more(room - scroll));
                 let bh = (view.h * view.h / plan.text_h).max(28.0);
-                let bar = Rect::new(card.right() - 9.0, view.y + (view.h - bh) * (*scroll / room), 5.0, bh);
+                let along = (scroll / room).clamp(0.0, 1.0);
+                let bar = Rect::new(card.right() - 9.0, view.y + (view.h - bh) * along, 5.0, bh);
                 p.fill_rounded(bar, bar.w * 0.5, if dark { Color::white(0.50) } else { Color::black(0.50) });
             }
             for (i, b) in btns.iter().enumerate() {
@@ -1725,7 +1747,8 @@ impl Alert {
     fn after_press(&mut self, at: Instant, i: usize, again: bool) -> bool {
         let oh = HWND(self.orig as _);
         if !unsafe { IsWindow(Some(oh)).as_bool() && IsWindowVisible(oh).as_bool() } {
-            return !self.motion.now().2;
+            // (it goes once it has faded out, at the latest after a second: the screen may be asleep)
+            return !self.motion.now().2 || at.elapsed().as_millis() > 1000;
         }
         let ms = at.elapsed().as_millis();
         if self.task {
@@ -1828,26 +1851,24 @@ impl Alert {
                 }
                 ok
             }
-            WM_TIMER if wp.0 == T_ANIM => {
-                let dt = self.last.elapsed().as_secs_f32().min(0.1);
-                self.last = Instant::now();
-                let (_, _, mut moving) = self.motion.now();
+            crate::window::WM_APP_FRAME => {
+                if !self.ticking {
+                    return (ok.0, false);
+                }
+                let now = crate::pacer::now();
+                let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+                self.last = now;
+                let mut moving = self.motion.step(dt);
                 for i in 0..self.looks.len() {
                     let to = self.look(i);
                     moving |= self.looks[i].step(to, dt);
                 }
-                if (self.scroll_to - self.scroll).abs() > 0.3 {
-                    self.scroll = lerp(self.scroll_to, self.scroll, (-dt / 0.06).exp());
-                    moving = true;
-                } else {
-                    self.scroll = self.scroll_to;
-                }
+                moving |= self.scroll.step(dt);
                 self.draw(gfx);
+                crate::pacer::drawn(self.hwnd);
                 if !moving {
                     self.ticking = false;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_ANIM);
-                    }
+                    crate::pacer::rest(self.hwnd);
                     if self.motion.leaving() {
                         let Some((at, i, again)) = self.pressed else { return (ok.0, true) };
                         if self.after_press(at, i, again) {
@@ -1947,11 +1968,11 @@ impl Alert {
             }
             WM_MOUSEWHEEL => {
                 let d = (wp.0 >> 16) as u16 as i16 as f32;
-                self.scroll_to = (self.scroll_to - d / 120.0 * 48.0).clamp(0.0, self.room());
-                if !crate::winset::animations() {
-                    self.scroll = self.scroll_to;
+                let room = self.room();
+                if room > 0.5 {
+                    self.scroll.turn(-d / 120.0 * 48.0, d % 120.0 != 0.0, room);
+                    self.tick();
                 }
-                self.tick();
                 ok
             }
             // (the screen's scale changed, or the box is on another screen)
@@ -1998,6 +2019,7 @@ fn underline(p: &mut Painter, r: Rect, b: &Btn, white: bool) {
 
 impl Drop for Alert {
     fn drop(&mut self) {
+        crate::pacer::rest(self.hwnd);
         for h in self.hooks {
             if h != 0 {
                 unsafe {

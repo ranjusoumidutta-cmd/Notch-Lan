@@ -4,6 +4,9 @@
 //! A quick tap of the keys goes straight to the app before, with nothing shown. Keys with nothing to hold (an F key) leave
 //! it open with the keyboard: Tab or the arrows, Enter opens the app, Esc puts it away.
 //!
+//! p612: while it is open, as on a Mac: Q quits the chosen app (it is asked politely: it may still ask to save), H or M
+//! minimises its windows and pressed again brings them back.
+//!
 //! The icons are the dock's own pictures (its dock-icons folder) and, where it has none, the ones the launcher shows. They
 //! are looked up on a helper thread the first time and kept, so the switcher never waits for them.
 //!
@@ -27,14 +30,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
+use crate::anim::{lerp, Spring};
 use crate::gfx::{Gfx, Icon, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
+use crate::motion::{Scroll, LEAVE, QUICK, SMOOTH};
 use crate::quick::Rest;
 use crate::switcher::Win;
 use crate::util::{Color, Rect, SendHwnd};
 
 const CLASS: PCWSTR = w!("DynamicNotch.AppSwitch");
-const T_ANIM: usize = 1;
 const T_ALT: usize = 2;
 /// The helper thread found icons.
 const WM_ICONS: u32 = WM_APP + 0x51;
@@ -42,8 +46,9 @@ const WM_ICONS: u32 = WM_APP + 0x51;
 const M: f32 = 26.0;
 /// The icons, the space between them, the glass's padding and its corner (dips).
 const ICON: f32 = 84.0;
-/// The smallest the icons get when there are very many apps (still easy to hit).
-const ICON_MIN: f32 = 24.0;
+/// The smallest the icons get when there are very many apps (p612: still easy to know and to hit; a row that does not fit
+/// even so scrolls along with the outline).
+const ICON_MIN: f32 = 52.0;
 /// The row's size when no app is open: room for the words.
 const EMPTY_W: f32 = 260.0;
 const EMPTY_H: f32 = 76.0;
@@ -52,9 +57,41 @@ const PADX: f32 = 26.0;
 const PADY: f32 = 22.0;
 const NAME_H: f32 = 22.0;
 const RAD: f32 = 34.0;
-/// How long it takes to show, and to fade away (seconds).
-const IN_S: f32 = 0.09;
-const OUT_S: f32 = 0.18;
+/// p612: the keys held this long show it (ms); let go sooner, the app before comes up with nothing shown.
+const TAP_MS: u128 = 80;
+/// How long an app that was asked to quit looks as if it were going (seconds): one that asks to save first stays.
+const ASK_S: f32 = 4.0;
+/// The keys it answers while the modifiers are held, and what each does.
+const HELD: [(VIRTUAL_KEY, Do); 6] = [
+    (VK_LEFT, Do::Step(-1)),
+    (VK_RIGHT, Do::Step(1)),
+    (VK_ESCAPE, Do::Close),
+    (VK_Q, Do::Quit),
+    (VK_H, Do::Hide),
+    (VK_M, Do::Hide),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Do {
+    Step(i32),
+    Close,
+    Quit,
+    Hide,
+}
+
+/// p612: how an app's icon stands in the row: where it is (dips from the first one's place), and how solid.
+struct Cell {
+    x: Spring,
+    a: Spring,
+    /// it was asked to quit, then
+    ask: Option<Instant>,
+}
+
+impl Cell {
+    fn at(x: f32) -> Self {
+        Self { x: Spring::new(x, SMOOTH.0, SMOOTH.1), a: Spring::unit(1.0, QUICK.0, QUICK.1), ask: None }
+    }
+}
 
 /// Icons the helper thread found, waiting to be taken: the program's file, its picture.
 static FOUND: Mutex<Vec<(String, Option<ImageData>)>> = Mutex::new(Vec::new());
@@ -72,13 +109,34 @@ pub struct AppSwitch {
     /// Each program's picture (kept between openings).
     icons: HashMap<String, Option<ImageData>>,
     asked: std::collections::HashSet<String>,
-    /// The icon size this time (smaller when there are many apps) and how many fit.
+    /// The icon size this time (smaller when there are many apps), and how wide the glass may be.
     icon: f32,
+    room: f32,
     shown: bool,
     closing: bool,
-    /// How much of it shows (0 to 1), and when that last moved: it turns round from where it is.
-    level: f32,
+    /// p612: the keys went down then and it does not show yet (a quick tap never shows it).
+    waiting: Option<Instant>,
+    /// How much of it shows (0 to 1): it turns round from where it is.
+    level: Spring,
     last: Instant,
+    /// Frames are coming.
+    ticking: bool,
+    /// p612: the icons' places (one for each of `wins`), those that are going (their picture, place and how solid), the
+    /// outline's place, the glass's width, a press on an icon (and which), and how far a long row is scrolled.
+    cells: Vec<Cell>,
+    going: Vec<(String, f32, Spring)>,
+    ring: Spring,
+    wide: Spring,
+    held: Spring,
+    held_at: usize,
+    scroll: Scroll,
+    /// The window's size (dips): the glass is in its middle, and may get narrower.
+    size: (f32, f32),
+    /// The windows each app had minimised here (they come back together).
+    hid: HashMap<String, Vec<isize>>,
+    /// Which of the keys (`HELD`) Windows keeps from the app in front, and looks at the clock so far.
+    taken: [bool; HELD.len()],
+    looks: u32,
     /// Windows' animations are off: it only fades.
     still: bool,
     /// The keys that hold it open (`lowkeys`' bits; 0: none, it stays open with the keyboard).
@@ -88,8 +146,8 @@ pub struct AppSwitch {
     rest: Rest,
     /// Where each icon is (dips), for the pointer.
     slots: Vec<Rect>,
-    /// The arrow keys and Escape as they were last time (they are watched while Alt is held).
-    keys: [bool; 3],
+    /// The keys as they were last time (they are watched while Alt is held).
+    keys: [bool; HELD.len()],
     tracking: bool,
 }
 
@@ -110,16 +168,30 @@ impl AppSwitch {
             icons: HashMap::new(),
             asked: std::collections::HashSet::new(),
             icon: ICON,
+            room: 0.0,
             shown: false,
             closing: false,
-            level: 0.0,
+            waiting: None,
+            level: Spring::unit(0.0, QUICK.0, QUICK.1),
             last: Instant::now(),
+            ticking: false,
+            cells: Vec::new(),
+            going: Vec::new(),
+            ring: Spring::new(0.0, QUICK.0, QUICK.1),
+            wide: Spring::new(0.0, SMOOTH.0, SMOOTH.1),
+            held: Spring::unit(0.0, QUICK.0, QUICK.1),
+            held_at: 0,
+            scroll: Scroll::new(),
+            size: (0.0, 0.0),
+            hid: HashMap::new(),
+            taken: [false; HELD.len()],
+            looks: 0,
             still: false,
             hold: 0,
             press: None,
             rest: Rest::default(),
             slots: Vec::new(),
-            keys: [false; 3],
+            keys: [false; HELD.len()],
             tracking: false,
         })
     }
@@ -135,66 +207,303 @@ impl AppSwitch {
             self.tabs += 1;
             self.rest = Rest::here();
             self.move_by(if back { -1 } else { 1 });
-            self.draw(gfx);
+            // (Tab again: more than a tap, so it shows now)
+            self.present(gfx);
             return;
         }
-        self.ui_scale = ui_scale;
-        self.wins = apps();
-        self.hold = hold;
-        let n = self.wins.len();
-        self.sel = if n < 2 {
+        let wins = apps();
+        let n = wins.len();
+        let sel = if n < 2 {
             0
         } else if back {
             n - 1
         } else {
             1
         };
-        self.tabs = 0;
         if hold != 0 && !held(hold) {
             // a quick tap: the keys are up already, so the app before comes up at once
-            self.commit();
+            if let Some(w) = wins.get(sel) {
+                crate::sys::activate_window(w.hwnd);
+            }
             return;
         }
+        self.ui_scale = ui_scale;
+        self.wins = wins;
+        self.hold = hold;
+        self.sel = sel;
+        self.tabs = 0;
+        self.going.clear();
+        self.hid.clear();
         self.ask_icons();
         if !self.place() {
             return;
         }
         self.still = crate::quick::still();
-        if !self.shown {
-            self.level = 0.35;
-        }
-        self.last = Instant::now();
+        let step = self.pitch();
+        self.cells = (0..n).map(|i| Cell::at(i as f32 * step)).collect();
+        self.ring.snap(0.0);
+        self.wide.snap(self.panel_w());
+        self.held.snap(0.0);
+        self.scroll.jump(0.0);
+        self.scroll.fit(self.most());
+        self.reveal();
+        let to = self.scroll.to();
+        self.scroll.jump(to);
         self.closing = false;
-        self.shown = true;
         self.press = None;
         self.rest = Rest::here();
-        self.keys = [key_down(VK_LEFT), key_down(VK_RIGHT), key_down(VK_ESCAPE)];
+        self.looks = 0;
+        for (k, (vk, _)) in self.keys.iter_mut().zip(HELD) {
+            *k = key_down(vk);
+        }
+        // (still fading away from last time: it turns round where it is)
+        self.waiting = (!self.shown).then(Instant::now);
+        self.shown = true;
+        if hold != 0 {
+            // (Alt let go: the chosen app opens; while it is held, the arrows, Escape, Q, H and M are watched)
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ALT, 25, None);
+            }
+            if self.waiting.is_none() {
+                self.take_keys(true);
+                self.level_to(true);
+                self.draw(gfx);
+            }
+        } else {
+            self.present(gfx);
+        }
+    }
+
+    /// p612: it shows now (it waited to see whether this was only a tap).
+    fn present(&mut self, gfx: &Gfx) {
+        let first = self.waiting.take().is_some();
+        if !self.is_open() {
+            return;
+        }
+        if first {
+            self.level.snap(0.25);
+        }
+        self.level_to(true);
         self.draw(gfx);
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-            if hold != 0 {
-                // (Alt let go: the chosen app opens; while it is held, the arrows and Escape are watched)
-                SetTimer(Some(self.hwnd), T_ALT, 25, None);
-            } else {
+            if first {
+                let top = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, top);
+            }
+            if self.hold == 0 {
                 // (nothing to let go of: it takes the keyboard until an app is chosen)
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = SetFocus(Some(self.hwnd));
             }
+        }
+        if first {
+            self.take_keys(true);
+        }
+    }
+
+    /// It comes (or goes, quicker), from however much of it shows now.
+    fn level_to(&mut self, on: bool) {
+        let pace = if on { QUICK } else { LEAVE };
+        self.level.set_params(pace.0, pace.1);
+        self.level.set_target(if on { 1.0 } else { 0.0 });
+        self.go();
+    }
+
+    /// Frames from now until everything rests.
+    fn go(&mut self) {
+        if !self.ticking && self.shown && self.waiting.is_none() {
+            self.ticking = true;
+            self.last = Instant::now();
+            crate::pacer::beat(self.hwnd);
+        }
+    }
+
+    /// p612: while it is open its own keys (with the modifiers that hold it) are its own: Alt and Left must not also turn
+    /// a page in the browser in front, nor Alt and Q do something there. A key somebody else has taken is only watched.
+    fn take_keys(&mut self, on: bool) {
+        for (i, (vk, what)) in HELD.into_iter().enumerate() {
+            unsafe {
+                if self.taken[i] {
+                    let _ = UnregisterHotKey(Some(self.hwnd), i as i32 + 1);
+                }
+                let mods = self.hold | if matches!(what, Do::Step(_)) { 0 } else { MOD_NOREPEAT.0 };
+                self.taken[i] = on
+                    && self.hold != 0
+                    && RegisterHotKey(Some(self.hwnd), i as i32 + 1, HOT_KEY_MODIFIERS(mods), vk.0 as u32).is_ok();
+            }
+        }
+    }
+
+    fn act(&mut self, what: Do) {
+        if !self.is_open() {
+            return;
+        }
+        self.rest = Rest::here();
+        match what {
+            Do::Step(d) => self.move_by(d),
+            Do::Close => self.close(),
+            Do::Quit => self.quit(),
+            Do::Hide => self.hide(),
         }
     }
 
     fn move_by(&mut self, d: i32) {
         let n = self.wins.len() as i32;
         if n > 0 {
-            self.sel = (self.sel as i32 + d).rem_euclid(n) as usize;
+            self.choose((self.sel as i32 + d).rem_euclid(n) as usize);
+            self.reveal();
         }
+    }
+
+    /// Where the outline is now (dips from the first icon's place): on the chosen icon, or on its way there.
+    fn ring_x(&self) -> f32 {
+        self.cells.get(self.sel).map_or(self.sel as f32 * self.pitch(), |c| c.x.value) + self.ring.value
+    }
+
+    /// The outline goes to app `i`, from `at`: it glides over to one near by, and is simply there when it goes round to
+    /// the other end.
+    fn ring_to(&mut self, i: usize, at: f32) {
+        self.sel = i;
+        self.ring.value = 0.0;
+        let far = at - self.ring_x();
+        if far.abs() > 3.5 * self.pitch() {
+            self.ring.snap(0.0);
+        } else {
+            self.ring.value = far;
+        }
+        self.go();
+    }
+
+    fn choose(&mut self, i: usize) {
+        if i != self.sel {
+            let at = self.ring_x();
+            self.ring_to(i, at);
+        }
+    }
+
+    /// The chosen app is asked to quit, as its own Close buttons would: it may still ask to save.
+    fn quit(&mut self) {
+        let Some(w) = self.wins.get(self.sel) else { return };
+        let key = app_key(w);
+        for o in crate::switcher::list().iter().filter(|o| app_key(o) == key) {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(o.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(c) = self.cells.get_mut(self.sel) {
+            c.ask = Some(Instant::now());
+            c.a.set_target(0.42);
+        }
+        self.watch();
+        self.go();
+    }
+
+    /// The chosen app's windows are minimised; when they all are, the ones minimised here come back.
+    fn hide(&mut self) {
+        let Some(w) = self.wins.get_mut(self.sel) else { return };
+        let key = app_key(w);
+        let open: Vec<isize> =
+            crate::switcher::list().iter().filter(|o| app_key(o) == key && !o.minimized).map(|o| o.hwnd).collect();
+        let (list, how) = if open.is_empty() {
+            (self.hid.remove(&key).unwrap_or_else(|| vec![w.hwnd]), SW_SHOWNOACTIVATE)
+        } else {
+            (open, SW_MINIMIZE)
+        };
+        for h in &list {
+            unsafe {
+                let _ = ShowWindowAsync(HWND(*h as *mut _), how);
+            }
+        }
+        w.minimized = how == SW_MINIMIZE;
+        if w.minimized {
+            self.hid.insert(key, list);
+        }
+        self.looks = 0;
+        self.watch();
+        self.go();
+    }
+
+    /// Nothing holds it open (it has the keyboard): its timer runs only once an app was asked something.
+    fn watch(&mut self) {
+        if self.hold == 0 {
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ALT, 100, None);
+            }
+        }
+    }
+
+    /// What became of the apps while it is open: one that quit goes and the others close up; one that was only asked and
+    /// stays is itself again. True when something changed.
+    fn refresh(&mut self) -> bool {
+        let mut changed = false;
+        let on = |h: isize| unsafe { IsWindowVisible(HWND(h as *mut _)) }.as_bool();
+        if self.wins.iter().any(|w| !on(w.hwnd)) {
+            let (now, at) = (apps(), self.ring_x());
+            let mut i = 0;
+            while i < self.wins.len() {
+                if on(self.wins[i].hwnd) {
+                    i += 1;
+                    continue;
+                }
+                let key = app_key(&self.wins[i]);
+                changed = true;
+                if let Some(o) = now.iter().find(|o| app_key(o) == key) {
+                    // (another of its windows is still there)
+                    self.wins[i] = o.clone();
+                    i += 1;
+                    continue;
+                }
+                let w = self.wins.remove(i);
+                if i < self.cells.len() {
+                    let mut c = self.cells.remove(i);
+                    c.a.set_params(LEAVE.0, LEAVE.1);
+                    c.a.set_target(0.0);
+                    self.going.push((w.exe, c.x.value, c.a));
+                }
+                if self.sel > i {
+                    self.sel -= 1;
+                }
+                self.press = None;
+            }
+            if changed {
+                self.sel = self.sel.min(self.wins.len().saturating_sub(1));
+                if self.wins.is_empty() {
+                    self.close();
+                    return true;
+                }
+                let step = self.pitch();
+                for (i, c) in self.cells.iter_mut().enumerate() {
+                    c.x.set_target(i as f32 * step);
+                }
+                self.wide.set_target(self.panel_w());
+                let most = self.most();
+                self.scroll.fit(most);
+                self.ring_to(self.sel, at);
+                self.reveal();
+            }
+        }
+        for (w, c) in self.wins.iter_mut().zip(self.cells.iter_mut()) {
+            // (Windows takes a moment to minimise: what was just asked for is not undone by the first look)
+            let small = unsafe { IsIconic(HWND(w.hwnd as *mut _)) }.as_bool();
+            if small != w.minimized && self.looks > 12 {
+                w.minimized = small;
+                changed = true;
+            }
+            if c.ask.is_some_and(|t| t.elapsed().as_secs_f32() > ASK_S) {
+                c.ask = None;
+                c.a.set_target(1.0);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The chosen app comes to the front, and the switcher fades away.
     fn commit(&mut self) {
-        let h = self.wins.get(self.sel).map(|w| w.hwnd);
+        // (one just put away here with H or M stays away)
+        let away = |w: &&Win| !(w.minimized && self.hid.contains_key(&app_key(w)));
+        let h = self.wins.get(self.sel).filter(away).map(|w| w.hwnd);
         self.close();
         if let Some(h) = h {
             crate::sys::activate_window(h);
@@ -205,13 +514,21 @@ impl AppSwitch {
         if !self.shown || self.closing {
             return;
         }
-        self.closing = true;
         self.press = None;
-        self.last = Instant::now();
+        self.held.set_target(0.0);
+        self.take_keys(false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_ALT);
-            SetTimer(Some(self.hwnd), T_ANIM, 15, None);
         }
+        if self.waiting.take().is_some() {
+            // (it never showed)
+            self.shown = false;
+            self.wins.clear();
+            self.cells.clear();
+            return;
+        }
+        self.closing = true;
+        self.level_to(false);
     }
 
     /// The pictures not looked up yet are looked up on a helper thread (the switcher shows at once without them).
@@ -270,7 +587,9 @@ impl AppSwitch {
             // (the space between them gets smaller with them)
             self.icon =
                 if full > room { ((room - 2.0 * PADX) / (n + (n - 1.0) * GAP / ICON)).max(ICON_MIN) } else { ICON };
-            let (w, h) = self.dims();
+            self.room = room;
+            let (w, h) = (self.panel_w() + 2.0 * M, self.panel_h() + 2.0 * M);
+            self.size = (w, h);
             let (wpx, hpx) = ((w * self.scale).ceil() as i32, (h * self.scale).ceil() as i32);
             let x = (work.left + work.right) / 2 - wpx / 2;
             let y = (work.top + work.bottom) / 2 - hpx / 2;
@@ -280,32 +599,64 @@ impl AppSwitch {
         true
     }
 
-    /// The glass (dips, inside the window) and the window's size.
-    fn panel(&self) -> Rect {
-        if self.wins.is_empty() {
-            return Rect::new(M, M, EMPTY_W, EMPTY_H);
-        }
-        let n = self.wins.len().max(1) as f32;
-        let gap = GAP * self.icon / ICON;
-        let w = 2.0 * PADX + n * self.icon + (n - 1.0) * gap;
-        let h = PADY + self.icon + NAME_H + PADY * 0.55;
-        Rect::new(M, M, w, h)
+    /// From one icon to the next (dips).
+    fn pitch(&self) -> f32 {
+        self.icon + GAP * self.icon / ICON
     }
 
-    fn dims(&self) -> (f32, f32) {
-        let p = self.panel();
-        (p.w + 2.0 * M, p.h + 2.0 * M)
+    /// How wide the glass is for the apps there are: as wide as the screen has room for at the most.
+    fn panel_w(&self) -> f32 {
+        if self.wins.is_empty() {
+            return EMPTY_W;
+        }
+        (2.0 * PADX + self.wins.len() as f32 * self.pitch() - GAP * self.icon / ICON).min(self.room.max(EMPTY_W))
+    }
+
+    fn panel_h(&self) -> f32 {
+        if self.wins.is_empty() {
+            EMPTY_H
+        } else {
+            PADY + self.icon + NAME_H + PADY * 0.55
+        }
+    }
+
+    /// How far the row can scroll (0: all of it shows).
+    fn most(&self) -> f32 {
+        let row = 2.0 * PADX + self.wins.len() as f32 * self.pitch() - GAP * self.icon / ICON;
+        (row - self.panel_w()).max(0.0)
+    }
+
+    /// The chosen icon scrolls into view, with a part of the next one.
+    fn reveal(&mut self) {
+        let most = self.most();
+        if most <= 0.0 {
+            return;
+        }
+        let (at, more) = (self.sel as f32 * self.pitch(), self.pitch() * 0.6);
+        let seen = self.panel_w() - 2.0 * PADX;
+        let now = self.scroll.to();
+        if at - more < now {
+            self.scroll.go(at - more, most);
+        } else if at + self.icon + more > now + seen {
+            self.scroll.go(at + self.icon + more - seen, most);
+        }
+        self.go();
+    }
+
+    /// The glass (dips, inside the window), in the window's middle.
+    fn panel(&self) -> Rect {
+        let (w, h) = (self.wide.value.min(self.size.0 - 2.0 * M).max(1.0), (self.size.1 - 2.0 * M).max(1.0));
+        Rect::new((self.size.0 - w) * 0.5, M, w, h)
     }
 
     fn draw(&mut self, gfx: &Gfx) {
-        if !self.shown {
+        if !self.shown || self.waiting.is_some() {
             return;
         }
         let sc = self.scale;
         // showing: in at once with a breath of growth; going: a quick fade
-        let a = self.level;
-        let a = a * a * (3.0 - 2.0 * a);
-        let grow = if self.still { 1.0 } else { 0.97 + 0.03 * self.level };
+        let a = self.level.value.clamp(0.0, 1.0);
+        let grow = if self.still { 1.0 } else { lerp(0.965, 1.0, a) };
         let pr = self.panel();
         let gr = Rect::new(pr.cx() - pr.w * grow * 0.5, pr.cy() - pr.h * grow * 0.5, pr.w * grow, pr.h * grow);
         // the liquid glass behind the row
@@ -321,10 +672,12 @@ impl AppSwitch {
         };
         let n = self.wins.len();
         let gap = GAP * self.icon / ICON;
+        let long = self.most() > 0.5;
+        let ring_x = self.ring_x();
         let light = crate::glasscap::ink(self.hwnd.0 as isize);
         let mut slots = Vec::with_capacity(n);
         {
-            let Self { res, wins, icons, sel, icon, press, .. } = &mut *self;
+            let Self { res, wins, icons, sel, icon, cells, going, held, held_at, scroll, .. } = &mut *self;
             let mut p = Painter::new(dc, gfx, res, sc, 0.0, 0.0);
             p.smooth = true;
             p.clear();
@@ -337,24 +690,40 @@ impl AppSwitch {
             crate::gfx::set_ink(0.0);
             let ic = *icon;
             let rr = ic * 0.225;
+            let x0 = pr.x + PADX - scroll.at(pr.w);
+            // (a row longer than the glass runs out under its round ends)
+            let cut = long && p.push_round_clip(pr, RAD);
+            if !wins.is_empty() {
+                // the chosen app: a dark rounded outline round its icon, with a fine light line inside it (the dark one
+                // shows on a light screen, the light one on a dark screen)
+                let o = Rect::new(x0 + ring_x, pr.y + PADY, ic, ic).expand(7.0 * ic / ICON);
+                let ow = 5.5 * ic / ICON;
+                p.stroke_rounded(o.inset(ow * 0.5), rr + 7.0 * ic / ICON - ow * 0.5, ow, Color::black(0.48));
+                p.stroke_rounded(o.inset(ow + 0.5), rr + 7.0 * ic / ICON - ow - 0.5, 1.0, Color::white(0.36));
+            }
+            // (an app that has quit goes where it stood)
+            for (exe, x, k) in going.iter() {
+                let k = k.value.clamp(0.0, 1.0);
+                let ir = Rect::new(x0 + *x, pr.y + PADY, ic, ic);
+                if let Some(img) = icons.get(exe).and_then(|o| o.as_ref()) {
+                    p.image(img, ir.inset(ic * 0.10 * (1.0 - k)), 0.0, k);
+                }
+            }
             for (i, w) in wins.iter().enumerate() {
-                let ir = Rect::new(pr.x + PADX + i as f32 * (ic + gap), pr.y + PADY, ic, ic);
+                let (x, k) = cells.get(i).map_or((i as f32 * (ic + gap), 1.0), |c| (c.x.value, c.a.value));
+                let ir = Rect::new(x0 + x, pr.y + PADY, ic, ic);
                 slots.push(ir.expand(gap * 0.5));
-                if i == *sel {
-                    // the chosen app: a dark rounded outline round its icon, with a fine light line inside it (the dark one
-                    // shows on a light screen, the light one on a dark screen)
-                    let o = ir.expand(7.0 * ic / ICON);
-                    let ow = 5.5 * ic / ICON;
-                    p.stroke_rounded(o.inset(ow * 0.5), rr + 7.0 * ic / ICON - ow * 0.5, ow, Color::black(0.48));
-                    p.stroke_rounded(o.inset(ow + 0.5), rr + 7.0 * ic / ICON - ow - 0.5, 1.0, Color::white(0.36));
+                if long && (ir.right() < pr.x || ir.x > pr.right()) {
+                    continue;
                 }
                 // (it sinks a little while the button is down on it)
-                let at = if *press == Some(i) { ir.inset(ic * 0.04) } else { ir };
+                let sink = if *held_at == i { crate::motion::press_scale(ic, held.value) } else { 1.0 };
+                let at = ir.inset(ic * (1.0 - sink) * 0.5);
                 match icons.get(&w.exe).and_then(|o| o.as_ref()) {
-                    Some(img) => p.image(img, at, 0.0, 1.0),
+                    Some(img) => p.image(img, at, 0.0, k),
                     None => {
-                        p.fill_rounded(at, rr, Color::white(0.16));
-                        p.icon(Icon::Grid, at.inset(ic * 0.28), Color::white(0.80));
+                        p.fill_rounded(at, rr, Color::white(0.16 * k));
+                        p.icon(Icon::Grid, at.inset(ic * 0.28), Color::white(0.80 * k));
                     }
                 }
                 if w.minimized {
@@ -363,18 +732,22 @@ impl AppSwitch {
                     p.fill_circle(ir.cx(), y, 2.2, Color::white(0.95));
                 }
             }
+            if cut {
+                p.pop_round_clip();
+            }
             // the chosen app's name, over everything else and never past the glass: on a dark capsule, so it reads over a
             // white page too (6.5:1)
-            if let (Some(w), Some(s)) = (wins.get(*sel), slots.get(*sel)) {
+            if let Some(w) = wins.get(*sel) {
                 let name = app_name(w);
                 let st = TextStyle::new(13.0, Color::white(0.96)).semibold().center();
                 let tw = (p.measure(&name, &st).0 + 1.0).min(200.0);
                 let cw = tw + 18.0;
-                let x = (s.cx() - cw * 0.5).clamp(pr.x + 10.0, (pr.right() - 10.0 - cw).max(pr.x + 10.0));
+                let x =
+                    (x0 + ring_x + ic * 0.5 - cw * 0.5).clamp(pr.x + 10.0, (pr.right() - 10.0 - cw).max(pr.x + 10.0));
                 let cap = Rect::new(x, pr.y + PADY + ic + 8.5, cw, NAME_H - 2.0);
                 p.fill_rounded(cap, cap.h * 0.5, Color::black(0.55));
                 p.text(&name, cap.inset_xy(9.0, 0.0), &st);
-            } else {
+            } else if pr.h < EMPTY_H + 1.0 {
                 p.fill_rounded(pr.inset_xy(34.0, 21.0), (pr.h - 42.0) * 0.5, Color::black(0.55));
                 p.text("No Open Windows", pr, &TextStyle::new(14.0, Color::white(0.96)).semibold().center());
             }
@@ -388,30 +761,54 @@ impl AppSwitch {
 
     /// One animation step; false once nothing moves any more.
     fn tick(&mut self, gfx: &Gfx) -> bool {
-        let dt = self.last.elapsed().as_secs_f32().min(0.05);
-        self.last = Instant::now();
-        if self.closing {
-            self.level -= dt / OUT_S;
-            if self.level <= 0.0 {
-                self.level = 0.0;
-                self.shown = false;
-                self.closing = false;
-                self.host.set_glass(&[]);
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
-                self.wins.clear();
-                return false;
-            }
-        } else {
-            self.level = (self.level + dt / IN_S).min(1.0);
+        if !self.ticking {
+            return false;
         }
+        let now = crate::pacer::now();
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.05);
+        self.last = now;
+        let mut moving = self.level.step(dt);
+        // (the last hundredth is not seen)
+        if self.closing && self.level.value < 0.012 {
+            self.finish_hide();
+            return false;
+        }
+        let still = self.still;
+        let go = |s: &mut Spring| if still { s.finish() } else { s.step(dt) };
+        for c in &mut self.cells {
+            moving |= go(&mut c.x);
+            moving |= go(&mut c.a);
+        }
+        for g in &mut self.going {
+            moving |= go(&mut g.2);
+        }
+        self.going.retain(|g| g.2.value > 0.01);
+        moving |= go(&mut self.ring);
+        moving |= go(&mut self.wide);
+        moving |= go(&mut self.held);
+        moving |= self.scroll.step(dt);
         self.draw(gfx);
-        self.closing || self.level < 1.0
+        self.ticking = moving;
+        moving
+    }
+
+    fn finish_hide(&mut self) {
+        self.level.snap(0.0);
+        self.shown = false;
+        self.closing = false;
+        self.ticking = false;
+        self.host.set_glass(&[]);
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.wins.clear();
+        self.cells.clear();
+        self.going.clear();
+        self.slots.clear();
     }
 
     /// The keys while it has the keyboard (nothing to hold down).
-    fn key(&mut self, gfx: &Gfx, vk: VIRTUAL_KEY) {
+    fn key(&mut self, vk: VIRTUAL_KEY) {
         let n = self.wins.len();
         match vk {
             VK_ESCAPE => return self.close(),
@@ -419,16 +816,20 @@ impl AppSwitch {
             VK_TAB => self.move_by(if key_down(VK_SHIFT) { -1 } else { 1 }),
             VK_LEFT => self.move_by(-1),
             VK_RIGHT => self.move_by(1),
-            VK_HOME => self.sel = 0,
-            VK_END => self.sel = n.saturating_sub(1),
+            VK_HOME if n > 0 => self.move_by(-(self.sel as i32)),
+            VK_END if n > 0 => self.move_by((n - 1 - self.sel.min(n - 1)) as i32),
+            VK_Q => self.quit(),
+            VK_H | VK_M => self.hide(),
             _ => return,
         }
         self.rest = Rest::here();
-        self.draw(gfx);
     }
 
     fn slot_at(&self, lp: LPARAM) -> Option<usize> {
         let (x, y) = self.point(lp);
+        if !self.panel().contains(x, y) {
+            return None;
+        }
         self.slots.iter().position(|r| r.contains(x, y))
     }
 
@@ -440,12 +841,11 @@ impl AppSwitch {
 
     pub fn handle(&mut self, gfx: &Gfx, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
-            WM_TIMER if wp.0 == T_ANIM => {
+            crate::window::WM_APP_FRAME => {
                 if !self.tick(gfx) {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_ANIM);
-                    }
+                    crate::pacer::rest(self.hwnd);
                 }
+                crate::pacer::drawn(self.hwnd);
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_ALT => {
@@ -462,21 +862,35 @@ impl AppSwitch {
                     self.commit();
                     return Some(LRESULT(0));
                 }
-                // while Alt is held: the arrows move the outline, Escape puts it away
-                let now = [key_down(VK_LEFT), key_down(VK_RIGHT), key_down(VK_ESCAPE)];
-                if now[0] && !self.keys[0] || now[1] && !self.keys[1] {
-                    self.rest = Rest::here();
+                if self.waiting.is_some_and(|t| t.elapsed().as_millis() >= TAP_MS) {
+                    self.present(gfx);
                 }
-                if now[2] && !self.keys[2] {
-                    self.close();
-                } else if now[0] && !self.keys[0] {
-                    self.move_by(-1);
-                    self.draw(gfx);
-                } else if now[1] && !self.keys[1] {
-                    self.move_by(1);
-                    self.draw(gfx);
+                // while Alt is held: the keys nobody keeps for it are watched
+                if self.hold != 0 {
+                    // (with Shift down too, Windows does not take them for its own)
+                    let more = self.hold & crate::lowkeys::SHIFT == 0 && key_down(VK_SHIFT);
+                    for (i, (vk, what)) in HELD.into_iter().enumerate() {
+                        let down = key_down(vk);
+                        let new = down && !self.keys[i];
+                        self.keys[i] = down;
+                        if new && (more || !self.taken[i]) {
+                            self.act(what);
+                        }
+                    }
                 }
-                self.keys = now;
+                // (a look at the apps ten times a second)
+                self.looks += 1;
+                if self.is_open() && self.waiting.is_none() && (self.hold == 0 || self.looks % 4 == 0) && self.refresh()
+                {
+                    self.go();
+                }
+                Some(LRESULT(0))
+            }
+            // p612: one of its own keys
+            WM_HOTKEY => {
+                if let Some((_, what)) = wp.0.checked_sub(1).and_then(|i| HELD.get(i)) {
+                    self.act(*what);
+                }
                 Some(LRESULT(0))
             }
             crate::glasscap::WM_INK => {
@@ -517,11 +931,15 @@ impl AppSwitch {
                     self.tracking = true;
                 }
                 // (a pointer nobody moved does not change what is chosen)
-                if !self.rest.resting() {
+                if self.press.is_some() {
+                    // (off the icon it was pressed on, it lets go; back on it, it is held again)
+                    let on = self.slot_at(lp) == self.press;
+                    self.held.set_target(if on { 1.0 } else { 0.0 });
+                    self.go();
+                } else if !self.rest.resting() {
                     if let Some(i) = self.slot_at(lp) {
                         if i != self.sel && self.is_open() {
-                            self.sel = i;
-                            self.draw(gfx);
+                            self.choose(i);
                         }
                     }
                 }
@@ -530,20 +948,25 @@ impl AppSwitch {
             0x02A3 => {
                 self.tracking = false;
                 if self.press.take().is_some() {
-                    self.draw(gfx);
+                    self.held.set_target(0.0);
+                    self.go();
                 }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN if self.is_open() => {
                 self.press = self.slot_at(lp);
                 if let Some(i) = self.press {
-                    self.sel = i;
+                    self.choose(i);
+                    self.held_at = i;
+                    self.held.set_target(1.0);
+                    self.go();
                 }
-                self.draw(gfx);
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP if self.is_open() => {
                 let press = self.press.take();
+                self.held.set_target(0.0);
+                self.go();
                 let over = self.slot_at(lp);
                 let (x, y) = self.point(lp);
                 if over.is_some() && over == press {
@@ -551,12 +974,21 @@ impl AppSwitch {
                 } else if press.is_none() && !self.panel().contains(x, y) {
                     self.close();
                 }
-                self.draw(gfx);
+                Some(LRESULT(0))
+            }
+            // p612: a row longer than the glass scrolls under the wheel too
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.is_open() => {
+                let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32 * if msg == WM_MOUSEWHEEL { -1.0 } else { 1.0 };
+                let most = self.most();
+                if most > 0.0 {
+                    self.scroll.turn(d / 120.0 * self.pitch() * 1.5, d % 120.0 != 0.0, most);
+                    self.go();
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => Some(LRESULT(0)),
             WM_KEYDOWN | WM_SYSKEYDOWN if self.is_open() => {
-                self.key(gfx, VIRTUAL_KEY(wp.0 as u16));
+                self.key(VIRTUAL_KEY(wp.0 as u16));
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
@@ -575,7 +1007,8 @@ impl AppSwitch {
 impl Drop for AppSwitch {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            crate::pacer::rest(self.hwnd);
+            self.take_keys(false);
             let _ = KillTimer(Some(self.hwnd), T_ALT);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -586,17 +1019,19 @@ impl Drop for AppSwitch {
 fn apps() -> Vec<Win> {
     let mut seen = std::collections::HashSet::new();
     let mut v = crate::switcher::list();
-    v.retain(|w| {
-        let exe = w.exe.to_ascii_lowercase();
-        // (apps from the Store all run in one host program: told apart by their titles)
-        let key = if exe.is_empty() || exe.ends_with("applicationframehost.exe") {
-            format!("{exe}|{}", w.title)
-        } else {
-            exe
-        };
-        seen.insert(key)
-    });
+    v.retain(|w| seen.insert(app_key(w)));
     v
+}
+
+/// What tells one app from another: its program.
+fn app_key(w: &Win) -> String {
+    let exe = w.exe.to_ascii_lowercase();
+    // (apps from the Store all run in one host program: told apart by their titles)
+    if exe.is_empty() || exe.ends_with("applicationframehost.exe") {
+        format!("{exe}|{}", w.title)
+    } else {
+        exe
+    }
 }
 
 /// The name under the chosen icon: the program's own name ("Chrome"), or the window's title for Store apps.

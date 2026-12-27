@@ -899,7 +899,7 @@ impl Settings {
         if let (Some((_, grab)), Some((_, my))) = (held, mouse) {
             *to = ((my - grab - area.y - 4.0) / room.max(1.0) * max).clamp(0.0, max);
             let v = *to;
-            ui.glide_set(gkey(tag, 0), v);
+            ui.scroll_set(gkey(tag, 0), v);
             ui.animate();
         } else if let Some(((_, py), (ux, uy))) = ui.input.click {
             // (not for the end of a drag)

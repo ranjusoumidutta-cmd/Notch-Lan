@@ -32,6 +32,8 @@ pub struct Timer {
     sound: bool,
     sound_volume: f32,
     expanded: bool,
+    /// p612: when the page was last drawn (only it shows the stopwatch's tenths).
+    page_at: Option<Instant>,
 }
 
 impl Timer {
@@ -47,6 +49,7 @@ impl Timer {
             sound: true,
             sound_volume: 1.6,
             expanded: false,
+            page_at: None,
         }
     }
 
@@ -186,7 +189,13 @@ impl Module for Timer {
             next = Some(now + Duration::from_secs_f64(wait.min(left.as_secs_f64()).max(0.005)));
         }
         if self.sw_start.is_some() {
-            let step = if self.expanded { 100 } else { 1000 };
+            // p612: ten times a second only while the tenths are on screen; anywhere else when the second changes
+            let page = self.expanded && self.page_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+            let step = if page && self.mode == Mode::Stopwatch {
+                100
+            } else {
+                1005 - u64::from(self.sw_elapsed().subsec_millis())
+            };
             let t = now + Duration::from_millis(step);
             next = Some(next.map_or(t, |n| n.min(t)));
         }
@@ -322,6 +331,7 @@ impl Module for Timer {
     }
 
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
+        self.page_at = Some(ui.now);
         let al = crate::ui::look_alcove();
         if al {
             // Alcove: two capsules, the chosen one white
@@ -338,14 +348,26 @@ impl Module for Timer {
             ui.p.fill_rounded(seg, 14.0, Color::white(0.05));
         }
         let half = Rect::new(seg.x, seg.y, seg.w * 0.5, seg.h);
+        // (p612: one pill that slides over to the chosen one; it jumped)
+        let slid = if al {
+            0.0
+        } else {
+            let to = if self.mode == Mode::Stopwatch { 1.0 } else { 0.0 };
+            let x = ui.spring(crate::ui::gkey("timer-pill", 0), to, crate::motion::SMOOTH.0, crate::motion::SMOOTH.1);
+            ui.p.fill_rounded(half.translate(x * half.w, 0.0).inset(2.0), 12.0, Color::white(0.16));
+            x
+        };
         for (i, (label, m)) in
             [("Timer", Mode::Timer), ("Stopwatch", Mode::Stopwatch)].iter().enumerate().filter(|_| !al)
         {
             let b = half.translate(i as f32 * half.w, 0.0).inset(2.0);
-            let sel = self.mode == *m;
-            let (h, _) = ui.touch(b, "timer-mode");
-            ui.p.fill_rounded(b, 12.0, Color::white(if sel { 0.16 } else { 0.08 * h }));
-            let st = TextStyle::new(12.0, if sel { palette::TEXT } else { palette::TEXT_DIM }).medium().center();
+            let near = 1.0 - (slid - i as f32).abs().min(1.0);
+            let (h, p) = ui.touch(b, "timer-mode");
+            let lit = (0.08 * h + 0.06 * p) * (1.0 - near);
+            if lit > 0.002 {
+                ui.p.fill_rounded(b, 12.0, Color::white(lit));
+            }
+            let st = TextStyle::new(12.0, palette::TEXT_DIM.lerp(palette::TEXT, near)).medium().center();
             ui.p.text(label, b, &st);
             if ui.clicked(b) {
                 self.mode = *m;

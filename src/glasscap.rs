@@ -109,10 +109,15 @@ struct Maps {
     blur: f32,
     /// How much richer its colours are made after the blur (1.3; 1.8 with the light blur).
     sat: f32,
-    disp: ID2D1Image,
-    mask: ID2D1Image,
-    /// How much of the strong blur shows, top to bottom (all of it where the piece does not fade).
-    grad: ID2D1Image,
+    /// p613: the one-pass shader's map: where each pixel looks and how much of the glass shows, in one (8 bytes a pixel); or, for
+    /// Direct2D's own effects, the two apart. Only the ones the way in use needs are made.
+    map: Option<ID2D1Image>,
+    apart: Option<(ID2D1Image, ID2D1Image)>,
+    /// How much of the strong blur shows, top to bottom (none: the piece does not fade, all of it shows).
+    grad: Option<ID2D1Image>,
+    /// p613: the part of the picture where any glass shows (whole small pixels: left, top, right, bottom); the room round it is
+    /// only there for the blur to look into, and is no longer drawn.
+    inner: [f32; 4],
     scale: f32,
     /// How strong its rainbow is (1 = the settings'; the clear look's is fainter).
     rainbow: f32,
@@ -164,23 +169,25 @@ struct Gpu {
     /// One displacement per colour (red, green, blue), each reaching a little farther: the rainbow at the rim.
     bends: [ID2D1Effect; 3],
     fade: ID2D1Effect,
-    /// Lighter mode's way through: the bent picture (all three bends, or the first alone) into the frost, and the frost's
-    /// soft mask (full detail, or half), and which way is set up now.
+    /// Lighter mode's way through: the bent picture (all three bends, or the first alone) into the frost, and which way is set
+    /// up now.
     frosted: ID2D1Effect,
-    fscale: ID2D1Effect,
     sum_img: ID2D1Image,
     bend0_img: ID2D1Image,
-    frost_hi: ID2D1Image,
-    frost_lo: ID2D1Image,
     lite: Cell<bool>,
-    /// The frost where the screen behind has detail: the sharp picture against the blurred one (both ways), its
-    /// brightness as a white mask (set for each piece: none for glass without the clear look).
+    /// The frost where the screen behind has detail: the sharp picture against the blurred one (both ways).
     hp_a: ID2D1Effect,
     hp_b: ID2D1Effect,
-    lum: ID2D1Effect,
     out: ID2D1Image,
     /// The one-pass shader and its picture (None when this PC cannot make it: Direct2D's own effects are used).
     one: Option<(ID2D1Effect, ID2D1Image)>,
+    /// p613: the strong blur alone (glass that does not fade shows nothing of the light one: it is not made then), the two laid
+    /// together, and which of them the rest is set up for now.
+    blur_img: ID2D1Image,
+    mixed_img: ID2D1Image,
+    fades: Cell<bool>,
+    /// p613: what the effects were last told for a piece, so they are only told again what is new.
+    told: Cell<Option<([f32; 8], [u32; 5])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -830,9 +837,9 @@ fn frost_on(style: u8) -> bool {
 }
 
 /// The colour matrix turning the detail (|sharp - blurred|) into a white mask: strong enough that a little detail
-/// already gives full frost; none at all for glass without the frost.
-fn frost_bytes(on: bool) -> Vec<u8> {
-    let g = if on { 7.0 / 3.0 } else { 0.0 };
+/// already gives full frost (glass without the frost skips its whole making).
+fn frost_bytes() -> Vec<u8> {
+    let g = 7.0 / 3.0;
     let mut mx = [0f32; 20];
     for row in 0..3 {
         for col in 0..4 {
@@ -840,15 +847,13 @@ fn frost_bytes(on: bool) -> Vec<u8> {
         }
     }
     // (grain is not detail: a little is taken off before anything shows)
-    if on {
-        for col in 0..4 {
-            mx[16 + col] = -FROST_FLOOR;
-        }
+    for col in 0..4 {
+        mx[16 + col] = -FROST_FLOOR;
     }
     mx.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn look_bytes(s: f32, hue: f32, k: f32) -> Vec<u8> {
+pub(crate) fn look_bytes(s: f32, hue: f32, k: f32) -> Vec<u8> {
     let (lr, lg, lb) = (0.2126f32, 0.7152f32, 0.0722f32);
     let k = k.clamp(0.0, 1.0);
     // the tint (a vivid colour of that hue) and how much brighter it must be to keep the brightness behind it
@@ -960,10 +965,9 @@ pub fn flush() {
     if ST_NOW.swap(false, std::sync::atomic::Ordering::Relaxed) && see_through_on() {
         unsafe { st_scan(HWND(std::ptr::null_mut()), 0, 0, 0) };
     }
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("glass-redraw".into()).spawn(glass_redraw);
-    });
+    redraw_thread();
+    // p613: glass came, moved or changed: pictures at the usual rate again
+    pace_usual();
     let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
     *w = true;
     WAKE_CV.notify_one();
@@ -971,6 +975,121 @@ pub fn flush() {
 
 /// A shape was kept while it resized: draw again soon, so the exact one follows.
 static REDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// p613: how often Windows makes a picture of the screen for the glass. Each one costs the graphics card a whole screen drawn once
+/// more without Notch-Land's windows and copied, even when nothing behind any glass changed (a video in the middle of the
+/// screen). While that goes on, pictures come 20 times a second; the first one with something new behind the glass, or any glass
+/// that comes, moves or changes, brings back the usual rate at once. (Windows holds a change back until the time is up and then
+/// hands it over, as it already does for its own 16 ms.) Only where Windows can do it (Windows 11 24H2 and later).
+const QUIET_MS: u32 = 50;
+/// The power saver draws the glass about 45 times a second: no more pictures than that are made for it.
+const SAVER_MS: u32 = 23;
+/// How long nothing behind the glass has to have changed first (ms), and in at least how many pictures.
+const QUIET_AFTER_MS: u64 = 800;
+const QUIET_AFTER_N: u32 = 12;
+
+#[derive(Default)]
+struct Pace {
+    /// pictures in a row with nothing new behind any glass, and when the first of them came (ms on `clock_ms`)
+    idle: u32,
+    since: u64,
+}
+
+impl Pace {
+    /// A picture came in: `used` = the glass was drawn from it. How far apart they should come now (0: as Windows does).
+    fn seen(&mut self, used: bool, now: u64, saver: bool) -> u32 {
+        let usual = if saver { SAVER_MS } else { 0 };
+        if used {
+            self.idle = 0;
+            return usual;
+        }
+        if self.idle == 0 {
+            self.since = now;
+        }
+        self.idle = self.idle.saturating_add(1);
+        if self.idle >= QUIET_AFTER_N && now.saturating_sub(self.since) >= QUIET_AFTER_MS {
+            QUIET_MS
+        } else {
+            usual
+        }
+    }
+}
+
+static PACE: Mutex<Pace> = Mutex::new(Pace { idle: 0, since: 0 });
+/// How far apart the pictures should come, and how far apart they were last asked for (ms, 0 = as Windows does).
+static GAP_WANT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static GAP_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Something of the glass was drawn the last time (see `draw_in`).
+static PAINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the last picture of the screen came in, and when all the glass was last drawn while they come slower (ms on `clock_ms`).
+static LAST_PIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// While the pictures come slower, all the glass is drawn once a second whatever Windows says changed (ms): should a change
+/// among the pictures it left out ever go unreported, the glass is right again within that time.
+const QUIET_FULL_MS: u64 = 1000;
+
+/// The pictures come slower now.
+fn quiet() -> bool {
+    GAP_WANT.load(std::sync::atomic::Ordering::Relaxed) == QUIET_MS
+}
+
+/// A new capture starts at Windows' own rate.
+fn pace_reset() {
+    GAP_WANT.store(0, std::sync::atomic::Ordering::Relaxed);
+    GAP_SET.store(0, std::sync::atomic::Ordering::Relaxed);
+    *PACE.lock().unwrap_or_else(|p| p.into_inner()) = Pace::default();
+}
+
+/// The usual rate again.
+fn pace_usual() {
+    let saver = !crate::pacer::full_power();
+    let ms = PACE.lock().unwrap_or_else(|p| p.into_inner()).seen(true, clock_ms(), saver);
+    pace(ms);
+}
+
+/// Asks for pictures this far apart, when that is something new. The drawing thread passes it on to Windows (never the capture's
+/// own thread, and never with the glass locked: neither may wait for the other).
+fn pace(ms: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if GAP_WANT.swap(ms, Relaxed) != ms {
+        redraw_thread();
+        let _w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+        WAKE_CV.notify_one();
+    }
+}
+
+fn gap_new() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    GAP_WANT.load(Relaxed) != GAP_SET.load(Relaxed)
+}
+
+/// Passes the wanted rate on to Windows (on the drawing thread).
+fn set_gap() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (what Windows does by itself, read once before anything is changed; none: this Windows cannot do it)
+    static USUAL: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    let want = GAP_WANT.load(Relaxed);
+    GAP_SET.store(want, Relaxed);
+    let session =
+        SHARED.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|s| Some(s.gpu.as_ref()?.session.clone()));
+    let Some(session) = session else { return };
+    let usual = USUAL.get_or_init(|| {
+        let t = session.MinUpdateInterval().ok().map(|t| t.Duration);
+        crate::log!("glass: fewer pictures of the screen while nothing behind it changes: {}", t.is_some());
+        t
+    });
+    let Some(usual) = *usual else { return };
+    let gap = (i64::from(want) * 10_000).max(usual);
+    let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: gap });
+}
+
+/// The thread that draws the glass when no new picture of the screen does (started the first time it is needed).
+fn redraw_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("glass-redraw".into()).spawn(glass_redraw);
+    });
+}
 
 /// Asks for that redraw. (The drawing thread sleeps until it is told: it used to look for this 20 times a second, for as
 /// long as the app ran.)
@@ -987,6 +1106,13 @@ fn glass_redraw() {
             let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
             if !*w && !asked() {
                 while !*w && !asked() {
+                    // (only the rate of the pictures is new: nothing to draw)
+                    if gap_new() {
+                        drop(w);
+                        set_gap();
+                        w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+                        continue;
+                    }
                     w = WAKE_CV.wait(w).unwrap_or_else(|p| p.into_inner());
                 }
                 // (only asked for by the way: a moment later, together with what else changes until then)
@@ -998,6 +1124,9 @@ fn glass_redraw() {
                 }
             }
             *w = false;
+        }
+        if gap_new() {
+            set_gap();
         }
         REDO.store(false, std::sync::atomic::Ordering::Relaxed);
         let asked = clock_ms();
@@ -1510,7 +1639,8 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         set_enum(&blur_light, 1, 0)?;
         set_enum(&blur_light, 2, 1)?;
         let blur_fade = dc.CreateEffect(&CLSID_D2D1AlphaMask)?;
-        blur_fade.SetInput(0, &output(&blur)?, true);
+        let blur_img = output(&blur)?;
+        blur_fade.SetInput(0, &blur_img, true);
         let mixed = dc.CreateEffect(&CLSID_D2D1Composite)?;
         mixed.SetInputCount(2)?;
         mixed.SetInput(0, &output(&blur_light)?, true);
@@ -1534,15 +1664,10 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         hp.SetInput(0, &output(&hp_a)?, true);
         hp.SetInput(1, &output(&hp_b)?, true);
         let lum = dc.CreateEffect(&CLSID_D2D1ColorMatrix)?;
-        lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(false))?;
+        lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes())?;
         set_enum(&lum, 1, 1)?;
         lum.SetValue(2, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes())?;
         lum.SetInput(0, &output(&hp)?, true);
-        let dblur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-        set_f32(&dblur, 0, FROST_SOFT)?;
-        set_enum(&dblur, 1, 0)?;
-        set_enum(&dblur, 2, 1)?;
-        dblur.SetInput(0, &output(&lum)?, true);
         let fscale = dc.CreateEffect(&CLSID_D2D1ColorMatrix)?;
         {
             let mut mx = [0f32; 20];
@@ -1553,8 +1678,8 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
             fscale.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &bytes)?;
         }
         set_enum(&fscale, 1, 1)?;
-        fscale.SetInput(0, &output(&dblur)?, true);
-        // (lighter mode: the frost's soft mask at half the detail, then brought back to size)
+        // (the frost's soft mask is worked out at half the detail, then brought back to size)
+        // (p613: always, not only in lighter mode: it is blurred so much that nothing of the full detail is left to see)
         let half: Vec<u8> = [0.5f32, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect();
         let fdown = dc.CreateEffect(&CLSID_D2D1Scale)?;
         fdown.SetValue(0, D2D1_PROPERTY_TYPE_VECTOR2, &half)?;
@@ -1572,7 +1697,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         set_enum(&fup, 2, 1)?;
         set_enum(&fup, 3, 1)?;
         fup.SetInput(0, &output(&dblur_lo)?, true);
-        let (frost_hi, frost_lo) = (output(&dblur)?, output(&fup)?);
+        fscale.SetInput(0, &output(&fup)?, true);
         let frost_img = output(&fscale)?;
 
         // Apple's Liquid Glass: the blurred picture is made richer in colour (saturation x1.3) before it is bent
@@ -1683,15 +1808,11 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 bends,
                 fade,
                 frosted,
-                fscale,
                 sum_img,
                 bend0_img,
-                frost_hi,
-                frost_lo,
                 lite: Cell::new(false),
                 hp_a,
                 hp_b,
-                lum,
                 out,
                 one,
                 frost_img,
@@ -1701,6 +1822,10 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 target,
                 shot: RefCell::new(None),
                 last: Cell::new(0),
+                blur_img,
+                mixed_img: plain_blur,
+                fades: Cell::new(true),
+                told: Cell::new(None),
                 two: Cell::new(false),
                 held: RefCell::new(None),
                 spare: RefCell::new(None),
@@ -1790,11 +1915,19 @@ fn on_frame() {
     let Ok(frame) = gpu.pool.TryGetNextFrame() else { return };
     // (which parts of the screen changed, for the next drawing)
     note_seen(&frame);
+    let now = clock_ms();
+    LAST_PIC.store(now, std::sync::atomic::Ordering::Relaxed);
+    let full = quiet() && now.saturating_sub(LAST_FULL.load(std::sync::atomic::Ordering::Relaxed)) >= QUIET_FULL_MS;
+    if full {
+        LAST_FULL.store(now, std::sync::atomic::Ordering::Relaxed);
+        redraw_all();
+    }
     // (nothing new behind the glass: it stays as it is; the picture is kept for the next redraw)
-    if !changed && nothing_behind(&frame) {
+    if !changed && !full && nothing_behind(&frame) {
         let _ = gpu.take_shot(&frame);
         gpu.done_with(frame);
         gpu.fit_buffers();
+        paced(false);
         return;
     }
     // (with many pieces of glass, such as the Control Center open, a new picture of the screen is used at most 40 times a
@@ -1822,9 +1955,18 @@ fn on_frame() {
             note_lost(&e);
         }
         LAST_FRAME.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+        // (a window over a desktop widget changed: nothing of the glass was drawn for it)
+        paced(changed || (!full && PAINTED.load(std::sync::atomic::Ordering::Relaxed)));
     }
     gpu.done_with(frame);
     gpu.fit_buffers();
+}
+
+/// p613: a picture of the screen was used for the glass, or not: how often they come follows from that.
+fn paced(used: bool) {
+    let saver = !crate::pacer::full_power();
+    let ms = PACE.lock().unwrap_or_else(|p| p.into_inner()).seen(used, clock_ms(), saver);
+    pace(ms);
 }
 
 /// Where a window is on the screen, if it shows.
@@ -2193,9 +2335,12 @@ struct Geo {
     round: f32,
     /// p601: how much it is drawn stretched (1 = as made)
     z: (f32, f32),
+    /// p613: the part of its picture that is drawn: where any glass shows (`at` is where that part goes)
+    inner: [f32; 4],
 }
 
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
+    PAINTED.store(false, std::sync::atomic::Ordering::Relaxed);
     let r = draw_in(gpu, pieces, frame);
     // p552: which pieces are on the screen now
     if r.is_ok() {
@@ -2254,6 +2399,7 @@ fn draw_in(
             f32::from_bits(TINT_HUE.load(std::sync::atomic::Ordering::Relaxed)),
             f32::from_bits(TINT_K.load(std::sync::atomic::Ordering::Relaxed)),
         );
+        let one_on = ONE_PASS.load(std::sync::atomic::Ordering::Relaxed) && gpu.one.is_some();
         // first where every piece is (and its shape, made when it changed)
         for (pk, p) in pieces.iter_mut() {
             let at = match wins.iter().find(|w| w.0 == p.hwnd) {
@@ -2281,10 +2427,11 @@ fn draw_in(
             if recent {
                 redo();
             }
-            if !recent && p.maps.as_ref().map_or(true, |m| m.key != key) {
+            // (p613: and when the way the glass is drawn changed: each needs its own maps)
+            if !recent && p.maps.as_ref().map_or(true, |m| m.key != key || m.map.is_some() != one_on) {
                 p.maps = None;
                 diag(format_args!("a shape was made for {} (style {})", win_kind(p.hwnd), key[4] % 16));
-                p.maps = Some(build_maps(dc, key)?);
+                p.maps = Some(build_maps(dc, key, one_on)?);
             }
             let Some(m) = p.maps.as_ref() else { continue };
             let z = zoom.unwrap_or((1.0, 1.0));
@@ -2313,6 +2460,9 @@ fn draw_in(
                 continue;
             }
             areas.push(s1);
+            // p613: only the part where any glass shows is drawn (a small round button's picture is mostly the room round it)
+            let n = m.inner;
+            let at = [at[0] + n[0] * z.0, at[1] + n[1] * z.1, at[0] + n[2] * z.0, at[1] + n[3] * z.1];
             let from = D2D_RECT_F { left: s1.0, top: s1.1, right: s1.2, bottom: s1.3 };
             let to = D2D_RECT_F {
                 left: (s1.0 - s0.0) / (d * z.0),
@@ -2352,6 +2502,7 @@ fn draw_in(
                 at,
                 d,
                 z,
+                inner: n,
                 crop: m.id,
                 nums: [
                     m.blur * group_blur(p.hwnd) * results_blur(p.style),
@@ -2397,7 +2548,6 @@ fn draw_in(
         // (the power saver: one bend; the macOS 26 rim draws its rainbow itself)
         let lite = LITE.load(std::sync::atomic::Ordering::Relaxed)
             && !(TAHOE.load(std::sync::atomic::Ordering::Relaxed) && crate::pacer::full_power());
-        let one_on = ONE_PASS.load(std::sync::atomic::Ordering::Relaxed) && gpu.one.is_some();
         let set = [
             blur_k().to_bits() ^ group_sig(),
             split().to_bits(),
@@ -2535,27 +2685,43 @@ fn draw_in(
             }
         }
         if paint {
+            PAINTED.store(true, std::sync::atomic::Ordering::Relaxed);
             dc.SetTarget(&gpu.target);
             if gpu.lite.get() != lite {
                 gpu.frosted.SetInput(0, if lite { &gpu.bend0_img } else { &gpu.sum_img }, true);
-                gpu.fscale.SetInput(0, if lite { &gpu.frost_lo } else { &gpu.frost_hi }, true);
                 gpu.lite.set(lite);
             }
             let single = geo.len() == 1;
             let job = |g: &Geo| {
+                let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
                 let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow] = g.nums;
-                let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
-                let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
-                // (the light blur under a fading piece is never stronger than the piece's own)
-                let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
-                let look = look_bytes(m_sat, m_hue, m_k);
-                let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
-                // p560: the one-pass shader works out the colour itself
-                if let Some((fx, _)) = gpu.one.as_ref() {
-                    crate::glassfx::set_look_on(fx, &look);
+                let want = m_frost > 0.5;
+                let mk = mat_factor(m_op);
+                let one = gpu.one.as_ref().filter(|_| one_on);
+                // (everything the numbers below are made of, so the effects are only told when something of it changed)
+                let ways = [lite.into(), one_on.into(), blur_k().to_bits(), split().to_bits(), mk.to_bits()];
+                let tell = Some((g.nums, ways));
+                if gpu.told.get() != tell {
+                    gpu.told.set(tell);
+                    let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
+                    // (the light blur under a fading piece is never stronger than the piece's own)
+                    let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
+                    let look = look_bytes(m_sat, m_hue, m_k);
+                    let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
+                    if let Some((fx, _)) = one {
+                        // p560: the one-pass shader works out the colour itself; the same three bends, or the one
+                        crate::glassfx::set_look_on(fx, &look);
+                        let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
+                        crate::glassfx::set_scales_on(fx, reach, lite, want);
+                    } else {
+                        let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
+                        for (ch, b) in gpu.bends.iter().enumerate() {
+                            // (lighter mode: the one bend takes the middle colour's strength)
+                            let _ = set_f32(b, 0, s(if lite && ch == 0 { 1.0 } else { ch as f32 }));
+                        }
+                    }
                 }
                 // p560: glass without the frost skips its whole making (it came out empty)
-                let want = m_frost > 0.5;
                 if gpu.frost_in.get() != want {
                     let src = if want { &gpu.frost_img } else { &gpu.no_frost };
                     gpu.frosted.SetInput(1, src, true);
@@ -2564,32 +2730,36 @@ fn draw_in(
                     }
                     gpu.frost_in.set(want);
                 }
-                let mk = mat_factor(m_op);
-                for (ch, b) in gpu.bends.iter().enumerate() {
-                    // (lighter mode: the one bend takes the middle colour's strength)
-                    let k = if lite && ch == 0 { 1.0 } else { ch as f32 };
-                    let _ = set_f32(b, 0, m_scale * mk * (1.0 + split() * m_rainbow * k));
+                // p613: a piece that does not fade shows the strong blur alone: the light one under it (two more passes over the
+                // whole piece, and two to lay them together) was covered completely
+                let fades = m.grad.is_some();
+                if gpu.fades.get() != fades {
+                    let src = if fades { &gpu.mixed_img } else { &gpu.blur_img };
+                    gpu.hp_a.SetInput(1, src, true);
+                    gpu.hp_b.SetInput(1, src, true);
+                    gpu.sat.SetInput(0, src, true);
+                    if let Some((fx, _)) = gpu.one.as_ref() {
+                        fx.SetInput(0, src, true);
+                    }
+                    gpu.fades.set(fades);
                 }
-                // (the one-pass shader: the same three bends, or the one)
-                let one = gpu.one.as_ref().filter(|_| ONE_PASS.load(std::sync::atomic::Ordering::Relaxed));
-                if let Some((fx, _)) = one {
-                    let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
-                    crate::glassfx::set_scales_on(fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite);
-                } // the same single piece as last frame: the effects are already set up for it
+                // the same single piece as last frame: the effects are already set up for it
                 if !(single && gpu.last.get() == g.crop) {
-                    let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
                     gpu.blur.SetInput(0, &m.crop_img, true);
-                    gpu.blur_light.SetInput(0, &m.crop_img, true);
                     gpu.hp_a.SetInput(0, &m.crop_img, true);
                     gpu.hp_b.SetInput(0, &m.crop_img, true);
-                    gpu.blur_fade.SetInput(1, &m.grad, true);
-                    for b in gpu.bends.iter() {
-                        b.SetInput(1, &m.disp, true);
+                    if let Some(grad) = &m.grad {
+                        gpu.blur_light.SetInput(0, &m.crop_img, true);
+                        gpu.blur_fade.SetInput(1, grad, true);
                     }
-                    gpu.fade.SetInput(1, &m.mask, true);
-                    if let Some((fx, _)) = gpu.one.as_ref() {
-                        fx.SetInput(1, &m.disp, true);
-                        fx.SetInput(3, &m.mask, true);
+                    if let Some((disp, mask)) = &m.apart {
+                        for b in gpu.bends.iter() {
+                            b.SetInput(1, disp, true);
+                        }
+                        gpu.fade.SetInput(1, mask, true);
+                    }
+                    if let (Some((fx, _)), Some(map)) = (gpu.one.as_ref(), &m.map) {
+                        fx.SetInput(1, map, true);
                     }
                     gpu.last.set(if single { g.crop } else { 0 });
                 }
@@ -2597,9 +2767,12 @@ fn draw_in(
                     Some((_, o)) => o,
                     None => &gpu.out,
                 };
-                let at = Vector2 { X: g.at[0], Y: g.at[1] };
+                // p613: only the part where any glass shows; Direct2D then blurs only what that part needs, too
+                let part = D2D_RECT_F { left: g.inner[0], top: g.inner[1], right: g.inner[2], bottom: g.inner[3] };
+                let (lin, over) = (D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 if g.z == (1.0, 1.0) {
-                    dc.DrawImage(img, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    let at = Vector2 { X: g.at[0], Y: g.at[1] };
+                    dc.DrawImage(img, Some(&at), Some(&part), lin, over);
                 } else {
                     // p601: zooming: the glass as made, stretched to where the piece is now
                     let m = |a: f32, d: f32, x: f32, y: f32| windows_numerics::Matrix3x2 {
@@ -2611,7 +2784,7 @@ fn draw_in(
                         M32: y,
                     };
                     dc.SetTransform(&m(g.z.0, g.z.1, g.at[0], g.at[1]));
-                    dc.DrawImage(img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    dc.DrawImage(img, None, Some(&part), lin, over);
                     dc.SetTransform(&m(1.0, 1.0, 0.0, 0.0));
                 }
             };
@@ -2742,7 +2915,25 @@ fn draw_in(
 /// bends, as on Apple's menus.
 const MENU_DEEP: f32 = 18.0;
 
-fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
+/// The numbers of a shape's maps, before they become pictures on the graphics card.
+struct MapData {
+    /// the picture's size (small pixels)
+    cw: u32,
+    ch: u32,
+    /// where each pixel looks (across, down: 0.5 = right under it), how much of the glass shows, and how much of the strong
+    /// blur shows (only where the piece fades down)
+    dispf: Vec<f32>,
+    mask: Vec<u8>,
+    grad: Vec<u8>,
+    fades: bool,
+    down: f32,
+    blur: f32,
+    sat: f32,
+    scale: f32,
+    rainbow: f32,
+}
+
+fn map_data(key: [i32; 6]) -> MapData {
     // the results fading down (1 gently, 2 to a light blur), and the style under it
     let fade = (key[4] / 16) % 4;
     let extra = ((key[4] / 64) % 64) as f32 / 10.0;
@@ -3076,24 +3267,110 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             }
         }
     }
+    MapData {
+        cw,
+        ch,
+        dispf,
+        mask,
+        grad,
+        fades: fade > 0,
+        down: if ball { ball_down() } else { DOWN },
+        blur: blur_small,
+        // (the clear look: the rich colour of the recording)
+        sat: if gap {
+            GAP_SAT
+        } else if ball {
+            1.0
+        } else if light || clear {
+            1.8
+        } else {
+            1.3
+        },
+        scale: 2.0 * rng,
+        rainbow: if ball {
+            BALL_RAINBOW
+        } else if clear {
+            CLEAR_RAINBOW
+        } else {
+            1.0
+        },
+    }
+}
+
+impl MapData {
+    /// The part of the picture where any glass shows, with two empty pixels round it (left, top, right, bottom).
+    fn inner(&self) -> [f32; 4] {
+        let (w, h) = (self.cw as usize, self.ch as usize);
+        let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
+        for (y, row) in self.mask.chunks_exact(w * 4).enumerate() {
+            let Some(first) = row.chunks_exact(4).position(|p| p[3] != 0) else { continue };
+            let last = row.chunks_exact(4).rposition(|p| p[3] != 0).unwrap_or(first);
+            (l, r) = (l.min(first), r.max(last + 1));
+            (t, b) = (t.min(y), y + 1);
+        }
+        if r <= l {
+            return [0.0, 0.0, 1.0, 1.0];
+        }
+        [l.saturating_sub(2) as f32, t.saturating_sub(2) as f32, (r + 2).min(w) as f32, (b + 2).min(h) as f32]
+    }
+
+    /// The one-pass shader's map: red and green where each pixel looks, blue how much of the glass shows.
+    fn packed(&self) -> Vec<u16> {
+        let mut v = vec![0u16; self.dispf.len()];
+        for ((o, d), m) in v.chunks_exact_mut(4).zip(self.dispf.chunks_exact(4)).zip(self.mask.chunks_exact(4)) {
+            let q = |x: f32| (x * 65535.0).round() as u16;
+            o.copy_from_slice(&[q(d[0]), q(d[1]), u16::from(m[3]) * 257, u16::MAX]);
+        }
+        v
+    }
+}
+
+/// A shape's maps as pictures on the graphics card; `one`: for the one-pass shader, else for Direct2D's own effects.
+fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool) -> Result<Maps> {
+    let d = map_data(key);
+    let (cw, ch) = (d.cw, d.ch);
     unsafe {
         let size = D2D_SIZE_U { width: cw, height: ch };
         let plain = props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
-        let mut fprops = props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
-        fprops.pixelFormat.format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        let disp_b = match dc.CreateBitmap(size, Some(dispf.as_ptr() as *const _), cw * 16, &fprops) {
-            Ok(b) => b,
-            Err(_) => {
-                // this graphics card cannot take it: the same map in 8 bits (blue, green, red, alpha)
-                let mut d8 = vec![0u8; n];
-                for (px, f) in d8.chunks_exact_mut(4).zip(dispf.chunks_exact(4)) {
-                    px.copy_from_slice(&[0, (f[1] * 255.0).round() as u8, (f[0] * 255.0).round() as u8, 255]);
-                }
-                dc.CreateBitmap(size, Some(d8.as_ptr() as *const _), cw * 4, &plain)?
-            }
+        let of = |format| {
+            let mut p = props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
+            p.pixelFormat.format = format;
+            p
         };
-        let mask_b = dc.CreateBitmap(size, Some(mask.as_ptr() as *const _), cw * 4, &plain)?;
-        let grad_b = dc.CreateBitmap(size, Some(grad.as_ptr() as *const _), cw * 4, &plain)?;
+        let float = || of(DXGI_FORMAT_R32G32B32A32_FLOAT);
+        let (mut map, mut apart) = (None, None);
+        if one {
+            let px = d.packed();
+            let small = of(DXGI_FORMAT_R16G16B16A16_UNORM);
+            let b = match dc.CreateBitmap(size, Some(px.as_ptr() as *const _), cw * 8, &small) {
+                Ok(b) => b,
+                // (this graphics card cannot take it: the same numbers in full precision)
+                Err(_) => {
+                    let f: Vec<f32> = px.iter().map(|v| f32::from(*v) / 65535.0).collect();
+                    dc.CreateBitmap(size, Some(f.as_ptr() as *const _), cw * 16, &float())?
+                }
+            };
+            map = Some(b.cast()?);
+        } else {
+            let disp = match dc.CreateBitmap(size, Some(d.dispf.as_ptr() as *const _), cw * 16, &float()) {
+                Ok(b) => b,
+                Err(_) => {
+                    // this graphics card cannot take it: the same map in 8 bits (blue, green, red, alpha)
+                    let mut d8 = vec![0u8; d.dispf.len()];
+                    for (px, f) in d8.chunks_exact_mut(4).zip(d.dispf.chunks_exact(4)) {
+                        px.copy_from_slice(&[0, (f[1] * 255.0).round() as u8, (f[0] * 255.0).round() as u8, 255]);
+                    }
+                    dc.CreateBitmap(size, Some(d8.as_ptr() as *const _), cw * 4, &plain)?
+                }
+            };
+            let mask = dc.CreateBitmap(size, Some(d.mask.as_ptr() as *const _), cw * 4, &plain)?;
+            apart = Some((disp.cast()?, mask.cast()?));
+        }
+        let grad = if d.fades {
+            Some(dc.CreateBitmap(size, Some(d.grad.as_ptr() as *const _), cw * 4, &plain)?.cast()?)
+        } else {
+            None
+        };
         let crop = dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET))?;
         Ok(Maps {
             id: NEXT_MAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3101,30 +3378,16 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             made: Instant::now(),
             size: (cw as f32, ch as f32),
             crop_img: crop.cast()?,
-            down: if ball { ball_down() } else { DOWN },
-            blur: blur_small,
-            // (the clear look: the rich colour of the recording)
-            sat: if gap {
-                GAP_SAT
-            } else if ball {
-                1.0
-            } else if light || clear {
-                1.8
-            } else {
-                1.3
-            },
+            down: d.down,
+            blur: d.blur,
+            sat: d.sat,
             crop,
-            disp: disp_b.cast()?,
-            mask: mask_b.cast()?,
-            grad: grad_b.cast()?,
-            scale: 2.0 * rng,
-            rainbow: if ball {
-                BALL_RAINBOW
-            } else if clear {
-                CLEAR_RAINBOW
-            } else {
-                1.0
-            },
+            map,
+            apart,
+            grad,
+            inner: d.inner(),
+            scale: d.scale,
+            rainbow: d.rainbow,
             wall_at: Cell::new([f32::NAN; 4]),
             zoom: Cell::new((1.0, 1.0)),
             seen: Cell::new((key, Instant::now())),
@@ -3275,6 +3538,7 @@ fn rebuild_capture() -> Result<()> {
                 item.Size()?,
             )?;
             let session = pool.CreateCaptureSession(&item)?;
+            pace_reset();
             let _ = session.SetIsCursorCaptureEnabled(false);
             let _ = session.SetIsBorderRequired(false);
             DIRTY_OK.store(
@@ -3377,6 +3641,12 @@ unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
     drop(g);
     if wanted {
         UNUSED.with(|u| u.set(None));
+        // p613: what moved elsewhere on the screen stopped: the usual rate again, and all the glass drawn once more
+        if quiet() && clock_ms().saturating_sub(LAST_PIC.load(std::sync::atomic::Ordering::Relaxed)) > 300 {
+            pace_usual();
+            redraw_all();
+            redo();
+        }
         // a window made since the start is left out of the picture too (p556: not the window by window way)
         if !see_through_on() {
             exclude_own(true);
@@ -3410,6 +3680,8 @@ fn stop_capture() {
     }
     SURFACE.with(|s| *s.borrow_mut() = None);
     UNUSED.with(|u| u.set(None));
+    // (p613: the next capture starts at Windows' own rate)
+    pace_reset();
     let gpu = with(|s| {
         // the maps belong to the device that goes away
         for p in s.pieces.values_mut() {
@@ -3497,6 +3769,36 @@ static ST_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 const ST_MAX: usize = 6;
 /// How often the windows behind the glass are looked up (ms).
 const ST_SCAN_MS: u32 = 100;
+/// p612: with nobody at the PC (no key, no pointer for CALM_MS) nothing moves a window: the checks come less often (this,
+/// and `check` every CHECK_CALM_MS), and only every second one looks through the windows. The first touch has them back.
+const ST_CALM_MS: u32 = 250;
+const CHECK_CALM_MS: u32 = 750;
+const CALM_MS: u32 = 1500;
+
+thread_local! {
+    /// The checks come less often now; which one this is.
+    static CALM: Cell<(bool, u32)> = const { Cell::new((false, 0)) };
+}
+
+/// Nobody is at the PC. `CALM` follows, and both timers with it.
+fn calm() -> bool {
+    let now = crate::util::quiet_ms() > CALM_MS;
+    let (was, n) = CALM.with(|c| c.get());
+    CALM.with(|c| c.set((now, n.wrapping_add(1))));
+    if now != was {
+        // (a timer without a window is replaced under its own number)
+        let pace = |id: usize, ms: u32, f: windows::Win32::UI::WindowsAndMessaging::TIMERPROC| match id {
+            0 => 0,
+            id => match unsafe { SetTimer(None, id, ms, f) } {
+                0 => id,
+                new => new,
+            },
+        };
+        ST_TIMER.with(|t| t.set(pace(t.get(), if now { ST_CALM_MS } else { ST_SCAN_MS }, Some(st_scan))));
+        TIMER.with(|t| t.set(pace(t.get(), if now { CHECK_CALM_MS } else { CHECK_MS }, Some(check))));
+    }
+    now
+}
 
 thread_local! {
     static ST_TIMER: Cell<usize> = const { Cell::new(0) };
@@ -3695,6 +3997,7 @@ fn st_film(device: &IDirect3DDevice, h: isize) -> Result<WinCap> {
 fn st_start(device: &IDirect3DDevice, size: (u32, u32)) {
     *BEHIND.lock().unwrap_or_else(|p| p.into_inner()) =
         Some(Behind { device: device.clone(), size, caps: Vec::new(), order: Vec::new(), bad: Vec::new(), pic: None });
+    CALM.with(|c| c.set((false, 0)));
     let t = unsafe { SetTimer(None, 0, ST_SCAN_MS, Some(st_scan)) };
     ST_TIMER.with(|c| c.set(t));
     crate::log!("glass bend: the glass is made from the windows behind it (screenshots and recordings see it)");
@@ -3748,6 +4051,13 @@ unsafe extern "system" fn st_each(h: HWND, lp: LPARAM) -> BOOL {
 unsafe extern "system" fn st_scan(_h: HWND, _m: u32, _id: usize, _t: u32) {
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowLongW, IsWindow, GWL_EXSTYLE, WS_EX_LAYERED};
     let mut gone: Vec<WinCap> = Vec::new();
+    if calm()
+        && CALM.with(|c| c.get().1) % 2 == 1
+        && PENDING.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        && !DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
     {
         let mut g = match SHARED.try_lock() {
             Ok(g) => g,
@@ -4010,5 +4320,108 @@ fn st_compose_now(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>) {
     if let Some(b) = bg.as_mut() {
         // (only the glass that moved is drawn again: the picture is the same where the rest of it is)
         let _ = st_compose(gpu, pieces, b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shapes of the app's glass as they are asked for: a Control Center button, a wide tile, the dock, the menu bar, the
+    /// launcher's results fading down, a round button's lens and the glass wave orb's ball (screen pixels, style).
+    const SHAPES: [([f32; 6], u8, &str); 7] = [
+        ([0.0, 0.0, 64.0, 64.0, 32.0, 0.9], 9, "button"),
+        ([0.0, 0.0, 150.0, 64.0, 24.0, 0.9], 9, "tile"),
+        ([0.0, 0.0, 900.0, 72.0, 22.0, 0.9], 9, "dock"),
+        ([0.0, 0.0, 1920.0, 30.0, 0.0, 0.9], 8, "bar"),
+        ([0.0, 0.0, 720.0, 420.0, 26.0, 0.9], 0x20 | 7, "results"),
+        ([0.0, 0.0, 40.0, 40.0, 20.0, 0.9], 6, "lens"),
+        ([0.0, 0.0, 90.0, 90.0, 45.0, 0.9], 11, "ball"),
+    ];
+
+    #[test]
+    fn nothing_of_the_glass_lies_outside_the_part_that_is_drawn() {
+        for (sh, style, name) in SHAPES {
+            let d = map_data(map_key(&sh, style));
+            let [l, t, r, b] = d.inner();
+            assert!(l >= 0.0 && t >= 0.0 && r <= d.cw as f32 && b <= d.ch as f32 && r > l && b > t, "{name}");
+            for (i, px) in d.mask.chunks_exact(4).enumerate() {
+                let (x, y) = ((i as u32 % d.cw) as f32, (i as u32 / d.cw) as f32);
+                // (inside, and with an empty pixel between the glass and the edge wherever the picture has the room)
+                let well = |v: f32, lo: f32, hi: f32, end: f32| (v > lo || lo == 0.0) && (v + 1.0 < hi || hi == end);
+                assert!(px[3] == 0 || (well(x, l, r, d.cw as f32) && well(y, t, b, d.ch as f32)), "{name} {x} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_small_map_holds_the_same_as_the_big_ones() {
+        for (sh, style, name) in SHAPES {
+            let d = map_data(map_key(&sh, style));
+            let p = d.packed();
+            for ((q, f), m) in p.chunks_exact(4).zip(d.dispf.chunks_exact(4)).zip(d.mask.chunks_exact(4)) {
+                for i in 0..2 {
+                    // (how far it looks, in small pixels: before, and as the shader reads the small map)
+                    let (was, is) = ((f[i] - 0.5) * d.scale, (f32::from(q[i]) - 32768.0) / 65535.0 * d.scale);
+                    assert!((was - is).abs() < 0.002, "{name}: {was} {is}");
+                    // (no bend at all stays exactly none: the colours then need only one look)
+                    assert!(f[i] != 0.5 || q[i] == crate::glassfx::MIDDLE, "{name}");
+                }
+                assert_eq!(u32::from(q[2]), u32::from(m[3]) * 257);
+            }
+        }
+    }
+
+    #[test]
+    fn glass_that_does_not_fade_shows_all_of_the_strong_blur() {
+        for (sh, style, name) in SHAPES {
+            let d = map_data(map_key(&sh, style));
+            assert_eq!(d.fades, name == "results", "{name}");
+            assert!(d.fades || d.grad.iter().all(|g| *g == 255), "{name}");
+        }
+    }
+
+    #[test]
+    fn pictures_come_slower_only_while_nothing_behind_the_glass_changes() {
+        let mut p = Pace::default();
+        // (a video in the middle of the screen, 60 pictures a second)
+        let mut t = 1000;
+        let mut slow_at = None;
+        for _ in 0..120 {
+            t += 16;
+            if p.seen(false, t, false) == QUIET_MS && slow_at.is_none() {
+                slow_at = Some(t);
+            }
+        }
+        assert!((1800..1900).contains(&slow_at.unwrap()));
+        // the first picture with something new behind the glass: the usual rate at once
+        assert_eq!(p.seen(true, t + 16, false), 0);
+        assert_eq!(p.seen(false, t + 32, false), 0);
+        assert_eq!(p.seen(true, t + 48, true), SAVER_MS);
+        // (a change now and then is not a video: a few pictures far apart do not slow anything down)
+        let mut p = Pace::default();
+        for i in 0..QUIET_AFTER_N as u64 - 1 {
+            assert_eq!(p.seen(false, i * 5000, false), 0);
+        }
+    }
+
+    /// The maps of those shapes in files, for measuring the shader (only when asked for: GLASS_DUMP is the folder).
+    #[test]
+    fn dump_the_maps() {
+        let Some(dir) = std::env::var_os("GLASS_DUMP").map(std::path::PathBuf::from) else { return };
+        for (sh, style, name) in SHAPES {
+            let d = map_data(map_key(&sh, style));
+            let mut v: Vec<u8> = Vec::new();
+            for n in [d.cw, d.ch] {
+                v.extend(n.to_le_bytes());
+            }
+            for f in d.inner().into_iter().chain([d.scale, d.rainbow, d.blur, d.sat]) {
+                v.extend(f.to_le_bytes());
+            }
+            d.dispf.iter().for_each(|f| v.extend(f.to_le_bytes()));
+            v.extend(&d.mask);
+            d.packed().iter().for_each(|f| v.extend(f.to_le_bytes()));
+            std::fs::write(dir.join(format!("{name}.map")), v).unwrap();
+        }
     }
 }

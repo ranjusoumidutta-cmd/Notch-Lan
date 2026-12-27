@@ -89,8 +89,11 @@ pub fn strip(
         if hover {
             ui.hot = true;
         }
-        let on = ui.glide(gkey(id, 91), if *id == page { 1.0 } else { 0.0 });
-        let h = ui.glide(gkey(id, 92), if hover { 1.0 } else { 0.0 });
+        let on = ui.glide_in(gkey(id, 91), if *id == page { 1.0 } else { 0.0 }, 0.10);
+        let h = ui.light(gkey(id, 92), hover);
+        // (p612: a tile gives under the press, as every button does)
+        let p = ui.press(r, gkey(id, 93));
+        let was = ui.press_begin(r, p);
         let fill = Color::white(0.05 + 0.04 * h).lerp(tuna_sel(), on);
         ui.p.fill_rounded(r, 22.0, fill);
         ui.p.stroke_rounded(r.inset(0.5), 21.5, 1.0, Color::white(0.08 + 0.05 * h).lerp(tuna_rim(), on));
@@ -105,6 +108,7 @@ pub fn strip(
             Rect::new(r.x + 2.0, r.bottom() - 26.0, r.w - 4.0, 18.0),
             &TextStyle::new(11.5, fg).semibold().center(),
         );
+        ui.press_end(was);
         if hover && ui.clicked(r) {
             ui.fx.open_page = Some(*id);
         }

@@ -340,11 +340,11 @@ impl Module for Wifi {
             }
         } else {
             let content_h = self.nets.len() as f32 * ROW_H;
-            scroll(ui, area, &mut self.scroll, content_h);
+            let off = scroll(ui, area, &mut self.scroll, content_h);
             ui.p.push_clip(area);
             let mut action: Option<Cmd> = None;
             for (i, n) in self.nets.iter().enumerate() {
-                let row = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H - 6.0);
+                let row = Rect::new(area.x, area.y + i as f32 * ROW_H - off, area.w, ROW_H - 6.0);
                 if row.bottom() < area.y || row.y > area.bottom() {
                     continue;
                 }

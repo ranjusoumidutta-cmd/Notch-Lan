@@ -322,7 +322,7 @@ impl Module for Ports {
             }
         }
         if copied.is_some() {
-            ui.animate(); // let the check mark time out
+            ui.animate_slow(); // let the check mark time out
         }
     }
 }

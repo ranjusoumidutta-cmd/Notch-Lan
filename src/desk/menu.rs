@@ -25,7 +25,6 @@ use crate::host::Host;
 use crate::util::{Color, Rect};
 
 const CLASS: PCWSTR = w!("DynamicNotch.DeskMenu");
-const T_FRAME: usize = 1;
 /// While it is open: has something else been pressed?
 const T_WATCH: usize = 2;
 
@@ -222,9 +221,7 @@ impl Menu {
         if self.beat_at.is_none() {
             self.beat_at = Some(Instant::now());
             self.still = !super::animations_on();
-            unsafe {
-                SetTimer(Some(self.hwnd), T_FRAME, super::FRAME_MS, None);
-            }
+            crate::pacer::beat(self.hwnd);
         }
     }
 
@@ -256,8 +253,11 @@ impl Menu {
         let at = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         match msg {
             WM_ERASEBKGND => (Some(LRESULT(1)), None),
-            WM_TIMER if wp.0 == T_FRAME => {
-                self.step(gfx);
+            crate::window::WM_APP_FRAME => {
+                if self.beat_at.is_some() {
+                    self.step(gfx);
+                    crate::pacer::drawn(self.hwnd);
+                }
                 (done, None)
             }
             WM_TIMER if wp.0 == T_WATCH => {
@@ -338,8 +338,9 @@ impl Menu {
     }
 
     fn step(&mut self, gfx: &Gfx) {
-        let dt = self.beat_at.map_or(0.016, |t| t.elapsed().as_secs_f32()).clamp(0.001, 0.05);
-        self.beat_at = Some(Instant::now());
+        let now = crate::pacer::now();
+        let dt = self.beat_at.map_or(0.016, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.05);
+        self.beat_at = Some(now);
         if self.still {
             self.show.snap(self.show.target);
             self.glow.snap(self.glow.target);
@@ -349,9 +350,7 @@ impl Menu {
         self.draw(gfx);
         if !moving {
             self.beat_at = None;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_FRAME);
-            }
+            crate::pacer::rest(self.hwnd);
         }
     }
 
@@ -410,7 +409,7 @@ impl Menu {
 impl Drop for Menu {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_FRAME);
+            crate::pacer::rest(self.hwnd);
             let _ = KillTimer(Some(self.hwnd), T_WATCH);
             let _ = DestroyWindow(self.hwnd);
         }

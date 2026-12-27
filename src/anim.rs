@@ -4,6 +4,10 @@
 //! (roughly the period of the oscillation, in seconds) and a damping ratio
 //! (1.0 = critically damped, < 1.0 = bouncy).  Integration uses fixed
 //! sub-steps so the motion is identical at 60, 120 or 240 Hz.
+//!
+//! p612: nothing in the app runs past its mark, except the notch: a spring made with `new` or `unit` glides to its
+//! target and stops there, whatever damping it is given and however fast it was going; only the notch's own springs are
+//! made with `springy`, which may bounce.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,6 +34,8 @@ pub struct Spring {
     stiffness: f32,
     damping: f32,
     eps: f32,
+    /// p612: it may run past its target and come back (the notch only).
+    loose: bool,
     /// A target that will be applied once `delay` has elapsed.
     pending: Option<(f32, f32)>,
     /// The spring settings that come with the delayed target.
@@ -45,6 +51,7 @@ impl Spring {
             stiffness: 0.0,
             damping: 0.0,
             eps: 0.02,
+            loose: false,
             pending: None,
             pending_p: None,
         };
@@ -59,8 +66,25 @@ impl Spring {
         s
     }
 
+    /// p612: a spring that may bounce: `damping_ratio` under 1.0 runs past the target and settles back. For the notch,
+    /// the one thing in the app that does.
+    pub fn springy(value: f32, response: f32, damping_ratio: f32) -> Self {
+        let mut s = Self::new(value, response, damping_ratio);
+        s.loose = true;
+        s.set_params(response, damping_ratio);
+        s
+    }
+
+    /// `springy`, for 0..1 values.
+    pub fn springy_unit(value: f32, response: f32, damping_ratio: f32) -> Self {
+        let mut s = Self::springy(value, response, damping_ratio);
+        s.eps = 0.003;
+        s
+    }
+
     pub fn set_params(&mut self, response: f32, damping_ratio: f32) {
         let response = response.max(0.02);
+        let damping_ratio = if self.loose { damping_ratio } else { damping_ratio.max(1.0) };
         let w = std::f32::consts::TAU / response;
         self.stiffness = w * w;
         self.damping = 2.0 * damping_ratio * w;
@@ -77,9 +101,12 @@ impl Spring {
         if delay <= 0.0 {
             self.set_target(t);
         } else if self.pending.map(|p| p.0) != Some(t) && self.target != t {
+            // (p612: the settings waiting for another target go with it, or the wrong movement got them)
             self.pending = Some((t, delay));
+            self.pending_p = None;
         } else if self.target == t {
             self.pending = None;
+            self.pending_p = None;
         }
     }
 
@@ -132,16 +159,35 @@ impl Spring {
         }
         while dt > 0.0 {
             let h = dt.min(SUBSTEP);
-            let force = -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
+            let off = self.value - self.target;
+            if !self.loose {
+                self.velocity = arriving(off, self.velocity, self.stiffness.sqrt());
+            }
+            let force = -self.stiffness * off - self.damping * self.velocity;
             self.velocity += force * h;
             self.value += self.velocity * h;
             dt -= h;
+            if !self.loose && off * (self.value - self.target) < 0.0 {
+                self.value = self.target;
+                self.velocity = 0.0;
+                break;
+            }
         }
         if (self.value - self.target).abs() < self.eps && self.velocity.abs() < self.eps * 25.0 {
             self.value = self.target;
             self.velocity = 0.0;
         }
         true
+    }
+}
+
+/// p612: the speed a thing `off` its mark may have, going at `v` on a spring of pace `w`: toward the mark no more than the
+/// spring can still take out of it, so it slows down into its place in one curve and never runs past.
+pub fn arriving(off: f32, v: f32, w: f32) -> f32 {
+    if off * v < 0.0 {
+        v.clamp(-w * off.abs(), w * off.abs())
+    } else {
+        v
     }
 }
 
@@ -165,7 +211,7 @@ mod tests {
 
     #[test]
     fn spring_settles() {
-        let mut s = Spring::new(0.0, 0.4, 0.8);
+        let mut s = Spring::springy(0.0, 0.4, 0.8);
         s.set_target(100.0);
         let mut frames = 0;
         while s.step(1.0 / 60.0) {
@@ -176,6 +222,53 @@ mod tests {
     }
 
     #[test]
+    fn nothing_runs_past_its_mark() {
+        // (asked to bounce, thrown at its mark, sent a shorter way at full speed: it glides in and stops)
+        for (damping, throw) in [(0.5, 0.0), (0.86, 0.0), (1.0, 9000.0), (1.0, -3000.0), (0.3, 40000.0)] {
+            for fps in [30.0, 60.0, 144.0] {
+                let mut s = Spring::new(0.0, 0.32, damping);
+                s.set_target(100.0);
+                s.velocity = throw;
+                let (mut n, mut last) = (0, f32::MIN);
+                while s.step(1.0 / fps) {
+                    assert!(s.value <= 100.0, "{damping} {throw}: {}", s.value);
+                    if throw >= 0.0 {
+                        assert!(s.value >= last, "it turned back");
+                        last = s.value;
+                    }
+                    n += 1;
+                    assert!(n < 600);
+                }
+                assert_eq!(s.value, 100.0);
+            }
+        }
+        let mut s = Spring::new(0.0, 0.32, 1.0);
+        s.set_target(100.0);
+        while s.value < 50.0 {
+            s.step(1.0 / 60.0);
+        }
+        let to = s.value + 5.0;
+        s.set_target(to);
+        while s.step(1.0 / 60.0) {
+            assert!(s.value <= to);
+        }
+    }
+
+    #[test]
+    fn only_the_notch_may_bounce() {
+        let most = |mut s: Spring| {
+            s.set_target(100.0);
+            let mut most = 0.0f32;
+            while s.step(1.0 / 60.0) {
+                most = most.max(s.value);
+            }
+            most
+        };
+        assert!(most(Spring::springy(0.0, 0.38, 0.57)) > 105.0);
+        assert!(most(Spring::new(0.0, 0.38, 0.57)) <= 100.0);
+    }
+
+    #[test]
     fn delayed_target() {
         let mut s = Spring::unit(0.0, 0.2, 1.0);
         s.set_target_delayed(1.0, 0.1);
@@ -183,6 +276,16 @@ mod tests {
         assert_eq!(s.target, 0.0);
         s.step(0.06);
         assert_eq!(s.target, 1.0);
+    }
+
+    #[test]
+    fn a_dropped_target_takes_its_settings_with_it() {
+        let mut s = Spring::new(0.0, 0.4, 1.0);
+        s.set_target_delayed_with(100.0, 0.1, 0.33, 0.5);
+        s.set_target_delayed(-10.0, 0.05);
+        assert_eq!(s.pending_p, None);
+        while s.step(1.0 / 60.0) {}
+        assert_eq!(s.value, -10.0);
     }
 
     #[test]

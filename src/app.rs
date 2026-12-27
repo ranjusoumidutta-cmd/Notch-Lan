@@ -317,8 +317,8 @@ fn page_content(cx: f32, y: f32, (w, h): (f32, f32)) -> Rect {
     Rect::new(full.x + side_pad(), full.y + top_h(), full.w - side_pad() - right_pad(), full.h - top_h() - bottom_pad())
 }
 
-/// How long a quiet peek swap (next track) takes to play.
-const SWAP_SECS: f32 = 0.55;
+/// How long a quiet peek swap (next track) takes to play (p612: 0.55 before).
+const SWAP_SECS: f32 = 0.45;
 
 /// Spring response of the notch body when it grows (seconds); it shrinks a bit faster.
 const BODY_RESPONSE: f32 = 0.42;
@@ -360,7 +360,8 @@ const PAGE_NEW_S: [(f32, f32); 11] = [
     (0.367, 0.0),
 ];
 /// How much slower the page switch plays than the reference (1.0 = same speed).
-const PAGE_T: f32 = 1.7;
+/// (p612: 1.7 before; with the page live under the pointer from the start it no longer has to be waited for)
+const PAGE_T: f32 = 1.4;
 const PAGE_SECS: f32 = 0.37 * PAGE_T;
 /// How much faster the close plays than the reference (curve time = real time / this).
 const CLOSE_T: f32 = 0.45;
@@ -379,7 +380,8 @@ const IN_S: [(f32, f32); 10] = [
     (0.3, 0.0),
 ];
 const IN_END: f32 = 0.3;
-const OPEN_DELAY: f32 = 0.18;
+/// (p612: 0.18 before: the notch stood open and empty for a moment, then the page came in)
+const OPEN_DELAY: f32 = 0.10;
 /// How much faster the content comes in than the reference (curve time = real time / this).
 const IN_T: f32 = 1.4;
 /// The body grows this much quicker when the notch opens (a spring response factor; smaller is faster).
@@ -393,6 +395,7 @@ const ANTI_W: f32 = 0.78;
 const ANTI_H: f32 = 0.80;
 /// The burst: spring response (seconds) and damping of the width and of the height (height overshoots more).
 const OPEN_W_RESP: f32 = 0.33;
+/// (the notch is the one thing in the app that may bounce)
 const OPEN_W_DAMP: f32 = 0.70;
 const OPEN_H_RESP: f32 = 0.38;
 const OPEN_H_DAMP: f32 = 0.57;
@@ -459,7 +462,10 @@ const OUT_END: f32 = 0.83;
 /// When the body starts to shrink after the open notch is told to close.
 const OUT_BODY: f32 = 0.16;
 /// Content that comes back after a close (the media in the notch) waits for the body to be small.
-const RETURN_AFTER_CLOSE: f32 = 0.6;
+/// (p612: and no longer: 0.6 before, the cover came back well after the notch had closed)
+const RETURN_AFTER_CLOSE: f32 = 0.32;
+/// p612: turned round half way, the content goes from where it was drawn last to its new movement within this time.
+const TURN: f32 = 0.13;
 // peeks and the compact media content: the same idea, smaller and quicker
 const PIN_A: [(f32, f32); 3] = [(0.0, 0.0), (0.04, 0.5), (0.1, 1.0)];
 const PIN_S: [(f32, f32); 7] =
@@ -516,6 +522,46 @@ fn curve(pts: &[(f32, f32)], t: f32) -> f32 {
     pts[pts.len() - 1].1
 }
 
+/// p612: when a curve that only rises (or only falls) is at `v`: a movement that is turned round goes on from there.
+fn curve_at(pts: &[(f32, f32)], v: f32) -> f32 {
+    let end = pts[pts.len() - 1];
+    let up = end.1 >= pts[0].1;
+    if (up && v <= pts[0].1) || (!up && v >= pts[0].1) {
+        return pts[0].0;
+    }
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if (up && v <= b.1) || (!up && v >= b.1) {
+            return a.0 + (b.0 - a.0) * ((v - a.1) / (b.1 - a.1 + if up { 1e-6 } else { -1e-6 })).clamp(0.0, 1.0);
+        }
+    }
+    end.0
+}
+
+/// p612: how the open notch's content was drawn last (its opacity, blur, size and how far it was moved).
+#[derive(Clone, Copy)]
+struct Pose {
+    alpha: f32,
+    sigma: f32,
+    scale: f32,
+    dy: f32,
+}
+
+impl Pose {
+    const GONE: Pose = Pose { alpha: 0.0, sigma: 0.0, scale: 1.0, dy: 0.0 };
+    const REST: Pose = Pose { alpha: 1.0, sigma: 0.0, scale: 1.0, dy: 0.0 };
+}
+
+/// p612: a page that is turned: where from, which way, how far along (seconds, or the spring's 0..1), and how the page
+/// that leaves looked at that moment (it may not have been there quite yet).
+#[derive(Clone, Copy)]
+struct Turn {
+    from: ModuleId,
+    dir: f32,
+    t: f32,
+    old: Pose,
+}
+
 /// A pair of curves `t` seconds in; None once it is over.
 fn run(a: &[(f32, f32)], s: &[(f32, f32)], t: f32, end: f32) -> Option<Layer> {
     if t >= end {
@@ -554,17 +600,17 @@ struct Anim {
 impl Anim {
     fn new(w: f32, h: f32) -> Self {
         Self {
-            w: Spring::new(w * 0.6, 0.45, 0.85),
-            h: Spring::new(0.0, 0.45, 0.85),
-            r: Spring::new(10.0, 0.45, 0.9),
-            ear: Spring::new(6.0, 0.4, 1.0),
+            w: Spring::springy(w * 0.6, 0.45, 0.85),
+            h: Spring::springy(0.0, 0.45, 0.85),
+            r: Spring::springy(10.0, 0.45, 0.9),
+            ear: Spring::springy(6.0, 0.4, 1.0),
             glass: Spring::unit(0.0, 0.3, 1.0),
             compact: Spring::unit(0.0, 0.18, 1.0),
             peek: Spring::unit(0.0, 0.2, 1.0),
             exp: Spring::unit(0.0, 0.22, 1.0),
-            shown: Spring::unit(0.0, 0.5, 0.8),
-            sec: Spring::unit(0.0, 0.45, 0.8),
-            split: Spring::unit(0.0, 0.5, 0.78),
+            shown: Spring::springy_unit(0.0, 0.5, 0.8),
+            sec: Spring::springy_unit(0.0, 0.45, 0.8),
+            split: Spring::springy_unit(0.0, 0.5, 0.78),
             page: Spring::unit(1.0, 0.64, 1.0),
         }
         .with_h(h)
@@ -677,6 +723,21 @@ pub struct App {
     vf: VeilFrame,
     /// The peek that has just ended, kept while it blurs away.
     peek_out: Option<ActivePeek>,
+    /// p612: the open notch's content as it was drawn last, and the look it is turning round from (with when it did).
+    pose: Pose,
+    turned: Option<(Pose, Instant)>,
+    /// The close began while the notch was still opening: the body turns round at once.
+    close_now: bool,
+    /// The page that is leaving as it looked when it was turned away.
+    page_old: Pose,
+    /// A click made while the page was still arriving: it counts as soon as the page is there.
+    early_click: Option<(((f32, f32), (f32, f32)), Instant)>,
+    /// The button went down on the open notch, which follows the pointer until it is let go, wherever that goes.
+    captured: bool,
+    /// This frame is only drawn for a slow animation: nothing was touched and nothing else moves.
+    calm: bool,
+    /// The wheel over the closed notch: what has been turned so far (up, sideways) and when.
+    wheel_acc: (f32, f32, Option<Instant>),
     /// When the page last changed.
     page_at: Instant,
     snap_act: Option<Snapshot>,
@@ -885,6 +946,14 @@ impl App {
             veil_act: Veil::idle(),
             vf: VeilFrame::default(),
             peek_out: None,
+            pose: Pose::GONE,
+            turned: None,
+            close_now: false,
+            page_old: Pose::REST,
+            early_click: None,
+            captured: false,
+            calm: false,
+            wheel_acc: (0.0, 0.0, None),
             page_at: Instant::now(),
             snap_act: None,
             small_dim: (0.0, 0.0),
@@ -1175,6 +1244,20 @@ impl App {
                 self.on_mouse_move(x, y);
                 Some(LRESULT(0))
             }
+            // p612: held on to something in the open notch: it follows the pointer, also outside
+            WM_MOUSELEAVE if self.captured => {
+                self.tracking = false;
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                // (another window took the pointer away: the press is off)
+                if self.captured {
+                    self.captured = false;
+                    self.input.down = None;
+                    self.request_frame();
+                }
+                None
+            }
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 self.set_hover(false);
@@ -1186,24 +1269,44 @@ impl App {
             WM_LBUTTONDOWN => {
                 let p = self.lp_to_logical(lp);
                 self.input.down = Some(p);
+                self.early_click = None;
+                if self.mode == Mode::Expanded && self.body_rect().contains(p.0, p.1) {
+                    self.captured = true;
+                    unsafe { SetCapture(self.hwnd) };
+                }
                 self.request_frame();
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
                 let p = self.lp_to_logical(lp);
-                self.on_click(p);
+                let held = std::mem::take(&mut self.captured);
+                if held {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                self.on_click(p, held);
+                if held {
+                    // (where the pointer is now, which may be outside: Windows says so again)
+                    self.tracking = false;
+                    self.on_mouse_move(p.0, p.1);
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
-                self.input.wheel += delta as f32 / 120.0;
-                self.request_frame();
+                if !self.closed_wheel(delta as f32 / 120.0, 0.0) {
+                    self.input.wheel += delta as f32 / 120.0;
+                    self.request_frame();
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEHWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
-                self.input.hwheel += delta as f32 / 120.0;
-                self.request_frame();
+                if !self.closed_wheel(0.0, delta as f32 / 120.0) {
+                    self.input.hwheel += delta as f32 / 120.0;
+                    self.request_frame();
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
@@ -1452,6 +1555,8 @@ impl App {
     /// up in the drag loop, so the press is forgotten here.
     pub fn take_drag(&mut self) -> Option<Vec<String>> {
         self.input.down = None;
+        // (the drag loop takes the pointer over)
+        self.captured = false;
         self.pending_drag.take()
     }
 
@@ -1625,6 +1730,8 @@ impl App {
         if new == self.page {
             return;
         }
+        self.early_click = None;
+        crate::ui::page_shown();
         // later tabs slide in from the right, earlier ones from the left
         // (by the order of the header tabs, which the user can rearrange; settings sits last)
         let order = &self.cfg.tabs.order;
@@ -1641,7 +1748,35 @@ impl App {
             }
         };
         let dir = if pos(new) >= pos(self.page) { 1.0 } else { -1.0 };
-        self.page_from = (!crate::anim::still()).then_some((self.page, dir));
+        // p612: turned on before the last page had arrived: whichever of the two is seen better leaves, from the
+        // look it has now (the new one used to flash up whole first)
+        let (mut from, mut old) = (self.page, Pose::REST);
+        if let Some((prev, _)) = self.page_from {
+            let sp = self.cfg.appearance.animation_speed.max(0.25);
+            let (was, now) = if crate::ui::look_alcove() && self.cfg.appearance.motion_cache {
+                let e = self.page_at.elapsed().as_secs_f32() * sp;
+                let pt = self.cfg.appearance.page_time;
+                let (o, n) = page_layers(e, pt);
+                let sc = page_scale(e - 0.03 * pt);
+                let k = self.page_old;
+                (
+                    o.map_or(Pose::GONE, |l| Pose { alpha: l.alpha * k.alpha, sigma: l.sigma.max(k.sigma), ..k }),
+                    Pose { alpha: n.alpha, sigma: n.sigma, scale: sc, dy: 0.0 },
+                )
+            } else {
+                let t = self.anim.page.value.clamp(0.0, 1.0);
+                let out = 1.0 - smoothstep(0.0, 0.5, t);
+                let inn = smoothstep(0.0, 0.45, (t - 0.3) / 0.7);
+                (Pose { alpha: out * self.page_old.alpha, ..Pose::REST }, Pose { alpha: inn, ..Pose::REST })
+            };
+            if was.alpha > now.alpha && prev != new {
+                (from, old) = (prev, was);
+            } else {
+                old = now;
+            }
+        }
+        self.page_old = old;
+        self.page_from = (!crate::anim::still()).then_some((from, dir));
         self.page_at = Instant::now();
         self.page = new;
         self.anim.page.snap(0.0);
@@ -1666,12 +1801,17 @@ impl App {
 
     fn refresh_activity(&mut self) {
         let mut acts: Vec<Activity> = Vec::new();
+        let mut art: Option<Color> = None;
         self.indicators.clear();
         for (i, m) in self.modules.iter().enumerate() {
             if !self.started[i] {
                 continue;
             }
             if let Some(a) = m.activity() {
+                // (p612: the colour of the cover, taken on the way: the player was asked twice in every frame)
+                if let (Slot::Image(img), "media") = (&a.left, m.id()) {
+                    art = img.accent;
+                }
                 acts.push(a);
             }
             m.indicators(&mut self.indicators);
@@ -1693,23 +1833,15 @@ impl App {
         // accent from album art if configured
         self.accent = match Color::parse(&self.cfg.appearance.accent) {
             Some(c) => c,
-            None => self
-                .module_index("media")
-                .filter(|&i| self.started[i])
-                .and_then(|i| self.modules[i].activity())
-                .and_then(|a| match a.left {
-                    Slot::Image(img) => img.accent,
-                    _ => None,
-                })
-                .unwrap_or(if crate::ui::look_nothing() {
-                    crate::ui::NOTHING_RED
-                } else if crate::ui::look_tuna() {
-                    crate::ui::TUNA_BLUE
-                } else if crate::ui::look_bloom() {
-                    crate::ui::bloom_blue()
-                } else {
-                    Color::white(0.92)
-                }),
+            None => art.unwrap_or(if crate::ui::look_nothing() {
+                crate::ui::NOTHING_RED
+            } else if crate::ui::look_tuna() {
+                crate::ui::TUNA_BLUE
+            } else if crate::ui::look_bloom() {
+                crate::ui::bloom_blue()
+            } else {
+                Color::white(0.92)
+            }),
         };
     }
 
@@ -1847,15 +1979,22 @@ impl App {
                 {
                     push_bubble(&mut self.bubbles, now, p.peek.icon, p.peek.accent, false, p.peek.page);
                 }
-                let gone = self.peek.take();
-                if crate::ui::look_alcove() && self.cfg.appearance.motion_cache {
-                    self.peek_out = gone;
-                }
-                self.next_peek();
-                if self.peek.is_some() {
-                    self.peek_out = None;
-                }
+                self.end_peek();
             }
+        }
+    }
+
+    /// p612: the peek is over: the next one takes its place (the two cross-fade), or it goes.
+    fn end_peek(&mut self) {
+        let gone = self.peek.take();
+        self.next_peek();
+        match (self.peek.as_mut(), gone) {
+            (Some(p), Some(old)) => p.swap = swap_from(old.peek, &p.peek),
+            (None, gone) if crate::ui::look_alcove() && self.cfg.appearance.motion_cache => self.peek_out = gone,
+            _ => {}
+        }
+        if self.peek.is_some() {
+            self.peek_out = None;
         }
     }
 
@@ -1879,10 +2018,15 @@ impl App {
             self.page_from = None;
         }
         self.mode = Mode::Expanded;
-        self.peek = None;
+        // (p612: what the peek showed fades as the notch opens over it; it was gone at once)
+        let gone = self.peek.take();
+        if gone.is_some() && crate::ui::look_alcove() && self.cfg.appearance.motion_cache {
+            self.peek_out = gone;
+        }
         self.leave_since = None;
         self.auto_close = if self.hovering { None } else { Some(Instant::now() + Duration::from_secs(8)) };
         if was != Mode::Expanded {
+            crate::ui::page_shown();
             self.opened_at = Some(Instant::now());
             self.broadcast(SystemEvent::Expanded(true));
         }
@@ -1973,9 +2117,13 @@ impl App {
         }
         if let (Some(k), Some(cur)) = (p.key, self.peek.as_mut()) {
             if cur.peek.key == Some(k) {
-                cur.swap = None;
-                cur.until = Instant::now() + p.duration;
-                cur.peek = p;
+                // (p612: other words come in as the next song does; a level just moves on)
+                let new_words = cur.peek.title != p.title || cur.peek.subtitle != p.subtitle;
+                let old = std::mem::replace(&mut cur.peek, p);
+                cur.until = Instant::now() + cur.peek.duration;
+                if new_words {
+                    cur.swap = swap_from(old, &cur.peek);
+                }
                 self.request_frame();
                 self.schedule_wake();
                 return;
@@ -1984,8 +2132,10 @@ impl App {
         if let Some(k) = p.key {
             self.peek_queue.retain(|q| q.key != Some(k));
         }
+        let mut swap = None;
         if p.instant {
             if let Some(cur) = self.peek.take() {
+                swap = swap_from(cur.peek.clone(), &p);
                 self.peek_queue.push_front(cur.peek);
                 self.peek_queue.truncate(4);
             }
@@ -1996,7 +2146,7 @@ impl App {
             }
             self.peek_queue.push_back(p);
         } else {
-            self.peek = Some(ActivePeek { until: Instant::now() + p.duration, peek: p, swap: None });
+            self.peek = Some(ActivePeek { until: Instant::now() + p.duration, peek: p, swap });
             self.mode = Mode::Peek;
         }
         self.request_frame();
@@ -2250,20 +2400,76 @@ impl App {
             self.tracking = true;
         }
         let inside = self.hover_zone().contains(x, y) && !self.fs_hidden;
-        self.set_hover(inside);
+        if !self.captured {
+            self.set_hover(inside);
+        }
         let before = self.input.mouse;
-        self.input.mouse = if inside { Some((x, y)) } else { None };
+        self.input.mouse = if inside || self.captured { Some((x, y)) } else { None };
         // Only the expanded/peek UI has hover states worth a frame.
         if self.mode != Mode::Idle && before != self.input.mouse {
             self.request_frame();
         }
     }
 
-    fn on_click(&mut self, p: (f32, f32)) {
+    /// p612: the wheel over the closed notch while music is there: up and down turns the volume, two fingers sideways
+    /// (or a tilted wheel) skip the song, once per swipe. True when it was used.
+    fn closed_wheel(&mut self, up: f32, side: f32) -> bool {
+        let music = self.activity.as_ref().is_some_and(|a| a.page == Some("media"));
+        let volume = self.mode == Mode::Peek && self.peek.as_ref().is_some_and(|p| p.peek.key == Some("osd-volume"));
+        let here = self.hovering && !self.user_hidden && !self.fs_hidden;
+        if !here || !((self.mode == Mode::Idle && music) || volume) {
+            return false;
+        }
+        let now = Instant::now();
+        let (mut acc_up, mut acc_side, last) = self.wheel_acc;
+        if last.is_none_or(|t| now.duration_since(t) > Duration::from_millis(220)) {
+            (acc_up, acc_side) = (0.0, 0.0);
+        }
+        // (fingers never move quite straight: the way they mostly go counts)
+        acc_up += up;
+        if side != 0.0 && acc_side.is_finite() {
+            acc_side += side;
+            if acc_side.abs() >= 0.8 && acc_side.abs() > acc_up.abs() * 1.5 && (music || volume) {
+                let verb = if acc_side > 0.0 { "next" } else { "prev" };
+                self.broadcast(SystemEvent::Command { verb: verb.into(), args: vec![] });
+                if self.cfg.general.haptics {
+                    sys::haptic(false);
+                }
+                if !crate::anim::still() {
+                    self.anim.w.velocity += 110.0;
+                }
+                // (the rest of this swipe does nothing more)
+                acc_side = f32::INFINITY;
+                self.request_frame();
+            }
+        }
+        if up != 0.0 && acc_side.is_finite() && (acc_side == 0.0 || acc_up.abs() > acc_side.abs()) {
+            if let Some(v) = modules::osd::volume_now() {
+                let to = (v + up * 0.04).clamp(0.0, 1.0);
+                modules::osd::turn_volume(&self.bus, to);
+            }
+        }
+        self.wheel_acc = (acc_up, acc_side, Some(now));
+        true
+    }
+
+    /// `held`: the button went down on the open notch, so letting go outside only ends that press.
+    fn on_click(&mut self, p: (f32, f32), held: bool) {
         let down = self.input.down.take();
+        if held && self.mode != Mode::Expanded {
+            // (it closed while the button was down)
+            self.request_frame();
+            return;
+        }
         let inside = self.body_rect().contains(p.0, p.1);
         match self.mode {
             Mode::Expanded => {
+                if held && !inside {
+                    // (a slider that was being dragged hears of it; a button that was slid off does nothing)
+                    self.input.click = down.map(|d| (d, p));
+                    self.request_frame();
+                    return;
+                }
                 if !inside {
                     self.collapse();
                     return;
@@ -2286,14 +2492,7 @@ impl App {
                         let b = self.body_rect();
                         let inner = Rect::new(b.x + 22.0, b.y + 8.0, b.w - 44.0, b.h - 16.0 - band_room(&self.cfg));
                         if crate::alcove::notify_read_rect(inner).expand(4.0).contains(p.0, p.1) {
-                            let gone = self.peek.take();
-                            if self.cfg.appearance.motion_cache {
-                                self.peek_out = gone;
-                            }
-                            self.next_peek();
-                            if self.peek.is_some() {
-                                self.peek_out = None;
-                            }
+                            self.end_peek();
                             return;
                         }
                     }
@@ -2442,6 +2641,11 @@ impl App {
     // -----------------------------------------------------------------------
     // Tray menu
     // -----------------------------------------------------------------------
+
+    /// p612: what the app's own right-click menu is drawn with (and how large the user wants things).
+    pub fn pop_kit(&self) -> (&Gfx, windows::UI::Composition::Compositor, f32) {
+        (&self.gfx, self.host.compositor.clone(), self.cfg.appearance.scale)
+    }
 
     pub fn menu_state(&self) -> MenuState {
         MenuState {
@@ -3009,9 +3213,37 @@ impl App {
             let cm = self.cfg.appearance.close_time;
             if self.veil_exp.on != t.exp {
                 // Alcove: the closed notch squeezes first, and the burst (and the content) follow
-                let anti = t.exp && !still && crate::ui::look_alcove() && self.anim.exp.value < 0.05;
-                let lead = if anti { OPEN_ANTI * self.cfg.appearance.open_time / sp } else { 0.0 };
-                self.veil_exp = Veil { on: t.exp, at: now + Duration::from_secs_f32(lead) };
+                // (p612: only when it really is closed: one that is just closing opens again from where it is)
+                let om = self.cfg.appearance.open_time;
+                let far = (self.anim.h.value / t.h.max(1.0)).clamp(0.0, 1.0);
+                let small = t.exp && far < 0.45;
+                let anti = small && !still && crate::ui::look_alcove() && self.anim.exp.value < 0.05;
+                let lead = if anti { OPEN_ANTI * om / sp } else { 0.0 };
+                // how the content looks now: turned round half way, it goes on from there
+                let pose = match (self.vf.exp.is_some(), self.veil_exp.on) {
+                    (true, _) => self.pose,
+                    (false, true) => Pose::REST,
+                    (false, false) => Pose::GONE,
+                };
+                let half = !still && !anti && self.vf.exp.is_some();
+                self.turned = half.then_some((pose, now));
+                // (still growing: it turns round there and then; at rest the content goes first)
+                self.close_now = !t.exp
+                    && ((self.anim.h.value - self.anim.h.target).abs() > 6.0 || self.anim.h.velocity.abs() > 80.0);
+                let done = if still || anti {
+                    0.0
+                } else if t.exp {
+                    // seconds of the opening already behind it
+                    let seen = curve_at(&IN_A, pose.alpha) * IN_T;
+                    (if pose.alpha > 0.0 { OPEN_DELAY + seen } else { OPEN_DELAY * far }) * om
+                } else {
+                    let lost = curve_at(&OUT_A, pose.alpha).max(if self.close_now { OUT_BODY / CLOSE_T } else { 0.0 });
+                    lost * CLOSE_T * cm
+                };
+                let at = (now + Duration::from_secs_f32(lead))
+                    .checked_sub(Duration::from_secs_f32((done / sp).max(0.0)))
+                    .unwrap_or(now);
+                self.veil_exp = Veil { on: t.exp, at };
                 if anti {
                     let a = &mut self.anim;
                     let (w, h) = (a.w.value, a.h.value);
@@ -3034,7 +3266,14 @@ impl App {
                 self.veil_peek = Veil { on: t.peek, at: if t.peek { wait(&self.veil_exp, now) } else { now } };
             }
             if self.veil_act.on != t.compact {
-                self.veil_act = Veil { on: t.compact, at: if t.compact { wait(&self.veil_exp, now) } else { now } };
+                let mut at = if t.compact { wait(&self.veil_exp, now) } else { now };
+                // (p612: it had not quite gone: it comes back from where it is, without the wait)
+                let left = self.anim.compact.value.clamp(0.0, 1.0);
+                if t.compact && at == now && left > 0.02 {
+                    let seen = (PEEK_DELAY + curve_at(&PIN_A, left)) / sp;
+                    at = now.checked_sub(Duration::from_secs_f32(seen)).unwrap_or(now);
+                }
+                self.veil_act = Veil { on: t.compact, at };
             }
         }
         let split = self.split_media();
@@ -3076,7 +3315,8 @@ impl App {
         let leaving = !t.exp && if veils { e_exp < OUT_BODY * cm + 0.4 } else { self.anim.exp.value > 0.05 };
         let a = &mut self.anim;
         // page changes follow the animation speed setting too
-        a.page.set_params(1.05 / speed, 1.0);
+        // (p612: 1.05 before; as much quicker as the body, see below)
+        a.page.set_params(0.86 / speed, 1.0);
         let grow = t.w > a.w.value + 0.5 || t.h > a.h.value + 0.5;
         // One spring character for the whole body (size, corner radius and ears move as one
         // object): a little softer on the way out, snappier on the way back in.
@@ -3097,8 +3337,9 @@ impl App {
             // as the page sliding up or down, so the two read as one movement
             // the notch body springs a little (Settings: Page spring); what is drawn inside does not
             let z = crate::anim::spring_damping(self.cfg.appearance.page_spring);
-            a.h.set_params(0.66 / speed, z);
-            a.w.set_params(0.66 / speed, z);
+            // (p612: 0.66 before; it goes with the pages, which are quicker now)
+            a.h.set_params(0.54 / speed, z);
+            a.w.set_params(0.54 / speed, z);
         } else if burst_in <= 0.0 {
             a.h.set_params(resp * kh, damp);
             a.w.set_params(resp * kw, damp);
@@ -3110,7 +3351,9 @@ impl App {
         // Staged like the Mac apps: when closing, the content fades first and the body only then
         // shrinks around the empty space; when opening, the body leads and the content follows.
         let closing = !grow && !t.exp && if veils { e_exp < OUT_BODY * cm } else { a.exp.value > 0.05 };
-        let hold = if closing {
+        let hold = if closing && self.close_now {
+            0.0
+        } else if closing {
             if veils {
                 (OUT_BODY * cm - e_exp).max(0.0) / sp
             } else {
@@ -3157,10 +3400,33 @@ impl App {
         fade(&mut a.exp, t.exp, burst_in * speed);
     }
 
+    /// p612: a click that came while the page was still arriving counts once the page is there (for up to half a second);
+    /// it was lost before.
+    fn keep_early_click(&mut self, now: Instant) {
+        let veils = crate::ui::look_alcove() && self.cfg.appearance.motion_cache;
+        let coming = self.vf.exp.is_some()
+            || self.anim.exp.value < 0.88
+            || (self.page_from.is_some() && (veils || self.anim.page.value < 0.7));
+        if self.mode != Mode::Expanded {
+            self.early_click = None;
+        } else if coming {
+            if let Some(c) = self.input.click {
+                self.early_click = Some((c, now));
+            }
+            if self.early_click.is_some() {
+                self.request_frame();
+            }
+        } else if let Some((c, at)) = self.early_click.take() {
+            if self.input.click.is_none() && now.saturating_duration_since(at) < Duration::from_millis(500) {
+                self.input.click = Some(c);
+            }
+        }
+    }
+
     fn frame(&mut self) {
-        let now = Instant::now();
+        let now = crate::pacer::now();
         // (the pacer already leaves out refreshes beyond the cap; this catches the rest)
-        if now.duration_since(self.last_frame).as_micros() < self.frame_gap_us() as u128 * 3 / 4 {
+        if now.duration_since(self.last_frame).as_micros() < self.frame_gap_us() as u128 / 4 {
             return;
         }
         // Ambient animation only (a sweeping shimmer, the record turning): nothing is being moved by
@@ -3185,8 +3451,11 @@ impl App {
             self.tm[8] += 1;
             return;
         }
+        self.calm = self.slow_only && self.input.click.is_none() && self.input.down.is_none();
         self.slow_only = false;
-        let dt = (now - self.last_frame).as_secs_f32().min(1.0 / 20.0);
+        // (p612: after a rest the first step is one frame long, not three: every movement began with a jump)
+        let gap = now.saturating_duration_since(self.last_frame).as_secs_f32();
+        let dt = if gap > 0.09 { 1.0 / 60.0 } else { gap.min(1.0 / 20.0) };
         self.last_frame = now;
         self.dirty = false;
         self.trim_at = None;
@@ -3195,6 +3464,12 @@ impl App {
             self.broadcast(SystemEvent::PeeksShown(shown));
         }
         self.process_timeouts(now);
+        // (p612: once the next peek is in, the one before it is let go, and the soft edge comes back)
+        if let Some(p) = self.peek.as_mut() {
+            if p.swap.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at).as_secs_f32() >= SWAP_SECS) {
+                p.swap = None;
+            }
+        }
         self.refresh_activity();
         self.retarget();
         let moving = self.anim.step(dt);
@@ -3212,6 +3487,7 @@ impl App {
             }
         }
         self.settled = !moving;
+        self.keep_early_click(now);
         let t_draw = self.debug.then(Instant::now);
         let fx = self.render(now);
         if let Some(t) = t_draw {
@@ -3221,6 +3497,10 @@ impl App {
             self.tm[2] += 1;
         }
         let animate = fx.animate;
+        if fx.nudge {
+            // (a button has had this click)
+            self.early_click = None;
+        }
         self.apply_effects(fx);
         self.update_region(!moving);
         self.input.click = None;
@@ -3336,6 +3616,17 @@ impl App {
         }
     }
 
+    /// p612: the page turn going on, as it is drawn now.
+    fn turn(&self, now: Instant) -> Option<Turn> {
+        let ap = &self.cfg.appearance;
+        let t = if crate::ui::look_alcove() && ap.motion_cache {
+            now.saturating_duration_since(self.page_at).as_secs_f32() * ap.animation_speed.max(0.25)
+        } else {
+            self.anim.page.value.clamp(0.0, 1.0)
+        };
+        self.page_from.map(|(from, dir)| Turn { from, dir, t, old: self.page_old })
+    }
+
     /// The header tabs in the user's order (Home first).
     fn tab_list(&self) -> Vec<(ModuleId, Icon, String)> {
         let mut tabs: Vec<(ModuleId, Icon, String)> = std::iter::once((HOME, Icon::Home, String::new()))
@@ -3368,6 +3659,7 @@ impl App {
     /// the live drawing in `bottom_fade`. It is there as soon as the notch is open, also while pages
     /// switch.
     fn prepare_band(&mut self, now: Instant) {
+        let _second = crate::ui::SecondDrawing::begin();
         let t = self.targets();
         let tw = self.page_width();
         let body = self.body_rect();
@@ -3411,7 +3703,20 @@ impl App {
             let h = BAND_H.min(body.h * 0.4);
             let (rx, rr) = (full.x.min(body.x), full.right().max(body.right()));
             let region = Rect::new(rx, body.bottom() - h, rr - rx, h);
-            let trans = self.page_from.map(|(from, dir)| (from, dir, self.anim.page.value.clamp(0.0, 1.0)));
+            // p612: the player's page moves by itself all the time, its bottom (the buttons) does not: while nothing else
+            // happens the strip is drawn ten times a second, not in every frame
+            if self.calm
+                && self.page == "media"
+                && self.page_from.is_none()
+                && self.snap_band.as_ref().is_some_and(|b| {
+                    let d = (b.rect.x - region.x).abs().max((b.rect.y - region.y).abs());
+                    d.max((b.rect.w - region.w).abs()) < 1.0 && b.born.elapsed() < Duration::from_millis(95)
+                })
+            {
+                return;
+            }
+            // (p612: on the very clock of the page above it; it had another one and faded apart from it)
+            let trans = self.turn(now);
             let tabs = if trans.is_some() { self.tab_list() } else { Vec::new() };
             let pages = self.snap_pages.as_ref().map(|(a, b)| (a, b));
             self.snap_band =
@@ -3915,6 +4220,16 @@ impl App {
             } else {
                 run(&OUT_A, &OUT_S, e / (CLOSE_T * cm), OUT_END)
             };
+            // (p612: turned round half way: from the look it had to the new movement's, with no step between them)
+            if let (Some((was, at)), Some(l)) = (self.turned, f.exp.as_mut()) {
+                let k = smoothstep(0.0, TURN, now.saturating_duration_since(at).as_secs_f32() * sp);
+                l.alpha = lerp(was.alpha, l.alpha, k);
+                l.sigma = lerp(was.sigma, l.sigma, k);
+            }
+            // (the notch opens over a peek: what it showed goes quickly)
+            if self.veil_exp.on && self.peek_out.is_some() {
+                f.peek = run(&POUT_A, &POUT_S, el(&self.veil_peek) * 2.0, POUT_END).map(|l| Layer { sigma: 0.0, ..l });
+            }
             // (with the notch open, peeks and the activity are not shown at all)
             if !self.veil_exp.on {
                 let e = el(&self.veil_peek);
@@ -3928,6 +4243,9 @@ impl App {
                     f.act = run(&PIN_A, &PIN_S, e - PEEK_DELAY, PIN_END).map(|l| Layer { sigma: l.sigma * 0.75, ..l });
                 }
             }
+        }
+        if f.exp.is_none() {
+            self.turned = None;
         }
         // the picture of a peek that has gone is let go once its blur-out is over
         if self.peek_out.is_some() && (self.veil_peek.on || f.peek.is_none()) {
@@ -3962,7 +4280,7 @@ impl App {
                 let (old_l, new_l) = page_layers(e, self.cfg.appearance.page_time);
                 match old_l {
                     Some(l) => {
-                        res.blur_snapshot(a, l.sigma * k);
+                        res.blur_snapshot(a, l.sigma.max(self.page_old.sigma) * k);
                     }
                     None => a.release_blur(),
                 }
@@ -3975,6 +4293,7 @@ impl App {
     }
 
     fn prepare_small(&mut self, now: Instant) {
+        let _second = crate::ui::SecondDrawing::begin();
         let on = crate::ui::look_alcove()
             && self.cfg.appearance.motion_cache
             && self.snap_band.is_none()
@@ -4053,6 +4372,7 @@ impl App {
     }
 
     fn prepare_pictures(&mut self, now: Instant) {
+        let _second = crate::ui::SecondDrawing::begin();
         let a_exp = self.anim.exp.value;
         let paging = self.page_from.is_some();
         let on = self.cfg.appearance.motion_cache;
@@ -4164,8 +4484,18 @@ impl App {
                 .as_ref()
                 .is_some_and(|(a, b)| a.key == kf && b.key == kt && a.born.elapsed() < Duration::from_millis(1500));
             if !fresh {
+                // (p612: paging on: the page that was arriving is the one that leaves now: its picture is kept)
+                let (a, b) = self.snap_pages.take().unzip();
+                let mut have = [a, b];
                 let mut shots: Vec<Option<Snapshot>> = Vec::with_capacity(2);
                 for (id, key, content) in [(from, kf, cf), (page, kt, ct)] {
+                    let kept = have.iter_mut().find(|s| {
+                        s.as_ref().is_some_and(|s| s.key == key && s.born.elapsed() < Duration::from_millis(700))
+                    });
+                    if let Some(s) = kept {
+                        shots.push(s.take());
+                        continue;
+                    }
                     let snap = self.res.render_snapshot(&self.gfx, scale, region, key, None, false, |p| {
                         let mut ui = Ui {
                             p,
@@ -4288,9 +4618,7 @@ impl App {
                 (e / (CLOSE_T * ap.close_time * OUT_END)).clamp(0.0, 1.0)
             }
         };
-        let veils = crate::ui::look_alcove() && self.cfg.appearance.motion_cache;
-        let page_e =
-            now.saturating_duration_since(self.page_at).as_secs_f32() * self.cfg.appearance.animation_speed.max(0.25);
+        let trans = self.turn(now);
         let target_h = self.targets().h;
         // read before the painter borrows the window's resources
         let page_w = self.page_width();
@@ -4586,12 +4914,24 @@ impl App {
                                 Some(_) => -30.0 * veil_k * veil_k,
                                 None => 0.0,
                             };
-                            if vexp.is_some() {
+                            if let Some(l) = vexp {
+                                let mut sc = 1.0;
                                 if opening {
-                                    // the widgets overshoot a beat after the notch: they grow in a little big, then settle
+                                    // the widgets follow a beat after the notch: they grow in with it, then settle
                                     let om = ui.cfg.appearance.open_time;
                                     let eo = veil_k * IN_T * om * IN_END + OPEN_DELAY * om;
-                                    let sc = content_scale(eo - CONTENT_LAG * om);
+                                    sc = content_scale(eo - CONTENT_LAG * om);
+                                }
+                                let mut dy = dy;
+                                if let Some((was, at)) = self.turned {
+                                    let sp = ui.cfg.appearance.animation_speed.max(0.25);
+                                    let e = now.saturating_duration_since(at).as_secs_f32() * sp;
+                                    let k = smoothstep(0.0, TURN, e);
+                                    sc = lerp(was.scale, sc, k);
+                                    dy = lerp(was.dy, dy, k);
+                                }
+                                self.pose = Pose { alpha: l.alpha, sigma: l.sigma, scale: sc, dy };
+                                if (sc - 1.0).abs() > 0.0005 {
                                     ui.p.snapshot_blurred_scaled(snap, sc, 0.0, dy, 1.0);
                                 } else {
                                     ui.p.snapshot_blurred(snap, 0.0, dy, 1.0);
@@ -4601,9 +4941,6 @@ impl App {
                             }
                         }
                         None => {
-                            let trans = self.page_from.map(|(from, dir)| {
-                                (from, dir, if veils { page_e } else { self.anim.page.value.clamp(0.0, 1.0) })
-                            });
                             let pages = self.snap_pages.as_ref().map(|(a, b)| (a, b));
                             // the strip along the bottom is drawn from its own picture (sharp, then
                             // softer toward the rim), so the live page stops just above it
@@ -6722,9 +7059,55 @@ fn draw_smiley(ui: &mut Ui, cx: f32, cy: f32, eye_open: f32, color: Color) {
     ui.p.arc(cx, cy + 2.0, 15.0, std::f32::consts::PI - 1.0, 2.0, w, color);
 }
 
+/// p612: which way a peek is drawn (see `draw_peek`): two of the same kind share their moving parts.
+fn peek_kind(pk: &Peek) -> u8 {
+    if pk.scan {
+        0
+    } else if status_pill(pk) {
+        1
+    } else if bt_pill(pk) {
+        2
+    } else if pk.is_hud() {
+        3
+    } else if matches!(pk.trailing, Trailing::Battery { .. }) && pk.key == Some("bluetooth") {
+        4
+    } else {
+        5
+    }
+}
+
+/// Not just an icon and words.
+fn peek_drawn_apart(pk: &Peek) -> bool {
+    peek_kind(pk) != 5
+}
+
+/// The peek `new` takes the place of `old`: the two cross-fade (not the unlock greeting, which has its own end).
+fn swap_from(old: Peek, new: &Peek) -> Option<(Instant, Box<Peek>)> {
+    (!old.scan && !new.scan && !crate::anim::still()).then(|| (Instant::now(), Box::new(old)))
+}
+
 fn draw_peek(ui: &mut Ui, body: Rect, pk: &Peek, left: f32, swap: Option<(f32, &Peek)>) {
     if ui.hovered(body) {
         ui.hot = true;
+    }
+    // p612: one peek after another, of two different kinds: the old one goes as the new one comes (it jumped)
+    if let Some((t, old)) = swap.filter(|(_, old)| peek_drawn_apart(pk) || peek_drawn_apart(old)) {
+        let a0 = ui.p.alpha;
+        let was = ui.interactive;
+        ui.p.push_clip(body);
+        let out = smoothstep(0.0, 0.4, t);
+        if out < 1.0 && peek_kind(pk) != peek_kind(old) {
+            ui.p.alpha = a0 * (1.0 - out);
+            ui.interactive = false;
+            draw_peek(ui, body, old, 0.2, None);
+            ui.interactive = was;
+        }
+        ui.p.alpha = a0 * if peek_kind(pk) == peek_kind(old) { 1.0 } else { smoothstep(0.2, 0.8, t) };
+        draw_peek(ui, body, pk, left, None);
+        ui.p.alpha = a0;
+        ui.p.pop_clip();
+        ui.animate();
+        return;
     }
     // One look for every peek, taken from the unlock animation: a plain white
     // icon on the left, a small coloured status badge on the right.
@@ -6871,7 +7254,7 @@ fn draw_expanded(
     started: &[bool],
     tabs: &[(ModuleId, Icon, String)],
     page: ModuleId,
-    trans: Option<(ModuleId, f32, f32)>,
+    trans: Option<Turn>,
     indicators: &[Indicator],
     snaps: Option<(&Snapshot, &Snapshot)>,
 ) {
@@ -6890,26 +7273,15 @@ fn draw_expanded(
         return;
     }
     let (h, v) = (ui.input.hwheel, ui.input.wheel);
-    let dir = if h != 0.0 {
-        if h > 0.0 {
-            1
-        } else {
-            -1
-        }
-    } else if v != 0.0 && !crate::ui::wheel_taken() {
-        if v < 0.0 {
-            1
-        } else {
-            -1
-        }
+    let turned = if crate::ui::wheel_taken() {
+        0.0
+    } else if h != 0.0 {
+        h
     } else {
-        0
+        -v
     };
+    let dir = page_step(turned, ui.now);
     if dir == 0 {
-        return;
-    }
-    let ready = WHEEL_FLIP.with(|c| c.get().is_none_or(|t| t.elapsed() > Duration::from_millis(450)));
-    if !ready {
         return;
     }
     let n = tabs.len();
@@ -6919,7 +7291,45 @@ fn draw_expanded(
         None => 0,
     };
     ui.fx.open_page = Some(tabs[next].0);
-    WHEEL_FLIP.with(|c| c.set(Some(Instant::now())));
+}
+
+/// p612: does turning the wheel (or swiping) by `d` turn the page, and which way? A notch of the wheel turns one page, as
+/// fast as one can turn it; a swipe on a touchpad, with all its small steps and its long run-out, turns exactly one
+/// (one that is kept up turns on after a while).
+fn page_step(d: f32, now: Instant) -> i32 {
+    thread_local! {
+        /// How far this swipe has gone, when it was last heard of, and whether it has turned its page.
+        static SWIPE: std::cell::Cell<(f32, Option<Instant>, bool)> = const { std::cell::Cell::new((0.0, None, false)) };
+    }
+    if d == 0.0 {
+        return 0;
+    }
+    let since = |t: Option<Instant>| t.map_or(f32::MAX, |t| now.saturating_duration_since(t).as_secs_f32());
+    let flipped = since(WHEEL_FLIP.with(|c| c.get()));
+    let whole = d.abs() >= 0.99 && (d - d.round()).abs() < 0.001;
+    let go = if whole {
+        flipped > 0.12
+    } else {
+        SWIPE.with(|s| {
+            let (mut acc, last, mut done) = s.get();
+            if since(last) > 0.13 {
+                (acc, done) = (0.0, false);
+            }
+            acc += d;
+            let go = acc.abs() > 0.35 && flipped > if done { 0.9 } else { 0.2 };
+            s.set(if go { (0.0, Some(now), true) } else { (acc, Some(now), done) });
+            go
+        })
+    };
+    if !go {
+        return 0;
+    }
+    WHEEL_FLIP.with(|c| c.set(Some(now)));
+    if d > 0.0 {
+        1
+    } else {
+        -1
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6930,7 +7340,7 @@ fn draw_expanded_core(
     started: &[bool],
     tabs: &[(ModuleId, Icon, String)],
     page: ModuleId,
-    trans: Option<(ModuleId, f32, f32)>,
+    trans: Option<Turn>,
     indicators: &[Indicator],
     snaps: Option<(&Snapshot, &Snapshot)>,
 ) {
@@ -6953,13 +7363,13 @@ fn draw_expanded_core(
             let sel = *id == page;
             let r = Rect::new(x, hy + (ts - tab) * 0.5, tab, tab);
             x += tab + 4.0;
-            let hover = ui.hovered(r);
-            if hover {
-                ui.hot = true;
-            }
-            let lit = ui.glide(gkey(id, 11), if sel { 1.0 } else { 0.0 });
-            let fg = Color::white(if hover { 0.85 } else { 0.50 }).lerp(Color::white(1.0), lit);
+            // (p612: lit and pressed as every other button)
+            let (h, p) = ui.touch(r, "header-tab");
+            let lit = ui.glide_in(gkey(id, 11), if sel { 1.0 } else { 0.0 }, 0.09);
+            let fg = Color::white(0.50 + 0.35 * h).lerp(Color::white(1.0), lit);
+            let was = ui.press_begin(r, p);
             ui.p.icon(*icon, r.center_square(ts * 0.52), fg);
+            ui.press_end(was);
             if lit > 0.02 {
                 let bw = tab * 0.62 * lit;
                 ui.underline(Rect::new(r.cx() - bw * 0.5, hy + ts + 1.0, bw, 3.0), Color::white(0.9 * lit));
@@ -6971,11 +7381,11 @@ fn draw_expanded_core(
         // scroll the wheel over the header to flip through the tabs
         let wheel = ui.wheel(Rect::new(full.x, full.y, full.w, HEADER_H));
         if wheel != 0.0 && !tabs.is_empty() {
-            let ready = WHEEL_FLIP.with(|c| c.get().is_none_or(|t| t.elapsed() > Duration::from_millis(450)));
-            if ready {
+            let step = page_step(-wheel, ui.now);
+            if step != 0 {
                 let cur = tabs.iter().position(|t| t.0 == page);
                 let next = match cur {
-                    Some(i) if wheel < 0.0 => (i + 1).min(tabs.len() - 1),
+                    Some(i) if step > 0 => (i + 1).min(tabs.len() - 1),
                     Some(i) => i.saturating_sub(1),
                     // e.g. on the settings page: jump back into the tabs
                     None => 0,
@@ -6983,7 +7393,6 @@ fn draw_expanded_core(
                 if cur != Some(next) {
                     ui.fx.open_page = Some(tabs[next].0);
                 }
-                WHEEL_FLIP.with(|c| c.set(Some(Instant::now())));
             }
         }
         // status (right): the battery and the other readings
@@ -7037,7 +7446,7 @@ fn draw_expanded_core(
         full.w - side_pad() - right_pad(),
         full.h - top_h() - bottom_pad(),
     );
-    let Some((from, dir, t_in)) = trans else {
+    let Some(Turn { from, dir, t: t_in, old: was_old }) = trans else {
         draw_body(ui, content, modules, started, page);
         return;
     };
@@ -7059,16 +7468,17 @@ fn draw_expanded_core(
     if let (true, Some((old, new))) = (measured, snaps) {
         let (old_l, new_l) = page_layers(t_in, ui.cfg.appearance.page_time);
         if let Some(l) = old_l {
-            ui.p.alpha = base * l.alpha;
+            ui.p.alpha = base * l.alpha * was_old.alpha;
             ui.interactive = false;
-            ui.p.snapshot_blurred(old, 0.0, 0.0, 1.0);
+            ui.p.snapshot_blurred_scaled(old, was_old.scale, 0.0, 0.0, 1.0);
         }
         ui.p.alpha = base * new_l.alpha;
         ui.interactive = false;
         let ps = page_scale(t_in - 0.03 * ui.cfg.appearance.page_time);
         ui.p.snapshot_blurred_scaled(new, ps, 0.0, 0.0, 1.0);
         ui.p.alpha = base;
-        ui.interactive = was_interactive && t_in > 0.27 * PAGE_T * ui.cfg.appearance.page_time;
+        // (p612: the wheel, a swipe and the page dots work all the way through: one can page on at once)
+        ui.interactive = was_interactive;
         ui.p.pop_clip();
         return;
     }
@@ -7076,7 +7486,7 @@ fn draw_expanded_core(
     if let (true, Some((old, new))) = (ui.cfg.appearance.page_blur, snaps) {
         if t < 0.55 {
             let u = t / 0.55;
-            ui.p.alpha = base * (1.0 - smoothstep(0.45, 1.0, u));
+            ui.p.alpha = base * (1.0 - smoothstep(0.45, 1.0, u)) * was_old.alpha;
             ui.interactive = false;
             let b = smoothstep(0.0, 0.75, u);
             snapshot_motion(ui, old, 0.0, 0.0, b);
@@ -7105,7 +7515,7 @@ fn draw_expanded_core(
         let u = t / old_end;
         let e = smoothstep(0.0, 1.0, u);
         // overlapping: the old page drops away fast, so two similar pages never show as a double image
-        ui.p.alpha = base * if overlap { (1.0 - e) * (1.0 - e) } else { 1.0 - e };
+        ui.p.alpha = base * was_old.alpha * if overlap { (1.0 - e) * (1.0 - e) } else { 1.0 - e };
         ui.interactive = false;
         let (dx, dy) = if al { (0.0, (-dir * slide * e).round()) } else { ((-dir * slide * e).round(), 0.0) };
         match snaps {
@@ -7679,6 +8089,49 @@ fn usb_event(wp: u32, lp: isize) -> Option<Vec<String>> {
     let letter = (b'A' + mask.trailing_zeros() as u8) as char;
     let dir = if wp == ARRIVAL { "in" } else { "out" };
     Some(vec![format!("{letter}:"), dir.to_string()])
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    #[test]
+    fn a_curve_is_found_again_at_its_value() {
+        for i in 0..=20 {
+            let v = i as f32 / 20.0;
+            for pts in [&IN_A[..], &OUT_A[..], &PIN_A[..]] {
+                let t = curve_at(pts, v);
+                assert!((curve(pts, t) - v).abs() < 0.01, "{v} at {t}: {}", curve(pts, t));
+            }
+        }
+        assert_eq!(curve_at(&OUT_A, 1.0), 0.0);
+        assert_eq!(curve_at(&IN_A, 0.0), 0.0);
+    }
+
+    #[test]
+    fn content_and_pages_bounce_a_little_and_settle() {
+        for f in [content_scale as fn(f32) -> f32, page_scale] {
+            let most = (0..120).map(|i| f(i as f32 / 120.0)).fold(0.0f32, f32::max);
+            assert!(most > 1.005 && most < 1.04, "ran past to {most}");
+            assert!((f(0.8) - 1.0).abs() < 0.004, "still {} away", f(0.8) - 1.0);
+        }
+    }
+
+    #[test]
+    fn a_notch_or_a_swipe_turns_one_page() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // two quick notches: two pages, and back
+        assert_eq!(page_step(1.0, at(0)), 1);
+        assert_eq!(page_step(1.0, at(150)), 1);
+        assert_eq!(page_step(-1.0, at(300)), -1);
+        // a swipe with its run-out: one page
+        let turned: i32 = (0..40).map(|i| page_step(0.12, at(1000 + i * 16))).sum();
+        assert_eq!(turned, 1);
+        // the next swipe after a pause turns again, a mere touch does not
+        assert_eq!((0..5).map(|i| page_step(-0.12, at(2500 + i * 16))).sum::<i32>(), -1);
+        assert_eq!((0..2).map(|i| page_step(0.12, at(3500 + i * 16))).sum::<i32>(), 0);
+    }
 }
 
 #[cfg(test)]

@@ -33,20 +33,20 @@ use crate::util::{Color, Rect};
 use geom::*;
 
 const CLASS: PCWSTR = w!("DynamicNotch.Radial");
-const T_ANIM: usize = 1;
 /// The pointer left the window (the windows crate has no name for it).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Room around the disc for its shadow (dips).
 const MARGIN: f32 = 28.0;
 const SIDE: f32 = (OUT1 + MARGIN) * 2.0;
-/// Spring of the highlight: stiffness and damping (p569: smooth, as Apple's: no wobble, settled in about 0.25 s).
+/// Spring of the highlight: stiffness and damping (p569: smooth, as Apple's: no wobble, settled in about 0.25 s; p612:
+/// it never runs past its app).
 const SPRING_K: f32 = 900.0;
-const SPRING_C: f32 = 52.0;
+const SPRING_C: f32 = 60.0;
 /// Keep the pointer in one direction this long (seconds) and that app opens, no click needed.
 const DWELL: f32 = 0.8;
-/// Spring of the disc's size: it settles in about 0.28 s, a hair past its size (about 1%).
+/// Spring of the disc's size: it settles in about 0.28 s, and never runs past its size (p612).
 const POP_K: f32 = 400.0;
-const POP_C: f32 = 33.0;
+const POP_C: f32 = 40.0;
 /// The size it opens from and the size it shrinks to.
 const POP_FROM: f32 = 0.55;
 const POP_TO: f32 = 0.75;
@@ -182,8 +182,13 @@ mod geom {
             let n = ((dt / 0.008).ceil() as usize).clamp(1, 12);
             let h = dt / n as f32;
             for _ in 0..n {
-                self.v += (k * (target - self.x) - c * self.v) * h;
+                let off = self.x - target;
+                self.v = crate::anim::arriving(off, self.v, k.sqrt());
+                self.v += (-k * off - c * self.v) * h;
                 self.x += self.v * h;
+                if off * (self.x - target) < 0.0 {
+                    (self.x, self.v) = (target, 0.0);
+                }
             }
         }
 
@@ -221,11 +226,11 @@ mod geom {
             let mut s = Sp::at(0.0);
             let mut over = 0.0f32;
             for _ in 0..60 {
-                s.step(1.0, 1.0 / 60.0, 900.0, 40.0);
+                s.step(1.0, 1.0 / 60.0, super::super::SPRING_K, super::super::SPRING_C);
                 over = over.max(s.x);
             }
             assert!(s.settled(1.0, 0.01), "{}", s.x);
-            assert!(over > 1.0 && over < 1.2, "{over}");
+            assert!(over <= 1.0, "{over}");
         }
 
         #[test]
@@ -548,7 +553,7 @@ impl Radial {
         self.hl.alpha = 0.0;
         self.tracking = false;
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            crate::pacer::rest(self.hwnd);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.timer_on = false;
@@ -560,9 +565,7 @@ impl Radial {
         }
         self.timer_on = true;
         self.last_tick = Instant::now();
-        unsafe {
-            SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-        }
+        crate::pacer::beat(self.hwnd);
     }
 
     fn needs_anim(&self) -> bool {
@@ -585,7 +588,7 @@ impl Radial {
     }
 
     fn tick(&mut self) -> bool {
-        let now = Instant::now();
+        let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
         let open_to = if self.open { 1.0 } else { 0.0 };
@@ -812,7 +815,10 @@ impl Radial {
                 self.hide();
                 Some(LRESULT(0))
             }
-            WM_TIMER if wp.0 == T_ANIM => {
+            crate::window::WM_APP_FRAME => {
+                if !self.timer_on {
+                    return Some(LRESULT(0));
+                }
                 let more = self.tick();
                 if !more && !self.open {
                     self.finish_hide();
@@ -820,11 +826,10 @@ impl Radial {
                 }
                 self.draw(gfx);
                 if !more {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_ANIM);
-                    }
+                    crate::pacer::rest(self.hwnd);
                     self.timer_on = false;
                 }
+                crate::pacer::drawn(self.hwnd);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -961,7 +966,7 @@ impl Radial {
 impl Drop for Radial {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            crate::pacer::rest(self.hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
     }

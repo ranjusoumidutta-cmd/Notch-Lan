@@ -3,7 +3,9 @@
 //! slider and a selectable chip. Everything is immediate mode, like `Ui`.
 
 use super::Key;
+use crate::anim::Spring;
 use crate::gfx::{Painter, TextStyle};
+use crate::motion;
 use crate::sys::clip;
 use crate::ui::{rect_key, stop, StopKind, Ui};
 use crate::util::{palette, Color, Rect, SendHwnd};
@@ -237,7 +239,7 @@ impl TextField {
 
 /// The macOS 27 switch centered in `r`: a blue track when on and a white capsule knob (Alcove: black and white).
 /// Returns true when `r` was clicked. The knob moves like Apple's Liquid Glass: it lifts into a glass lens while
-/// it is held or moving, springs across (a touch past and back) and settles back into the white capsule.
+/// it is held or moving, glides across and settles back into the white capsule.
 pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     // (the Wi-Fi menu's switch, everywhere: its shape, scaled down to fit the room it is given, so it is never cut off)
     let tw = r.w.clamp(30.0, 54.0);
@@ -250,8 +252,8 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     }
     let key = rect_key(r, "switch");
     let target = if on { 1.0 } else { 0.0 };
-    // (a firm spring: it hardly runs past the end, so nothing flickers as it settles)
-    let pos = ui.spring(key, target, 0.40, 0.86);
+    // (p612: it glides to the other end and stops there)
+    let pos = ui.spring(key, target, 0.40, 1.0);
     let t = pos.clamp(0.0, 1.0);
     // the same blue as the top bar's switches
     let on_col = GLASS_BLUE;
@@ -371,7 +373,7 @@ pub fn glass_slider(
     let a0 = p.alpha;
     p.alpha = a0 * s;
     let base = (base.0 * (0.6 + 0.4 * s), base.1 * (0.6 + 0.4 * s));
-    // (jelly: stretched out while it moves forward, squeezed while it moves back, wobbling back after)
+    // (stretched out while it moves forward, squeezed while it moves back, and softly back into its shape after)
     let (jx, jy) = jelly(track, track.x + track.w * f, lift);
     let base = (base.0 * jx, base.1 * jy);
     knob_at(p, track.x + track.w * f, track.cy(), base, lift, &SLIDER_GLASS, behind, fill, &scene);
@@ -386,7 +388,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A slider's knob is still stretched or wobbling (keep drawing).
+/// A slider's knob is still stretched (keep drawing).
 pub fn jelly_moving() -> bool {
     JELLY.with(|j| {
         j.borrow().iter().any(|e| (e.2.abs() > 0.003 || e.3.abs() > 0.05) && e.4.elapsed().as_secs_f32() < 0.5)
@@ -398,11 +400,13 @@ const JELLY_FWD: f32 = 0.5;
 const JELLY_BACK: f32 = 0.5;
 /// How long after the knob last moved it still counts as being dragged that way (the pointer's moves come in steps).
 const JELLY_HOLD: f32 = 0.11;
+/// The pace of its spring: nearly in its new shape after a quarter of a second.
+const JELLY_W: f32 = 20.5;
 
 /// How much the knob of the slider on `track` is stretched (across, down) now that it is at `x`, `lift` showing whether
 /// it is held. While it is dragged forward it stays stretched out (up to twice as wide, more the faster it goes), while
-/// it is dragged back it stays squeezed (down to half as wide); once it stops, or is let go, it springs back to its shape
-/// and wobbles like jelly.
+/// it is dragged back it stays squeezed (down to half as wide); once it stops, or is let go, it flows back into its shape
+/// (p612: and no further: it wobbled like jelly).
 fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
     if crate::anim::still() {
         return (1.0, 1.0);
@@ -448,12 +452,17 @@ fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
         // (held stretched while it is dragged: most of the stretch at once, the rest as it goes faster)
         let amount = if going { (0.55 + 0.45 * (e.5 / 900.0).min(1.0)).min(1.0) } else { 0.0 };
         let target = if e.6 >= 0.0 { JELLY_FWD * amount } else { -JELLY_BACK * amount };
-        // (a soft spring, in small steps so it stays steady: quick to stretch, then it overshoots and wobbles back)
+        // (a soft spring, in small steps so it stays steady: quick to stretch, and it never runs past its mark)
         let steps = (dt / 0.004).ceil().max(1.0) as i32;
         let h = dt / steps as f32;
         for _ in 0..steps {
-            e.3 += ((target - e.2) * 420.0 - e.3 * 11.0) * h;
+            let off = e.2 - target;
+            e.3 = crate::anim::arriving(off, e.3, JELLY_W);
+            e.3 += (-JELLY_W * JELLY_W * off - 2.0 * JELLY_W * e.3) * h;
             e.2 += e.3 * h;
+            if off * (e.2 - target) < 0.0 {
+                (e.2, e.3) = (target, 0.0);
+            }
         }
         e.2 = e.2.clamp(-0.6, 1.3);
         shape(e.2)
@@ -777,14 +786,11 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
     let mut hit = None;
     for (i, label) in labels.iter().enumerate() {
         let seg = Rect::new(r.x + i as f32 * w, r.y, w, r.h);
-        let hover = ui.hovered(seg);
-        if hover {
-            ui.hot = true;
-        }
+        let (hover, press) = ui.touch(seg, "segment");
         let near = if pos.is_some() { (1.0 - (slide - i as f32).abs()).clamp(0.0, 1.0) } else { 0.0 };
-        if hover && near < 0.5 {
-            let c = Color::white(if ui.pressed(seg) { 0.14 } else { 0.08 });
-            ui.p.fill_rounded(seg.inset(2.0), (r.h - 4.0) * 0.5, c);
+        let lit = (0.08 * hover + 0.07 * press) * (1.0 - near);
+        if lit > 0.002 {
+            ui.p.fill_rounded(seg.inset(2.0), (r.h - 4.0) * 0.5, Color::white(lit));
         }
         let fg = crate::gfx::flipped(palette::TEXT_DIM).lerp(Color::white(1.0), near);
         crate::gfx::set_grey_flip(false);
@@ -884,21 +890,13 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
 /// Selectable chip: filled with the accent when `on`, with an optional
 /// badge number (selection order). Returns true when clicked.
 pub fn chip(ui: &mut Ui, r: Rect, label: &str, on: bool, badge: Option<usize>, _accent: Color) -> bool {
-    let hover = ui.hovered(r);
-    if hover {
-        ui.hot = true;
-    }
-    let bg = if on {
-        Color::white(if hover { 1.0 } else { 0.94 })
-    } else if ui.pressed(r) {
-        Color::white(0.15)
-    } else if hover {
-        Color::white(0.10)
-    } else {
-        Color::white(0.05)
-    };
+    // p612: lit, pressed and chosen all ease (they jumped)
+    let (h, p) = ui.touch(r, "chip-touch");
+    let a = ui.glide_in(rect_key(r, "chip-on"), if on { 1.0 } else { 0.0 }, 0.07);
+    let bg = Color::white(0.05 + 0.05 * h + 0.05 * p).lerp(Color::white(0.94 + 0.06 * h), a);
+    let was = ui.press_begin(r, p);
     ui.p.fill_rounded(r, 10.0, bg);
-    let fg = if on { palette::INK } else { palette::TEXT_DIM };
+    let fg = palette::TEXT_DIM.lerp(palette::INK, a);
     let tr = if badge.is_some() { Rect::new(r.x + 26.0, r.y, r.w - 32.0, r.h) } else { r.inset_xy(8.0, 0.0) };
     let st = TextStyle::new(12.0, fg).medium();
     ui.p.text(label, tr, &if badge.is_some() { st } else { st.center() });
@@ -907,18 +905,83 @@ pub fn chip(ui: &mut Ui, r: Rect, label: &str, on: bool, badge: Option<usize>, _
         ui.p.fill_circle(b.cx(), b.cy(), 8.0, Color::black(0.14));
         ui.p.text(&n.to_string(), b, &TextStyle::new(10.5, palette::INK).semibold().center());
     }
+    ui.press_end(was);
     stop(r, 10.0, StopKind::Press);
     ui.clicked(r)
 }
 
 /// Apply the mouse wheel to a scroll offset for a list `area` whose content
 /// is `content_h` tall.
-pub fn scroll(ui: &Ui, area: Rect, off: &mut f32, content_h: f32) {
-    let w = ui.wheel(area);
-    if w != 0.0 {
-        *off -= w * 36.0;
+/// p612: draw the list at what this returns: it follows the wheel smoothly, a touchpad closely, and gives a little at
+/// its ends (`off` is where it is going). A list that fits leaves the wheel to the pages.
+pub fn scroll(ui: &mut Ui, area: Rect, off: &mut f32, content_h: f32) -> f32 {
+    let most = (content_h - area.h).max(0.0);
+    let w = if most > 0.5 { ui.wheel(area) } else { 0.0 };
+    ui.scrolled(rect_key(Rect::new(area.x, area.y, area.w, 0.0), "list"), off, -w * 52.0, most, area.h)
+}
+
+/// p612: the things in a list, each with a place of its own: when one goes the others close up, when one comes they make
+/// room for it and it fades in (they jumped). Costs nothing while the list stays as it is.
+#[derive(Default)]
+pub struct Rows {
+    /// What it is, where it is and how much of it shows.
+    all: Vec<(u64, Spring, Spring)>,
+    at: Option<std::time::Instant>,
+    showing: u32,
+}
+
+impl Rows {
+    /// Call it once in every drawing, before the rows: `n` of them, `pitch` apart, `id` tells the i-th from the others.
+    pub fn place(&mut self, ui: &mut Ui, n: usize, pitch: f32, id: impl Fn(usize) -> u64) {
+        let gap = self.at.map_or(f32::MAX, |t| ui.now.saturating_duration_since(t).as_secs_f32());
+        self.at = Some(ui.now);
+        // (a page that was away shows its list as it is now)
+        let showing = crate::ui::showing();
+        let seen = std::mem::replace(&mut self.showing, showing) == showing
+            && gap < f32::MAX
+            && !crate::ui::still()
+            && !crate::anim::still();
+        if self.all.len() != n || self.all.iter().enumerate().any(|(i, r)| r.0 != id(i)) {
+            let mut old = std::mem::take(&mut self.all);
+            for i in 0..n {
+                let id = id(i);
+                self.all.push(match old.iter().position(|r| r.0 == id) {
+                    Some(k) => old.swap_remove(k),
+                    None => {
+                        let (y, a) = (motion::SMOOTH, motion::SMOOTH);
+                        (id, Spring::new(i as f32 * pitch, y.0, y.1), Spring::unit(0.0, a.0, a.1))
+                    }
+                });
+            }
+        }
+        let dt = if gap > 0.12 { 1.0 / 60.0 } else { gap.min(0.05) };
+        let mut moving = false;
+        for (i, (_, y, a)) in self.all.iter_mut().enumerate() {
+            y.set_target(i as f32 * pitch);
+            a.set_target(1.0);
+            if seen {
+                moving |= y.step(dt) | a.step(dt);
+            } else {
+                y.finish();
+                a.finish();
+            }
+        }
+        if moving {
+            ui.list_moves();
+        }
     }
-    *off = off.clamp(0.0, (content_h - area.h).max(0.0));
+
+    /// How far down (or along) the i-th is, and how much of it shows (0..1).
+    pub fn at(&self, i: usize) -> (f32, f32) {
+        self.all.get(i).map_or((0.0, 1.0), |r| (r.1.value, r.2.value.clamp(0.0, 1.0)))
+    }
+}
+
+/// A name for something in a list (see `Rows`).
+pub fn row_id(of: &impl std::hash::Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    of.hash(&mut h);
+    std::hash::Hasher::finish(&h)
 }
 
 /// Quote a string for the config file.

@@ -6,10 +6,11 @@
 //! Typing searches, and the mouse wheel scrolls sideways. Cards that run out of view at either end fade out.
 //! Everything moves: the panel rises, the cards come in one after the other, they glide when the list
 //! changes, lift under the pointer, sink when pressed and fade when deleted; the search box grows out of the
-//! magnifier; the menus open and close with a highlight that glides.
+//! magnifier. p612: all of it on springs in the app's one pace (`motion`): whatever moves can be turned round half way,
+//! the row comes to rest softly at its ends, and every button gives while it is held and acts only when let go on it.
 //!
 //! Cost: nothing exists until the hotkey is pressed for the first time. While it is closed there is no
-//! timer and no drawing; while it is open the 15 ms timer runs only as long as something moves.
+//! timer and no drawing; while it is open it draws only as long as something moves.
 
 use std::mem::size_of;
 use std::time::Instant;
@@ -29,16 +30,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
+use crate::anim::Spring;
 use crate::cliphist::{self, Row};
 use crate::gfx::{Gfx, Icon, Painter, Res, TextStyle};
 use crate::host::Host;
+use crate::motion::{press_scale, Pace, Scroll, LEAVE, QUICK, SMOOTH, SNAPPY};
 use crate::quick::Rest;
 use crate::util::{Color, Rect};
 
 use logic::*;
 
 const CLASS: PCWSTR = w!("DynamicNotch.ClipBar");
-const T_ANIM: usize = 1;
 /// The caret of the search box.
 const T_BLINK: usize = 2;
 /// The pointer left the window (the windows crate has no name for it).
@@ -240,73 +242,13 @@ mod logic {
         }
     }
 
-    pub fn toward(x: f32, t: f32, step: f32) -> f32 {
-        if (t - x).abs() <= step {
-            t
-        } else {
-            x + step * (t - x).signum()
-        }
-    }
-
-    pub fn ease_out(t: f32) -> f32 {
-        let t = 1.0 - t.clamp(0.0, 1.0);
-        1.0 - t * t * t
-    }
-
     pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
         a + (b - a) * t
-    }
-
-    /// Progress (eased, 0..1) of a part that starts `delay` into a whole that runs from 0 to 1.
-    pub fn part(t: f32, delay: f32) -> f32 {
-        ease_out(((t - delay) / (1.0 - delay)).clamp(0.0, 1.0))
-    }
-
-    /// 0 to 1 with a little overshoot on the way.
-    pub fn pop(t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0) - 1.0;
-        1.0 + 2.70158 * t * t * t + 1.70158 * t * t
-    }
-
-    /// Moves `x` a fraction `k` of the way to `t` (it stops when it is `eps` away). True while it moves.
-    pub fn glide(x: &mut f32, t: f32, k: f32, eps: f32) -> bool {
-        let d = t - *x;
-        if d.abs() <= eps {
-            *x = t;
-            false
-        } else {
-            *x += d * k;
-            true
-        }
-    }
-
-    /// Moves `x` by at most `by` towards `t`. True while it has not arrived.
-    pub fn step(x: &mut f32, t: f32, by: f32) -> bool {
-        *x = toward(*x, t, by);
-        *x != t
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn motion() {
-            assert!(pop(0.0).abs() < 1e-6 && (pop(1.0) - 1.0).abs() < 1e-6);
-            assert!((0..100).any(|i| pop(i as f32 / 100.0) > 1.0), "it overshoots a little");
-            assert!(part(0.0, 0.3) == 0.0 && (part(1.0, 0.3) - 1.0).abs() < 1e-6);
-            assert!(part(0.5, 0.0) > part(0.5, 0.3));
-            let mut x = 0.0;
-            let mut n = 0;
-            while glide(&mut x, 10.0, 0.3, 0.05) {
-                n += 1;
-                assert!(n < 100);
-            }
-            assert_eq!(x, 10.0);
-            let mut y = 0.0;
-            assert!(step(&mut y, 1.0, 0.4) && step(&mut y, 1.0, 0.4) && !step(&mut y, 1.0, 0.4) && y == 1.0);
-            assert!(!step(&mut y, 1.0, 0.4));
-        }
 
         #[test]
         fn ages() {
@@ -371,46 +313,62 @@ struct Menu {
     rect: Rect,
     items: Vec<(String, Act)>,
     hot: Option<usize>,
-    /// 0 = gone, 1 = fully open; it sinks away again while `closing`.
-    t: f32,
+    /// The row the button is held down on.
+    down: Option<usize>,
+    /// Where it grew out of.
+    from: (f32, f32),
+    /// 0 = gone, 1 = fully open; it goes again while `closing`.
+    t: Spring,
     closing: bool,
-    /// Where the highlight is (it glides from row to row) and how visible it is.
-    hot_y: f32,
-    hot_a: f32,
+    /// p612: how lit each row is: at once under the pointer, and softly out again.
+    glow: [f32; 6],
 }
 
 impl Menu {
     fn row_y(&self, i: usize) -> f32 {
         self.rect.y + 5.0 + i as f32 * MENU_ROW
     }
+}
 
-    fn set_hot(&mut self, h: Option<usize>) {
-        if let Some(i) = h {
-            if self.hot_a < 0.02 {
-                self.hot_y = self.row_y(i);
-            }
-        }
-        self.hot = h;
-    }
+/// What the pointer can press.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Card(u64),
+    /// The three dots of a card.
+    Dots(u64),
+    Search,
+    Undo,
+    More,
+    /// A row of the open menu.
+    Row(usize),
 }
 
 /// How one card is doing: where it is (it glides) and how far each of its little animations has come.
 struct Ca {
     id: u64,
-    x: f32,
-    /// Appearing: below 0 it still waits its turn, at 1 it is there.
-    t: f32,
-    hov: f32,
-    prs: f32,
-    pin: f32,
-    fav: f32,
+    x: Spring,
+    /// How much of it is there (it may still wait its turn).
+    t: Spring,
+    hov: Spring,
+    prs: Spring,
+    pin: Spring,
+    fav: Spring,
+    /// What it holds (told once: it used to be told again for every card of every frame).
+    kind: (Kind, &'static str),
 }
 
 /// A card that was taken away: it fades out where it was.
 struct Ghost {
     row: Row,
     x: f32,
-    die: f32,
+    /// How much of it still shows.
+    left: Spring,
+    kind: (Kind, &'static str),
+}
+
+/// A value that goes from 0 to 1 and back in a given pace.
+fn unit(v: f32, pace: Pace) -> Spring {
+    Spring::unit(v, pace.0, pace.1)
 }
 
 /// Where card `i` rests (dips, from the start of the row).
@@ -430,37 +388,41 @@ pub struct ClipBar {
     /// Width of the panel (dips).
     w: f32,
     /// 0 = gone, 1 = fully open.
-    anim: f32,
+    anim: Spring,
     /// What is shown now: the history through the search.
     rows: Vec<Row>,
     cards: Vec<Ca>,
     ghosts: Vec<Ghost>,
     loaded: Instant,
     sel: usize,
-    /// How far the row is scrolled (dips) and where it is heading.
-    scroll: f32,
-    scroll_to: f32,
+    /// How far the row is scrolled (dips).
+    scroll: Scroll,
     query: String,
     searching: bool,
     /// How far the search box has opened.
-    search_t: f32,
+    search_t: Spring,
     caret_on: bool,
     blink_on: bool,
     menu: Option<Menu>,
     /// The pointer in dips (-1 when it is not over the panel).
     mouse: (f32, f32),
-    /// Hover glow of the search button and of the three dots.
-    hv: [f32; 2],
-    empty_t: f32,
+    /// Hover glow of the search button, of the three dots and of Undo; and how deep each is pressed (the last one: the
+    /// dots of card `dots`).
+    hv: [Spring; 3],
+    pr: [Spring; 4],
+    dots: u64,
+    empty_t: Spring,
     /// The ring around the chosen card: where it is (it glides) and how visible it is.
-    ring: (f32, f32),
-    /// The card the button is held down on.
-    press: Option<u64>,
+    ring: (Spring, Spring),
+    /// What the button is held down on.
+    press: Option<Part>,
+    /// Windows' animations are off: things only fade.
+    still: bool,
     /// Where the pointer lay when the bar opened.
     rest: Rest,
     /// What was deleted last (gone for good once the bar is away), and how much of the Undo button shows.
     undo: Option<cliphist::Removed>,
-    undo_t: f32,
+    undo_t: Spring,
     timer_on: bool,
     tracking: bool,
     last_tick: Instant,
@@ -481,28 +443,30 @@ impl ClipBar {
             scale: 1.0,
             win_px: (0, 0, 0, 0),
             w: 800.0,
-            anim: 0.0,
+            anim: unit(0.0, SMOOTH),
             rows: Vec::new(),
             cards: Vec::new(),
             ghosts: Vec::new(),
             loaded: Instant::now(),
             sel: 0,
-            scroll: 0.0,
-            scroll_to: 0.0,
+            scroll: Scroll::new(),
             query: String::new(),
             searching: false,
-            search_t: 0.0,
+            search_t: unit(0.0, SMOOTH),
             caret_on: true,
             blink_on: false,
             menu: None,
             mouse: (-1.0, -1.0),
-            hv: [0.0; 2],
-            empty_t: 0.0,
-            ring: (PAD, 0.0),
+            hv: [unit(0.0, QUICK); 3],
+            pr: [unit(0.0, QUICK); 4],
+            dots: 0,
+            empty_t: unit(0.0, SMOOTH),
+            ring: (Spring::new(PAD, QUICK.0, QUICK.1), unit(0.0, SMOOTH)),
             press: None,
+            still: false,
             rest: Rest::default(),
             undo: None,
-            undo_t: 0.0,
+            undo_t: unit(0.0, QUICK),
             timer_on: false,
             tracking: false,
             last_tick: Instant::now(),
@@ -538,20 +502,35 @@ impl ClipBar {
             }
             if let Some(i) = self.cards.iter().position(|c| c.id == r.id) {
                 let c = self.cards.remove(i);
-                self.ghosts.push(Ghost { row: r, x: c.x, die: 0.0 });
+                // (from however much of it was there)
+                let mut left = unit(c.t.value.clamp(0.0, 1.0), LEAVE);
+                left.set_target(0.0);
+                self.ghosts.push(Ghost { row: r, x: c.x.value, left, kind: c.kind });
             }
         }
         for (i, r) in self.rows.iter().enumerate() {
             if self.cards.iter().any(|c| c.id == r.id) {
                 continue;
             }
-            let t = if intro { -(i.min(9) as f32) * 0.09 } else { 0.0 };
-            let (pin, fav) = (r.pinned as u8 as f32, r.fav as u8 as f32);
-            self.cards.push(Ca { id: r.id, x: target_x(i), t, hov: 0.0, prs: 0.0, pin, fav });
+            // (one that is brought back while it still fades comes back from there)
+            let ghost = self.ghosts.iter().position(|g| g.row.id == r.id).map(|g| self.ghosts.remove(g));
+            let x = ghost.as_ref().map_or(target_x(i), |g| g.x);
+            let mut t = unit(ghost.map_or(0.0, |g| g.left.value.clamp(0.0, 1.0)), SMOOTH);
+            t.set_target_delayed(1.0, if intro { i.min(9) as f32 * 0.02 } else { 0.0 });
+            self.cards.push(Ca {
+                id: r.id,
+                x: Spring::new(x, SMOOTH.0, SMOOTH.1),
+                t,
+                hov: unit(0.0, QUICK),
+                prs: unit(0.0, QUICK),
+                pin: unit(r.pinned as u8 as f32, SNAPPY),
+                fav: unit(r.fav as u8 as f32, SNAPPY),
+                kind: kind_of(r),
+            });
         }
         self.loaded = Instant::now();
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
-        self.clamp_scroll();
+        self.scroll.fit(self.max_scroll());
     }
 
     fn content_w(&self) -> f32 {
@@ -563,28 +542,21 @@ impl ClipBar {
         (self.content_w() - self.w).max(0.0)
     }
 
-    fn clamp_scroll(&mut self) {
-        let m = self.max_scroll();
-        self.scroll_to = self.scroll_to.clamp(0.0, m);
-        self.scroll = self.scroll.clamp(0.0, m);
-    }
-
     /// Where card `i` is right now (it may still be gliding).
     fn card_rect(&self, i: usize) -> Rect {
         let id = self.rows[i].id;
-        let x = self.cards.iter().find(|c| c.id == id).map_or(target_x(i), |c| c.x);
-        Rect::new(x - self.scroll, HEAD, CARD_W, CARD_H)
+        let x = self.cards.iter().find(|c| c.id == id).map_or(target_x(i), |c| c.x.value);
+        Rect::new(x - self.scroll.at(self.w), HEAD, CARD_W, CARD_H)
     }
 
     /// Scroll so that card `i` is fully in view.
     fn reveal(&mut self, i: usize) {
-        let x = target_x(i);
-        if x - self.scroll_to < PAD {
-            self.scroll_to = x - PAD;
-        } else if x + CARD_W - self.scroll_to > self.w - PAD {
-            self.scroll_to = x + CARD_W - (self.w - PAD);
+        let (x, now, most) = (target_x(i), self.scroll.to(), self.max_scroll());
+        if x - now < PAD {
+            self.scroll.go(x - PAD, most);
+        } else if x + CARD_W - now > self.w - PAD {
+            self.scroll.go(x + CARD_W - (self.w - PAD), most);
         }
-        self.clamp_scroll();
     }
 
     fn card_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -592,6 +564,25 @@ impl ClipBar {
             return None;
         }
         (0..self.rows.len()).find(|&i| self.card_rect(i).contains(x, y))
+    }
+
+    /// What there is to press at (`x`, `y`).
+    fn part_at(&self, x: f32, y: f32) -> Option<Part> {
+        if self.menu_live().is_some() {
+            return self.menu_hit(x, y).map(Part::Row);
+        }
+        let hr = head_rects(self.w);
+        if self.search_btn(&hr).contains(x, y) {
+            Some(Part::Search)
+        } else if self.undo.is_some() && hr.undo.contains(x, y) {
+            Some(Part::Undo)
+        } else if hr.more.contains(x, y) {
+            Some(Part::More)
+        } else {
+            let i = self.card_at(x, y)?;
+            let id = self.rows[i].id;
+            Some(if more_button(self.card_rect(i)).contains(x, y) { Part::Dots(id) } else { Part::Card(id) })
+        }
     }
 
     fn searching_shown(&self) -> bool {
@@ -619,6 +610,9 @@ impl ClipBar {
         if let Some(m) = self.menu.as_mut().filter(|m| !m.closing) {
             m.closing = true;
             m.hot = None;
+            m.down = None;
+            m.t.set_params(LEAVE.0, LEAVE.1);
+            m.t.set_target(0.0);
             self.kick();
         }
     }
@@ -635,25 +629,33 @@ impl ClipBar {
         self.menu = None;
         self.press = None;
         self.sel = 0;
-        self.scroll = 0.0;
-        self.scroll_to = 0.0;
+        self.still = crate::quick::still();
         self.mouse = (-1.0, -1.0);
         self.rest = Rest::here();
         self.undo = None;
-        self.undo_t = 0.0;
-        self.search_t = 0.0;
-        self.hv = [0.0; 2];
-        self.empty_t = 0.0;
-        self.ring = (PAD, 0.0);
-        self.cards.clear();
-        self.ghosts.clear();
-        self.rows.clear();
-        self.reload(true);
+        // (one that still goes away from last time turns round, with the cards it has)
+        if !again {
+            self.undo_t.snap(0.0);
+            self.search_t.snap(0.0);
+            self.hv.iter_mut().chain(&mut self.pr).for_each(|h| h.snap(0.0));
+            self.empty_t.snap(0.0);
+            self.ring.0.snap(PAD);
+            self.ring.1.snap(0.0);
+            self.cards.clear();
+            self.ghosts.clear();
+            self.rows.clear();
+            self.scroll.jump(0.0);
+            self.anim.snap(0.0);
+        } else {
+            self.scroll.go(0.0, self.max_scroll());
+        }
+        self.reload(!again);
         self.open = true;
         self.visible = true;
-        if !again {
-            self.anim = 0.0;
-        }
+        self.anim.set_params(SMOOTH.0, SMOOTH.1);
+        self.anim.set_target(1.0);
+        // (drawn before it shows, so what was in it last time is never seen)
+        self.draw(gfx);
         unsafe {
             if !again {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
@@ -667,7 +669,6 @@ impl ClipBar {
             let _ = SetFocus(Some(self.hwnd));
         }
         self.sync_blink();
-        self.draw(gfx);
         self.kick();
     }
 
@@ -677,8 +678,10 @@ impl ClipBar {
             return;
         }
         self.open = false;
-        self.menu = None;
+        self.close_menu();
         self.press = None;
+        self.anim.set_params(LEAVE.0, LEAVE.1);
+        self.anim.set_target(0.0);
         self.sync_blink();
         self.kick();
     }
@@ -686,13 +689,18 @@ impl ClipBar {
     fn finish_hide(&mut self) {
         self.visible = false;
         self.tracking = false;
+        self.menu = None;
+        // (the pictures' copies on the graphics card go too)
+        for t in self.rows.iter().chain(self.ghosts.iter().map(|g| &g.row)).filter_map(|r| r.thumb.as_ref()) {
+            self.res.forget(t.id);
+        }
         self.rows = Vec::new();
         self.cards = Vec::new();
         self.ghosts = Vec::new();
         self.undo = None;
         self.blink_on = false;
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            crate::pacer::rest(self.hwnd);
             let _ = KillTimer(Some(self.hwnd), T_BLINK);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -705,9 +713,7 @@ impl ClipBar {
         }
         self.timer_on = true;
         self.last_tick = Instant::now();
-        unsafe {
-            SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-        }
+        crate::pacer::beat(self.hwnd);
     }
 
     /// The caret of the search box blinks on a slow timer of its own, only while the box is open.
@@ -730,70 +736,92 @@ impl ClipBar {
 
     /// One step of every animation. Returns whether anything is still moving.
     fn tick(&mut self) -> bool {
-        let now = Instant::now();
+        let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
-        let mut busy = false;
-
-        let open_to = if self.open { 1.0 } else { 0.0 };
-        self.anim = toward(self.anim, open_to, dt / if self.open { 0.36 } else { 0.18 });
-        busy |= self.anim != open_to;
-        busy |= glide(&mut self.scroll, self.scroll_to, 1.0 - (-dt * 16.0).exp(), 0.3);
+        let still = self.still;
+        let go = |s: &mut Spring, to: f32| {
+            if s.target != to {
+                s.set_target(to);
+            }
+            if still {
+                s.finish()
+            } else {
+                s.step(dt)
+            }
+        };
+        let is = |on: bool| if on { 1.0 } else { 0.0 };
+        // (with Windows' animations off the panel still fades)
+        let mut busy = self.anim.step(dt);
+        busy |= self.scroll.step(dt);
 
         // the search box opens and closes
-        let shown = if self.searching_shown() { 1.0 } else { 0.0 };
-        busy |= step(&mut self.search_t, shown, dt / 0.26);
+        let shown = is(self.searching_shown());
+        busy |= go(&mut self.search_t, shown);
+        busy |= go(&mut self.undo_t, is(self.undo.is_some()));
 
-        busy |= step(&mut self.undo_t, self.undo.is_some() as u8 as f32, dt / 0.18);
-
-        // the glow under the buttons
-        let hr = head_rects(self.w);
+        // the glow under the buttons, and how each gives while it is held
         let (mx, my) = self.mouse;
+        let over = self.part_at(mx, my);
+        let held = self.press.filter(|p| over == Some(*p));
         let corner = self.menu_live().is_some_and(|m| m.id.is_none());
-        let over = [self.search_btn(&hr).contains(mx, my), hr.more.contains(mx, my) || corner];
-        for (h, o) in self.hv.iter_mut().zip(over) {
-            busy |= step(h, o as u8 as f32, dt / 0.13);
+        let lit = [over == Some(Part::Search), over == Some(Part::More) || corner, over == Some(Part::Undo)];
+        for (h, o) in self.hv.iter_mut().zip(lit) {
+            busy |= go(h, is(o));
+        }
+        if let Some(Part::Dots(id)) = held {
+            self.dots = id;
+        }
+        let down = [
+            held == Some(Part::Search),
+            held == Some(Part::More),
+            held == Some(Part::Undo),
+            matches!(held, Some(Part::Dots(_))),
+        ];
+        for (h, o) in self.pr.iter_mut().zip(down) {
+            busy |= go(h, is(o));
         }
 
         // the cards: glide to their places, come in, lift under the pointer, sink when pressed, pop their badges
         let sel_id = self.rows.get(self.sel).map(|r| r.id);
-        let press = self.press;
-        let kx = 1.0 - (-dt * 13.0).exp();
         for (i, r) in self.rows.iter().enumerate() {
             let Some(c) = self.cards.iter_mut().find(|c| c.id == r.id) else { continue };
-            busy |= glide(&mut c.x, target_x(i), kx, 0.3);
-            if c.t < 1.0 {
-                c.t = (c.t + dt / 0.3).min(1.0);
-                busy = true;
-            }
-            busy |= step(&mut c.hov, (sel_id == Some(r.id)) as u8 as f32, dt / 0.14);
-            busy |= step(&mut c.prs, (press == Some(r.id)) as u8 as f32, dt / 0.09);
-            busy |= step(&mut c.pin, r.pinned as u8 as f32, dt / 0.26);
-            busy |= step(&mut c.fav, r.fav as u8 as f32, dt / 0.26);
+            busy |= go(&mut c.x, target_x(i));
+            // (its turn to come was given to it when it was made)
+            busy |= if still { c.t.finish() } else { c.t.step(dt) || c.t.value != 1.0 };
+            busy |= go(&mut c.hov, is(sel_id == Some(r.id)));
+            busy |= go(&mut c.prs, is(held == Some(Part::Card(r.id))));
+            busy |= go(&mut c.pin, is(r.pinned));
+            busy |= go(&mut c.fav, is(r.fav));
         }
         for g in self.ghosts.iter_mut() {
-            g.die = (g.die + dt / 0.2).min(1.0);
+            go(&mut g.left, 0.0);
         }
-        self.ghosts.retain(|g| g.die < 1.0);
+        self.ghosts.retain(|g| g.left.value > 0.01);
         busy |= !self.ghosts.is_empty();
 
         // the ring follows the chosen card
-        busy |= glide(&mut self.ring.0, target_x(self.sel), 1.0 - (-dt * 15.0).exp(), 0.3);
-        busy |= step(&mut self.ring.1, if self.rows.is_empty() { 0.0 } else { 1.0 }, dt / 0.45);
-        busy |= step(&mut self.empty_t, self.rows.is_empty() as u8 as f32, dt / 0.3);
+        busy |= go(&mut self.ring.0, target_x(self.sel));
+        busy |= go(&mut self.ring.1, is(!self.rows.is_empty()));
+        busy |= go(&mut self.empty_t, is(self.rows.is_empty()));
 
-        // the menu opens, its highlight glides, it sinks away again
+        // the menu opens, its rows light up, it goes away again
         let mut gone = false;
         if let Some(m) = self.menu.as_mut() {
-            let to = if m.closing { 0.0 } else { 1.0 };
-            m.t = toward(m.t, to, dt / if m.closing { 0.12 } else { 0.22 });
-            busy |= m.t != to;
-            if let Some(h) = m.hot {
-                let y = m.row_y(h);
-                busy |= glide(&mut m.hot_y, y, 1.0 - (-dt * 22.0).exp(), 0.2);
+            busy |= if still { m.t.finish() } else { m.t.step(dt) };
+            m.down = match held {
+                Some(Part::Row(i)) => Some(i),
+                _ => None,
+            };
+            for (i, g) in m.glow.iter_mut().enumerate() {
+                if m.hot == Some(i) {
+                    *g = 1.0;
+                } else if *g > 0.0 {
+                    *g = if still || *g < 0.01 { 0.0 } else { *g * (-dt / 0.06).exp() };
+                    busy = true;
+                }
             }
-            busy |= step(&mut m.hot_a, m.hot.is_some() as u8 as f32, dt / 0.12);
-            gone = m.closing && m.t <= 0.0;
+            gone = m.closing && m.t.value < 0.01;
         }
         if gone {
             self.menu = None;
@@ -871,7 +899,13 @@ impl ClipBar {
         let rx = x.clamp(6.0, (self.w - MENU_W - 6.0).max(6.0));
         let ry = y.clamp(6.0, (PANEL_H - h - 6.0).max(6.0));
         let rect = Rect::new(rx, ry, MENU_W, h);
-        self.menu = Some(Menu { id, rect, items, hot: None, t: 0.0, closing: false, hot_y: ry + 5.0, hot_a: 0.0 });
+        // (it grows out of what opened it: the button at its right end, or the pointer)
+        let dots = matches!(self.press, Some(Part::Dots(_))) || id.is_none();
+        let from =
+            (if dots { rect.right() - 12.0 } else { x.clamp(rect.x, rect.right()) }, y.clamp(rect.y, rect.bottom()));
+        let mut t = unit(0.0, QUICK);
+        t.set_target(1.0);
+        self.menu = Some(Menu { id, rect, items, hot: None, down: None, from, t, closing: false, glow: [0.0; 6] });
         self.kick();
     }
 
@@ -936,8 +970,8 @@ impl ClipBar {
         self.searching = true;
         self.caret_on = true;
         self.sel = 0;
-        self.scroll_to = 0.0;
         self.reload(false);
+        self.scroll.go(0.0, self.max_scroll());
         self.sync_blink();
         self.kick();
     }
@@ -973,7 +1007,7 @@ impl ClipBar {
                     (Some(h), true) => (h + 1).min(last),
                     (Some(h), false) => h.saturating_sub(1),
                 };
-                m.set_hot(Some(h));
+                m.hot = Some(h);
             }
         } else if vk == VK_LEFT.0 && n > 0 {
             self.sel = self.sel.saturating_sub(1);
@@ -1005,39 +1039,35 @@ impl ClipBar {
         self.kick();
     }
 
-    fn click(&mut self, x: f32, y: f32, press: Option<u64>) {
-        if self.menu_live().is_some() {
-            match self.menu_hit(x, y) {
-                Some(i) => self.run_menu(i),
-                None => self.close_menu(),
-            }
-            self.kick();
-            return;
-        }
-        let hr = head_rects(self.w);
-        if self.searching_shown() && hr.close.contains(x, y) {
+    /// The button was let go on what it went down on.
+    fn click(&mut self, part: Part) {
+        match part {
+            Part::Row(i) => self.run_menu(i),
             // the cross puts the search away
-            self.query.clear();
-            self.searching = false;
-            self.reload(false);
-        } else if !self.searching_shown() && hr.search.contains(x, y) {
-            self.searching = true;
-            self.caret_on = true;
-        } else if self.undo.is_some() && hr.undo.contains(x, y) {
-            self.undo();
-        } else if hr.more.contains(x, y) {
-            self.open_menu(None, hr.more.right() - MENU_W, hr.more.bottom() + 4.0);
-        } else if let Some(i) = self.card_at(x, y) {
-            let c = self.card_rect(i);
-            let id = self.rows[i].id;
-            if more_button(c).contains(x, y) {
-                self.sel = i;
-                let b = more_button(c);
-                self.open_menu(Some(id), b.right() - MENU_W, b.bottom() + 4.0);
-            } else if press == Some(id) {
-                // (let go on another card than the one it went down on: nothing is pasted)
-                self.paste(id);
+            Part::Search if self.searching_shown() => {
+                self.query.clear();
+                self.searching = false;
+                self.reload(false);
             }
+            Part::Search => {
+                self.searching = true;
+                self.caret_on = true;
+            }
+            Part::Undo => self.undo(),
+            Part::More => {
+                let more = head_rects(self.w).more;
+                self.open_menu(None, more.right() - MENU_W, more.bottom() + 4.0);
+            }
+            Part::Dots(id) => {
+                if let Some(i) = self.rows.iter().position(|r| r.id == id) {
+                    self.sel = i;
+                    let b = more_button(self.card_rect(i));
+                    self.press = Some(part);
+                    self.open_menu(Some(id), b.right() - MENU_W, b.bottom() + 4.0);
+                    self.press = None;
+                }
+            }
+            Part::Card(id) => self.paste(id),
         }
         self.sync_blink();
         self.kick();
@@ -1087,10 +1117,12 @@ impl ClipBar {
                 if self.menu_live().is_some() {
                     let hot = self.menu_hit(x, y);
                     if let Some(m) = self.menu.as_mut() {
-                        m.set_hot(hot);
+                        m.hot = hot;
                     }
-                } else if let Some(i) = self.card_at(x, y) {
-                    self.sel = i;
+                } else if self.press.is_none() {
+                    if let Some(i) = self.card_at(x, y) {
+                        self.sel = i;
+                    }
                 }
                 self.kick();
                 Some(LRESULT(0))
@@ -1099,33 +1131,44 @@ impl ClipBar {
                 self.tracking = false;
                 self.mouse = (-1.0, -1.0);
                 self.press = None;
+                if let Some(m) = self.menu.as_mut() {
+                    m.hot = None;
+                }
                 self.kick();
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.open => {
-                let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / 120.0;
+                let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
                 // the wheel moves the row sideways: rolling down goes on to older cards
-                let step = if msg == WM_MOUSEWHEEL { -d } else { d } * (CARD_W + GAP);
-                self.scroll_to += step;
-                self.clamp_scroll();
-                self.kick();
+                let step = if msg == WM_MOUSEWHEEL { -d } else { d } / 120.0 * (CARD_W + GAP);
+                let most = self.max_scroll();
+                if most > 0.0 && self.menu_live().is_none() {
+                    self.scroll.turn(step, d % 120.0 != 0.0, most);
+                    self.kick();
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN if self.open => {
                 let (x, y) = pos(self);
-                if self.menu_live().is_none() {
-                    self.press = self
-                        .card_at(x, y)
-                        .filter(|&i| !more_button(self.card_rect(i)).contains(x, y))
-                        .map(|i| self.rows[i].id);
+                self.mouse = (x, y);
+                self.press = self.part_at(x, y);
+                if self.menu_live().is_some_and(|m| !m.rect.contains(x, y)) {
+                    // (a press beside the menu puts it away, and does nothing else)
+                    self.close_menu();
                 }
                 self.kick();
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP if self.open => {
                 let (x, y) = pos(self);
-                let press = self.press.take();
-                self.click(x, y, press);
+                let (press, part) = (self.press.take(), self.part_at(x, y));
+                match (press, part) {
+                    // (let go on another card or button than the one it went down on: nothing happens; in a menu the row
+                    // it is let go on counts)
+                    (Some(a), Some(b)) if a == b => self.click(b),
+                    (Some(Part::Row(_)), Some(Part::Row(i))) => self.click(Part::Row(i)),
+                    _ => self.kick(),
+                }
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP if self.open => {
@@ -1150,19 +1193,21 @@ impl ClipBar {
                 }
                 Some(LRESULT(0))
             }
-            WM_TIMER if wp.0 == T_ANIM => {
+            crate::window::WM_APP_FRAME => {
+                if !self.timer_on {
+                    return Some(LRESULT(0));
+                }
                 let more = self.tick();
-                if !more && !self.open {
+                if !self.open && (!more || self.anim.value < 0.01) {
                     self.finish_hide();
                     return Some(LRESULT(0));
                 }
                 self.draw(gfx);
                 if !more {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_ANIM);
-                    }
+                    crate::pacer::rest(self.hwnd);
                     self.timer_on = false;
                 }
+                crate::pacer::drawn(self.hwnd);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -1182,8 +1227,8 @@ impl ClipBar {
                 return;
             }
         };
-        let e = ease_out(self.anim.clamp(0.0, 1.0));
-        let rise = (1.0 - e) * RISE;
+        let e = self.anim.value.clamp(0.0, 1.0);
+        let rise = if self.still { 0.0 } else { (1.0 - e) * RISE };
         let scale = self.scale;
         let age = self.loaded.elapsed().as_secs();
         // black to clear: Windows' live blur sits behind the panel, under the fade
@@ -1207,10 +1252,11 @@ impl ClipBar {
                 search_t,
                 hv,
                 undo_t,
-                mouse,
+                pr,
+                dots,
                 empty_t,
                 ring,
-                anim,
+                still,
                 ..
             } = &mut *self;
             let mut p = Painter::new(dc, gfx, res, scale, 0.0, rise * scale);
@@ -1222,16 +1268,18 @@ impl ClipBar {
                 cards: &cards[..],
                 ghosts: &ghosts[..],
                 sel: *sel,
-                scroll: *scroll,
+                scroll: scroll.at(*w),
                 query: query.as_str(),
                 caret_on: *caret_on,
-                search_t: *search_t,
+                search_t: search_t.value.clamp(0.0, 1.0),
                 menu: menu.as_ref(),
-                hv: *hv,
-                undo: (*undo_t, head_rects(*w).undo.contains(mouse.0, mouse.1)),
-                empty_t: *empty_t,
-                ring: *ring,
-                anim: *anim,
+                hv: hv.map(|h| h.value.clamp(0.0, 1.0)),
+                pr: pr.map(|h| if *still { 0.0 } else { h.value.clamp(0.0, 1.0) }),
+                dots: *dots,
+                undo: undo_t.value.clamp(0.0, 1.0),
+                empty_t: empty_t.value.clamp(0.0, 1.0),
+                ring: (ring.0.value, ring.1.value.clamp(0.0, 1.0)),
+                still: *still,
                 e,
                 age,
             };
@@ -1247,7 +1295,7 @@ impl ClipBar {
 impl Drop for ClipBar {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            crate::pacer::rest(self.hwnd);
             let _ = KillTimer(Some(self.hwnd), T_BLINK);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -1301,13 +1349,16 @@ struct View<'a> {
     caret_on: bool,
     search_t: f32,
     menu: Option<&'a Menu>,
-    hv: [f32; 2],
-    /// How much of the Undo button shows, and whether the pointer is on it.
-    undo: (f32, bool),
+    /// How lit the search button, the three dots and Undo are, and how deep they are pressed (the last: card `dots`'s).
+    hv: [f32; 3],
+    pr: [f32; 4],
+    dots: u64,
+    /// How much of the Undo button shows.
+    undo: f32,
     empty_t: f32,
     ring: (f32, f32),
-    /// How far the panel has opened (0..1, linear) and the same eased.
-    anim: f32,
+    still: bool,
+    /// How far the panel has opened (0..1).
     e: f32,
     /// Seconds passed since the cards were loaded.
     age: u64,
@@ -1316,7 +1367,8 @@ struct View<'a> {
 fn paint(p: &mut Painter, v: &View) {
     let panel = Rect::new(0.0, 0.0, v.w, PANEL_H);
     // the whole panel grows a little as it opens
-    let whole = p.push_scale(0.94 + 0.06 * v.e, v.w * 0.5, PANEL_H);
+    let grown = if v.still { 1.0 } else { 0.965 + 0.035 * v.e };
+    let whole = p.push_scale(grown, v.w * 0.5, PANEL_H);
     if let Some(g) = p.path(|b| {
         // p593: Apple's smooth corners
         b.rounded_rect(panel, PANEL_R, true);
@@ -1339,7 +1391,7 @@ fn paint(p: &mut Painter, v: &View) {
     p.push_clip(row);
     if v.empty_t > 0.01 {
         let msg = if v.query.is_empty() { "Nothing here yet. Copy something and it shows up" } else { "Nothing found" };
-        let lift = (1.0 - ease_out(v.empty_t)) * 8.0;
+        let lift = (1.0 - v.empty_t) * 8.0;
         p.alpha = v.e * v.empty_t;
         p.icon(
             Icon::Clipboard,
@@ -1356,38 +1408,28 @@ fn paint(p: &mut Painter, v: &View) {
         if base.right() < -4.0 || base.x > v.w + 4.0 {
             continue;
         }
-        let d = ease_out(g.die);
-        draw_card(
-            p,
-            base,
-            &g.row,
-            v.age,
-            v.e * (1.0 - d),
-            1.0 - 0.1 * d,
-            g.row.pinned as u8 as f32,
-            g.row.fav as u8 as f32,
-        );
+        let k = g.left.value.clamp(0.0, 1.0);
+        let marks = (g.row.pinned as u8 as f32, g.row.fav as u8 as f32, 0.0);
+        draw_card(p, base, &g.row, g.kind, v.age, v.e * k, 0.92 + 0.08 * k, marks);
     }
     let mut cards: Vec<Rect> = Vec::new();
-    for (i, r) in v.rows.iter().enumerate() {
-        let ca = v.cards.iter().find(|c| c.id == r.id);
-        let x = ca.map_or(target_x(i), |c| c.x);
-        let base = Rect::new(x - v.scroll, HEAD, CARD_W, CARD_H);
+    for r in v.rows {
+        let Some(ca) = v.cards.iter().find(|c| c.id == r.id) else { continue };
+        let base = Rect::new(ca.x.value - v.scroll, HEAD, CARD_W, CARD_H);
         if base.right() < -4.0 || base.x > v.w + 4.0 {
             continue;
         }
-        let (t, hov, prs, pin, fav) = ca
-            .map_or((1.0, 0.0, 0.0, r.pinned as u8 as f32, r.fav as u8 as f32), |c| (c.t, c.hov, c.prs, c.pin, c.fav));
-        let a = ease_out(t.clamp(0.0, 1.0));
+        let a = ca.t.value.clamp(0.0, 1.0);
         if a <= 0.0 {
             continue;
         }
         cards.push(base);
-        // it comes up from below, lifts a little under the pointer and sinks when it is pressed
-        let h = ease_out(hov);
-        let c = base.translate(0.0, (1.0 - a) * 16.0 - 3.0 * h);
-        let s = (0.94 + 0.06 * a) * (1.0 + 0.025 * h) * (1.0 - 0.04 * prs);
-        draw_card(p, c, r, v.age, v.e * a, s, pin, fav);
+        // it comes up from below, lifts a little under the pointer and gives when it is pressed
+        let (h, prs) = (ca.hov.value.clamp(0.0, 1.0), if v.still { 0.0 } else { ca.prs.value });
+        let c = base.translate(0.0, (1.0 - a) * 14.0 - 3.0 * h);
+        let s = (0.95 + 0.05 * a) * (1.0 + 0.025 * h) * press_scale(80.0, prs);
+        let marks = (ca.pin.value.max(0.0), ca.fav.value.max(0.0), if v.dots == r.id { v.pr[3] } else { 0.0 });
+        draw_card(p, c, r, ca.kind, v.age, v.e * a, s, marks);
     }
     // the ring around the chosen card glides from card to card
     if v.ring.1 > 0.01 && !v.rows.is_empty() && v.sel < v.rows.len() {
@@ -1401,20 +1443,29 @@ fn paint(p: &mut Painter, v: &View) {
 
     if let Some(m) = v.menu {
         // the panel dims a little behind the menu
-        p.alpha = v.e * ease_out(m.t);
+        p.alpha = v.e * m.t.value.clamp(0.0, 1.0);
         p.fill_rounded(panel, PANEL_R, Color::black(0.45));
         p.alpha = v.e;
-        paint_menu(p, m);
+        paint_menu(p, m, v.still);
     }
     p.pop_local(whole);
 }
 
-/// A card with its own opacity and size.
-fn draw_card(p: &mut Painter, c: Rect, r: &Row, age: u64, alpha: f32, s: f32, pin: f32, fav: f32) {
+/// A card with its own opacity and size (`marks`: how much its pin and its star show, and how deep its dots are pressed).
+fn draw_card(
+    p: &mut Painter,
+    c: Rect,
+    r: &Row,
+    kind: (Kind, &'static str),
+    age: u64,
+    alpha: f32,
+    s: f32,
+    marks: (f32, f32, f32),
+) {
     let keep = p.alpha;
     p.alpha = alpha;
     let prev = p.push_scale(s, c.cx(), c.cy());
-    paint_card(p, c, r, age, pin, fav);
+    paint_card(p, c, r, kind, age, marks);
     p.pop_local(prev);
     p.alpha = keep;
 }
@@ -1444,8 +1495,8 @@ fn fade_cut(p: &mut Painter, cards: &[Rect], area: Rect) {
 fn paint_head(p: &mut Painter, v: &View) {
     let hr = head_rects(v.w);
     // the parts of the strip come in one after the other
-    let at = |d: f32| part(v.anim, d);
-    let se = ease_out(v.search_t);
+    let at = |d: f32| ((v.e - d) / (1.0 - d)).clamp(0.0, 1.0);
+    let se = v.search_t;
     let ink = Color::white(0.74);
 
     // the app's mark at the left
@@ -1471,7 +1522,10 @@ fn paint_head(p: &mut Painter, v: &View) {
         p.fill_rounded(btn, 8.0, Color::white(0.08));
     }
     p.alpha = a0;
-    magnifier(p, lerp(btn.cx(), field.x + 16.0, se), cur.cy(), Color::white(lerp(0.74, 0.95, hv.max(se))));
+    let mx = lerp(btn.cx(), field.x + 16.0, se);
+    let give = p.push_scale(press_scale(btn.w, v.pr[0] * (1.0 - se)), mx, cur.cy());
+    magnifier(p, mx, cur.cy(), Color::white(lerp(0.74, 0.95, hv.max(se))));
+    p.pop_local(give);
     if se > 0.02 {
         p.alpha = a0 * se;
         p.push_clip(cur.inset(1.0));
@@ -1492,14 +1546,16 @@ fn paint_head(p: &mut Painter, v: &View) {
         }
         // the cross at the right end puts the search away
         let cr = hr.close;
+        let give = p.push_scale(press_scale(cr.w, v.pr[0]), cr.cx(), cr.cy());
         if hv > 0.01 {
             p.alpha = a0 * se * hv;
-            p.fill_circle(cr.cx(), cr.cy(), 10.0, Color::white(0.14));
+            p.fill_circle(cr.cx(), cr.cy(), 10.0, Color::white(0.14 + 0.08 * v.pr[0]));
             p.alpha = a0 * se;
         }
         let cc = Color::white(lerp(0.55, 0.95, hv));
         p.line(cr.cx() - 3.5, cr.cy() - 3.5, cr.cx() + 3.5, cr.cy() + 3.5, 1.5, cc);
         p.line(cr.cx() - 3.5, cr.cy() + 3.5, cr.cx() + 3.5, cr.cy() - 3.5, 1.5, cc);
+        p.pop_local(give);
         p.pop_clip();
     }
 
@@ -1515,15 +1571,21 @@ fn paint_head(p: &mut Painter, v: &View) {
     }
 
     // the way back from a deleted card
-    if v.undo.0 > 0.01 {
-        p.alpha = a0 * v.undo.0;
-        p.fill_rounded(hr.undo, 12.0, Color::white(if v.undo.1 { 0.26 } else { 0.15 }));
-        p.text("Undo", hr.undo, &TextStyle::new(12.0, Color::white(0.96)).medium().center());
+    if v.undo > 0.01 {
+        p.alpha = a0 * v.undo;
+        let u = hr.undo;
+        // (it comes with a breath of growth, and gives while it is held)
+        let k = if v.still { 1.0 } else { lerp(0.92, 1.0, v.undo) * press_scale(u.w, v.pr[2]) };
+        let give = p.push_scale(k, u.cx(), u.cy());
+        p.fill_rounded(u, 12.0, Color::white(0.15 + 0.11 * v.hv[2] + 0.08 * v.pr[2]));
+        p.text("Undo", u, &TextStyle::new(12.0, Color::white(0.96)).medium().center());
+        p.pop_local(give);
     }
 
     // the three dots
     let a1 = at(0.22);
     let mo = hr.more;
+    let give = p.push_scale(press_scale(mo.w, v.pr[1]), mo.cx(), mo.cy());
     if v.hv[1] > 0.01 {
         p.alpha = a1 * v.hv[1];
         p.fill_rounded(mo, 8.0, Color::white(0.10));
@@ -1532,6 +1594,7 @@ fn paint_head(p: &mut Painter, v: &View) {
     for k in -1..=1 {
         p.fill_circle(mo.cx() + k as f32 * 5.5, mo.cy(), 1.7, ink);
     }
+    p.pop_local(give);
     p.alpha = v.e;
 }
 
@@ -1580,19 +1643,25 @@ fn dark_pill(p: &mut Painter, b: Rect) {
     crate::menubar::cc_rim(p, b, 9.5);
 }
 
-/// A badge that pops in (with a little overshoot) when it is switched on and shrinks away when it is off.
+/// A badge that grows in when it is switched on and shrinks away when it is off.
 fn badge(p: &mut Painter, b: Rect, t: f32, draw: impl FnOnce(&mut Painter, Rect)) {
     let keep = p.alpha;
     p.alpha = keep * t.clamp(0.0, 1.0);
-    let prev = p.push_scale(pop(t), b.cx(), b.cy());
+    let prev = p.push_scale(t, b.cx(), b.cy());
     dark_pill(p, b);
     draw(p, b);
     p.pop_local(prev);
     p.alpha = keep;
 }
 
-fn paint_card(p: &mut Painter, c: Rect, r: &Row, age: u64, pin_t: f32, fav_t: f32) {
-    let (kind, lang) = kind_of(r);
+fn paint_card(
+    p: &mut Painter,
+    c: Rect,
+    r: &Row,
+    (kind, lang): (Kind, &'static str),
+    age: u64,
+    (pin_t, fav_t, held): (f32, f32, f32),
+) {
     let swatch = if kind == Kind::Color { parse_color(&r.text) } else { None };
     let bg = match swatch {
         Some((cr, cg, cb)) => Color::rgba(cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0, 1.0),
@@ -1652,10 +1721,12 @@ fn paint_card(p: &mut Painter, c: Rect, r: &Row, age: u64, pin_t: f32, fav_t: f3
 
     // the label at the top left and the buttons at the top right
     let dots = more_button(c);
+    let give = p.push_scale(press_scale(dots.w, held), dots.cx(), dots.cy());
     dark_pill(p, dots);
     for k in -1..=1 {
         p.fill_circle(dots.cx() + k as f32 * 4.6, dots.cy(), 1.5, Color::white(0.92));
     }
+    p.pop_local(give);
     let mut right = dots.x - 4.0;
     if fav_t > 0.02 {
         let b = Rect::new(right - 22.0, c.y + 5.0, 22.0, 19.0);
@@ -1740,31 +1811,26 @@ fn pin(p: &mut Painter, cx: f32, cy: f32, c: Color) {
     p.line(cx, cy + 0.6, cx, cy + 5.4, 1.3, c);
 }
 
-/// A black menu: it grows from its top edge, its rows come in one after the other, and the highlight glides.
-fn paint_menu(p: &mut Painter, m: &Menu) {
-    let a = ease_out(m.t);
+/// A black menu: it grows out of what opened it, and a row lights up at once under the pointer and goes out softly.
+fn paint_menu(p: &mut Painter, m: &Menu, still: bool) {
+    let a = m.t.value.clamp(0.0, 1.0);
     let keep = p.alpha;
-    let prev = p.push_scale(0.9 + 0.1 * a, m.rect.cx(), m.rect.y);
+    let grown = if still { 1.0 } else { 0.92 + 0.08 * a };
+    let prev = p.push_scale(grown, m.from.0, m.from.1);
     p.alpha = keep * a;
     p.shadow(m.rect, 10.0, 0.6);
     p.fill_rounded(m.rect, 10.0, Color::hex(0x000000));
     crate::menubar::cc_rim(p, m.rect, 10.0);
-    if m.hot_a > 0.01 {
-        p.alpha = keep * a * m.hot_a;
-        p.fill_rounded(Rect::new(m.rect.x + 5.0, m.hot_y, m.rect.w - 10.0, MENU_ROW), 6.0, Color::white(0.14));
-    }
     for (i, (label, act)) in m.items.iter().enumerate() {
-        let ia = part(m.t, 0.05 * i as f32);
-        p.alpha = keep * a * ia;
-        let y = m.row_y(i) + (1.0 - ia) * 4.0;
+        let (y, glow) = (m.row_y(i), m.glow.get(i).copied().unwrap_or(0.0));
+        if glow > 0.01 {
+            let held = if m.down == Some(i) { 0.08 } else { 0.0 };
+            let row = Rect::new(m.rect.x + 5.0, y, m.rect.w - 10.0, MENU_ROW);
+            p.fill_rounded(row, 6.0, Color::white(0.14 * glow + held));
+        }
         let danger = matches!(act, Act::Delete | Act::ClearAll);
-        let col = if m.hot == Some(i) {
-            Color::white(1.0)
-        } else if danger {
-            Color::hex(0xFF6B62)
-        } else {
-            Color::white(0.92)
-        };
+        let rest = if danger { Color::hex(0xFF6B62) } else { Color::white(0.92) };
+        let col = rest.lerp(Color::white(1.0), glow);
         p.text(label, Rect::new(m.rect.x + 14.0, y, m.rect.w - 24.0, MENU_ROW), &TextStyle::new(11.5, col));
     }
     p.alpha = keep;

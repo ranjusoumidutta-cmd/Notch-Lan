@@ -44,11 +44,11 @@ use crate::util::{Color, Rect};
 
 const CLASS: PCWSTR = w!("DynamicNotch.Desk");
 /// (to a Now playing widget, from the thread that asked) something else is playing, or it was paused.
-const WM_SONG: u32 = WM_APP + 1;
+const WM_SONG: u32 = WM_APP + 0x3D1;
+/// p612: (to a widget that waits, covered, to be drawn) the window in front changed, or a window begins to move or to go.
+const WM_LOOK: u32 = WM_APP + 0x3D2;
 const T_TICK: usize = 1;
 const T_GLASS: usize = 2;
-/// The frames of whatever is moving (the card, its outline); it stops when all is at rest.
-const T_MOVE: usize = 3;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -396,6 +396,13 @@ struct Wd {
     save: bool,
     /// The Glass clock settings this window was last drawn with (see `set_clock`).
     clock_gen: u32,
+    /// p612: how far it is picked up (0 - 1: it gives a little in the hand while it is dragged).
+    lift: Spring,
+    /// p612: what it showed when it was last drawn (see `face_of`), and when that was; and whether it waits, covered by a
+    /// window, to be drawn when it can be seen again.
+    face: Option<u64>,
+    drawn: Instant,
+    stale: bool,
 }
 
 pub struct Desk {
@@ -431,7 +438,7 @@ struct Ghost {
 impl Drop for Ghost {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_MOVE);
+            crate::pacer::rest(self.hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -564,6 +571,10 @@ impl Desk {
                 still: false,
                 save: false,
                 clock_gen: clock_gen_now(),
+                lift: Spring::unit(0.0, 0.18, 1.0),
+                face: None,
+                drawn: Instant::now(),
+                stale: false,
             };
             w.fit_now(x, y);
             w.show.set_target(1.0);
@@ -693,8 +704,9 @@ impl Desk {
         // (the outline of a drag: it only fades and slides)
         if self.ghost.as_ref().is_some_and(|g| g.hwnd == hwnd) {
             return match msg {
-                WM_TIMER if wp.0 == T_MOVE => {
+                crate::window::WM_APP_FRAME => {
                     self.ghost_step(gfx);
+                    crate::pacer::drawn(hwnd);
                     Some(LRESULT(0))
                 }
                 WM_NCHITTEST => Some(LRESULT(-1)),
@@ -785,7 +797,12 @@ impl Desk {
             WM_MOUSEACTIVATE => Some(LRESULT(3)),
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_TIMER if wp.0 == T_GLASS => {
+                self.look_again(gfx, i);
                 self.ws[i].glass_tick(gfx);
+                Some(LRESULT(0))
+            }
+            WM_LOOK => {
+                self.look_again(gfx, i);
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_TICK => {
@@ -805,11 +822,23 @@ impl Desk {
                 if self.ws[i].turned.is_some_and(|t| t.elapsed().as_secs() >= 90) {
                     self.ws[i].turn_to(0);
                 }
-                // (the Now playing widget is drawn when the answer is another one)
-                if self.ws[i].spec.id == "music" {
-                    music_refresh(hwnd, false);
+                // p612: nobody sees it behind a window that covers all of it: nothing is asked or drawn until it shows
+                if self.ws[i].beat_at.is_none() && covered(hwnd) {
+                    self.ws[i].stale = true;
+                    WAITING.with(|w| {
+                        let mut w = w.borrow_mut();
+                        if !w.contains(&(hwnd.0 as isize)) {
+                            w.push(hwnd.0 as isize);
+                        }
+                    });
+                    watch_cover();
+                    return Some(LRESULT(0));
+                }
+                // (it can be seen again, and no notice came: a window that was made smaller by its button)
+                if self.ws[i].stale {
+                    self.look_again(gfx, i);
                 } else {
-                    self.ws[i].draw(gfx);
+                    self.ws[i].tick(gfx);
                 }
                 Some(LRESULT(0))
             }
@@ -851,8 +880,12 @@ impl Desk {
                 }
                 None
             }
-            WM_TIMER if wp.0 == T_MOVE => {
+            crate::window::WM_APP_FRAME => {
+                if self.ws[i].beat_at.is_none() {
+                    return Some(LRESULT(0));
+                }
                 let (rest, gone) = self.ws[i].step(gfx);
+                crate::pacer::drawn(hwnd);
                 if gone {
                     self.ws.remove(i);
                 } else if rest && self.ws[i].save {
@@ -869,7 +902,11 @@ impl Desk {
                     let _ = GetWindowRect(hwnd, &mut r);
                     let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags);
                 }
-                self.ws[i].gliding = false;
+                let w = &mut self.ws[i];
+                w.gliding = false;
+                w.lift.set_params(crate::motion::QUICK.0, 1.0);
+                w.lift.set_target(1.0);
+                w.wake();
                 self.target = None;
                 self.trail = None;
                 self.grabbed = Some((r.left, r.top));
@@ -890,6 +927,9 @@ impl Desk {
                 let to = self.target.take().map(|t| (t.1, t.2));
                 let home = self.grabbed.take() == Some((r.left, r.top));
                 let w = &mut self.ws[i];
+                w.lift.set_params(crate::motion::SMOOTH.0, 1.0);
+                w.lift.set_target(0.0);
+                w.wake();
                 if home {
                     // (only clicked, or the drag was called off with Esc: it goes on to where it belongs)
                     let (x, y) = w.goal;
@@ -980,6 +1020,19 @@ impl Desk {
         best.map(|b| (b.1, b.2))
     }
 
+    /// p612: a widget that waited behind a window is drawn as soon as it can be seen again.
+    fn look_again(&mut self, gfx: &Gfx, i: usize) {
+        let w = &mut self.ws[i];
+        if !w.stale || covered(w.hwnd) {
+            return;
+        }
+        w.stale = false;
+        let hwnd = w.hwnd.0 as isize;
+        w.tick(gfx);
+        WAITING.with(|v| v.borrow_mut().retain(|h| *h != hwnd));
+        watch_cover();
+    }
+
     /// The outline of widget `i` at the spot (just under the widget itself): it fades in there, or slides over from the
     /// spot it was at.
     fn ghost_show(&mut self, gfx: &Gfx, i: usize, x: i32, y: i32) {
@@ -1038,8 +1091,9 @@ impl Desk {
 
     fn ghost_step(&mut self, gfx: &Gfx) {
         let Some(g) = self.ghost.as_mut() else { return };
-        let dt = g.beat_at.map_or(0.016, |t| t.elapsed().as_secs_f32()).clamp(0.001, 0.05);
-        g.beat_at = Some(Instant::now());
+        let now = crate::pacer::now();
+        let dt = g.beat_at.map_or(0.016, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.05);
+        g.beat_at = Some(now);
         if g.still {
             for s in g.at.iter_mut().chain([&mut g.show]) {
                 s.snap(s.target);
@@ -1058,7 +1112,7 @@ impl Desk {
         if !(mx || my || fading) {
             g.beat_at = None;
             unsafe {
-                let _ = KillTimer(Some(g.hwnd), T_MOVE);
+                crate::pacer::rest(g.hwnd);
                 if g.show.value <= 0.0 {
                     let _ = ShowWindow(g.hwnd, SW_HIDE);
                 }
@@ -1072,9 +1126,7 @@ impl Ghost {
         if self.beat_at.is_none() {
             self.beat_at = Some(Instant::now());
             self.still = !animations_on();
-            unsafe {
-                SetTimer(Some(self.hwnd), T_MOVE, FRAME_MS, None);
-            }
+            crate::pacer::beat(self.hwnd);
         }
     }
 
@@ -1144,9 +1196,7 @@ impl Wd {
         if self.beat_at.is_none() {
             self.beat_at = Some(Instant::now());
             self.still = !animations_on();
-            unsafe {
-                SetTimer(Some(self.hwnd), T_MOVE, FRAME_MS, None);
-            }
+            crate::pacer::beat(self.hwnd);
         }
     }
 
@@ -1160,9 +1210,10 @@ impl Wd {
             }
             self.at[0].snap(r.left as f32);
             self.at[1].snap(r.top as f32);
-            // (a hard throw must not carry the card far past its spot)
-            self.at[0].velocity = v.0.clamp(-2500.0, 2500.0);
-            self.at[1].velocity = v.1.clamp(-2500.0, 2500.0);
+            // (it keeps the hand's speed on its way there; p612: thrown the other way it turns at once, with no swing)
+            let keeps = |off: i32, v: f32| if off as f32 * v < 0.0 { v } else { v.clamp(-250.0, 250.0) };
+            self.at[0].velocity = keeps(r.left - x, v.0);
+            self.at[1].velocity = keeps(r.top - y, v.1);
         }
         self.at[0].set_target(x as f32);
         self.at[1].set_target(y as f32);
@@ -1285,11 +1336,12 @@ impl Wd {
 
     /// One frame of whatever moves: (all at rest now, it has faded out for good).
     fn step(&mut self, gfx: &Gfx) -> (bool, bool) {
-        let dt = self.beat_at.map_or(0.016, |t| t.elapsed().as_secs_f32()).clamp(0.001, 0.05);
-        self.beat_at = Some(Instant::now());
+        let now = crate::pacer::now();
+        let dt = self.beat_at.map_or(0.016, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.05);
+        self.beat_at = Some(now);
         if self.still {
-            let Self { at, show, size, swap, heat, push, month, song_in, song_on, .. } = &mut *self;
-            let few = [show, swap, month, song_in, song_on];
+            let Self { at, show, size, swap, heat, push, month, song_in, song_on, lift, .. } = &mut *self;
+            let few = [show, swap, month, song_in, song_on, lift];
             for s in at.iter_mut().chain(size.iter_mut()).chain(heat.iter_mut()).chain(push.iter_mut()).chain(few) {
                 s.snap(s.target);
             }
@@ -1307,7 +1359,7 @@ impl Wd {
             }
         }
         let sizing = self.size[0].step(dt) | self.size[1].step(dt) | self.swap.step(dt);
-        let mut redraw = self.show.step(dt) | sizing | self.month.step(dt) | self.still;
+        let mut redraw = self.show.step(dt) | sizing | self.month.step(dt) | self.lift.step(dt) | self.still;
         for s in self.heat.iter_mut().chain(self.push.iter_mut()) {
             redraw |= s.step(dt);
         }
@@ -1326,11 +1378,23 @@ impl Wd {
         let rest = self.still || !(self.gliding || redraw);
         if rest {
             self.beat_at = None;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_MOVE);
-            }
+            crate::pacer::rest(self.hwnd);
         }
         (rest, self.leaving && self.show.value <= 0.0)
+    }
+
+    /// Its timer: what it shows is looked at again, and drawn when that is something else now (or, whatever it shows,
+    /// after a while: the look of everything may have changed in the settings).
+    fn tick(&mut self, gfx: &Gfx) {
+        // (the Now playing widget is drawn when the answer is another one)
+        if self.spec.id == "music" {
+            music_refresh(self.hwnd, false);
+            return;
+        }
+        let same = self.face.is_some() && self.face == face_of(&self.spec.id) && self.drawn.elapsed().as_secs() < 30;
+        if !same {
+            self.draw(gfx);
+        }
     }
 
     /// Make the glass again the next time the card has a clear view of the desktop.
@@ -1407,6 +1471,8 @@ impl Wd {
         if self.px.0 == 0 {
             return;
         }
+        self.face = face_of(&self.spec.id);
+        self.drawn = Instant::now();
         let corner = corner_for(&self.spec.id, self.spec.size);
         // (the Glass clock: its font for the digits, its tint and saturation for the glass behind it, and the next beat when
         // the minute changes: nothing needs drawing in between)
@@ -1437,7 +1503,9 @@ impl Wd {
         let bare = self.spec.id == "glassclock";
         // the card as it is now: how much of it is there, a touch smaller while it comes and goes, and its size
         let shown = self.show.value.clamp(0.0, 1.0);
-        let grown = 0.92 + 0.08 * shown;
+        // (p612: and a touch smaller in the hand)
+        let lift = if self.still { 0.0 } else { self.lift.value.clamp(0.0, 1.0) };
+        let grown = (0.92 + 0.08 * shown) * (1.0 - 0.03 * lift);
         let card = Rect::new(0.0, 0.0, self.size[0].value, self.size[1].value);
         // (no screen copies: they make Windows redraw the screen without the glass)
         let light: Option<f32> = None;
@@ -1575,9 +1643,14 @@ impl Drop for Wd {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_TICK);
             let _ = KillTimer(Some(self.hwnd), T_GLASS);
-            let _ = KillTimer(Some(self.hwnd), T_MOVE);
+            crate::pacer::rest(self.hwnd);
             crate::glasscap::set_window_look(self.hwnd.0 as isize, None);
             let _ = DestroyWindow(self.hwnd);
+        }
+        if self.stale {
+            let me = self.hwnd.0 as isize;
+            WAITING.with(|v| v.borrow_mut().retain(|h| *h != me));
+            watch_cover();
         }
         // (the cover is not kept with nobody to show it)
         if self.spec.id == "music" {
@@ -1618,7 +1691,6 @@ const SHOW_S: f32 = 0.42;
 const LEAVE_S: f32 = 0.28;
 const GLIDE_S: f32 = 0.40;
 const SIZE_S: f32 = 0.46;
-const FRAME_MS: u32 = 10;
 
 /// Windows' "Animation effects" are on (off: everything goes straight to where it belongs).
 fn animations_on() -> bool {
@@ -1663,6 +1735,108 @@ fn uncovered(me: HWND, r: &RECT, m: i32) -> bool {
         let n = GetClassNameW(root, &mut name).max(0) as usize;
         matches!(String::from_utf16_lossy(&name[..n]).as_str(), "Progman" | "WorkerW" | "DynamicNotch.Desk")
     })
+}
+
+thread_local! {
+    /// p612: the widgets that wait behind a window to be drawn again, and Windows' notices they wait for (none: 0).
+    static WAITING: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static COVER_HOOKS: std::cell::Cell<[isize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// p612: the window in front hides the whole card, as far as that can be told at a glance (a solid window of another app
+/// that is as large as the card and more: one that may be see-through does not count).
+fn covered(me: HWND) -> bool {
+    unsafe {
+        let f = GetForegroundWindow();
+        if f.is_invalid() || f == me || !IsWindowVisible(f).as_bool() || IsIconic(f).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(f, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP).0 != 0 {
+            return false;
+        }
+        let (mut a, mut b) = (RECT::default(), RECT::default());
+        if GetWindowRect(f, &mut a).is_err() || GetWindowRect(me, &mut b).is_err() {
+            return false;
+        }
+        // (a window's round corners and its clear border, about 7 pixels, hide nothing)
+        let m = if IsZoomed(f).as_bool() { 0 } else { 8 };
+        if a.left + m > b.left || a.top + m > b.top || a.right - m < b.right || a.bottom - m < b.bottom {
+            return false;
+        }
+        let mut name = [0u16; 40];
+        let n = GetClassNameW(f, &mut name).max(0) as usize;
+        !matches!(String::from_utf16_lossy(&name[..n]).as_str(), "Progman" | "WorkerW")
+    }
+}
+
+/// Windows tells the waiting widgets when another window comes to the front, or one begins to move or is put away: only
+/// while there is one that waits.
+fn watch_cover() {
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    let any = WAITING.with(|w| !w.borrow().is_empty());
+    let now = COVER_HOOKS.with(|c| c.get());
+    unsafe {
+        if any && now == [0; 2] {
+            let hook =
+                |a: u32, b: u32| SetWinEventHook(a, b, None, Some(cover_event), 0, 0, WINEVENT_OUTOFCONTEXT).0 as isize;
+            let front = hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
+            let moves = hook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND);
+            COVER_HOOKS.with(|c| c.set([front, moves]));
+        } else if !any && now != [0; 2] {
+            for h in now.into_iter().filter(|h| *h != 0) {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(h as _));
+            }
+            COVER_HOOKS.with(|c| c.set([0; 2]));
+        }
+    }
+}
+
+unsafe extern "system" fn cover_event(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    WAITING.with(|w| {
+        for h in w.try_borrow().iter().flat_map(|w| w.iter()) {
+            let _ = PostMessageW(Some(HWND(*h as *mut _)), WM_LOOK, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// p612: what widget `id` shows now, as one number: the same number, the same picture (None: it cannot be told, or it
+/// changes with every beat anyway).
+fn face_of(id: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (crate::menubar::clear_glass(), crate::menubar::thick_glass()).hash(&mut h);
+    match id {
+        "cpu" => (crate::modules::stats::cpu_percent(), ram_status().map(|m| m.0)).hash(&mut h),
+        "memory" => {
+            ram_status().map(|(pct, total, avail)| (pct, gb(total.saturating_sub(avail)), gb(avail))).hash(&mut h)
+        }
+        "disk" => disk_status().map(|(free, total)| (gb(free), gb(total.saturating_sub(free)))).hash(&mut h),
+        "battery" => battery_cells().hash(&mut h),
+        // (the rings move by the minute, so do the words)
+        "progress" => {
+            let t = now();
+            (t.y, t.mo, t.d, t.h, t.mi).hash(&mut h)
+        }
+        "screentime" => {
+            // (the times are told in minutes: 5 seconds more are the same picture)
+            let g = USAGE.lock().ok()?;
+            let u = g.as_ref()?;
+            (today_key(), u.day, u.hours.iter().sum::<u32>() / 60).hash(&mut h);
+            u.apps.iter().take(6).for_each(|a| (&a.1, a.2 / 60).hash(&mut h));
+            APP_ICONS.lock().ok()?.iter().filter(|i| i.1.is_some()).count().hash(&mut h);
+        }
+        _ => return None,
+    }
+    Some(h.finish())
 }
 
 /// How often a widget redraws (ms).

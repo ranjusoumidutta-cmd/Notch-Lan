@@ -1026,7 +1026,7 @@ impl AlcoveLauncher {
 
     /// A little key: "↵", "Ctrl", "K". Returns its width.
     fn keycap(ui: &mut Ui, x: f32, cy: f32, s: &str, a: f32) -> f32 {
-        let st = TextStyle::new(9.5, Color::white(0.82 * a)).medium().center();
+        let st = TextStyle::new(10.0, Color::white(0.82 * a)).medium().center();
         let w = (ui.p.measure(s, &st).0 + 8.0).max(16.0);
         let r = Rect::new(x, cy - 8.0, w, 16.0);
         ui.p.fill_rounded(r, 5.0, Color::white(0.13 * a));
@@ -1093,7 +1093,7 @@ impl AlcoveLauncher {
         let dim = TextStyle::new(11.5, Color::white(0.58)).medium();
         let (w_word, _) = ui.p.measure(word, &st);
         let (w_act, _) = ui.p.measure("Actions", &dim);
-        let (w_ctrl, _) = ui.p.measure("Ctrl", &TextStyle::new(9.5, Color::white(1.0)).medium());
+        let (w_ctrl, _) = ui.p.measure("Ctrl", &TextStyle::new(10.0, Color::white(1.0)).medium());
         let w_ctrl = (w_ctrl + 8.0).max(16.0);
         let w_a = 14.0 + w_word + 6.0 + 16.0 + 12.0;
         let w_b = 14.0 + w_act + 6.0 + w_ctrl + 3.0 + 16.0 + 12.0;
@@ -1279,7 +1279,7 @@ impl AlcoveLauncher {
         ui.p.text(
             "Space to close",
             Rect::new(area.x + 24.0, area.bottom() - 22.0, area.w - 48.0, 16.0),
-            &TextStyle::new(10.5, Color::white(0.32)).center(),
+            &TextStyle::new(10.5, Color::white(0.60)).center(),
         );
         ui.p.alpha = a0;
         if self.pv_open && ui.clicked(area) {
@@ -1886,24 +1886,24 @@ impl Act {
     fn label(self) -> &'static str {
         match self {
             Act::Open => "Open",
-            Act::Admin => "Run as administrator",
-            Act::Reveal => "Show in folder",
-            Act::CopyPath => "Copy path",
-            Act::CopyResult => "Copy result",
-            Act::OpenLink => "Open link",
-            Act::Search => "Search the web",
+            Act::Admin => "Run as Administrator",
+            Act::Reveal => "Show in Folder",
+            Act::CopyPath => "Copy Path",
+            Act::CopyResult => "Copy Result",
+            Act::OpenLink => "Open Link",
+            Act::Search => "Search the Web",
             Act::Quit => "Quit",
             Act::Restart => "Restart",
-            Act::ForceQuit => "Force quit",
+            Act::ForceQuit => "Force Quit",
             Act::Paste => "Paste",
             Act::CopyClip => "Copy",
-            Act::DeleteClip => "Remove from history",
-            Act::OpenWith => "Open with\u{2026}",
-            Act::MoveTo => "Move to\u{2026}",
-            Act::CopyTo => "Copy to\u{2026}",
+            Act::DeleteClip => "Remove from History",
+            Act::OpenWith => "Open With\u{2026}",
+            Act::MoveTo => "Move To\u{2026}",
+            Act::CopyTo => "Copy To\u{2026}",
             Act::Run => "Run",
             Act::Uninstall => "Uninstall",
-            Act::CopyCmd => "Copy command",
+            Act::CopyCmd => "Copy Command",
             Act::Ask => "Ask AI",
         }
     }

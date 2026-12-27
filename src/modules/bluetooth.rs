@@ -400,12 +400,12 @@ impl Module for Bluetooth {
             }
         } else {
             let content_h = self.found.len() as f32 * ROW_H;
-            scroll(ui, area, &mut self.scroll, content_h);
+            let off = scroll(ui, area, &mut self.scroll, content_h);
             ui.p.push_clip(area);
             let mut action: Option<Ctl> = None;
             let (mut ask, mut cancel, mut held) = (None, false, false);
             for (i, f) in self.found.iter().enumerate() {
-                let row = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H - 6.0);
+                let row = Rect::new(area.x, area.y + i as f32 * ROW_H - off, area.w, ROW_H - 6.0);
                 if row.bottom() < area.y || row.y > area.bottom() {
                     continue;
                 }

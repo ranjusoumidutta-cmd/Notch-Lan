@@ -52,10 +52,12 @@ fn watch() {
     let mut inside: Option<usize> = None;
     let mut rest = 0u32;
     let mut fired = false;
+    // p612: the next look comes later while the pointer is far from every corner, or lies still
+    let mut gap = 50;
     loop {
         // every corner off: look only now and then (the settings may turn one on)
         let idle = ACTS.iter().all(|a| a.load(Relaxed) == 0);
-        std::thread::sleep(Duration::from_millis(if idle { 600 } else { 50 }));
+        std::thread::sleep(Duration::from_millis(if idle { 1500 } else { gap }));
         if idle {
             inside = None;
             continue;
@@ -76,6 +78,13 @@ fn watch() {
             Some(3)
         } else {
             None
+        };
+        let away = p.x.min(w - 1 - p.x).max(p.y.min(h - 1 - p.y));
+        let done = corner.is_none() || (corner == inside && fired);
+        gap = match () {
+            _ if done && crate::util::quiet_ms() > 2000 => 200,
+            _ if away <= 300 => 50,
+            _ => 90,
         };
         if corner != inside {
             inside = corner;

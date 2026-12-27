@@ -32,12 +32,11 @@ use windows::UI::Composition::Compositor;
 
 use crate::alerts::plan::{BTN_GAP, BTN_H, CARD_R, EDGE, TEXT_IN, TOP};
 use crate::alerts::{draw_button, draw_card, inks, Look, Motion};
-use crate::anim::lerp;
 use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
+use crate::motion::Scroll;
 use crate::util::{Color, Rect};
 
-const T_ANIM: usize = 1;
 const T_WATCH: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -103,8 +102,7 @@ struct Picker {
     /// the app picked (its place in `apps`)
     sel: usize,
     /// how far the list is scrolled (dips)
-    scroll: f32,
-    scroll_to: f32,
+    scroll: Scroll,
     hot: Option<Hit>,
     down: Option<Hit>,
     tracking: bool,
@@ -689,8 +687,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         w,
         h,
         sel: 0,
-        scroll: 0.0,
-        scroll_to: 0.0,
+        scroll: Scroll::new(),
         hot: None,
         down: None,
         tracking: false,
@@ -746,9 +743,7 @@ impl Picker {
         if !self.ticking {
             self.ticking = true;
             self.last = Instant::now();
-            unsafe {
-                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
-            }
+            crate::pacer::beat(self.hwnd);
         }
     }
 
@@ -789,7 +784,7 @@ impl Picker {
         let (ink, grey) = inks(dark);
         let inner = CARD_W - 2.0 * EDGE;
         let (list_h, max_scroll) = self.list_room();
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        self.scroll.fit(max_scroll);
         let name =
             std::path::Path::new(&self.file).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let title = format!("Choose an app to open the document \u{201C}{name}\u{201D}.");
@@ -829,9 +824,10 @@ impl Picker {
                 p.stroke_rounded(list_r.inset(0.5), well - 0.5, 1.0, Color::rgba(0.0, 0.0, 0.0, 0.06));
             }
             let rows_box = Rect::new(list_r.x + LIST_IN, list_r.y + LIST_IN, list_r.w - 2.0 * LIST_IN, list_h);
+            let scroll = scroll.at(list_h);
             p.push_clip(rows_box);
             for (i, row) in rows.iter().enumerate() {
-                let ry = rows_box.y + i as f32 * ROW_H - *scroll;
+                let ry = rows_box.y + i as f32 * ROW_H - scroll;
                 if ry + ROW_H < rows_box.y || ry > rows_box.bottom() {
                     continue;
                 }
@@ -887,7 +883,7 @@ impl Picker {
             if max_scroll > 0.5 {
                 let total = list_h + max_scroll;
                 let bh = (list_h * list_h / total).max(24.0);
-                let by = rows_box.y + (list_h - bh) * (*scroll / max_scroll);
+                let by = rows_box.y + (list_h - bh) * (scroll / max_scroll).clamp(0.0, 1.0);
                 p.fill_rounded(
                     Rect::new(list_r.right() - 8.0, by, 5.0, bh),
                     2.5,
@@ -936,12 +932,11 @@ impl Picker {
         let top = i as f32 * ROW_H;
         // (a heading just above the first app shows with it)
         let top = if i == 1 { 0.0 } else { top };
-        if top < self.scroll_to {
-            self.scroll_to = top;
-        } else if (i + 1) as f32 * ROW_H > self.scroll_to + shown {
-            self.scroll_to = (i + 1) as f32 * ROW_H - shown;
+        if top < self.scroll.to() {
+            self.scroll.go(top, max);
+        } else if (i + 1) as f32 * ROW_H > self.scroll.to() + shown {
+            self.scroll.go((i + 1) as f32 * ROW_H - shown, max);
         }
-        self.scroll_to = self.scroll_to.clamp(0.0, max);
     }
 
     /// The answer: open with the picked app, cancel, or bring Windows' own box back.
@@ -994,26 +989,24 @@ impl Picker {
                 }
                 (Some(LRESULT(0)), false)
             }
-            WM_TIMER if wp.0 == T_ANIM => {
-                let dt = self.last.elapsed().as_secs_f32().min(0.1);
-                self.last = Instant::now();
-                let (_, _, mut moving) = self.motion.now();
+            crate::window::WM_APP_FRAME => {
+                if !self.ticking {
+                    return (Some(LRESULT(0)), false);
+                }
+                let now = crate::pacer::now();
+                let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+                self.last = now;
+                let mut moving = self.motion.step(dt);
                 for (i, (hit, _)) in BUTTONS.iter().enumerate() {
                     let to = self.look(*hit);
                     moving |= self.looks[i].step(to, dt);
                 }
-                if (self.scroll_to - self.scroll).abs() > 0.3 {
-                    self.scroll = lerp(self.scroll_to, self.scroll, (-dt / 0.05).exp());
-                    moving = true;
-                } else {
-                    self.scroll = self.scroll_to;
-                }
+                moving |= self.scroll.step(dt);
                 self.draw(gfx);
+                crate::pacer::drawn(self.hwnd);
                 if !moving {
                     self.ticking = false;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), T_ANIM);
-                    }
+                    crate::pacer::rest(self.hwnd);
                     if self.motion.leaving() {
                         return (Some(LRESULT(0)), true);
                     }
@@ -1064,8 +1057,10 @@ impl Picker {
             WM_MOUSEWHEEL => {
                 let d = (wp.0 >> 16) as u16 as i16 as f32;
                 let (_, max) = self.list_room();
-                self.scroll_to = (self.scroll_to - d / 120.0 * ROW_H * 2.0).clamp(0.0, max);
-                self.tick();
+                if max > 0.5 {
+                    self.scroll.turn(-d / 120.0 * ROW_H * 2.0, d % 120.0 != 0.0, max);
+                    self.tick();
+                }
                 (Some(LRESULT(0)), false)
             }
             WM_MOUSEMOVE => {
@@ -1148,6 +1143,7 @@ impl Picker {
 
 impl Drop for Picker {
     fn drop(&mut self) {
+        crate::pacer::rest(self.hwnd);
         // (the Windows box, if it is still there and was not answered, shows again)
         if HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).contains(&self.orig) {
             show_again(self.orig);

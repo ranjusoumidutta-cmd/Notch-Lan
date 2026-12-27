@@ -17,7 +17,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 
-use super::widgets::scroll;
+use super::widgets::{row_id, scroll, Rows};
 use super::{Cx, Module, ModuleId, Peek, Trailing};
 use crate::bus::Bus;
 use crate::gfx::{Icon, TextStyle};
@@ -60,6 +60,7 @@ pub struct Notifications {
     clearing: Option<std::time::Instant>,
     /// What Clear took away, for a moment.
     undo: super::Undo<Note>,
+    rows: Rows,
 }
 
 impl Notifications {
@@ -72,6 +73,7 @@ impl Notifications {
             scroll: 0.0,
             clearing: None,
             undo: super::Undo::new(),
+            rows: Rows::default(),
         }
     }
 
@@ -231,13 +233,17 @@ impl Module for Notifications {
             }
             return;
         }
-        scroll(ui, area, &mut self.scroll, self.items.len() as f32 * ROW_H);
+        let off = scroll(ui, area, &mut self.scroll, self.items.len() as f32 * ROW_H);
+        self.place(ui, ROW_H);
         ui.p.push_clip(area);
+        let base = ui.p.alpha;
         for (i, n) in self.items.iter().enumerate() {
-            let row = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H - 6.0);
+            let (y, shows) = self.rows.at(i);
+            let row = Rect::new(area.x, area.y + y - off, area.w, ROW_H - 6.0);
             if row.bottom() < area.y || row.y > area.bottom() {
                 continue;
             }
+            ui.p.alpha = base * shows;
             ui.row_bg(row, false, None);
             ui.p.icon(Icon::Bell, Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0), palette::ORANGE);
             let tx = row.x + 38.0;
@@ -247,11 +253,18 @@ impl Module for Notifications {
             let sub = if n.title.is_empty() { n.body.clone() } else { format!("{} · {}", n.app, n.body) };
             ui.p.text(&sub, Rect::new(tx, row.y + 21.0, tw, 15.0), &TextStyle::new(11.5, palette::TEXT_FAINT));
         }
+        ui.p.alpha = base;
         ui.p.pop_clip();
     }
 }
 
 impl Notifications {
+    /// Every notice in its place: a new one comes in at the top and the others make room.
+    fn place(&mut self, ui: &mut Ui, pitch: f32) {
+        let items = &self.items;
+        self.rows.place(ui, items.len(), pitch, |i| row_id(&(&items[i].app, &items[i].title, &items[i].body)));
+    }
+
     /// Alcove: each notification is a soft bubble with the app's first letter on a coloured tile.
     fn draw_alcove(&mut self, ui: &mut Ui, r: Rect) {
         let (head, body) = r.split_top(32.0, 8.0);
@@ -299,16 +312,19 @@ impl Notifications {
             return;
         }
         let pitch = 66.0;
-        scroll(ui, body, &mut self.scroll, self.items.len() as f32 * pitch);
+        let off = scroll(ui, body, &mut self.scroll, self.items.len() as f32 * pitch);
+        self.place(ui, pitch);
         ui.p.push_clip(body);
         // the notch is just above the page: that is where the rows go
         let (nx, ny) = (body.cx(), body.y - 30.0);
         for (i, n) in self.items.iter().enumerate() {
-            let row = Rect::new(body.x, body.y + i as f32 * pitch - self.scroll, body.w, pitch - 8.0);
+            let (y, shows) = self.rows.at(i);
+            let row = Rect::new(body.x, body.y + y - off, body.w, pitch - 8.0);
             if row.bottom() < body.y || row.y > body.bottom() {
                 continue;
             }
             let base = ui.p.alpha;
+            ui.p.alpha = base * shows;
             let mut saved = None;
             if let Some(el) = sweep {
                 let u = ((el - i.min(8) as f32 * CLEAR_STAGGER) / CLEAR_SECS).clamp(0.0, 1.0);
@@ -316,12 +332,13 @@ impl Notifications {
                     // slow to start, then pulled in: smaller and smaller toward the notch, fading at the end
                     let e = u * u;
                     saved = Some(ui.p.push_scale(1.0 - e, nx, ny));
-                    ui.p.alpha = base * (1.0 - crate::anim::smoothstep(0.6, 1.0, u));
+                    ui.p.alpha = base * shows * (1.0 - crate::anim::smoothstep(0.6, 1.0, u));
                 }
             }
             let hover = sweep.is_none() && ui.hovered(row) && ui.hovered(body);
             // (p606: each one is its own soft card, as Apple's)
-            ui.p.fill_rounded(row, 18.0, Color::white(if hover { 0.12 } else { 0.07 }));
+            let lit = ui.light(crate::ui::rect_key(row, "note-row"), hover);
+            ui.p.fill_rounded(row, 18.0, Color::white(0.07 + 0.05 * lit));
             // a rounded tile with the first letter, the name in bold, the message under it
             let av = Rect::centered(row.x + 30.0, row.cy(), 42.0, 42.0);
             ui.p.fill_rounded(av, 11.0, Color::white(0.13));

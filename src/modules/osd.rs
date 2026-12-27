@@ -95,6 +95,14 @@ pub fn set_volume(bus: &Bus, level: f32) {
     bus.to_module(ID, OsdMsg::SetVolume(level.clamp(0.0, 1.0)));
 }
 
+/// p612: the volume turned with the wheel over the closed notch: as `set_volume`, and shown as the volume keys show it.
+pub fn turn_volume(bus: &Bus, level: f32) {
+    let level = level.clamp(0.0, 1.0);
+    // (known at once: the next notch of the wheel may come before the message is read)
+    LEVEL_BITS.store(level.to_bits(), Ordering::Relaxed);
+    bus.to_module(ID, OsdMsg::Turn(level));
+}
+
 /// Set the panel brightness (percent). Runs a hidden helper, so only call it when a drag ends.
 pub fn set_brightness(pct: u8) {
     use std::os::windows::process::CommandExt;
@@ -113,6 +121,8 @@ pub fn set_brightness(pct: u8) {
 enum OsdMsg {
     /// A volume the control center slider set: remembered, no peek.
     SetVolume(f32),
+    /// The same from the wheel over the closed notch, and the volume shows.
+    Turn(f32),
     /// The worker's report after such a change.
     Level(f32),
     /// The default output changed (or was bound for the first time).
@@ -304,6 +314,20 @@ impl Module for Osd {
                 LEVEL_BITS.store(level.to_bits(), Ordering::Relaxed);
                 if let Some(tx) = &self.tx {
                     let _ = tx.send(Cmd::Set(level));
+                }
+            }
+            OsdMsg::Turn(level) => {
+                self.level = level;
+                self.muted = false;
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(Cmd::Set(level));
+                }
+                if cx.cfg.osd.volume {
+                    if cx.cfg.menubar.enabled && cx.cfg.menubar.mac_hud {
+                        crate::toasts::hud(0, level, false, &short_device(&self.device));
+                    } else {
+                        cx.fx.peek(self.volume_peek());
+                    }
                 }
             }
             OsdMsg::Level(level) => {

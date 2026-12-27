@@ -19,9 +19,17 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 const CLSID_GLASSFX: GUID = GUID::from_u128(0x6b1f0c52_4a7e_4f0e_9d2b_7c1e5a3d9f41);
 const SHADER_ID: GUID = GUID::from_u128(0x2e9d7a10_83c4_4b6f_a51e_0f4c6b2d8e73);
 
-/// The shader: input 0 the blurred picture (sampled where the bend says), 1 the bend (how far each pixel looks: red across, green
-/// down, 0.5 = not at all), 2 the frost, 3 the glass's shape. `scales`: how far the red, green and blue bends reach (pixels at
-/// full strength), and 1 in the last place for a single bend (all three colours together, lighter mode).
+/// The shader: input 0 the blurred picture (sampled where the bend says), 1 the map (how far each pixel looks: red across, green
+/// down, the middle = not at all; blue: how much of the glass shows, its shape), 2 the frost. `scales`: how far the red, green
+/// and blue bends reach (pixels at full strength), and 1 in the last place for the rainbow (else all three colours together).
+/// `to_r`, `to_g`, `to_b`: what each colour is made of (`to_r`'s last place: 1 = there is frost).
+///
+/// p613: the same picture with much less work:
+/// - The map is read first: where no glass shows (the room round it, its corners' outsides) nothing else is read at all.
+/// - Where the glass does not bend, the three colours look at the same spot: one look instead of three.
+/// - Each look works out only the colour it is for (one sum, not a whole colour matrix), and the colours are kept multiplied by
+///   their transparency (no division): M(c / a) held between 0 and 1, times a, is M(c) held between 0 and a.
+/// - The bend and the shape share one map of 8 bytes a pixel (it was 16 and 4), and no frost means no look at it.
 const HLSL: &str = r#"
 Texture2D InputTexture0 : register(t0);
 SamplerState InputSampler0 : register(s0);
@@ -29,35 +37,52 @@ Texture2D InputTexture1 : register(t1);
 SamplerState InputSampler1 : register(s1);
 Texture2D InputTexture2 : register(t2);
 SamplerState InputSampler2 : register(s2);
-Texture2D InputTexture3 : register(t3);
-SamplerState InputSampler3 : register(s3);
-cbuffer constants : register(b0) { float4 scales; float4 m0; float4 m1; float4 m2; float4 m3; float4 m4; };
+cbuffer constants : register(b0) { float4 scales; float4 to_r; float4 to_g; float4 to_b; };
 
-// p560: the colour too: the glass's colour (richer colours, and its tint) is worked out here instead of in a pass of its
-// own, the same sum Direct2D's colour matrix does, on the colours without their transparency, then put back.
-float4 look(float4 p)
-{
-    float3 s = p.rgb / max(p.a, 0.00001);
-    float4 o = saturate(s.r * m0 + s.g * m1 + s.b * m2 + p.a * m3 + m4);
-    return float4(o.rgb * o.a, o.a);
-}
 float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 : TEXCOORD0, float4 uv1 : TEXCOORD1,
-            float4 uv2 : TEXCOORD2, float4 uv3 : TEXCOORD3) : SV_Target
+            float4 uv2 : TEXCOORD2) : SV_Target
 {
-    float2 off = InputTexture1.Sample(InputSampler1, uv1.xy).rg - 0.5;
-    float4 r = look(InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.x * uv0.zw));
-    float4 bent = r;
-    [branch] if (scales.w < 0.5)
+    float3 map = InputTexture1.SampleLevel(InputSampler1, uv1.xy, 0).rgb;
+    [branch] if (map.b <= 0.0) { return float4(0.0, 0.0, 0.0, 0.0); }
+    float2 off = map.rg - 32768.0 / 65535.0;
+    float4 p = InputTexture0.SampleLevel(InputSampler0, uv0.xy + off * scales.x * uv0.zw, 0);
+    float3 c = float3(dot(p.rgb, to_r.rgb), dot(p.rgb, to_g.rgb), dot(p.rgb, to_b.rgb));
+    float4 lim = p.aaaa;
+    [branch] if (scales.w * dot(off, off) > 0.0)
     {
-        float4 g = look(InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.y * uv0.zw));
-        float4 b = look(InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.z * uv0.zw));
-        bent = float4(r.r, g.g, b.b, (r.a + g.a + b.a) / 3.0);
+        float4 g = InputTexture0.SampleLevel(InputSampler0, uv0.xy + off * scales.y * uv0.zw, 0);
+        float4 b = InputTexture0.SampleLevel(InputSampler0, uv0.xy + off * scales.z * uv0.zw, 0);
+        c.g = dot(g.rgb, to_g.rgb);
+        c.b = dot(b.rgb, to_b.rgb);
+        lim = float4(p.a, g.a, b.a, (p.a + g.a + b.a) / 3.0);
     }
-    float4 f = InputTexture2.Sample(InputSampler2, uv2.xy);
-    float4 o = f + bent * (1.0 - f.a);
-    return o * InputTexture3.Sample(InputSampler3, uv3.xy).a;
+    float4 o = float4(clamp(c, 0.0, lim.rgb), lim.a);
+    [branch] if (to_r.w > 0.0)
+    {
+        float4 f = InputTexture2.SampleLevel(InputSampler2, uv2.xy, 0);
+        o = f + o * (1.0 - f.a);
+    }
+    return o * map.b;
 }
 "#;
+
+/// What the shader is given: how far the colours reach (and whether they part at all), then what each colour is made of, from the
+/// colour matrix as Direct2D has it (a row for each colour that comes in). `scales`' last place: 1 a single bend, + 2 frost.
+fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 16] {
+    let single = scales[3] as i32 & 1 == 1;
+    let frost = scales[3] as i32 & 2 == 2;
+    let apart = !single && (scales[0] != scales[1] || scales[0] != scales[2]);
+    let mut c = [0f32; 16];
+    c[..3].copy_from_slice(&scales[..3]);
+    c[3] = f32::from(u8::from(apart));
+    for out in 0..3 {
+        for of in 0..3 {
+            c[4 + out * 4 + of] = m[of * 4 + out];
+        }
+    }
+    c[7] = f32::from(u8::from(frost));
+    c
+}
 
 const XML: &str = "<?xml version='1.0'?>\
 <Effect>\
@@ -69,7 +94,6 @@ const XML: &str = "<?xml version='1.0'?>\
 <Input name='Source'/>\
 <Input name='Bend'/>\
 <Input name='Frost'/>\
-<Input name='Mask'/>\
 </Inputs>\
 <Property name='Scales' type='vector4'>\
 <Property name='DisplayName' type='string' value='Scales'/>\
@@ -145,10 +169,11 @@ impl ID2D1EffectImpl_Impl for GlassFx_Impl {
         unsafe { graph.ok()?.SetSingleTransformNode(&node) }
     }
     fn PrepareForRender(&self, _change: D2D1_CHANGE_TYPE) -> Result<()> {
-        let s = self.scales.get();
-        // (p560: then the colour)
-        let look = self.look.get();
-        let bytes: Vec<u8> = s.iter().chain(look.iter()).flat_map(|v| v.to_le_bytes()).collect();
+        let c = constants(self.scales.get(), &self.look.get());
+        let mut bytes = [0u8; 64];
+        for (b, v) in bytes.chunks_exact_mut(4).zip(c) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
         match self.info.borrow().as_ref() {
             Some(i) => unsafe { i.SetPixelShaderConstantBuffer(&bytes) },
             None => Ok(()),
@@ -161,13 +186,13 @@ impl ID2D1EffectImpl_Impl for GlassFx_Impl {
 
 impl ID2D1TransformNode_Impl for GlassFx_Impl {
     fn GetInputCount(&self) -> u32 {
-        4
+        3
     }
 }
 
 impl ID2D1Transform_Impl for GlassFx_Impl {
     fn MapOutputRectToInputRects(&self, out: *const RECT, inputs: *mut RECT, count: u32) -> Result<()> {
-        if out.is_null() || inputs.is_null() || count != 4 {
+        if out.is_null() || inputs.is_null() || count != 3 {
             return Err(E_INVALIDARG.into());
         }
         unsafe {
@@ -180,7 +205,7 @@ impl ID2D1Transform_Impl for GlassFx_Impl {
                 right: o.right.saturating_add(k),
                 bottom: o.bottom.saturating_add(k),
             };
-            for i in 1..4 {
+            for i in 1..3 {
                 *inputs.add(i) = o;
             }
         }
@@ -194,7 +219,7 @@ impl ID2D1Transform_Impl for GlassFx_Impl {
         out: *mut RECT,
         out_opaque: *mut RECT,
     ) -> Result<()> {
-        if inputs.is_null() || out.is_null() || out_opaque.is_null() || count != 4 {
+        if inputs.is_null() || out.is_null() || out_opaque.is_null() || count != 3 {
             return Err(E_INVALIDARG.into());
         }
         unsafe {
@@ -221,7 +246,7 @@ impl ID2D1DrawTransform_Impl for GlassFx_Impl {
         unsafe {
             info.SetPixelShader(&SHADER_ID, D2D1_PIXEL_OPTIONS_NONE)?;
             // (the blurred picture is sampled between pixels, so the bend is smooth)
-            for i in 0..4 {
+            for i in 0..3 {
                 info.SetInputDescription(
                     i,
                     D2D1_INPUT_DESCRIPTION { filter: D2D1_FILTER_MIN_MAG_MIP_LINEAR, levelOfDetailCount: 0 },
@@ -365,11 +390,74 @@ pub fn set_look_on(fx: &ID2D1Effect, look: &[u8]) {
     }
 }
 
-/// Sets how far the three bends reach (red, green, blue; pixels at full strength) and whether only the first is used.
-pub fn set_scales_on(fx: &ID2D1Effect, s: [f32; 3], single: bool) {
-    let v = [s[0], s[1], s[2], if single { 1.0 } else { 0.0 }];
-    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+/// Sets how far the three bends reach (red, green, blue; pixels at full strength), whether only the first is used, and whether
+/// there is frost to lay over.
+pub fn set_scales_on(fx: &ID2D1Effect, s: [f32; 3], single: bool, frost: bool) {
+    let v = [s[0], s[1], s[2], f32::from(u8::from(single)) + 2.0 * f32::from(u8::from(frost))];
+    let mut bytes = [0u8; 16];
+    for (b, x) in bytes.chunks_exact_mut(4).zip(v) {
+        b.copy_from_slice(&x.to_le_bytes());
+    }
     unsafe {
         let _ = fx.SetValue(0, D2D1_PROPERTY_TYPE_VECTOR4, &bytes);
+    }
+}
+
+/// The map's middle: a pixel that looks right under itself (exactly what the shader takes off).
+#[cfg(test)]
+pub const MIDDLE: u16 = 32768;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The colour as 612 worked it out: without its transparency, through the whole matrix, held between 0 and 1, put back.
+    fn before(p: [f32; 4], m: &[f32; 20]) -> [f32; 4] {
+        let s = [0, 1, 2].map(|i| p[i] / p[3].max(0.00001));
+        let o = [0, 1, 2, 3]
+            .map(|c| (s[0] * m[c] + s[1] * m[4 + c] + s[2] * m[8 + c] + p[3] * m[12 + c] + m[16 + c]).clamp(0.0, 1.0));
+        [o[0] * o[3], o[1] * o[3], o[2] * o[3], o[3]]
+    }
+
+    /// The same as the shader works it out now.
+    fn now(p: [f32; 4], c: &[f32; 16]) -> [f32; 4] {
+        let d = |i: usize| (p[0] * c[i] + p[1] * c[i + 1] + p[2] * c[i + 2]).clamp(0.0, p[3]);
+        [d(4), d(8), d(12), p[3]]
+    }
+
+    #[test]
+    fn the_shorter_sum_gives_the_same_colour() {
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut worst = 0f32;
+        for _ in 0..200_000 {
+            let bytes =
+                crate::glasscap::look_bytes(1.0 + rnd(), 360.0 * rnd(), rnd() * f32::from(u8::from(rnd() > 0.5)));
+            let mut m = [0f32; 20];
+            for (v, b) in m.iter_mut().zip(bytes.chunks_exact(4)) {
+                *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            let a = if rnd() > 0.3 { 1.0 } else { 0.01 + 0.99 * rnd() };
+            let p = [rnd() * a, rnd() * a, rnd() * a, a];
+            let c = constants([1.0, 2.0, 3.0, 0.0], &m);
+            for (x, y) in before(p, &m).iter().zip(now(p, &c)) {
+                worst = worst.max((x - y).abs());
+            }
+        }
+        // (a hundredth of the smallest step a screen can show)
+        assert!(worst < 0.01 / 255.0, "{worst}");
+    }
+
+    #[test]
+    fn the_colours_part_only_when_they_reach_differently() {
+        let c = |s| constants(s, &LOOK_PLAIN)[3];
+        assert_eq!(c([5.0, 6.0, 7.0, 0.0]), 1.0);
+        assert_eq!(c([5.0, 6.0, 7.0, 1.0]), 0.0);
+        assert_eq!(c([5.0, 5.0, 5.0, 2.0]), 0.0);
+        assert_eq!(constants([5.0, 6.0, 7.0, 2.0], &LOOK_PLAIN)[7], 1.0);
+        assert_eq!(constants([5.0, 6.0, 7.0, 1.0], &LOOK_PLAIN)[7], 0.0);
     }
 }

@@ -269,7 +269,7 @@ impl Kind {
             Kind::File => "File",
             Kind::Calc => "Calculator",
             Kind::Url => "Link",
-            Kind::Web => "Web search",
+            Kind::Web => "Web Search",
             Kind::Weather => "Weather",
             Kind::Day => "Forecast",
             Kind::Clip => "Clipboard",
@@ -319,22 +319,22 @@ impl Act {
     fn label(self) -> &'static str {
         match self {
             Act::Open => "Open",
-            Act::Admin => "Run as administrator",
-            Act::Reveal => "Show in folder",
-            Act::CopyPath => "Copy path",
-            Act::CopyResult => "Copy result",
-            Act::OpenLink => "Open link",
-            Act::Search => "Search the web",
-            Act::Forecast => "Open forecast",
+            Act::Admin => "Run as Administrator",
+            Act::Reveal => "Show in Folder",
+            Act::CopyPath => "Copy Path",
+            Act::CopyResult => "Copy Result",
+            Act::OpenLink => "Open Link",
+            Act::Search => "Search the Web",
+            Act::Forecast => "Open Forecast",
             Act::Quit => "Quit",
             Act::Restart => "Restart",
-            Act::ForceQuit => "Force quit",
+            Act::ForceQuit => "Force Quit",
             Act::Paste => "Paste",
             Act::CopyClip => "Copy",
-            Act::DeleteClip => "Remove from history",
-            Act::OpenWith => "Open with\u{2026}",
-            Act::MoveTo => "Move to\u{2026}",
-            Act::CopyTo => "Copy to\u{2026}",
+            Act::DeleteClip => "Remove from History",
+            Act::OpenWith => "Open With\u{2026}",
+            Act::MoveTo => "Move To\u{2026}",
+            Act::CopyTo => "Copy To\u{2026}",
             Act::Run => "Run",
             Act::Uninstall => "Uninstall",
             Act::PasteEmoji => "Paste",
@@ -605,10 +605,10 @@ enum Focus {
     Action,
 }
 
-/// How long the old contents take to swell and shrink away when Tab changes the mode (seconds).
+/// How long the old contents take to shrink away when Tab changes the mode (seconds).
 const SWITCH_OUT: f32 = 0.11;
 
-/// A mode change in progress: the contents of both boxes swell a little and shrink away into the middle of
+/// A mode change in progress: the contents of both boxes shrink away into the middle of
 /// their box (`t` runs 0 to 1); then `to` takes over and its contents grow back out of the middle.
 struct Switch {
     to: Mode,
@@ -1390,7 +1390,7 @@ impl Launcher {
         }
     }
 
-    /// How big the whole card is while it opens (from 85%, swinging a little past 100% on the way) or
+    /// How big the whole card is while it opens (it settles into its size from outside) or
     /// closes (it drifts out to 102% as it fades).
     fn open_scale(&self) -> f32 {
         if self.open {
@@ -1445,7 +1445,7 @@ impl Launcher {
 
     /// Move everything a little closer to where it belongs. True while something is still moving.
     fn tick(&mut self) -> bool {
-        let now = Instant::now();
+        let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
         let snap = !self.cfg.animate;
@@ -1802,7 +1802,7 @@ impl Launcher {
         let url = format!("{}{}", self.cfg.search_url, logic::enc(&q));
         self.hits.push(Hit {
             name: format!("Search the web for “{}”", logic::mid(&q, 40)),
-            detail: "Web search".into(),
+            detail: "Web Search".into(),
             path: url,
             kind: Kind::Web,
             spans: Vec::new(),
@@ -1964,6 +1964,7 @@ impl Launcher {
         self.focus = Focus::Subject;
         self.sel = 0;
         self.top = 0;
+        self.sp_list_new();
         self.act = 0;
         self.search();
         self.sp_filter();
@@ -2923,7 +2924,7 @@ impl Launcher {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL if self.open && self.mac27_on() && !self.mac27_card() => {
-                self.sp_list_wheel(gfx, wp);
+                self.sp_list_wheel(wp);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL if self.open && self.mac27_card() => {
@@ -3282,7 +3283,9 @@ impl Launcher {
             }
         }
         if self.list_open && (self.focus == Focus::Subject || self.mac27_on()) {
-            for h in self.hits.iter().skip(self.top).take(VIS) {
+            // (p612: a list scrolled half way over a row shows a part of one more at each end)
+            let n = if self.mac27_on() { VIS + 2 } else { VIS };
+            for h in self.hits.iter().skip(self.top).take(n) {
                 if h.kind.has_icon() {
                     want.push((h.path.clone(), h.name.clone()));
                 }
@@ -3293,7 +3296,10 @@ impl Launcher {
             return loading();
         }
         if self.icons.len() > 64 {
-            self.icons.clear();
+            // p612: the ones of what is found stay: the rows on show lost their icons for a moment while typing
+            let mut icons = std::mem::take(&mut self.icons);
+            icons.retain(|k, _| self.sp_icon_needed(k));
+            self.icons = icons;
         }
         let mut missing = false;
         for (k, name) in want {
@@ -3381,18 +3387,12 @@ impl Launcher {
             p.alpha = e;
             // opening: appears where it is, fading in while growing from 95% around its middle; closing runs it backwards
             let tr = Tr { s0: open_s, top: 0.0, dx: 0.0, k: 1.0, kx: 0.0, ky: 0.0 };
-            // changing the mode: the old contents swell a little, then shrink away into the middle of their
-            // box; the new ones grow out of the middle (with a small overshoot)
+            // changing the mode: the old contents shrink away into the middle of their box; the new ones grow out of
+            // the middle (p612: neither swells first or runs past its size)
             let (pop, fade) = match &self.switch {
                 Some(sw) => {
                     let t = sw.t.clamp(0.0, 1.0);
-                    let k = if t < 0.25 {
-                        1.0 + 0.05 * logic::ease_out(t / 0.25)
-                    } else {
-                        let u = (t - 0.25) / 0.75;
-                        1.05 * (1.0 - u * u * u)
-                    };
-                    (k, 1.0 - ((t - 0.5) / 0.5).clamp(0.0, 1.0))
+                    (1.0 - t * t * t, 1.0 - ((t - 0.5) / 0.5).clamp(0.0, 1.0))
                 }
                 None => {
                     let sw = self.sw.clamp(0.0, 1.0);
@@ -4020,7 +4020,7 @@ fn draw_subject(p: &mut Painter, r: Rect, v: &Look) {
         return;
     }
     let a0 = p.alpha;
-    // a new match pops in: the picture swells from 80% with a little overshoot, the words fade up
+    // a new match grows in: the picture swells to its size, the words fade up
     let fade = logic::ease_out((v.pop * 1.6).min(1.0));
     let k = 0.50 + 0.50 * logic::ease_out(v.pop);
     let slide = (1.0 - fade) * 5.0;
@@ -7204,18 +7204,6 @@ mod logic {
         1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
     }
 
-    /// Like `ease_out`, but swings a little past 1 before settling.
-    pub fn ease_spring(t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0) - 1.0;
-        1.0 + 4.0 * t * t * t + 3.0 * t * t
-    }
-
-    #[allow(dead_code)]
-    pub fn ease_back(t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0) - 1.0;
-        1.0 + 2.70158 * t * t * t + 1.70158 * t * t
-    }
-
     /// `v` a step closer to `to`, without passing it.
     pub fn toward(v: f32, to: f32, step: f32) -> f32 {
         if (to - v).abs() <= step {
@@ -7429,8 +7417,6 @@ mod logic {
             assert_eq!(ease_out(0.0), 0.0);
             assert_eq!(ease_out(1.0), 1.0);
             assert!(ease_out(0.5) > 0.8);
-            assert!((ease_back(1.0) - 1.0).abs() < 1e-6);
-            assert!(ease_back(0.8) > 1.0, "swings past 1");
             assert_eq!(toward(0.0, 1.0, 0.3), 0.3);
             assert_eq!(toward(0.9, 1.0, 0.3), 1.0);
             assert_eq!(toward(1.0, 0.0, 0.25), 0.75);

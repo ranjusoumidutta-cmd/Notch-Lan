@@ -46,6 +46,7 @@ use crate::desk::menu::{self as look, IN as MENU_IN, PAD as MENU_PAD, RAD as MEN
 use crate::gfx::image::decode;
 use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
+use crate::motion::{self, Pace};
 use crate::sys::{self, dragdrop};
 use crate::util::{app_dir, Color, Rect};
 
@@ -69,6 +70,17 @@ const CMD_WIN: u8 = 20;
 const MENU_WINS: usize = 5;
 /// p561: the menu's width; its rows, its corners and its timing are the widgets' menu's (see `look`).
 const MENU_W: f32 = 250.0;
+/// p612: the dock's own menu: hiding on and off, magnification on and off, the settings; the size from which on icons
+/// count as growing, and the one they were given last (for turning it on again).
+const CMD_HIDE_ON: u8 = 14;
+const CMD_HIDE_OFF: u8 = 15;
+const CMD_BIG_ON: u8 = 16;
+const CMD_BIG_OFF: u8 = 17;
+const CMD_SETTINGS: u8 = 18;
+const BIGGER: f32 = 1.02;
+static BIG_WAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// p612: after another window came to the front the open apps are looked at again this soon (ms).
+const SCAN_SOON: u32 = 250;
 /// The command that ends a program without asking it, and what its row says once it was clicked.
 const CMD_FORCE: u8 = 11;
 const FORCE_AGAIN: &str = "Click Again to Force Quit";
@@ -125,15 +137,88 @@ impl DockMenu {
     }
 }
 
-/// The list of apps ("Add or Remove Apps"): what is in it, how far it is scrolled and where it is heading (dips), the
-/// thing under the pointer or gone to with the keys, the thing held down, and whether it is fading out.
+/// The list of apps ("Add or Remove Apps"): what is in it, how far it is scrolled, the thing under the pointer or gone to
+/// with the keys, the thing held down, and whether it is fading out.
+/// p612: the last thing that was lit and how much of its light is left, the last one that was pressed and how deep, whether
+/// the wheel moved it last (the row under a pointer lying still is then lit as it comes), and whether icons are still to be
+/// loaded.
 struct AppList {
     rows: Vec<ListRow>,
-    scroll: f32,
-    scroll_to: f32,
+    scroll: motion::Scroll,
     hot: Option<Spot>,
     held: Option<Spot>,
+    lit: Option<Spot>,
+    glow: Spring,
+    down: Option<Spot>,
+    press: Spring,
+    wheeled: bool,
+    more: bool,
     closing: bool,
+}
+
+impl AppList {
+    fn new(rows: Vec<ListRow>) -> Self {
+        Self {
+            rows,
+            scroll: motion::Scroll::new(),
+            hot: None,
+            held: None,
+            lit: None,
+            glow: Spring::unit(0.0, motion::QUICK.0, motion::QUICK.1),
+            down: None,
+            press: Spring::unit(0.0, motion::QUICK.0, motion::QUICK.1),
+            wheeled: false,
+            more: false,
+            closing: false,
+        }
+    }
+
+    /// p612: go to `at`: its light is there at once, one that is left fades. True when that changed something to be seen.
+    fn point(&mut self, at: Option<Spot>) -> bool {
+        let (was, bar) = (self.hot, |s: Option<Spot>| matches!(s, Some(Spot::Bar(_))));
+        self.hot = at;
+        if was == at || (bar(was) && bar(at)) {
+            return false;
+        }
+        match at {
+            Some(Spot::Row(_) | Spot::Done) => {
+                self.lit = at;
+                self.glow.snap(1.0);
+            }
+            _ => self.glow.set_target(0.0),
+        }
+        // (what is held gives as long as the pointer is on it)
+        if self.held.is_some() {
+            self.press.set_target(if self.held == at { 1.0 } else { 0.0 });
+        }
+        true
+    }
+
+    /// p612: pressed: it answers as the button goes down.
+    fn hold(&mut self, at: Option<Spot>) {
+        self.point(at);
+        self.held = at;
+        self.down = at;
+        self.press.value = 0.6;
+        self.press.set_target(1.0);
+    }
+
+    /// p612: how deep `at` is pressed, and how lit it is (0 - 1).
+    fn deep(&self, at: Spot) -> f32 {
+        if self.down == Some(at) {
+            self.press.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn light(&self, at: Spot) -> f32 {
+        if self.lit == Some(at) {
+            self.glow.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// A row of the list: a heading, an app the dock leaves out (its program's name, as in the settings), or an app.
@@ -278,6 +363,27 @@ fn menu_command(hwnd: HWND, cmd: u8, target: Option<MenuTarget>, hide_list: Stri
         (12, _) => {
             crate::window::with_app(|a| a.open_siri_window());
         }
+        (CMD_HIDE_ON | CMD_HIDE_OFF, _) => {
+            crate::config::set_value("dock", "auto_hide", if cmd == CMD_HIDE_ON { "true" } else { "false" });
+            crate::window::with_app(|a| a.on_menu(crate::tray::CMD_RELOAD));
+        }
+        (CMD_BIG_ON | CMD_BIG_OFF, _) => {
+            let was = f32::from_bits(BIG_WAS.load(Ordering::Relaxed));
+            let big = match cmd {
+                CMD_BIG_OFF => 1.0,
+                _ if was > BIGGER => was,
+                _ => DockCfg::default().magnify,
+            };
+            crate::config::set_value("dock", "magnify", &format!("{big:.2}"));
+            crate::window::with_app(|a| a.on_menu(crate::tray::CMD_RELOAD));
+        }
+        (CMD_SETTINGS, _) => {
+            crate::window::with_app(|a| {
+                // (at its own page: the ninth)
+                a.on_ipc(vec!["settings_page".into(), "8".into()]);
+                a.on_menu(crate::tray::CMD_SETTINGS);
+            });
+        }
         (3, Some((label, ..))) => {
             if let Some(src) = pick_image(hwnd) {
                 let _ = std::fs::create_dir_all(icons_dir());
@@ -417,12 +523,36 @@ struct Glide {
 }
 
 impl Glide {
+    /// To its place from `x`, `y` off it, `s` of it there.
     fn new(x: f32, y: f32, s: f32) -> Self {
-        let mut g =
-            Self { x: Spring::new(x, GLIDE, 1.0), y: Spring::new(y, GLIDE, 1.0), s: Spring::unit(s, GLIDE, 1.0) };
+        Self::at(x, y, s, motion::SMOOTH, motion::SMOOTH)
+    }
+
+    fn at(x: f32, y: f32, s: f32, way: Pace, size: Pace) -> Self {
+        let mut g = Self {
+            x: Spring::new(x, way.0, way.1),
+            y: Spring::new(y, way.0, way.1),
+            s: Spring::unit(s, size.0, size.1),
+        };
         g.x.set_target(0.0);
         g.y.set_target(0.0);
         g.s.set_target(1.0);
+        g
+    }
+
+    /// p612: let go of by hand there, with the speed (dips a second) the hand had.
+    fn dropped(x: f32, y: f32, s: f32, v: (f32, f32)) -> Self {
+        let mut g = Self::at(x, y, s, motion::SNAPPY, motion::SMOOTH);
+        g.x.velocity = thrown(x, v.0);
+        g.y.velocity = thrown(y, v.1);
+        g
+    }
+
+    /// p612: leaving: it shrinks away and drifts `x` along, as far as the gap it leaves closes.
+    fn leaving(x: f32) -> Self {
+        let mut g = Self::at(0.0, 0.0, 1.0, motion::SMOOTH, motion::LEAVE);
+        g.x.set_target(x);
+        g.s.set_target(0.0);
         g
     }
 
@@ -434,8 +564,23 @@ impl Glide {
 
     /// So close to its place that nobody sees the rest.
     fn near(&self) -> bool {
-        self.x.value.abs() < 1.5 && self.y.value.abs() < 1.5 && (self.s.value - self.s.target).abs() < 0.06
+        (self.x.value - self.x.target).abs() < 1.5
+            && self.y.value.abs() < 1.5
+            && (self.s.value - self.s.target).abs() < 0.06
     }
+
+    /// How solid it is: soon all of it.
+    fn seen(&self) -> f32 {
+        (self.s.value * 2.0).clamp(0.0, 1.0)
+    }
+}
+
+/// p612: the speed an icon let go of `off` its place keeps of the hand's `v`: toward its place no more than it can stop
+/// from, away from it no more than a short way.
+fn thrown(off: f32, v: f32) -> f32 {
+    let toward = -v * off.signum();
+    let toward = if toward > 0.0 { toward.min(16.0 * off.abs()) } else { toward.max(-250.0) };
+    -toward * off.signum()
 }
 
 /// Where every icon of the row was: its key, its middle counted from the middle of the window, the item; and half the
@@ -445,24 +590,30 @@ type Marks = (Vec<(String, f32, Item)>, f32);
 /// How much larger an icon in the hand is.
 const LIFTED: f32 = 1.08;
 
-/// How long an icon takes to its new place (the spring's response, seconds; it never runs past).
-const GLIDE: f32 = 0.42;
-/// The dock sliding away and coming back.
-const HIDE_AWAY: f32 = 0.50;
-const HIDE_BACK: f32 = 0.40;
+/// The divider between the pinned and the open apps, as a thing of the row that glides, comes and goes like the icons.
+const LINE: &str = "|line";
+
+fn line_item() -> Item {
+    Item {
+        label: String::new(),
+        path: String::new(),
+        exe: String::new(),
+        png: None,
+        pinned: false,
+        hwnd: 0,
+        key: LINE.to_string(),
+    }
+}
+
+/// The icons growing under the pointer as it comes (they sink back as whatever leaves does), and the dock sliding away and
+/// coming back.
+const LENS_IN: Pace = (0.26, 1.0);
+const SLIDE: Pace = motion::SMOOTH;
 
 /// Windows' "Show animations" (Settings, Accessibility): off, things are in their new place at once.
+/// (p612: as the app knows it, Windows is not asked each time)
 fn motion_on() -> bool {
-    let mut on = BOOL(1);
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some(&mut on as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
-    on.as_bool()
+    !crate::anim::still()
 }
 
 pub struct Dock {
@@ -486,6 +637,10 @@ pub struct Dock {
     glides: HashMap<String, Glide>,
     gone: Vec<(Item, f32, Glide)>,
     hold: f32,
+    /// p612: how much wider (dips, to each side) the bar still is than its icons at rest need: it grows and draws in
+    /// together with them. And the dots of apps that have just been opened or closed, by their icon's key.
+    wide: Spring,
+    dots: HashMap<String, Spring>,
     /// Where the icons were before the row last changed (see `marks`), until `glide` has used it.
     before: Marks,
     last_tick: Instant,
@@ -510,6 +665,15 @@ pub struct Dock {
     press_s: Spring,
     tip_key: String,
     tip_s: Spring,
+    /// p612: where the name was drawn last, and where from it still comes (dips from the middle of its icon) and how wide
+    /// its pill is now, as it moves along to the next icon; other words in its place (the window the wheel went to).
+    tip_cx: f32,
+    tip_from: Option<f32>,
+    tip_x: Spring,
+    tip_w: Spring,
+    tip_words: Option<String>,
+    /// p612: the wheel over an icon: how far it was turned (notches), when, and when it last went to another window.
+    wheel: (f32, Option<Instant>, Option<Instant>),
     mon: HMONITOR,
     ui_scale: f32,
     scale: f32,
@@ -530,6 +694,10 @@ pub struct Dock {
     fit: f32,
     engage: f32,
     engage_to: f32,
+    engage_s: Spring,
+    /// p612: how far the grown icons are still behind the pointer (only just after it came back somewhere else while they
+    /// were sinking; else they follow it exactly).
+    lag: Spring,
     tracking: bool,
     pressed: Option<usize>,
     /// Dragging a pinned icon to a new place: its index, where the press began and where the pointer is.
@@ -544,7 +712,15 @@ pub struct Dock {
     out: bool,
     drag_was: Vec<String>,
     roomy: bool,
+    /// p612: the key of the icon that is or was last in the hand (it lies over the others until it has landed), how much of
+    /// the word "Remove" over it is there, and how fast the hand moves (dips a second) since when.
+    hand_key: String,
+    out_s: Spring,
+    hand_v: (f32, f32),
+    hand_at: Option<(Instant, f32, f32)>,
     shown: bool,
+    /// p612: it is put away while an app fills the screen.
+    fs: bool,
     /// The bending glass edge: the Settings -> Glass look, the latest rim picture with the bar it was made for,
     /// the fingerprint of the screen it was made from, and the thread that makes the next one.
     tune: crate::refract::Tune,
@@ -599,6 +775,8 @@ impl Dock {
             glides: HashMap::new(),
             gone: Vec::new(),
             hold: 0.0,
+            wide: Spring::new(0.0, motion::SMOOTH.0, motion::SMOOTH.1),
+            dots: HashMap::new(),
             before: Marks::default(),
             last_tick: Instant::now(),
             hook: Some(hook),
@@ -611,9 +789,15 @@ impl Dock {
             menu_s: Spring::unit(0.0, look::COME, 1.0),
             menu_from: None,
             press_key: String::new(),
-            press_s: Spring::unit(0.0, 0.18, 1.0),
+            press_s: Spring::unit(0.0, motion::QUICK.0, motion::QUICK.1),
             tip_key: String::new(),
-            tip_s: Spring::unit(0.0, 0.18, 1.0),
+            tip_s: Spring::unit(0.0, motion::QUICK.0, motion::QUICK.1),
+            tip_cx: 0.0,
+            tip_from: None,
+            tip_x: Spring::new(0.0, motion::QUICK.0, motion::QUICK.1),
+            tip_w: Spring::new(0.0, motion::QUICK.0, motion::QUICK.1),
+            tip_words: None,
+            wheel: (0.0, None, None),
             mon: HMONITOR::default(),
             ui_scale: 1.0,
             scale: 1.0,
@@ -623,7 +807,7 @@ impl Dock {
             region_full: None,
             hide_t: 0.0,
             hide_to: 0.0,
-            hide_s: Spring::unit(0.0, HIDE_AWAY, 1.0),
+            hide_s: Spring::unit(0.0, SLIDE.0, SLIDE.1),
             mx: 0.0,
             px: 0.0,
             my: 0.0,
@@ -631,6 +815,8 @@ impl Dock {
             fit: f32::INFINITY,
             engage: 0.0,
             engage_to: 0.0,
+            engage_s: Spring::unit(0.0, LENS_IN.0, LENS_IN.1),
+            lag: Spring::new(0.0, motion::QUICK.0, motion::QUICK.1),
             tracking: false,
             pressed: None,
             drag: None,
@@ -642,7 +828,12 @@ impl Dock {
             out: false,
             drag_was: Vec::new(),
             roomy: false,
+            hand_key: String::new(),
+            out_s: Spring::unit(0.0, motion::QUICK.0, motion::QUICK.1),
+            hand_v: (0.0, 0.0),
+            hand_at: None,
             shown: false,
+            fs: false,
             tune: crate::refract::Tune::from(&crate::config::GlassCfg::default()),
             glass: None,
             glass_sum: 0,
@@ -665,6 +856,9 @@ impl Dock {
     ) {
         // Settings reload on every change (a slider drag sends many): only redo what actually changed.
         let old = std::mem::replace(&mut self.cfg, cfg.clone());
+        if cfg.magnify > BIGGER {
+            BIG_WAS.store(cfg.magnify.to_bits(), Ordering::Relaxed);
+        }
         self.cfg.items.retain(|s| !s.trim().is_empty());
         // the bending glass edge: a new look in Settings -> Glass (or switching it off) makes the rim again
         let tune = crate::refract::Tune::from(glass);
@@ -686,7 +880,12 @@ impl Dock {
         }
         if old.auto_hide != cfg.auto_hide {
             self.region_full = None;
-            if cfg.auto_hide {
+            if cfg.auto_hide && self.tracking && self.over(self.px, self.my) {
+                // p612: (switched on from its own menu: it goes once the pointer has left it)
+                unsafe {
+                    SetTimer(Some(self.hwnd), T_HIDE, 700, None);
+                }
+            } else if cfg.auto_hide {
                 self.hide_to = 1.0;
                 self.start_anim();
             } else {
@@ -768,7 +967,6 @@ impl Dock {
     }
 
     fn place(&mut self, gfx: &Gfx) {
-        let _ = gfx;
         if self.mon.is_invalid() {
             crate::log!("dock: no monitor");
             return;
@@ -782,7 +980,9 @@ impl Dock {
             let _ = GetDpiForMonitor(self.mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let scale = dx as f32 / 96.0 * self.ui_scale;
             let work = mi.rcWork;
-            let n = self.cells.len() as f32;
+            // (a pinned icon held away from the dock counts: the window keeps its size under the hand)
+            let away = self.out && self.drag.is_some_and(|i| i < self.pinned.len());
+            let n = (self.cells.len() + usize::from(away)) as f32;
             // more apps than fit at the size that was set: every icon gets a little smaller, so none is cut off
             let wide = (work.right - work.left) as f32 / scale - 8.0;
             let units = n + (n - 1.0).max(0.0) * GAP + 2.0 * END + 0.16 + (self.cfg.magnify - 1.0);
@@ -800,6 +1000,8 @@ impl Dock {
                 if self.dmenu.is_some() { win_w.max(MENU_W + 24.0).min(room.max(MENU_W + 24.0)) } else { win_w };
             // (icons still closing up stay inside the window until they are done)
             let win_w = win_w.max((2.0 * self.hold + 16.0).min(room));
+            // p612: (an icon in the hand can be taken a good way to the sides too)
+            let win_w = if self.roomy { win_w.max((rest + 7.0 * base).min(room)) } else { win_w };
             // (above the grown icons: the name, or the hop of an icon whose app is starting)
             // (on a low screen the list of apps is as high as there is room for)
             let high = (work.bottom - work.top) as f32 / scale;
@@ -824,6 +1026,9 @@ impl Dock {
                     self.mx_to += dx;
                     self.press_x += dx;
                     self.press_y += dy;
+                    if let Some(h) = self.hand_at.as_mut() {
+                        (h.1, h.2) = (h.1 + dx, h.2 + dy);
+                    }
                 }
                 self.scale = scale;
                 self.win_w = win_w;
@@ -834,12 +1039,30 @@ impl Dock {
                 crate::log!("dock: window {wpx}x{hpx} at {x},{y} scale {scale:.2}");
                 self.region_full = None;
             }
-            if !self.shown {
-                self.shown = true;
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            }
+        }
+        // p612: (not while an app fills the screen: with the taskbar hidden the dock flashed up over it at every look, and
+        // stayed there for a while when an app was opened)
+        if !self.shown && !self.fs {
+            self.appear(gfx);
         }
         self.set_region(self.engage_to > 0.0);
+    }
+
+    /// p612: the dock comes on the screen (at the start, and after an app has filled the screen): it slides up from the
+    /// edge, unless it is one that hides by itself.
+    fn appear(&mut self, gfx: &Gfx) {
+        self.shown = true;
+        if !self.cfg.auto_hide && motion_on() {
+            self.hide_t = 1.0;
+            self.hide_s.snap(1.0);
+            self.hide_to = 0.0;
+            self.start_anim();
+        }
+        // (its picture is right before the window is seen: things may have opened and closed meanwhile)
+        self.draw(gfx);
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
     }
 
     /// Back to the front of the always-on-top windows, without taking focus.
@@ -856,8 +1079,8 @@ impl Dock {
     /// Clicks only land on the bar while the pointer is away, and on the whole window (room for the
     /// grown icons and the label) while it is over the dock.
     fn set_region(&mut self, full: bool) {
-        // (and while icons are still grown, hop or are dragged out of the bar: they would be cut off)
-        let full = full || self.engage > 0.0 || bouncing() || self.roomy;
+        // (and while icons are still grown, raised or are dragged out of the bar: they would be cut off)
+        let full = full || self.engage > 0.0 || starting_any() || self.roomy;
         let mode = if self.list.is_some() || self.dmenu.is_some() {
             1u8
         } else if self.hidden() && !full {
@@ -878,7 +1101,7 @@ impl Dock {
             (0, 0, wpx, hpx)
         } else if mode == 2 {
             // only a thin strip on the screen edge wakes the dock
-            let bar = self.bar_now();
+            let bar = self.bar_room();
             (
                 ((bar.x - e) * s).floor() as i32,
                 hpx - (4.0 * s).ceil() as i32,
@@ -886,7 +1109,7 @@ impl Dock {
                 hpx,
             )
         } else {
-            let bar = self.bar_now();
+            let bar = self.bar_room();
             (((bar.x - e) * s).floor() as i32, (bar.y * s).floor() as i32, ((bar.right() + e) * s).ceil() as i32, hpx)
         };
         unsafe {
@@ -906,18 +1129,6 @@ impl Dock {
         }
         let (base, _, _, pad) = self.sizes();
         ((base + 2.0 * pad) * 0.26).clamp(10.0, 26.0)
-    }
-
-    /// The bar behind the icons, from the row's current layout.
-    fn bar_rect(&self, lay: &[(f32, f32)]) -> Rect {
-        let (base, _, _, pad) = self.sizes();
-        let bottom = self.win_h - self.foot();
-        let (x0, x1) = match (lay.first(), lay.last()) {
-            (Some(f), Some(l)) => (f.0, l.0 + l.1),
-            _ => (self.win_w * 0.5, self.win_w * 0.5),
-        };
-        let hp = end_pad(base);
-        Rect::new(x0 - hp, bottom - base - 2.0 * pad, x1 - x0 + 2.0 * hp, base + 2.0 * pad)
     }
 
     // -- the list of items --------------------------------------------------------------------------
@@ -971,16 +1182,40 @@ impl Dock {
                 .any(|(a, b)| a.path != b.path || (a.hwnd != 0) != (b.hwnd != 0) || a.pinned != b.pinned);
         if changed {
             self.before = self.marks();
-        }
-        self.cells.clear();
-        for i in 0..items.len() {
-            if i == np && np > 0 {
-                self.cells.push(None);
+            // p612: the dot under an icon that stays where it is comes and goes softly (a new icon brings its own)
+            for it in &items {
+                let Some(was) = self.items.iter().find(|w| w.key == it.key) else { continue };
+                if (was.hwnd != 0) != (it.hwnd != 0) && motion_on() {
+                    let (on, off) = (f32::from(it.hwnd != 0), f32::from(was.hwnd != 0));
+                    let dot = self.dots.entry(it.key.clone()).or_insert_with(|| Spring::unit(off, 0.0, 1.0));
+                    let pace = if on > 0.5 { motion::SMOOTH } else { motion::LEAVE };
+                    dot.set_params(pace.0, pace.1);
+                    dot.set_target(on);
+                }
             }
-            self.cells.push(Some(i));
         }
         self.items = items;
+        self.cells = self.row(np);
+        if changed {
+            SPOTS.with(|m| m.borrow_mut().retain(|k, _| self.items.iter().any(|i| i.key == *k)));
+        }
         changed
+    }
+
+    /// The row of the bar: every item, with a divider after the `np` pinned ones. p612: a pinned icon that is held away from
+    /// the dock leaves no gap (the others close up, and make room again when it comes back).
+    fn row(&self, np: usize) -> Vec<Option<usize>> {
+        let away = self.drag.filter(|i| self.out && *i < np);
+        let mut row = Vec::with_capacity(self.items.len() + 1);
+        for i in 0..self.items.len() {
+            if i == np && !row.is_empty() {
+                row.push(None);
+            }
+            if away != Some(i) {
+                row.push(Some(i));
+            }
+        }
+        row
     }
 
     fn load_icons(&mut self) {
@@ -988,6 +1223,11 @@ impl Dock {
         for it in &self.items {
             if !self.icons.contains_key(&it.key) {
                 let img = load_icon(it, &dir);
+                // p612: (its glass tile is made here too, before anything starts to move, not in the first frame of it)
+                if let Some(img) = img.as_ref().filter(|_| self.cfg.glass_icons) {
+                    let img = if self.cfg.clear_icons { clear_icon(img) } else { img.clone() };
+                    glass_icon(&img, self.cfg.tinted_icons);
+                }
                 self.icons.insert(it.key.clone(), img);
             }
         }
@@ -1001,6 +1241,9 @@ impl Dock {
         }
         self.load_icons();
         self.load_list_icons();
+        if self.list.as_ref().is_some_and(|l| l.more) {
+            self.start_anim();
+        }
         let (base, mag, gap, pad) = self.sizes();
         let (divider, _) = self.divider_flags();
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, self.engage);
@@ -1063,23 +1306,37 @@ impl Dock {
         let hover = if self.engage_to > 0.5
             && self.hide_t < 0.3
             && self.drag.is_none()
-            && self.pressed.is_none()
             && !self.menu_open()
             && !self.list_open()
         {
-            hit(&lay, &self.cells, bar, base, self.px, self.my)
+            // (p612: the name stays while its icon is pressed)
+            hit(&lay, &self.cells, bar, base, self.px, self.my).filter(|i| self.pressed.is_none_or(|p| p == *i))
         } else {
             None
         };
-        // the name fades in over the icon under the pointer, moves along to the next one at once, and fades out
-        match hover.and_then(|i| self.items.get(i)).filter(|it| !hopping(&it.key)) {
+        // the name is there at once over the icon under the pointer, moves along to the next one, and fades out
+        // (p612: it slides over to the next icon, its pill growing or drawing in to the new name on the way)
+        let fresh = self.tip_s.value < 0.3;
+        match hover.and_then(|i| self.items.get(i)).filter(|it| !starting(&it.key)) {
             Some(it) => {
                 if self.tip_key != it.key {
+                    self.tip_from = (!fresh && self.motion).then_some(self.tip_cx);
                     self.tip_key.clone_from(&it.key);
+                    self.tip_words = None;
+                } else if fresh {
+                    self.tip_words = None;
                 }
-                self.tip_s.set_target(1.0);
+                if self.tip_s.target != 1.0 {
+                    self.tip_s.set_params(motion::QUICK.0, motion::QUICK.1);
+                    self.tip_s.value = self.tip_s.value.max(0.6);
+                    self.tip_s.set_target(1.0);
+                }
             }
-            None => self.tip_s.set_target(0.0),
+            None if self.tip_s.target != 0.0 => {
+                self.tip_s.set_params(motion::LEAVE.0, motion::LEAVE.1);
+                self.tip_s.set_target(0.0);
+            }
+            None => {}
         }
         if !self.motion {
             self.tip_s.snap(self.tip_s.target);
@@ -1144,13 +1401,30 @@ impl Dock {
                 }
             }
             let icon_bottom = bar.bottom() - pad;
-            let mut label: Option<(f32, f32, String, f32)> = None;
-            for (k, &(x, wd)) in lay.iter().enumerate() {
+            let line = |p: &Painter, x: f32, seen: f32| {
+                p.fill_rect(
+                    Rect::new(x + 0.5, bar.y + pad * 0.72, 1.0, base * 1.12),
+                    Color::white(0.22 * seen.clamp(0.0, 1.0)),
+                );
+            };
+            let dot = |p: &Painter, x: f32, k: f32, seen: f32| {
+                let r = (base * 0.052).clamp(2.0, 4.0) * (0.4 + 0.6 * k);
+                p.fill_circle(x, bar.bottom() - pad * 0.48, r * seen, Color::white(0.60 * k * seen));
+            };
+            let mut label: Option<(f32, f32, &str, f32)> = None;
+            // (p612: the one that was just let go of flies over the others: it is drawn last)
+            let top = self.cells.iter().position(|c| {
+                c.and_then(|i| self.items.get(i))
+                    .is_some_and(|it| it.key == self.hand_key && self.glides.contains_key(&it.key))
+            });
+            for k in (0..lay.len()).filter(|k| Some(*k) != top).chain(top) {
+                let (x, wd) = lay[k];
                 let Some(i) = self.cells[k] else {
-                    p.fill_rect(Rect::new(x + 0.5, bar.y + pad * 0.72, 1.0, base * 1.12), Color::white(0.22));
+                    let g = self.glides.get(LINE).map_or((0.0, 1.0), |g| (g.x.value, g.s.value));
+                    line(&p, x + g.0, g.1);
                     continue;
                 };
-                let it = &self.items[i];
+                let Some(it) = self.items.get(i) else { continue };
                 if self.drag == Some(i) {
                     // (it is in the hand: drawn last, over everything; its place stays free)
                     continue;
@@ -1159,11 +1433,21 @@ impl Dock {
                 // (on its way to its place; a new one grows in)
                 let g = self.glides.get(&it.key).map_or((0.0, 0.0, 1.0), |g| (g.x.value, g.y.value, g.s.value));
                 r = grown(r.translate(g.0, g.1), g.2);
-                let seen = (g.2 * 1.6).clamp(0.0, 1.0);
-                r.y -= bounce_lift(&it.key, it.hwnd != 0) * base * 0.55;
+                let mut seen = (g.2 * 2.0).clamp(0.0, 1.0);
+                if top == Some(k) {
+                    // (as see-through as it was in the hand, and solid again as it lands)
+                    seen *= 1.0 - IN_HAND * self.lift.value.clamp(0.0, 1.0);
+                }
+                r.y -= start_lift(&it.key) * base * START_UP;
                 SPOTS.with(|m| {
-                    m.borrow_mut()
-                        .insert(it.path.to_lowercase(), (r.cx() * self.scale, r.cy() * self.scale, r.w * self.scale));
+                    let mut m = m.borrow_mut();
+                    let at = (r.cx() * sc, r.cy() * sc, r.w * sc);
+                    match m.get_mut(&it.key) {
+                        Some(v) => *v = at,
+                        None => {
+                            m.insert(it.key.clone(), at);
+                        }
+                    }
                 });
                 draw_icon(&mut p, &self.cfg, self.icons.get(&it.key).and_then(|o| o.as_ref()), &it.label, r, seen);
                 if self.press_s.value > 0.01 && it.key == self.press_key {
@@ -1171,12 +1455,24 @@ impl Dock {
                     let img = self.icons.get(&it.key).and_then(|o| o.as_ref());
                     draw_shade(&mut p, &self.cfg, img, r, PRESSED * self.press_s.value * seen);
                 }
-                if it.hwnd != 0 {
-                    let dot = (base * 0.052).clamp(2.0, 4.0);
-                    p.fill_circle(r.cx(), bar.bottom() - pad * 0.48, dot * seen, Color::white(0.60 * seen));
+                let on = self.dots.get(&it.key).map_or(f32::from(it.hwnd != 0), |d| d.value.clamp(0.0, 1.0));
+                if on > 0.01 {
+                    dot(&p, r.cx(), on, seen);
                 }
                 if self.tip_s.value > 0.01 && it.key == self.tip_key {
-                    label = Some((r.cx(), r.y, crate::util::truncate_chars(&it.label, 48), self.tip_s.value));
+                    if let Some(from) = self.tip_from.take() {
+                        self.tip_x.snap(from - r.cx());
+                        self.tip_x.set_target(0.0);
+                    } else if fresh {
+                        self.tip_x.snap(0.0);
+                    }
+                    self.tip_cx = r.cx() + self.tip_x.value;
+                    label = Some((
+                        self.tip_cx,
+                        r.y,
+                        self.tip_words.as_deref().unwrap_or(&it.label),
+                        self.tip_s.value.clamp(0.0, 1.0),
+                    ));
                 }
             }
             if self.press_s.value <= 0.01 {
@@ -1185,35 +1481,43 @@ impl Dock {
             for (it, at, g) in &self.gone {
                 // icons that left: shrinking away where they were
                 let mid = self.win_w * 0.5 + at + g.x.value;
+                if it.key == LINE {
+                    line(&p, mid - 1.0, g.s.value);
+                    continue;
+                }
                 let r = grown(Rect::new(mid - base * 0.5, icon_bottom - base + g.y.value, base, base), g.s.value);
-                let seen = (g.s.value * 1.6).clamp(0.0, 1.0);
-                draw_icon(&mut p, &self.cfg, self.icons.get(&it.key).and_then(|o| o.as_ref()), &it.label, r, seen);
+                draw_icon(&mut p, &self.cfg, self.icons.get(&it.key).and_then(|o| o.as_ref()), &it.label, r, g.seen());
+                if it.hwnd != 0 && g.y.value == 0.0 {
+                    dot(&p, mid, g.s.value.clamp(0.0, 1.0), 1.0);
+                }
             }
             if let Some(it) = self.drag.and_then(|i| self.items.get(i)) {
                 // the icon in the hand: a little larger, a touch see-through (so what is under it shows), and the word
                 // for what letting go there does
                 let (x, y) = hand;
                 let r = Rect::centered(x, y, hand_s, hand_s);
-                let seen = 1.0 - 0.14 * self.lift.value;
-                draw_icon(&mut p, &self.cfg, self.icons.get(&it.key).and_then(|o| o.as_ref()), &it.label, r, seen);
-                if self.out && it.pinned {
-                    label = Some((r.cx(), r.y, "Remove".to_string(), 1.0));
+                let seen = 1.0 - IN_HAND * self.lift.value;
+                let img = self.icons.get(&it.key).and_then(|o| o.as_ref());
+                draw_icon(&mut p, &self.cfg, img, &it.label, r, seen);
+                if self.press_s.value > 0.01 && it.key == self.press_key {
+                    // (p612: it was pressed to be taken: that fades as it lifts off)
+                    draw_shade(&mut p, &self.cfg, img, r, PRESSED * self.press_s.value * seen);
+                }
+                if self.out_s.value > 0.01 {
+                    let w = name_w(&mut p, "Remove");
+                    draw_name(&mut p, self.win_w, (r.cx(), r.y), (w, w), "Remove", self.out_s.value.clamp(0.0, 1.0));
                 }
             }
             if let Some((cx, top, text, seen)) = label {
-                p.alpha = seen;
-                let st = TextStyle::new(13.0, Color::white(0.96)).semibold().center();
-                let (tw, _) = p.measure(&text, &st);
-                let (lw, lh) = (tw + 22.0, 26.0);
-                let lx = (cx - lw * 0.5).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
-                let pill = Rect::new(lx, (top - lh - 8.0).max(2.0), lw, lh);
-                // (dark with white words on any screen)
-                crate::gfx::raw(|| {
-                    p.fill_rounded(pill, lh * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
-                    thin_rims(|| crate::menubar::cc_rim(&p, pill, lh * 0.5));
-                    p.text(&text, pill, &st);
-                });
-                p.alpha = 1.0;
+                // (a window's title can be longer than a narrow dock is wide)
+                let text = crate::util::truncate_chars(text, ((self.win_w - 40.0) / 7.5).clamp(12.0, 48.0) as usize);
+                let w = name_w(&mut p, &text);
+                if fresh || !self.motion {
+                    self.tip_w.snap(w);
+                } else if self.tip_w.target != w {
+                    self.tip_w.set_target(w);
+                }
+                draw_name(&mut p, self.win_w, (cx, top), (w, self.tip_w.value), &text, seen);
             }
             if let (Some(mr), Some(m)) = (menu_r, self.dmenu.as_ref()) {
                 // p561: the glass right-click menu, as Apple's: rounded groups of rows on a piece of glass
@@ -1275,6 +1579,15 @@ impl Dock {
                 if unsafe { GetForegroundWindow() } != self.hwnd {
                     self.close_menu(false);
                     self.close_list(false);
+                    if start_seen() {
+                        self.start_anim();
+                    }
+                }
+                // p612: an app that was just opened or closed shows at once, not up to 2.5 s later
+                if self.drag.is_none() {
+                    unsafe {
+                        SetTimer(Some(self.hwnd), T_SCAN, SCAN_SOON, None);
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -1299,7 +1612,15 @@ impl Dock {
             WM_MOUSEWHEEL if self.list_open() => {
                 // (every part of a turn counts, as from a touchpad)
                 let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
-                self.scroll_by(-d / 120.0 * 2.0 * PICK_ROW);
+                self.scroll_by(-d / 120.0 * 2.0 * PICK_ROW, d % 120.0 != 0.0);
+                Some(LRESULT(0))
+            }
+            // p612: the wheel over an open app's icon goes through its windows
+            WM_MOUSEWHEEL if !self.menu_open() && self.drag.is_none() && self.pressed.is_none() => {
+                let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / 120.0;
+                if let Some(i) = self.item_at(self.px, self.my).filter(|_| self.tracking) {
+                    self.wheel_windows(i, d);
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN if self.list_open() => {
@@ -1309,8 +1630,8 @@ impl Dock {
                     return Some(LRESULT(0));
                 }
                 let at = self.list_spot(x, y);
-                if let Some(l) = self.list.as_mut() {
-                    (l.held, l.hot) = (at, at);
+                if let (Some(l), true) = (self.list.as_mut(), at.is_some()) {
+                    l.hold(at);
                 }
                 if at.is_some() {
                     unsafe {
@@ -1353,7 +1674,10 @@ impl Dock {
             WM_LBUTTONUP if self.list_open() => {
                 let (x, y) = self.point(lp);
                 let at = self.list_spot(x, y);
-                let held = self.list.as_mut().and_then(|l| l.held.take());
+                let held = self.list.as_mut().and_then(|l| {
+                    l.press.set_target(0.0);
+                    l.held.take()
+                });
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -1367,6 +1691,7 @@ impl Dock {
             WM_CAPTURECHANGED if self.list_open() => {
                 if let Some(l) = self.list.as_mut() {
                     l.held = None;
+                    l.press.set_target(0.0);
                 }
                 self.start_anim();
                 Some(LRESULT(0))
@@ -1392,19 +1717,35 @@ impl Dock {
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                 }
+                // (p612: only what changes something to be seen is drawn: a pointer moving along inside one row of the menu
+                // had everything drawn again at every step)
+                let mut new = false;
                 if (pt.x, pt.y) != self.last_ptr {
                     self.last_ptr = (pt.x, pt.y);
                     let at = self.menu_hit(x, y);
                     if let Some(m) = self.dmenu.as_mut().filter(|m| !m.closing) {
+                        new |= m.sel != at;
                         m.select(at);
                     }
-                    self.list_point(x, y);
+                    new |= self.list_point(x, y);
                 }
                 // the icons answer to a pointer on the row, not to one in the clear room above it
                 // (while its menu or the list of apps is open the dock lies still)
                 let on = !self.menu_open() && !self.list_open() && self.over(x, y);
-                if on {
+                if on && self.engage_to < 0.5 && self.drag.is_none() {
+                    // start right under the pointer instead of sweeping in from the side (icons that are still
+                    // sinking are picked up where they are, and catch up with the pointer at once)
+                    self.lag.snap(if self.engage < 0.05 || !self.motion { 0.0 } else { self.mx - x });
+                    self.lag.set_target(0.0);
                     self.mx_to = x;
+                    self.mx = x + self.lag.value;
+                    self.engage_to = 1.0;
+                    self.set_region(true);
+                    new = true;
+                }
+                if on && self.mx_to != x {
+                    self.mx_to = x;
+                    new = true;
                 }
                 if let (Some(i), None) = (self.pressed, self.drag) {
                     if (x - self.press_x).abs().max((y - self.press_y).abs()) > 4.0 {
@@ -1419,6 +1760,7 @@ impl Dock {
                 if let Some(i) = self.pressed {
                     // (off the icon with the button down: letting go does nothing now, and it looks so)
                     let k = if self.item_at(x, y) == Some(i) { 1.0 } else { 0.0 };
+                    new |= self.press_s.target != k;
                     self.press_s.set_target(k);
                 }
                 if self.cfg.auto_hide && on {
@@ -1427,27 +1769,22 @@ impl Dock {
                     }
                     if self.hide_to != 0.0 {
                         self.hide_to = 0.0;
+                        new = true;
                     }
                 }
                 if !on && self.engage_to > 0.5 {
                     // off the row: the icons sink back where they are, and the room above the dock is let go
                     self.engage_to = 0.0;
+                    new = true;
                     if self.cfg.auto_hide {
                         unsafe {
                             SetTimer(Some(self.hwnd), T_HIDE, 700, None);
                         }
                     }
                 }
-                if on && self.engage_to < 0.5 {
-                    // start right under the pointer instead of sweeping in from the side (icons that are still
-                    // sinking are picked up where they are)
-                    if self.engage < 0.05 {
-                        self.mx = x;
-                    }
-                    self.engage_to = 1.0;
-                    self.set_region(true);
+                if new {
+                    self.start_anim();
                 }
-                self.start_anim();
                 Some(LRESULT(0))
             }
             MOUSELEAVE => {
@@ -1462,7 +1799,7 @@ impl Dock {
                     self.press_s.set_target(0.0);
                 }
                 if let Some(l) = self.list.as_mut() {
-                    l.hot = None;
+                    l.point(None);
                 }
                 self.pressed = None;
                 self.engage_to = 0.0;
@@ -1497,7 +1834,7 @@ impl Dock {
                 (self.px, self.my) = (x, y);
                 if let Some(it) = self.pressed.and_then(|i| self.items.get(i)) {
                     self.press_key.clone_from(&it.key);
-                    self.press_s.set_params(0.18, 1.0);
+                    self.press_s.set_params(motion::QUICK.0, motion::QUICK.1);
                     // (most of it at once, so the quickest click is seen)
                     self.press_s.value = self.press_s.value.max(0.6);
                     self.press_s.set_target(1.0);
@@ -1513,7 +1850,7 @@ impl Dock {
                 let (x, y) = self.point(lp);
                 let was = self.pressed.take();
                 self.menu_from = None;
-                self.press_s.set_params(0.32, 1.0);
+                self.press_s.set_params(motion::SMOOTH.0, motion::SMOOTH.1);
                 self.press_s.set_target(0.0);
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_HOLD);
@@ -1528,10 +1865,9 @@ impl Dock {
                 }
                 if let (Some(a), Some(b)) = (was, self.item_at(x, y)) {
                     if a == b {
-                        self.activate(a);
+                        self.activate(gfx, a);
                     }
                 }
-                self.draw(gfx);
                 Some(LRESULT(0))
             }
             // the drag was taken away (another window, Alt+Tab): everything goes back where it was
@@ -1544,13 +1880,15 @@ impl Dock {
             // (on one of its own rows it chooses it as the button comes up)
             WM_RBUTTONDOWN if !self.list_open() && self.drag.is_none() => {
                 let (x, y) = self.point(lp);
+                let at = self.item_at(x, y);
+                // p612: (on another icon while one's menu is open: that one's menu, with no second click)
+                let other = at.and_then(|i| self.items.get(i)).is_some_and(|it| it.key != self.press_key);
                 if self.menu_hit(x, y).is_some() {
                     // (nothing yet)
-                } else if self.menu_open() {
+                } else if self.menu_open() && !other {
                     self.close_menu(true);
                 } else {
                     (self.px, self.my) = (x, y);
-                    let at = self.item_at(x, y);
                     self.open_menu(gfx, at, x);
                 }
                 Some(LRESULT(0))
@@ -1602,18 +1940,28 @@ impl Dock {
                 if fs_hidden == self.shown {
                     self.close_menu(true);
                     self.close_list(true);
-                    self.shown = !fs_hidden;
-                    unsafe {
-                        let _ = ShowWindow(self.hwnd, if fs_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    self.fs = fs_hidden;
+                    if fs_hidden {
+                        self.shown = false;
+                        unsafe {
+                            let _ = ShowWindow(self.hwnd, SW_HIDE);
+                        }
+                    } else {
+                        // (p612: drawn anew: what was opened and closed meanwhile was missing until the next change)
+                        self.appear(gfx);
                     }
                 }
                 if changed {
                     self.glide(gfx);
                     self.draw(gfx);
                 }
+                if starting_any() {
+                    // (a frame to look whether the app is there: then its icon comes down)
+                    self.start_anim();
+                }
                 unsafe {
-                    // (sooner while an app is starting: its icon lands as soon as its window is there)
-                    SetTimer(Some(self.hwnd), T_SCAN, if bouncing() { 600 } else { 2500 }, None);
+                    // (sooner while an app is starting: its icon comes down as soon as its window is there)
+                    SetTimer(Some(self.hwnd), T_SCAN, if starting_any() { 600 } else { 2500 }, None);
                 }
                 Some(LRESULT(0))
             }
@@ -1644,9 +1992,7 @@ impl Dock {
     fn menu_rect(&self) -> Option<Rect> {
         let h = self.menu_size()?;
         let m = self.dmenu.as_ref()?;
-        let (base, mag, gap, _) = self.sizes();
-        let (divider, _) = self.divider_flags();
-        let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
+        let bar = self.bar_rest();
         let x = (self.win_w * 0.5 + m.x - MENU_W * 0.5).clamp(8.0, (self.win_w - MENU_W - 8.0).max(8.0));
         Some(Rect::new(x, bar.y - 10.0 - h, MENU_W, h))
     }
@@ -1751,7 +2097,21 @@ impl Dock {
                 groups.push(g);
             }
         } else {
-            groups.push(vec![row(2, '\u{E71D}', &format!("{LIST_NAME}…"))]);
+            // p612: the dock's own menu, as on a Mac: how it behaves, right where it is
+            groups.push(vec![
+                match self.cfg.auto_hide {
+                    true => row(CMD_HIDE_OFF, '\u{E890}', "Turn Hiding Off"),
+                    false => row(CMD_HIDE_ON, '\u{ED1A}', "Turn Hiding On"),
+                },
+                match self.cfg.magnify > BIGGER {
+                    true => row(CMD_BIG_OFF, '\u{E71F}', "Turn Magnification Off"),
+                    false => row(CMD_BIG_ON, '\u{E8A3}', "Turn Magnification On"),
+                },
+            ]);
+            groups.push(vec![
+                row(2, '\u{E71D}', &format!("{LIST_NAME}…")),
+                row(CMD_SETTINGS, '\u{E713}', "Dock Settings…"),
+            ]);
         }
         // (the icon it is for stays dark while it is open, the others settle to their resting size)
         self.pressed = None;
@@ -1762,6 +2122,8 @@ impl Dock {
         }
         self.engage_to = 0.0;
         let x = x - self.win_w * 0.5;
+        // p612: (asked for again while it fades out: it comes back from where it is)
+        let again = self.dmenu.as_ref().is_some_and(|m| m.closing && (m.x - x).abs() < 1.0);
         self.dmenu = Some(DockMenu {
             target,
             x,
@@ -1775,7 +2137,9 @@ impl Dock {
             armed: None,
         });
         self.take_keys();
-        self.menu_s.snap(0.0);
+        if !again {
+            self.menu_s.snap(0.0);
+        }
         self.menu_s.set_params(look::COME, 1.0);
         self.menu_s.set_target(1.0);
         self.place(gfx);
@@ -1794,7 +2158,7 @@ impl Dock {
         self.menu_from = None;
         self.menu_s.set_params(look::GO, 1.0);
         self.menu_s.set_target(0.0);
-        self.press_s.set_params(0.32, 1.0);
+        self.press_s.set_params(motion::SMOOTH.0, motion::SMOOTH.1);
         self.press_s.set_target(0.0);
         self.give_keys(back);
         self.start_anim();
@@ -1929,13 +2293,16 @@ impl Dock {
         self.grab_w = w;
         self.lift.snap(0.0);
         self.pressed = None;
-        self.press_s.set_params(0.32, 1.0);
+        self.press_s.set_params(motion::SMOOTH.0, motion::SMOOTH.1);
         self.press_s.set_target(0.0);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_HOLD);
         }
         self.drag = Some(i);
+        self.hand_key = self.items.get(i).map(|it| it.key.clone()).unwrap_or_default();
+        (self.hand_v, self.hand_at) = ((0.0, 0.0), None);
         self.out = false;
+        self.out_s.snap(0.0);
         self.drag_was = self.cfg.items.clone();
         self.lift.set_target(1.0);
         self.engage_to = 0.0;
@@ -1964,15 +2331,37 @@ impl Dock {
     /// is kept there.
     fn drag_on(&mut self, gfx: &Gfx) {
         let Some(i) = self.drag else { return };
+        // (how fast the hand goes: what is let go of keeps some of it)
+        let now = Instant::now();
+        match self.hand_at {
+            Some((t, x0, y0)) => {
+                let dt = now.duration_since(t).as_secs_f32();
+                if dt > 0.004 {
+                    let mix = |v: f32, d: f32| v + (d / dt - v) * 0.5;
+                    self.hand_v = (mix(self.hand_v.0, self.px - x0), mix(self.hand_v.1, self.my - y0));
+                    self.hand_at = Some((now, self.px, self.my));
+                }
+            }
+            None => self.hand_at = Some((now, self.px, self.my)),
+        }
         let (base, mag, gap, _) = self.sizes();
         let bar = self.bar_rest();
         let (x, y) = self.drag_mid();
+        let Some(key) = self.items.get(i).map(|it| it.key.clone()) else { return };
+        let was = self.out;
         // (a little further to leave than to come back, so it does not flicker between the two)
         self.out = y < bar.cy() - base * if self.out { 0.9 } else { 1.15 };
+        if self.out != was && i < self.pinned.len() {
+            // p612: held away from the dock: the others close up; back over it: they make room again
+            self.out_s.set_target(if self.out { 1.0 } else { 0.0 });
+            self.before = self.marks();
+            self.cells = self.row(self.pinned.len());
+            self.glide(gfx);
+            self.glides.remove(&key);
+        }
         if self.out {
             return;
         }
-        let Some(key) = self.items.get(i).map(|it| it.key.clone()) else { return };
         if i < self.pinned.len() {
             let to = self.drop_slot(i, x);
             if to == i {
@@ -2012,11 +2401,18 @@ impl Dock {
     fn end_drag(&mut self, gfx: &Gfx, keep: bool) {
         let (mx, my) = self.drag_mid();
         let from = mx - self.win_w * 0.5;
+        let size = self.hand_size();
+        // (a hand that held still before it let go throws nothing)
+        let moving = self.hand_at.take().is_some_and(|h| h.0.elapsed().as_millis() < 60);
+        let v = if moving { self.hand_v } else { (0.0, 0.0) };
         let i = self.drag.take();
+        let out = std::mem::take(&mut self.out);
+        self.out_s.snap(0.0);
+        let held = i.and_then(|i| self.items.get(i)).cloned();
         let key = i.and_then(|i| self.items.get(i)).map(|it| it.key.clone()).unwrap_or_default();
         let was = std::mem::take(&mut self.drag_was);
         match i {
-            Some(i) if keep && self.out && i < self.cfg.items.len() && i < self.pinned.len() => {
+            Some(i) if keep && out && i < self.cfg.items.len() && i < self.pinned.len() => {
                 self.cfg.items.remove(i);
                 self.repin();
                 self.glide(gfx);
@@ -2026,9 +2422,14 @@ impl Dock {
                 self.repin();
                 self.glide(gfx);
             }
+            _ if out => {
+                // (let go away from the dock, and it stays: its gap opens again)
+                self.before = self.marks();
+                self.cells = self.row(self.pinned.len());
+                self.glide(gfx);
+            }
             _ => {}
         }
-        self.out = false;
         self.lift.set_target(0.0);
         if self.cfg.items != was {
             crate::config::set_value("dock", "items", &items_value(&self.cfg.items));
@@ -2039,14 +2440,20 @@ impl Dock {
         let up = my - self.bar_rest().cy();
         if let Some(i) = self.items.iter().position(|it| it.key == key) {
             let (divider, _) = self.divider_flags();
-            let lay = layout(&divider, self.win_w, base, mag, gap, 0.0, 0.0);
+            let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, self.engage);
             if let Some(l) = self.cells.iter().position(|c| *c == Some(i)).and_then(|k| lay.get(k)) {
                 let x = from + self.win_w * 0.5 - l.0 - l.1 * 0.5;
-                self.glides.insert(key, Glide::new(x, up, 2.0 * LIFTED - 1.0));
+                // (a grown icon's middle lies higher)
+                let up = up + (l.1 - base) * 0.5;
+                self.glides.insert(key, Glide::dropped(x, up, size / l.1.max(1.0), v));
             }
-        } else if let Some(g) = self.gone.iter_mut().rev().find(|g| g.0.key == key) {
-            g.1 = from;
-            g.2.y.snap(up);
+        } else if let Some(it) = held.filter(|_| motion_on()) {
+            // (taken off the dock: it shrinks away where it was let go)
+            let mut g = Glide::leaving(0.0);
+            g.y.snap(up);
+            g.s.value = size / base.max(1.0);
+            self.gone.retain(|g| g.0.key != it.key);
+            self.gone.push((it, from, g));
         }
         if self.cfg.auto_hide {
             unsafe {
@@ -2138,7 +2545,7 @@ impl Dock {
         }
         rows.push(ListRow::Head("Apps"));
         rows.extend(apps.into_iter().map(ListRow::App));
-        self.list = Some(AppList { rows, scroll: 0.0, scroll_to: 0.0, hot: None, held: None, closing: false });
+        self.list = Some(AppList::new(rows));
         self.take_keys();
         self.list_s.set_params(look::COME, 1.0);
         self.list_s.set_target(1.0);
@@ -2174,14 +2581,21 @@ impl Dock {
         }
     }
 
-    /// The icons of the rows that can be seen now.
+    /// The icons of the rows that can be seen now. (p612: a few a frame: Windows takes a while for each, and the list stood
+    /// still until all of them were there, as it opened and at every turn of the wheel.)
     fn load_list_icons(&mut self) {
-        let Some(l) = self.list.as_ref() else { return };
-        let dir = icons_dir();
-        let (mut y, high) = (-l.scroll, self.list_h - LIST_TOP);
+        let high = self.list_h - LIST_TOP;
+        let Some(l) = self.list.as_mut() else { return };
+        l.more = false;
+        let (dir, t0) = (icons_dir(), Instant::now());
+        let mut y = -l.scroll.at(high);
         for row in &l.rows {
             if let ListRow::Hidden(_, it) | ListRow::App(it) = row {
                 if y + PICK_ROW > 0.0 && y < high && !self.icons.contains_key(&it.key) {
+                    if t0.elapsed().as_millis() >= 6 {
+                        l.more = true;
+                        break;
+                    }
                     self.icons.insert(it.key.clone(), load_icon(it, &dir));
                 }
             }
@@ -2195,13 +2609,12 @@ impl Dock {
         (all + LIST_END - (self.list_h - LIST_TOP)).max(0.0)
     }
 
-    fn scroll_by(&mut self, d: f32) {
+    /// The wheel turned it by `d` (dips; `fine`: in the small steps of a touchpad).
+    fn scroll_by(&mut self, d: f32, fine: bool) {
         let most = self.scroll_most();
         if let Some(l) = self.list.as_mut() {
-            l.scroll_to = (l.scroll_to + d).clamp(0.0, most);
-            if !self.anim_on {
-                self.last_tick = Instant::now();
-            }
+            l.wheeled = true;
+            l.scroll.turn(d, fine, most);
         }
         self.start_anim();
     }
@@ -2222,7 +2635,7 @@ impl Dock {
         if y < pw.y + LIST_TOP || y > pw.bottom() || x < pw.x + 8.0 || x > pw.right() - 14.0 {
             return None;
         }
-        let mut at = pw.y + LIST_TOP - l.scroll;
+        let mut at = pw.y + LIST_TOP - l.scroll.at(pw.h - LIST_TOP);
         for (i, row) in l.rows.iter().enumerate() {
             let h = row.height();
             if y >= at && y < at + h {
@@ -2233,17 +2646,19 @@ impl Dock {
         None
     }
 
-    /// The pointer moved over it (or drags its scroll bar).
-    fn list_point(&mut self, x: f32, y: f32) {
+    /// The pointer moved over it (or drags its scroll bar). True when that changed something to be seen.
+    fn list_point(&mut self, x: f32, y: f32) -> bool {
+        if self.list.is_none() {
+            return false;
+        }
         let (at, most, pw) = (self.list_spot(x, y), self.scroll_most(), self.panel_rect());
-        let Some(l) = self.list.as_mut().filter(|l| !l.closing) else { return };
+        let Some(l) = self.list.as_mut().filter(|l| !l.closing) else { return false };
         if let (Some(Spot::Bar(grab)), Some(b)) = (l.held, list_bar(pw, l)) {
             let (top, way) = (pw.y + LIST_TOP, pw.bottom() - LIST_END - (pw.y + LIST_TOP) - b.h);
-            l.scroll_to = ((y - grab - top) / way.max(1.0) * most).clamp(0.0, most);
-            l.scroll = l.scroll_to;
-            return;
+            l.scroll.jump(((y - grab - top) / way.max(1.0) * most).clamp(0.0, most));
+            return true;
         }
-        l.hot = at;
+        l.point(at)
     }
 
     /// Does what `at` is for: "Done", or a row (an app into the dock or out of it, a hidden one shown again).
@@ -2264,10 +2679,14 @@ impl Dock {
                         if matches!((l.rows.first(), l.rows.get(1)), (Some(ListRow::Head(_)), Some(ListRow::Head(_)))) {
                             l.rows.remove(0);
                         }
-                        l.hot = None;
+                        (l.hot, l.lit, l.down) = (None, None, None);
                         self.cfg.hide_apps.retain(|e| !e.eq_ignore_ascii_case(&exe));
                         crate::config::set_value("dock", "hide_apps", &items_value(&self.cfg.hide_apps));
-                        self.scroll_by(0.0);
+                        let most = self.scroll_most();
+                        if let Some(l) = self.list.as_mut() {
+                            l.scroll.fit(most);
+                        }
+                        self.start_anim();
                         if self.refresh_items() {
                             self.glide(gfx);
                         }
@@ -2307,12 +2726,15 @@ impl Dock {
         let row = rows[to];
         let y: f32 = if to == 0 { 0.0 } else { l.rows[..row].iter().map(|r| r.height()).sum() };
         let end: f32 = l.rows[..=row].iter().map(|r| r.height()).sum::<f32>() + LIST_END;
-        let (now, high) = (l.scroll_to, self.list_h - LIST_TOP);
+        let (now, high) = (l.scroll.to(), self.list_h - LIST_TOP);
         let want = if y < now { y } else { now.max(end - high) };
+        let most = self.scroll_most();
         if let Some(l) = self.list.as_mut() {
-            l.hot = Some(Spot::Row(row));
+            l.wheeled = false;
+            l.point(Some(Spot::Row(row)));
+            l.scroll.go(want, most);
         }
-        self.scroll_by(want - now);
+        self.start_anim();
     }
 
     fn toggle_pin(&mut self, gfx: &Gfx, name: String, path: String) {
@@ -2353,24 +2775,32 @@ impl Dock {
         let (base, mag, gap, _) = self.sizes();
         let (divider, _) = self.divider_flags();
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, self.engage);
-        hit(&lay, &self.cells, self.bar_rect(&lay), base, x, y)
+        hit(&lay, &self.cells, self.bar_rest(), base, x, y)
     }
 
     /// The bar as it is at rest (it keeps this size and place while the icons grow).
     fn bar_rest(&self) -> Rect {
-        let (base, mag, gap, _) = self.sizes();
-        let (divider, _) = self.divider_flags();
-        self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0))
+        let (base, _, gap, pad) = self.sizes();
+        let icons = self.cells.iter().filter(|c| c.is_some()).count();
+        let w = row_w(icons, self.cells.len(), base, gap) + 2.0 * end_pad(base);
+        let h = base + 2.0 * pad;
+        Rect::new((self.win_w - w) * 0.5, self.win_h - self.foot() - h, w, h)
     }
 
-    /// The bar as it is drawn: while icons are still closing up it stays wide enough to hold them all.
-    fn bar_now(&self) -> Rect {
+    /// The bar in its place, `half` wide to each side.
+    fn bar_of(&self, half: f32) -> Rect {
         let bar = self.bar_rest();
-        if self.hold > bar.w * 0.5 {
-            Rect::new(self.win_w * 0.5 - self.hold, bar.y, 2.0 * self.hold, bar.h)
-        } else {
-            bar
-        }
+        Rect::new(self.win_w * 0.5 - half, bar.y, 2.0 * half, bar.h)
+    }
+
+    /// The widest the bar is until the row has settled: where a click still belongs to the dock.
+    fn bar_room(&self) -> Rect {
+        self.bar_of(self.hold.max(self.bar_rest().w * 0.5))
+    }
+
+    /// The bar as it is drawn: p612: it grows and draws in together with its icons (it changed its size in one step).
+    fn bar_now(&self) -> Rect {
+        self.bar_of((self.bar_rest().w * 0.5 + self.wide.value).max(1.0))
     }
 
     /// The pointer at (x, y) is on the dock: on its bar (down to the edge of the screen) or on an icon grown out of it.
@@ -2413,13 +2843,8 @@ impl Dock {
         {
             return;
         }
-        let (base, mag, gap, _) = self.sizes();
-        let (divider, _) = self.divider_flags();
-        let engage = if self.drag.is_some() { 0.0 } else { self.engage };
-        let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, engage);
         // the glass edge is made for the resting bar (it never changes size now)
-        let _ = &lay;
-        let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
+        let bar = self.bar_rest();
         let sc = self.scale;
         let (wx, wy) = ((bar.x * sc).round() as i32, (bar.y * sc).round() as i32);
         let (bw, bh) = ((bar.w * sc).round() as i32, (bar.h * sc).round() as i32);
@@ -2479,62 +2904,95 @@ impl Dock {
         if self.win_px.2 == 0 || !self.shown || self.hide_t > 0.5 || !motion_on() {
             return (Vec::new(), 0.0);
         }
+        // (p612: as large as they are drawn now, and the divider too: nothing jumps when an app opens under the pointer)
         let (base, mag, gap, _) = self.sizes();
         let (divider, _) = self.divider_flags();
-        let lay = layout(&divider, self.win_w, base, mag, gap, 0.0, 0.0);
+        let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, self.engage);
         let at = self
             .cells
             .iter()
             .zip(&lay)
             .filter_map(|(c, l)| {
-                let it = self.items.get((*c)?)?;
+                let it = match c {
+                    Some(i) => self.items.get(*i)?.clone(),
+                    None => line_item(),
+                };
                 let off = self.glides.get(&it.key).map_or(0.0, |g| g.x.value);
-                Some((it.key.clone(), l.0 + l.1 * 0.5 - self.win_w * 0.5 + off, it.clone()))
+                Some((it.key.clone(), l.0 + l.1 * 0.5 - self.win_w * 0.5 + off, it))
             })
             .collect();
-        (at, (self.bar_rect(&lay).w * 0.5).max(self.hold))
+        (at, self.bar_now().w * 0.5)
     }
 
     /// The row changed (an app opened or closed, an icon was moved, added or taken away): every icon glides from where it
-    /// was (`before`, from `marks`) to its new place, a new one grows in, one that left shrinks away. The bar is wide enough
-    /// for both from the start, and only draws in once the icons have closed up, so nothing ever hangs over its end.
+    /// was (`before`, from `marks`) to its new place, a new one grows in, one that left shrinks away, and the bar grows or
+    /// draws in with them. The window is wide enough for both from the start, and only gets narrower once the icons have
+    /// closed up, so nothing is ever cut off.
     fn glide(&mut self, gfx: &Gfx) {
         let (old, half) = std::mem::take(&mut self.before);
         self.region_full = None;
-        self.hold = half;
-        self.place(gfx);
         if old.is_empty() {
+            self.hold = 0.0;
+            self.wide.snap(0.0);
+            self.place(gfx);
             self.glides.clear();
             self.gone.clear();
-            self.hold = 0.0;
+            self.dots.clear();
             return;
         }
+        self.load_icons();
+        self.hold = self.hold.max(half);
+        self.place(gfx);
         let (base, mag, gap, _) = self.sizes();
         let (divider, _) = self.divider_flags();
-        let lay = layout(&divider, self.win_w, base, mag, gap, 0.0, 0.0);
-        for (c, l) in self.cells.iter().zip(&lay) {
-            let Some(it) = c.and_then(|i| self.items.get(i)) else { continue };
-            let now = l.0 + l.1 * 0.5 - self.win_w * 0.5;
-            match old.iter().find(|o| o.0 == it.key) {
+        let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, self.engage);
+        // (every place of the new row: its key, where its middle is now, and half its width)
+        let now: Vec<(String, f32, f32)> = self
+            .cells
+            .iter()
+            .zip(&lay)
+            .filter_map(|(c, l)| {
+                let key = match c {
+                    Some(i) => self.items.get(*i)?.key.clone(),
+                    None => LINE.to_string(),
+                };
+                Some((key, l.0 + l.1 * 0.5 - self.win_w * 0.5, l.1 * 0.5))
+            })
+            .collect();
+        let was = |key: &str| old.iter().find(|o| o.0 == key).map(|o| o.1);
+        for (k, (key, at, _)) in now.iter().enumerate() {
+            match was(key) {
                 // (one still on its way keeps its speed and turns toward the new place)
-                Some(o) if (o.1 - now).abs() > 0.5 || self.glides.contains_key(&it.key) => {
-                    self.glides.entry(it.key.clone()).or_insert_with(|| Glide::new(0.0, 0.0, 1.0)).x.value = o.1 - now;
+                Some(o) if (o - at).abs() > 0.5 || self.glides.contains_key(key) => {
+                    self.glides.entry(key.clone()).or_insert_with(|| Glide::new(0.0, 0.0, 1.0)).x.value = o - at;
                 }
                 Some(_) => {}
                 None => {
-                    self.glides.insert(it.key.clone(), Glide::new(0.0, 0.0, 0.0));
+                    // (p612: a new one comes out of the gap that opens for it, beside its neighbour)
+                    let from = beside(now[..k].iter().rev().find_map(|n| Some((was(&n.0)?, n.2))), 1.0, gap)
+                        .or_else(|| beside(now[k + 1..].iter().find_map(|n| Some((was(&n.0)?, n.2))), -1.0, gap));
+                    self.glides.insert(key.clone(), Glide::new(from.unwrap_or(*at) - at, 0.0, 0.0));
                 }
             }
         }
-        for (key, at, it) in old {
-            if !self.items.iter().any(|i| i.key == key) {
-                self.glides.remove(&key);
-                let mut g = Glide::new(0.0, 0.0, 1.0);
-                g.s.set_target(0.0);
-                self.gone.push((it, at, g));
+        for (i, (key, at, it)) in old.iter().enumerate() {
+            let there = match key == LINE {
+                true => now.iter().any(|n| n.0 == LINE),
+                false => self.items.iter().any(|i| i.key == *key),
+            };
+            if !there {
+                self.glides.remove(key);
+                // (and one that left goes into the gap that closes)
+                let place = |o: &(String, f32, Item)| now.iter().find(|n| n.0 == o.0).map(|n| (n.1, n.2));
+                let to = beside(old[..i].iter().rev().find_map(place), 1.0, gap)
+                    .or_else(|| beside(old[i + 1..].iter().find_map(place), -1.0, gap));
+                self.gone.push((it.clone(), *at, Glide::leaving(to.unwrap_or(*at) - at)));
             }
         }
-        if half <= self.bar_rect(&lay).w * 0.5 + 0.5 {
+        let rest = self.bar_rest().w * 0.5;
+        self.wide.value = half - rest;
+        self.wide.set_target(0.0);
+        if self.hold <= rest + 0.5 {
             self.hold = 0.0;
         }
         self.start_anim();
@@ -2544,30 +3002,65 @@ impl Dock {
     /// glide on.
     fn step(&mut self, gfx: &Gfx) {
         // ease by elapsed time so the speed is the same whatever the screen's rhythm
-        let now = Instant::now();
+        let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.066);
         self.last_tick = now;
-        let ease = |k: f32| 1.0 - (1.0 - k).powf(dt * 60.0);
-        self.mx += (self.mx_to - self.mx) * ease(0.5);
-        self.engage += (self.engage_to - self.engage) * ease(0.22);
+        // the icons grow and sink on a spring; once the pointer is on the row they follow it exactly
+        // (p612: they ran after it, always a little behind)
+        if self.engage_s.target != self.engage_to {
+            let pace = if self.engage_to > 0.5 { LENS_IN } else { motion::LEAVE };
+            self.engage_s.set_params(pace.0, pace.1);
+            self.engage_s.set_target(self.engage_to);
+        }
         // (animations off in Windows: everything is in its place at once)
-        let dt = if self.motion { dt } else { 10.0 };
         if !self.motion {
-            (self.mx, self.engage) = (self.mx_to, self.engage_to);
+            for s in [
+                &mut self.engage_s,
+                &mut self.lag,
+                &mut self.wide,
+                &mut self.lift,
+                &mut self.out_s,
+                &mut self.press_s,
+                &mut self.tip_s,
+                &mut self.tip_x,
+                &mut self.tip_w,
+                &mut self.menu_s,
+                &mut self.list_s,
+            ] {
+                s.finish();
+            }
             self.hide_s.snap(self.hide_to);
             self.glides.clear();
             self.gone.clear();
-            for s in [&mut self.lift, &mut self.press_s, &mut self.tip_s, &mut self.menu_s, &mut self.list_s] {
-                s.snap(s.target);
-            }
+            self.dots.clear();
             if let Some(m) = self.dmenu.as_mut() {
-                m.glow.snap(m.glow.target);
+                m.glow.finish();
+            }
+            if let Some(l) = self.list.as_mut() {
+                l.glow.finish();
+                l.press.finish();
             }
         }
+        for s in [
+            &mut self.engage_s,
+            &mut self.lag,
+            &mut self.wide,
+            &mut self.lift,
+            &mut self.out_s,
+            &mut self.press_s,
+            &mut self.tip_s,
+            &mut self.tip_x,
+            &mut self.tip_w,
+            &mut self.menu_s,
+            &mut self.list_s,
+        ] {
+            s.step(dt);
+        }
+        self.engage = self.engage_s.value.clamp(0.0, 1.0);
+        self.mx = self.mx_to + self.lag.value;
         if self.hide_t != self.hide_to || self.hide_s.velocity != 0.0 {
             // a spring that never overshoots: it starts gently, and turned round on its way it slows down first
             if self.hide_s.target != self.hide_to {
-                self.hide_s.set_params(if self.hide_to > 0.5 { HIDE_AWAY } else { HIDE_BACK }, 1.0);
                 self.hide_s.set_target(self.hide_to);
             }
             self.hide_s.step(dt);
@@ -2577,22 +3070,26 @@ impl Dock {
                 self.set_region(self.engage_to > 0.0);
             }
         }
-        let lifting = self.lift.step(dt)
-            | self.press_s.step(dt)
-            | self.tip_s.step(dt)
-            | self.menu_s.step(dt)
-            | self.list_s.step(dt)
-            | self.dmenu.as_mut().is_some_and(|m| m.glow.step(dt));
-        // (the list glides to where it was scrolled)
-        let mut gliding = false;
+        if let Some(m) = self.dmenu.as_mut() {
+            m.glow.step(dt);
+        }
+        // (the list glides to where it was scrolled; the row that comes under a pointer lying still is lit)
+        let mut turned = false;
         if let Some(l) = self.list.as_mut() {
-            let left = l.scroll_to - l.scroll;
-            l.scroll = if left.abs() < 0.3 { l.scroll_to } else { l.scroll_to - left * (-dt / 0.06).exp() };
-            gliding = l.scroll != l.scroll_to;
+            l.glow.step(dt);
+            l.press.step(dt);
+            turned = l.scroll.step(dt) && l.wheeled && l.held.is_none();
+        }
+        if turned {
+            let at = self.list_spot(self.px, self.my);
+            if let Some(l) = self.list.as_mut() {
+                l.point(at);
+            }
         }
         if self.menu_s.value < 0.01 && self.dmenu.as_ref().is_some_and(|m| m.closing) {
             // faded out: the window is as small as before
             self.dmenu = None;
+            self.menu_s.snap(0.0);
             self.region_full = None;
             self.place(gfx);
             if self.cfg.auto_hide {
@@ -2602,36 +3099,58 @@ impl Dock {
             }
         }
         if self.list_s.value < 0.01 && self.list.as_ref().is_some_and(|l| l.closing) {
+            self.list_s.snap(0.0);
             self.drop_list(gfx);
         }
-        self.glides.retain(|_, g| g.step(dt));
-        self.gone.retain_mut(|(_, _, g)| g.step(dt) && g.s.value > 0.01);
+        self.glides.retain(|_, g| {
+            g.step(dt);
+            !(at_rest(&g.x) && at_rest(&g.y) && at_rest(&g.s))
+        });
+        self.gone.retain_mut(|(_, _, g)| {
+            g.step(dt);
+            g.s.value > 0.02
+        });
+        self.dots.retain(|_, d| {
+            d.step(dt);
+            !at_rest(d)
+        });
+        let items = &self.items;
+        let starts = start_step(dt, |key| items.iter().any(|it| it.key == key && it.hwnd != 0));
         if (self.hold > 0.0 || (self.roomy && self.drag.is_none()))
+            && self.wide.value.abs() < 0.5
             && self.gone.iter().all(|g| g.2.near())
             && self.glides.values().all(|g| g.near())
         {
-            // everything has closed up: now the bar draws in
+            // everything has closed up: now the window draws in
             self.hold = 0.0;
             self.roomy = self.drag.is_some();
             self.region_full = None;
             self.place(gfx);
         }
-        if (self.mx - self.mx_to).abs() < 0.15 {
-            self.mx = self.mx_to;
-        }
-        if (self.engage - self.engage_to).abs() < 0.004 {
-            self.engage = self.engage_to;
-        }
         self.draw(gfx);
-        if self.mx == self.mx_to
-            && self.engage == self.engage_to
+        // (looked at after drawing: nothing is drawn once more when everything already rests)
+        let calm = [
+            &self.engage_s,
+            &self.lag,
+            &self.wide,
+            &self.lift,
+            &self.out_s,
+            &self.press_s,
+            &self.tip_s,
+            &self.tip_x,
+            &self.tip_w,
+            &self.menu_s,
+            &self.list_s,
+        ];
+        if calm.into_iter().all(at_rest)
+            && self.engage_s.target == self.engage_to
             && self.hide_t == self.hide_to
             && self.glides.is_empty()
             && self.gone.is_empty()
-            && !lifting
-            && !gliding
-            && self.tip_s.value == self.tip_s.target
-            && !bouncing()
+            && self.dots.is_empty()
+            && self.dmenu.as_ref().is_none_or(|m| at_rest(&m.glow))
+            && self.list.as_ref().is_none_or(|l| l.scroll.rests() && at_rest(&l.glow) && at_rest(&l.press) && !l.more)
+            && !starts
         {
             self.anim_on = false;
             if let Some(p) = &self.pacer {
@@ -2649,8 +3168,62 @@ impl Dock {
         }
     }
 
-    fn activate(&mut self, i: usize) {
-        let Some(it) = self.items.get(i) else { return };
+    /// p612: the wheel turned by `d` notches over icon `i`: that app's next window comes to the front (rolled down), or the
+    /// one before (rolled up); the name over the icon says which. An app that is not in front comes there first. Minimized
+    /// windows stay where they are, unless the app has no other.
+    fn wheel_windows(&mut self, i: usize, d: f32) {
+        let now = Instant::now();
+        let since = |t: Option<Instant>| t.map_or(u128::MAX, |t| now.duration_since(t).as_millis());
+        if since(self.wheel.1) > 400 {
+            self.wheel.0 = 0.0;
+        }
+        self.wheel.0 += d;
+        self.wheel.1 = Some(now);
+        if self.wheel.0.abs() < 0.99 {
+            return;
+        }
+        // (one window a notch, and a flick of a touchpad does not race through all of them)
+        let by = if self.wheel.0 < 0.0 { 1 } else { -1 };
+        self.wheel.0 = 0.0;
+        if since(self.wheel.2) < 130 {
+            return;
+        }
+        let Some((key, exe)) = self.items.get(i).filter(|it| it.hwnd != 0).map(|it| (it.key.clone(), it.exe.clone()))
+        else {
+            return;
+        };
+        let all = windows_of(&exe);
+        let up: Vec<isize> =
+            all.iter().copied().filter(|h| !unsafe { IsIconic(HWND(*h as *mut _)) }.as_bool()).collect();
+        let front = unsafe { GetForegroundWindow() }.0 as isize;
+        let to = match (next_window(&up, front, by), all.first()) {
+            (Some(h), _) => h,
+            (None, Some(h)) if up.is_empty() => *h,
+            _ => return,
+        };
+        self.wheel.2 = Some(now);
+        if !crate::genie::restore(to) {
+            sys::activate_window(to);
+        }
+        let words = title_of(to);
+        if self.tip_key == key && !words.is_empty() {
+            self.tip_words = Some(words);
+        }
+        self.start_anim();
+    }
+
+    fn activate(&mut self, gfx: &Gfx, i: usize) {
+        let Some(mut it) = self.items.get(i).cloned() else { return };
+        // p612: (its window was closed since the last look: a click did nothing then)
+        if it.hwnd != 0 && !unsafe { IsWindow(Some(HWND(it.hwnd as *mut _))) }.as_bool() {
+            if self.refresh_items() {
+                self.glide(gfx);
+            }
+            match self.items.iter().find(|n| n.key == it.key) {
+                Some(n) => it = n.clone(),
+                None => return,
+            }
+        }
         // p561: Siri's icon opens the Siri window (outside the app's borrow)
         if it.path.eq_ignore_ascii_case("siri:") {
             MENU_JOB.with(|j| *j.borrow_mut() = Some((12, None, String::new())));
@@ -2670,9 +3243,9 @@ impl Dock {
             }
         } else {
             sys::shell_open(&it.path);
-            // the icon hops until the app's window is there (as on a Mac)
+            // the icon rises and stays up until the app's window is there (p612: it hopped, as on a Mac)
             if motion_on() {
-                bounce_start(&it.key);
+                start_begin(&it.key, it.exe.is_empty());
             }
             // look again soon, the new window should show its dot
             unsafe {
@@ -2704,6 +3277,30 @@ impl Drop for Dock {
     }
 }
 
+/// It is where it should be and stands still.
+fn at_rest(s: &Spring) -> bool {
+    s.value == s.target && s.velocity == 0.0
+}
+
+/// p612: where the gap beside a neighbour begins, whose middle is at `n.0` and which is `n.1` wide to each side: on its right
+/// (`side` 1) or its left (-1).
+fn beside(n: Option<(f32, f32)>, side: f32, gap: f32) -> Option<f32> {
+    n.map(|(at, half)| at + side * (half + gap * 0.5))
+}
+
+/// p612: the window to go to from the one in front, `by` further (1) or back (-1), round the ends. `up`: the app's windows,
+/// the topmost first; when none of them is in front, that one. None: there is no other.
+fn next_window(up: &[isize], front: isize, by: isize) -> Option<isize> {
+    // (always the same round, whichever of them has just come to the front)
+    let mut round = up.to_vec();
+    round.sort_unstable();
+    let to = match round.iter().position(|h| *h == front) {
+        Some(at) => round[(at as isize + by).rem_euclid(round.len() as isize) as usize],
+        None => *up.first()?,
+    };
+    (to != front).then_some(to)
+}
+
 /// The room under the last row of the list of apps, so it clears the round corners.
 const LIST_END: f32 = 12.0;
 
@@ -2721,7 +3318,7 @@ fn list_bar(pw: Rect, l: &AppList) -> Option<Rect> {
     }
     let way = high - LIST_END;
     let h = (way * high / all).max(28.0);
-    let y = pw.y + LIST_TOP + (way - h) * (l.scroll / (all - high)).clamp(0.0, 1.0);
+    let y = pw.y + LIST_TOP + (way - h) * (l.scroll.at(high) / (all - high)).clamp(0.0, 1.0);
     Some(Rect::new(pw.right() - 10.0, y, 5.0, h))
 }
 
@@ -2731,20 +3328,24 @@ fn draw_list(p: &mut Painter, pw: Rect, l: &AppList, icons: &HashMap<String, Opt
     p.text(LIST_NAME, Rect::new(pw.x + 18.0, pw.y + 12.0, pw.w - 110.0, 30.0), &TextStyle::new(15.0, white).semibold());
     // (a button darkens while it is held, as the icons of the dock do, and lights up a little under the pointer)
     let shade = |p: &Painter, r: Rect, rad: f32, at: Spot| {
-        if l.held == Some(at) && l.hot == Some(at) {
-            p.fill_rounded(r, rad, Color::black(0.18));
+        let k = l.deep(at);
+        if k > 0.01 {
+            p.fill_rounded(r, rad, Color::black(0.18 * k));
         }
     };
     let done = list_done(pw);
-    p.fill_rounded(done, 14.0, Color::white(if l.hot == Some(Spot::Done) { 1.0 } else { 0.90 }));
+    // (p612: and gives a little, as every button of the app)
+    let was = p.push_scale(motion::press_scale(done.w, l.deep(Spot::Done)), done.cx(), done.cy());
+    p.fill_rounded(done, 14.0, Color::white(0.90 + 0.10 * l.light(Spot::Done)));
     shade(p, done, 14.0, Spot::Done);
     p.text("Done", done, &TextStyle::new(13.0, Color::rgba(0.08, 0.08, 0.10, 1.0)).semibold().center());
+    p.pop_local(was);
     let view = Rect::new(pw.x, pw.y + LIST_TOP, pw.w, pw.h - LIST_TOP);
     let round = p.push_round_clip(Rect::new(pw.x, view.y - look::RAD, pw.w, view.h + look::RAD), look::RAD);
     p.push_clip(view);
     let seen = p.alpha;
     let small = TextStyle::new(12.0, white).semibold();
-    let mut y = view.y - l.scroll;
+    let mut y = view.y - l.scroll.at(view.h);
     for (i, row) in l.rows.iter().enumerate() {
         let h = row.height();
         let r = Rect::new(pw.x + 8.0, y + 1.0, pw.w - 22.0, h - 2.0);
@@ -2768,8 +3369,9 @@ fn draw_list(p: &mut Painter, pw: Rect, l: &AppList, icons: &HashMap<String, Opt
                 (it, if on { "Remove" } else { "Add" })
             }
         };
-        if l.hot == Some(Spot::Row(i)) {
-            look::lit(p, r, 1.0, false);
+        let light = l.light(Spot::Row(i));
+        if light > 0.01 {
+            look::lit(p, r, light, false);
         }
         shade(p, r, look::RAD_ROW, Spot::Row(i));
         let ir = Rect::new(r.x + 8.0, r.y + (r.h - 26.0) * 0.5, 26.0, 26.0);
@@ -2799,11 +3401,49 @@ fn draw_list(p: &mut Painter, pw: Rect, l: &AppList, icons: &HashMap<String, Opt
     }
 }
 
-/// `r` with `k` (0 - 1) of an icon there: it grows from half its size, round its own middle (past 1: one just let go of,
-/// still a little larger).
+/// `r` with `k` (0 - 1) of an icon there, round its own middle (past 1: one just let go of, still larger).
+/// (p612: it grows from nothing, as the gap for it opens: from half its size it lay over the icon beside it at first)
 fn grown(r: Rect, k: f32) -> Rect {
-    let s = r.w * (0.5 + 0.5 * k.clamp(0.0, 1.5));
+    let s = r.w * k.clamp(0.0, 3.0);
     Rect::centered(r.cx(), r.cy(), s, s)
+}
+
+/// How see-through an icon in the hand is.
+const IN_HAND: f32 = 0.14;
+
+/// The words of an icon's name, and how wide its pill is.
+fn name_style() -> TextStyle {
+    TextStyle::new(13.0, Color::white(0.96)).semibold().center()
+}
+
+fn name_w(p: &mut Painter, text: &str) -> f32 {
+    p.measure(text, &name_style()).0 + 22.0
+}
+
+/// A name over an icon whose top is at `at` (its middle, its top): `wide` is the width its words need and the one its pill
+/// has now, `seen` (0 - 1) how much of it is there.
+fn draw_name(p: &mut Painter, win_w: f32, at: (f32, f32), wide: (f32, f32), text: &str, seen: f32) {
+    let (w, h) = (wide.1.max(26.0), 26.0);
+    let was = p.alpha;
+    p.alpha = was * seen;
+    let x = (at.0 - w * 0.5).clamp(4.0, (win_w - w - 4.0).max(4.0));
+    let pill = Rect::new(x, (at.1 - h - 8.0).max(2.0), w, h);
+    let words = Rect::centered(pill.cx(), pill.cy(), wide.0, h);
+    // (dark with white words on any screen)
+    crate::gfx::raw(|| {
+        p.fill_rounded(pill, h * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
+        thin_rims(|| crate::menubar::cc_rim(p, pill, h * 0.5));
+        // (its pill still on the way to the width of a longer name: what is over its end does not show yet)
+        let tight = w < wide.0 - 0.5;
+        if tight {
+            p.push_clip(pill);
+        }
+        p.text(text, words, &name_style());
+        if tight {
+            p.pop_clip();
+        }
+    });
+    p.alpha = was;
 }
 
 /// An app's icon in `r`, in the look that is set (glass, clear or its own), `seen` (0 - 1) of it; its first letter when
@@ -2883,14 +3523,23 @@ fn draw_shade(p: &mut Painter, cfg: &DockCfg, img: Option<&ImageData>, r: Rect, 
 
 // -- layout --------------------------------------------------------------------------------------------
 
+/// An icon that is raised while its app starts (p612: it hopped; now it rises once, softly, and stays up until the app is
+/// there): its key, when it began, how high it is, and whether nothing tells which window is its app's (a shortcut, a Store
+/// app, a folder: it then comes down as soon as some window comes to the front).
+struct Start {
+    key: String,
+    since: Instant,
+    up: Spring,
+    blind: bool,
+}
+
 thread_local! {
-    /// BOUNCE: the icon that hops while its app starts: its key, when the hopping began, and the hop after which it
-    /// stops (set once the app's window is there).
-    static BOUNCE: std::cell::RefCell<Option<(String, Instant, Option<u32>)>> = const { std::cell::RefCell::new(None) };
+    /// The icons whose apps are starting now. (Several at once.)
+    static STARTS: std::cell::RefCell<Vec<Start>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 thread_local! {
-    /// Where each app's icon was drawn last (its path, lowercase): the middle (window pixels) and the size, for the
-    /// genie effect to pour a window into.
+    /// Where each app's icon was drawn last (by its key, which begins with its path in lowercase): the middle (window
+    /// pixels) and the size, for the genie effect to pour a window into.
     static SPOTS: std::cell::RefCell<HashMap<String, (f32, f32, f32)>> = std::cell::RefCell::new(HashMap::new());
 }
 
@@ -2900,13 +3549,15 @@ pub(crate) fn spot_for(exe: &str) -> Option<(f32, f32, f32)> {
     if exe.is_empty() {
         return None;
     }
-    let exe = exe.to_lowercase();
-    let name = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_string();
+    let exe = exe.to_ascii_lowercase();
+    fn file(p: &str) -> &str {
+        p.rsplit(['\\', '/']).next().unwrap_or(p)
+    }
     let (x, y, s) = SPOTS.with(|m| {
         let m = m.borrow();
-        m.get(&exe)
-            .copied()
-            .or_else(|| m.iter().find(|(k, _)| k.rsplit(['\\', '/']).next() == Some(name.as_str())).map(|(_, v)| *v))
+        let find =
+            |same: &dyn Fn(&str) -> bool| m.iter().find(|(k, _)| same(k.split('|').next().unwrap_or(""))).map(|e| *e.1);
+        find(&|p| p == exe).or_else(|| find(&|p| file(p) == file(&exe)))
     })?;
     let h = DOCK_HWND.load(Ordering::Relaxed);
     if h == 0 {
@@ -2917,54 +3568,69 @@ pub(crate) fn spot_for(exe: &str) -> Option<(f32, f32, f32)> {
     Some((wr.left as f32 + x, wr.top as f32 + y, s))
 }
 
-/// One hop, in seconds, and the longest an icon hops for an app that never shows a window.
-const HOP: f32 = 0.62;
-const HOP_MAX: f32 = 8.0;
+/// How long an icon stays up at most, for an app that never shows a window (seconds), and how high (of its size).
+const START_MOST: f32 = 8.0;
+const START_UP: f32 = 0.18;
 
-fn bounce_start(key: &str) {
-    BOUNCE.with(|b| *b.borrow_mut() = Some((key.to_string(), Instant::now(), None)));
-}
-
-/// The icon with `key` is hopping.
-fn hopping(key: &str) -> bool {
-    BOUNCE.with(|b| b.borrow().as_ref().is_some_and(|b| b.0 == key))
-}
-
-/// Some icon is hopping (one whose icon is not drawn any more, taken off the dock or hidden, stops in time too).
-fn bouncing() -> bool {
-    BOUNCE.with(|b| {
+fn start_begin(key: &str, blind: bool) {
+    STARTS.with(|b| {
         let mut b = b.borrow_mut();
-        if b.as_ref().is_some_and(|b| b.1.elapsed().as_secs_f32() > HOP_MAX + 0.5) {
-            *b = None;
+        let i = b.iter().position(|h| h.key == key).unwrap_or_else(|| {
+            let up = Spring::unit(0.0, motion::SMOOTH.0, motion::SMOOTH.1);
+            b.push(Start { key: key.to_string(), since: Instant::now(), up, blind });
+            b.len() - 1
+        });
+        (b[i].since, b[i].blind) = (Instant::now(), blind);
+        b[i].up.set_target(1.0);
+    });
+}
+
+/// The app of the icon with `key` is starting.
+fn starting(key: &str) -> bool {
+    STARTS.with(|b| b.borrow().iter().any(|h| h.key == key))
+}
+
+/// Some icon is raised, or on its way.
+fn starting_any() -> bool {
+    STARTS.with(|b| !b.borrow().is_empty())
+}
+
+/// p612: a window came to the front: the icons that wait for one they cannot know come down. True when there are any.
+fn start_seen() -> bool {
+    STARTS.with(|b| {
+        let mut any = false;
+        for h in b.borrow_mut().iter_mut().filter(|h| h.blind) {
+            h.up.set_target(0.0);
+            any = true;
         }
-        b.is_some()
+        any
     })
 }
 
-/// How high the icon with `key` is lifted right now (0 - 1 of a hop); the hopping ends once the app's window is there
-/// and the hop in the air has landed.
-fn bounce_lift(key: &str, has_window: bool) -> f32 {
-    BOUNCE.with(|b| {
+/// One tick of `dt` seconds for the raised icons (`has`: the app with this key has a window now). True while one moves.
+fn start_step(dt: f32, has: impl Fn(&str) -> bool) -> bool {
+    STARTS.with(|b| {
         let mut b = b.borrow_mut();
-        let (done, lift) = match b.as_mut() {
-            Some((k, t0, stop)) if k.as_str() == key => {
-                let t = t0.elapsed().as_secs_f32();
-                let n = (t / HOP) as u32;
-                if has_window && stop.is_none() {
-                    *stop = Some(n + 1);
-                }
-                let p = (t / HOP).fract();
-                // up quickly, a soft stop at the top, down again: a parabola
-                (stop.is_some_and(|s| n >= s) || t > HOP_MAX, 4.0 * p * (1.0 - p))
+        let mut moves = false;
+        for h in b.iter_mut() {
+            if h.up.target > 0.0 && (h.since.elapsed().as_secs_f32() > START_MOST || has(&h.key)) {
+                h.up.set_target(0.0);
             }
-            _ => return 0.0,
-        };
-        if done {
-            *b = None;
-            return 0.0;
+            moves |= h.up.step(dt);
         }
-        lift
+        b.retain(|h| h.up.target > 0.0 || h.up.value > 0.0);
+        moves
     })
+}
+
+/// How high the icon with `key` is raised now (0 - 1).
+fn start_lift(key: &str) -> f32 {
+    STARTS.with(|b| b.borrow().iter().find(|h| h.key == key).map_or(0.0, |h| h.up.value))
+}
+
+/// How wide a row of `cells` cells is, `icons` of them icons of size `base` and the others dividers, `gap` between them.
+fn row_w(icons: usize, cells: usize, base: f32, gap: f32) -> f32 {
+    icons as f32 * base + (cells - icons) as f32 * 2.0 + gap * cells.saturating_sub(1) as f32
 }
 
 /// The room between the first (or last) icon and the end of the bar, for icons of size `base`.
@@ -3704,6 +4370,27 @@ fn running_apps(hide: &[String]) -> Vec<(String, isize)> {
     out
 }
 
+/// p612: every window of the app with this exe (one that runs several times: of all of them), topmost first.
+fn windows_of(exe: &str) -> Vec<isize> {
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        if is_app_window(h) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            (*(lp.0 as *mut Vec<(isize, u32)>)).push((h.0 as isize, pid));
+        }
+        true.into()
+    }
+    let mut wins: Vec<(isize, u32)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut wins as *mut _ as isize));
+    }
+    EXE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        wins.retain(|w| c.entry(w.1).or_insert_with(|| exe_of(w.1)).eq_ignore_ascii_case(exe));
+    });
+    wins.into_iter().map(|w| w.0).collect()
+}
+
 pub(crate) unsafe fn is_app_window(h: HWND) -> bool {
     if !IsWindowVisible(h).as_bool() {
         return false;
@@ -4010,5 +4697,70 @@ extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     match r {
         Ok(Some(v)) => v,
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_is_as_wide_as_its_row() {
+        for row in [vec![], vec![false], vec![false, false, true, false], vec![false; 9]] {
+            let lay = layout(&row, 900.0, 56.0, 1.6, 11.0, 300.0, 0.0);
+            let w = row_w(row.iter().filter(|d| !**d).count(), row.len(), 56.0, 11.0);
+            let (a, b) = (lay.first().map_or(450.0, |l| l.0), lay.last().map_or(450.0, |l| l.0 + l.1));
+            assert!((b - a - w).abs() < 0.01 && (a - (900.0 - w) * 0.5).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn a_starting_icon_rises_once_and_comes_down() {
+        start_begin("a|", false);
+        let mut last = 0.0f32;
+        while start_step(1.0 / 60.0, |_| false) {
+            let up = start_lift("a|");
+            assert!(up >= last && up <= 1.0, "it goes up and no further: {up}");
+            last = up;
+        }
+        assert!(last == 1.0 && starting_any(), "it stays up, with nothing moving");
+        while start_step(1.0 / 60.0, |k| k == "a|") {
+            let up = start_lift("a|");
+            assert!(up <= last && up >= 0.0);
+            last = up;
+        }
+        assert!(!starting_any() && !starting("a|"));
+        // (one whose app cannot be known comes down with the next window)
+        start_begin("b|", true);
+        assert!(start_seen());
+        while start_step(1.0 / 60.0, |_| false) {}
+        assert!(!starting_any());
+    }
+
+    #[test]
+    fn an_icon_let_go_lands_without_running_past() {
+        for (off, v) in [(120.0, -5000.0), (-120.0, 5000.0), (80.0, 2500.0), (0.0, 700.0)] {
+            let mut g = Glide::dropped(off, 0.0, 1.0, (v, 0.0));
+            let (mut past, mut n) = (0.0f32, 0);
+            while !at_rest(&g.x) {
+                g.step(1.0 / 60.0);
+                past = past.max(-g.x.value * off.signum());
+                n += 1;
+                assert!(n < 120);
+            }
+            assert!(off == 0.0 || past <= 0.0, "{off} {v}: {past}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_goes_round_the_windows() {
+        let up = [30, 10, 20];
+        // (from another app: the topmost one first)
+        assert_eq!(next_window(&up, 5, 1), Some(30));
+        assert_eq!(next_window(&up, 10, 1), Some(20));
+        assert_eq!(next_window(&up, 30, 1), Some(10));
+        assert_eq!(next_window(&up, 10, -1), Some(30));
+        assert_eq!(next_window(&[7], 7, 1), None);
+        assert_eq!(next_window(&[], 7, 1), None);
     }
 }

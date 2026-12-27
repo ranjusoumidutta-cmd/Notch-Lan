@@ -326,3 +326,15 @@ macro_rules! log {
 
 /// English weekday names, Sunday first (index = `SYSTEMTIME::wDayOfWeek`).
 pub const WEEKDAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// How long nobody has touched the keyboard or the pointer (ms; 0 if Windows does not say).
+pub fn quiet_ms() -> u32 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if !GetLastInputInfo(&mut li).as_bool() {
+            return 0;
+        }
+        windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime)
+    }
+}

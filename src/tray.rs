@@ -12,6 +12,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::gfx::Icon;
+use crate::popmenu::Item;
 use crate::util::wide;
 use crate::window::{with_app, WM_APP_TRAY};
 
@@ -147,8 +149,8 @@ fn build(s: &MenuState) -> HMENU {
         let _ = AppendMenuW(menu, MF_POPUP, modules.0 as usize, PCWSTR(mt.as_ptr()));
 
         let mons = CreatePopupMenu().unwrap_or_default();
-        append(mons, CMD_MON_PRIMARY, "Primary monitor", s.monitor == "primary");
-        append(mons, CMD_MON_ACTIVE, "Follow active window", s.monitor == "active");
+        append(mons, CMD_MON_PRIMARY, "Primary Display", s.monitor == "primary");
+        append(mons, CMD_MON_ACTIVE, "Follow Active Window", s.monitor == "active");
         separator(mons);
         for i in 0..s.monitor_count {
             append(mons, CMD_MON_BASE + i as u32, &format!("Monitor {}", i + 1), s.monitor == (i + 1).to_string());
@@ -163,17 +165,72 @@ fn build(s: &MenuState) -> HMENU {
         append(menu, CMD_AUTOSTART, "Start with Windows", s.autostart);
         separator(menu);
         append(menu, CMD_SETTINGS, "Settings\u{2026}", false);
-        append(menu, CMD_OPEN_FOLDER, "Open settings folder", false);
-        append(menu, CMD_RELOAD, "Reload settings", false);
+        append(menu, CMD_OPEN_FOLDER, "Open Settings Folder", false);
+        append(menu, CMD_RELOAD, "Reload Settings", false);
         separator(menu);
         append(menu, CMD_QUIT, "Quit", false);
         menu
     }
 }
 
+/// p612: the same menu for the app's own glass one, in Apple's order and wording.
+fn rows(s: &MenuState) -> Vec<Item> {
+    let modules = s.modules.iter().enumerate().map(|(i, (name, on))| Item::tick(CMD_MODULE_BASE + i as u32, name, *on));
+    let mut screens = vec![
+        Item::tick(CMD_MON_PRIMARY, "Primary Display", s.monitor == "primary"),
+        Item::tick(CMD_MON_ACTIVE, "Follow Active Window", s.monitor == "active"),
+        Item::gap(),
+    ];
+    screens.extend(
+        (0..s.monitor_count).map(|i| {
+            Item::tick(CMD_MON_BASE + i as u32, &format!("Display {}", i + 1), s.monitor == (i + 1).to_string())
+        }),
+    );
+    vec![
+        if s.expanded {
+            Item::row(CMD_TOGGLE, "Close Notch", Icon::Minus)
+        } else {
+            Item::row(CMD_TOGGLE, "Open Notch", Icon::Plus)
+        },
+        Item::row(CMD_AI, "Ask AI\u{2026}", Icon::Sparkle),
+        Item::row(CMD_TIMER, "Timer", Icon::Timer),
+        Item::tick(CMD_HIDE, "Hide Notch", s.user_hidden),
+        Item::gap(),
+        Item::sub("Pages", Icon::Grid, modules.collect()),
+        Item::sub("Show On", Icon::Control, screens),
+        Item::gap(),
+        Item::tick(CMD_HOVER, "Open on Hover", s.hover),
+        Item::tick(CMD_BLUR, "Glass Blur", s.blur),
+        Item::tick(CMD_FULLSCREEN, "Hide in Full Screen", s.hide_fullscreen),
+        Item::tick(CMD_ISLAND, "Dynamic Island", s.island),
+        Item::tick(CMD_AUTOSTART, "Open at Login", s.autostart),
+        Item::gap(),
+        Item::row(CMD_SETTINGS, "Settings\u{2026}", Icon::Settings),
+        Item::row(CMD_OPEN_FOLDER, "Open Settings Folder", Icon::Folder),
+        Item::row(CMD_RELOAD, "Reload Settings", Icon::Refresh),
+        Item::gap(),
+        Item::row(CMD_QUIT, "Quit Dynamic Notch", Icon::Close),
+    ]
+}
+
 /// Show the context menu at the cursor. Must be called outside the app borrow.
 pub fn show_menu(hwnd: HWND) {
     let Some(state) = with_app(|a| a.menu_state()) else { return };
+    // p612: the app's own glass menu; Windows' plain one only if that cannot be shown
+    if let Some(cmd) = crate::popmenu::track(rows(&state)) {
+        if cmd == CMD_QUIT {
+            crate::popmenu::clear();
+        }
+        if cmd != 0 {
+            with_app(|a| {
+                // ("Close Notch" for a notch that has closed by itself meanwhile must not open it again)
+                if cmd != CMD_TOGGLE || a.menu_state().expanded == state.expanded {
+                    a.on_menu(cmd);
+                }
+            });
+        }
+        return;
+    }
     let menu = build(&state);
     unsafe {
         let mut pt = POINT::default();

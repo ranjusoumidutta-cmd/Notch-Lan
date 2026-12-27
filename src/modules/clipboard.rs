@@ -70,6 +70,8 @@ pub struct Clipboard {
     retry: u8,
     /// What Clear took away, for a moment.
     undo: super::Undo<Item>,
+    /// p612: where the cards are: a copied one moves to the front, the others make room.
+    rows: super::widgets::Rows,
 }
 
 impl Clipboard {
@@ -83,6 +85,7 @@ impl Clipboard {
             filter: 0,
             retry: 0,
             undo: super::Undo::new(),
+            rows: Default::default(),
         }
     }
 
@@ -324,8 +327,13 @@ impl Module for Clipboard {
         ui.ticks(Rect::new(clear.x - 10.0 - 72.0, head.cy() - 5.0, 72.0, 10.0), fill, Color::white(0.85));
         let mut peeks = Vec::new();
         let mut copy_idx = None;
+        let items = &self.items;
+        self.rows.place(ui, items.len().min(MAX_ROWS), ROW_H + 4.0, |i| items[i].id);
+        let base = ui.p.alpha;
         for (i, it) in self.items.iter().take(MAX_ROWS).enumerate() {
-            let row = Rect::new(body.x, body.y + i as f32 * (ROW_H + 4.0), body.w, ROW_H);
+            let (at, shows) = self.rows.at(i);
+            ui.p.alpha = base * shows;
+            let row = Rect::new(body.x, body.y + at, body.w, ROW_H);
             let copyable = !matches!(it.kind, Kind::Image { .. });
             let hover = copyable && ui.hovered(row);
             ui.row_bg(row, hover, None);
@@ -355,6 +363,7 @@ impl Module for Clipboard {
                 copy_idx = Some(i);
             }
         }
+        ui.p.alpha = base;
         if let Some(i) = copy_idx {
             self.copy_back(i, &mut peeks);
         }
@@ -422,20 +431,26 @@ impl Clipboard {
         let off = crate::alcove::scroll_x(ui, body, content_w, "clip-scroll");
         let mut peeks = Vec::new();
         let mut copy_idx = None;
+        let items = &self.items;
+        self.rows.place(ui, visible.len(), card_w + gap, |j| items[visible[j]].id);
+        let base = ui.p.alpha;
         ui.p.push_clip(body);
         for (j, &i) in visible.iter().enumerate() {
             let it = &self.items[i];
-            let c = Rect::new(body.x + j as f32 * (card_w + gap) - off, body.y, card_w, body.h);
+            let (at, shows) = self.rows.at(j);
+            let c = Rect::new(body.x + at - off, body.y, card_w, body.h);
             if c.right() < body.x - 4.0 || c.x > body.right() + 4.0 {
                 continue;
             }
+            ui.p.alpha = base * shows;
             let copyable = !matches!(it.kind, Kind::Image { .. });
             let hover = copyable && ui.hovered(c) && ui.hovered(body);
             if hover {
                 ui.hot = true;
             }
-            if hover {
-                ui.p.fill_rounded(c, 24.0, Color::white(0.08));
+            let lit = ui.light(crate::ui::rect_key(c, "clip-card"), hover);
+            if lit > 0.002 {
+                ui.p.fill_rounded(c, 24.0, Color::white(0.08 * lit));
             }
             // the kind of item in a round chip, and how old it is
             ui.p.icon(it.icon(), Rect::centered(c.x + 26.0, c.y + 26.0, 15.0, 15.0), Color::white(0.85));
@@ -463,6 +478,7 @@ impl Clipboard {
                 }
             }
         }
+        ui.p.alpha = base;
         ui.p.pop_clip();
         if let Some(i) = copy_idx {
             self.copy_back(i, &mut peeks);

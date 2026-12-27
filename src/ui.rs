@@ -12,6 +12,7 @@ use crate::bus::Bus;
 use crate::config::Config;
 use crate::gfx::{Align, Icon, ImageData, Painter, TextStyle};
 use crate::modules::Effects;
+use crate::motion::{self, Scroll};
 use crate::util::{palette, Color, Rect};
 
 #[derive(Default, Clone, Debug)]
@@ -158,7 +159,8 @@ pub fn wake_in(ms: u32) -> bool {
 
 thread_local! {
     /// Values that are gliding towards a target (see `Ui::glide`): key → (shown, last touched).
-    static GLIDE: RefCell<HashMap<u64, (f32, Instant)>> = RefCell::new(HashMap::new());
+    /// (p612: where it is, when that was, and where it was going when the page was last drawn for real)
+    static GLIDE: RefCell<HashMap<u64, (f32, Instant, f32)>> = RefCell::new(HashMap::new());
     /// Flip clock digits: slot → (digit shown, previous digit, when it changed, last drawn).
     static FLIP: RefCell<HashMap<u32, (u8, u8, Instant, Instant)>> = RefCell::new(HashMap::new());
     /// Rolling numbers (see `Ui::roll_number`): key → (shown, previous, when it changed, last drawn).
@@ -248,11 +250,36 @@ const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 thread_local! {
     /// Springs (see `Ui::spring`): key -> (value, velocity, last touched).
-    static SPRING: RefCell<HashMap<u64, (f32, f32, Instant)>> = RefCell::new(HashMap::new());
+    static SPRING: RefCell<HashMap<u64, (f32, f32, Instant, f32)>> = RefCell::new(HashMap::new());
 }
 
 /// How quickly gauges and numbers settle on a new value (seconds).
 const GLIDE_TAU: f32 = 0.16;
+/// p612: a light under the pointer, and a press: there at once, gone softly.
+const LIGHT_UP: f32 = 0.035;
+const LIGHT_OUT: f32 = 0.11;
+const PRESS_UP: f32 = 0.022;
+const PRESS_OUT: f32 = 0.085;
+/// p612: not drawn for longer than this: whatever moves next starts from rest, its first step one frame long (it was
+/// three: the first frame of a movement jumped).
+const REST_GAP: f32 = 0.12;
+
+/// How long the step since `at` is for something that moves now.
+fn step_since(at: Instant, now: Instant, most: f32) -> f32 {
+    let dt = now.saturating_duration_since(at).as_secs_f32();
+    if dt > REST_GAP {
+        1.0 / 60.0
+    } else {
+        dt.min(most)
+    }
+}
+
+thread_local! {
+    /// p612: the lists that scroll (see `Ui::scrolled`): how each moves, what it was drawn at, and when.
+    static SCROLLS: RefCell<HashMap<u64, (Scroll, f32, Instant)>> = RefCell::new(HashMap::new());
+    /// The frame in which a list last moved: what comes under the pointer then is lit straight away.
+    static LIST_MOVED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
 
 /// Overall look: 3 = nothing, 5 = alcove, 6 = tuna (the default; the other numbers are the retired looks).
 static LOOK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(6);
@@ -429,6 +456,52 @@ pub fn rect_key(r: Rect, tag: &str) -> u64 {
     tag.hash(&mut h);
     (r.x.round() as i32, r.y.round() as i32, r.w.round() as i32).hash(&mut h);
     h.finish()
+}
+
+thread_local! {
+    static SECOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// p612: while this lives, what is drawn is a second drawing of something on the screen (the soft strip along the bottom
+/// of the open notch, a picture of a page). It is drawn without the pointer, and used to put out every light and let go
+/// of every held slider of the real page in each frame: hover and press never showed there. Now lights, glides and
+/// springs go on to where the real page last sent them.
+pub struct SecondDrawing(bool);
+
+impl SecondDrawing {
+    pub fn begin() -> Self {
+        Self(SECOND.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for SecondDrawing {
+    fn drop(&mut self) {
+        let was = self.0;
+        SECOND.with(|s| s.set(was));
+    }
+}
+
+thread_local! {
+    static SHOWING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// p612: the notch opened, or another page came: the lists on it start as they are (see `widgets::Rows`).
+pub fn page_shown() {
+    SHOWING.with(|s| s.set(s.get().wrapping_add(1)));
+}
+
+/// Which showing of a page this is: as long as it stays the same, the page has been on screen all along.
+pub fn showing() -> u32 {
+    SHOWING.with(|s| s.get())
+}
+
+fn second_drawing() -> bool {
+    SECOND.with(|s| s.get())
+}
+
+/// Drawn a moment ago: the real page is there too.
+fn lately(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at).as_secs_f32() < 0.25
 }
 
 /// Beam style: false = blue with a hint of white, true = white with a hint of blue.
@@ -642,26 +715,168 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     /// Eased hover and press amounts (0..1) for a control, so highlights fade and presses settle
     /// instead of snapping. Also marks the pointer as over something clickable.
+    /// p612: both answer at once (a press in the frame it comes) and go softly; a tap too quick for a frame of its own
+    /// is still seen; while something else is held the pointer lights nothing it passes.
     pub fn touch(&mut self, r: Rect, tag: &str) -> (f32, f32) {
-        let (hover, pressed) = (self.hovered(r), self.pressed(r));
+        let free = self.input.down.is_none_or(|(x, y)| r.contains(x, y));
+        let (hover, pressed) = (self.hovered(r) && free, self.pressed(r));
         if hover {
             self.hot = true;
         }
         let key = rect_key(r, tag);
-        let h = self.glide(key, hover as u8 as f32);
-        let p = self.glide(key ^ 0x9e37, pressed as u8 as f32);
-        (h, p)
+        let h = self.light(key, hover);
+        (h, self.press_light(r, key ^ 0x9e37, pressed))
+    }
+
+    /// p612: how far down (0..1) something at `r` is, under a key of its own (it may move while it is held).
+    pub fn press(&mut self, r: Rect, key: u64) -> f32 {
+        let pressed = self.pressed(r);
+        self.press_light(r, key, pressed)
+    }
+
+    /// p612: a light (0..1) that comes up at once and goes out softly.
+    pub fn light(&mut self, key: u64, on: bool) -> f32 {
+        let from = if LIST_MOVED.with(|l| l.get()) == Some(self.now) { 1.0 } else { 0.0 };
+        self.lit(key, on, from, LIGHT_UP, LIGHT_OUT)
+    }
+
+    /// A light that is kept only while it is not dark (`from`: where a new one starts), so a long list costs nothing.
+    fn lit(&mut self, key: u64, on: bool, from: f32, up: f32, out: f32) -> f32 {
+        let now = self.now;
+        if second_drawing() {
+            return GLIDE.with(|m| m.borrow().get(&key).filter(|e| lately(e.1, now)).map_or(0.0, |e| e.0));
+        }
+        let fresh = GLIDE.with(|m| !m.borrow().contains_key(&key));
+        if fresh && !on {
+            return 0.0;
+        }
+        if fresh {
+            // (one frame old already: it shows in this very frame)
+            let at = now.checked_sub(std::time::Duration::from_millis(16)).unwrap_or(now);
+            GLIDE.with(|m| m.borrow_mut().insert(key, (from, at, on as u8 as f32)));
+        }
+        let v = self.glide_in(key, on as u8 as f32, if on { up } else { out });
+        if !on && v == 0.0 {
+            GLIDE.with(|m| m.borrow_mut().remove(&key));
+        }
+        v
+    }
+
+    /// How far down a button at `r` is.
+    fn press_light(&mut self, r: Rect, key: u64, pressed: bool) -> f32 {
+        let tapped = self.interactive
+            && !pressed
+            && self.input.click.is_some_and(|((px, py), (ux, uy))| r.contains(px, py) && r.contains(ux, uy));
+        if tapped && !still() && !crate::anim::still() {
+            self.glide_set(key, 1.0);
+            self.fx.animate = true;
+            return 1.0;
+        }
+        self.lit(key, pressed, 0.0, PRESS_UP, PRESS_OUT)
+    }
+
+    /// p612: what is drawn next gives as one piece, as a button `p` down (0..1) at `r` does; hand the answer to `press_end`.
+    pub fn press_begin(&mut self, r: Rect, p: f32) -> Option<windows_numerics::Matrix3x2> {
+        (p > 0.004).then(|| self.p.push_scale(motion::press_scale(r.w.max(r.h), p), r.cx(), r.cy()))
+    }
+
+    pub fn press_end(&mut self, was: Option<windows_numerics::Matrix3x2>) {
+        if let Some(m) = was {
+            self.p.pop_local(m);
+        }
+    }
+
+    /// p612: the pointer took hold of `r` and has not let go, wherever it has gone since: how far along `r` it is
+    /// (0..1). For anything that is dragged along a line.
+    pub fn drag_along(&self, r: Rect, hold: Rect) -> Option<f32> {
+        if !self.interactive || !self.input.down.is_some_and(|(x, y)| hold.contains(x, y)) {
+            return None;
+        }
+        self.input.mouse.map(|(x, _)| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0))
+    }
+
+    /// p612: a list `dim` long on the screen that can scroll by `most`, turned by `d` points this frame: where it is
+    /// drawn now (a little past its ends while it gives). `off` is what the caller keeps: set it to send the list
+    /// there. All lists scroll alike (`motion::Scroll`): a wheel smoothly, a touchpad under the fingers.
+    pub fn scrolled(&mut self, key: u64, off: &mut f32, d: f32, most: f32, dim: f32) -> f32 {
+        let (now, w) = (self.now, self.input.wheel + self.input.hwheel);
+        let fine = (w - w.round()).abs() > 0.001;
+        let most = most.max(0.0);
+        let (at, to, moving) = SCROLLS.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() > 64 {
+                m.retain(|_, e| now.saturating_duration_since(e.2).as_secs() < 60);
+            }
+            let e = m.entry(key).or_insert_with(|| {
+                let mut s = Scroll::giving();
+                s.jump(off.clamp(0.0, most));
+                (s, *off, now)
+            });
+            if now.saturating_duration_since(e.2).as_secs_f32() > 0.5 && e.1 != *off {
+                // (it was out of sight and has been sent somewhere else since)
+                e.0.jump(off.clamp(0.0, most));
+            } else if e.1 != *off {
+                e.0.go(*off, most);
+            }
+            e.0.fit(most);
+            if d != 0.0 && most > 0.0 {
+                e.0.turn(d, fine, most);
+            }
+            if still() {
+                e.0.jump(e.0.to());
+            }
+            let moving = e.0.step(step_since(e.2, now, 0.05)) && !e.0.rests();
+            e.2 = now;
+            e.1 = e.0.to();
+            (e.0.at(dim), e.1, moving)
+        });
+        *off = to;
+        if moving {
+            self.fx.animate = true;
+            LIST_MOVED.with(|l| l.set(Some(now)));
+        }
+        at
+    }
+
+    /// p612: rows are on their way to another place: more frames, and the one under the pointer is lit straight away.
+    pub fn list_moves(&mut self) {
+        self.fx.animate = true;
+        let now = self.now;
+        LIST_MOVED.with(|l| l.set(Some(now)));
+    }
+
+    /// Put the list `key` straight at `to` (its scroll bar is being dragged).
+    pub fn scroll_set(&mut self, key: u64, to: f32) {
+        let now = self.now;
+        SCROLLS.with(|m| {
+            if let Some(e) = m.borrow_mut().get_mut(&key) {
+                e.0.jump(to);
+                e.1 = to;
+                e.2 = now;
+            }
+        });
+    }
+
+    /// The sideways wheel (or a two-finger swipe) over `r`; nothing else gets it then.
+    pub fn hwheel(&self, r: Rect) -> f32 {
+        if !self.hovered(r) || self.input.hwheel == 0.0 {
+            return 0.0;
+        }
+        WHEEL_TAKEN.with(|t| t.set(true));
+        self.input.hwheel
     }
 
     /// Round icon button. Returns true when clicked.
     pub fn icon_button(&mut self, r: Rect, icon: Icon, style: ButtonStyle) -> bool {
         let (h, p) = self.touch(r, "icon-button");
         let bg = style.bg.lerp(style.hover_bg, h);
-        let rr = r.inset(r.w * 0.07 * p);
-        self.p.fill_rounded(rr, style.radius, bg);
-        self.glow(rr, style.radius);
-        let s = r.w.min(r.h) * style.icon_scale * (1.0 - 0.14 * p) * (1.0 + 0.03 * h);
+        // (p612: button and glyph give together, as deep as every other button)
+        let was = self.press_begin(r, p);
+        self.p.fill_rounded(r, style.radius, bg);
+        self.glow(r, style.radius);
+        let s = r.w.min(r.h) * style.icon_scale;
         self.p.icon(icon, r.center_square(s), style.fg);
+        self.press_end(was);
         stop(r, style.radius.min(r.h * 0.5), StopKind::Press);
         self.clicked(r)
     }
@@ -670,9 +885,10 @@ impl<'p, 'a> Ui<'p, 'a> {
     pub fn pill_button(&mut self, r: Rect, label: &str, icon: Option<Icon>, style: ButtonStyle) -> bool {
         let (h, p) = self.touch(r, "pill-button");
         let bg = style.bg.lerp(style.hover_bg, h);
-        let rr = r.inset(2.0 * p);
-        self.p.fill_rounded(rr, style.radius.min(r.h * 0.5), bg);
-        self.glow(rr, style.radius.min(r.h * 0.5));
+        // (p612: the words go down with the button)
+        let was = self.press_begin(r, p);
+        self.p.fill_rounded(r, style.radius.min(r.h * 0.5), bg);
+        self.glow(r, style.radius.min(r.h * 0.5));
         let ts = TextStyle::new((r.h * 0.42).clamp(10.0, 15.0), style.fg).medium().center();
         match icon {
             Some(ic) => {
@@ -686,22 +902,28 @@ impl<'p, 'a> Ui<'p, 'a> {
             }
             None => self.p.text(label, r, &ts),
         }
+        self.press_end(was);
         stop(r, style.radius.min(r.h * 0.5), StopKind::Press);
         self.clicked(r)
+    }
+
+    /// Put a glide straight at `value` (a slider that was dragged there: it glides on from where it was let go).
+    pub fn glide_set(&mut self, key: u64, value: f32) {
+        let now = self.now;
+        GLIDE.with(|m| {
+            m.borrow_mut().insert(key, (value, now, value));
+        });
     }
 
     /// Eases a value towards `target` instead of jumping: call it every frame
     /// with the same key and show the result. Keeps frames coming until it has
     /// arrived, then costs nothing.
-    /// Put a glide straight at `value` (a slider that was dragged there: it glides on from where it was let go).
-    pub fn glide_set(&mut self, key: u64, value: f32) {
-        let now = self.now;
-        GLIDE.with(|m| {
-            m.borrow_mut().insert(key, (value, now));
-        });
+    pub fn glide(&mut self, key: u64, target: f32) -> f32 {
+        self.glide_in(key, target, GLIDE_TAU)
     }
 
-    pub fn glide(&mut self, key: u64, target: f32) -> f32 {
+    /// p612: `glide` with a pace of its own (`tau`: seconds until about two thirds of the way are done).
+    pub fn glide_in(&mut self, key: u64, target: f32, tau: f32) -> f32 {
         let now = self.now;
         if still() {
             self.glide_set(key, target);
@@ -712,14 +934,16 @@ impl<'p, 'a> Ui<'p, 'a> {
             if m.len() > 512 {
                 m.retain(|_, e| now.saturating_duration_since(e.1).as_secs() < 10);
             }
-            let e = m.entry(key).or_insert((target, now));
+            let e = m.entry(key).or_insert((target, now, target));
+            let target = if second_drawing() && lately(e.1, now) { e.2 } else { target };
+            e.2 = target;
             // a long gap (idle) still starts the glide gently instead of snapping
-            let dt = now.saturating_duration_since(e.1).as_secs_f32().min(1.0 / 30.0);
+            let dt = step_since(e.1, now, 1.0 / 30.0);
             e.1 = now;
             if (target - e.0).abs() < 0.0015 || crate::anim::still() {
                 e.0 = target;
             } else {
-                e.0 += (target - e.0) * (1.0 - (-dt / GLIDE_TAU).exp());
+                e.0 += (target - e.0) * (1.0 - (-dt / tau).exp());
             }
             (e.0, (target - e.0).abs() >= 0.0015)
         });
@@ -729,12 +953,12 @@ impl<'p, 'a> Ui<'p, 'a> {
         v
     }
 
-    /// Like `glide`, but a spring: it can run a little past its target and settle back (`damping` 1.0 =
-    /// no overshoot, lower = bouncier; `response` is the rough period in seconds). Costs nothing at rest.
+    /// Like `glide`, but a spring: with `damping` 1.0 it never runs past its target; lower is bouncier, and only for what
+    /// belongs to the notch alone (p612). `response` is the rough period in seconds. Costs nothing at rest.
     pub fn spring(&mut self, key: u64, target: f32, response: f32, damping: f32) -> f32 {
         let now = self.now;
         if still() {
-            SPRING.with(|m| m.borrow_mut().insert(key, (target, 0.0, now)));
+            SPRING.with(|m| m.borrow_mut().insert(key, (target, 0.0, now, target)));
             return target;
         }
         let w = std::f32::consts::TAU / response.max(0.05);
@@ -743,15 +967,23 @@ impl<'p, 'a> Ui<'p, 'a> {
             if m.len() > 256 {
                 m.retain(|_, e| now.saturating_duration_since(e.2).as_secs() < 10);
             }
-            let e = m.entry(key).or_insert((target, 0.0, now));
-            let dt = now.saturating_duration_since(e.2).as_secs_f32().min(0.05);
+            let e = m.entry(key).or_insert((target, 0.0, now, target));
+            let target = if second_drawing() && lately(e.2, now) { e.3 } else { target };
+            e.3 = target;
+            let dt = step_since(e.2, now, 0.05);
             e.2 = now;
             let n = ((dt / 0.004).ceil() as usize).max(1);
             let h = dt / n as f32;
             for _ in 0..n {
-                let a = w * w * (target - e.0) - 2.0 * damping * w * e.1;
-                e.1 += a * h;
+                let off = e.0 - target;
+                if damping >= 1.0 {
+                    e.1 = crate::anim::arriving(off, e.1, w);
+                }
+                e.1 += (-w * w * off - 2.0 * damping * w * e.1) * h;
                 e.0 += e.1 * h;
+                if damping >= 1.0 && off * (e.0 - target) < 0.0 {
+                    (e.0, e.1) = (target, 0.0);
+                }
             }
             let moving = ((target - e.0).abs() > 0.002 || e.1.abs() > 0.02) && !crate::anim::still();
             if !moving {
@@ -914,7 +1146,7 @@ impl<'p, 'a> Ui<'p, 'a> {
                 let back = ((ds_since - NUM_HOLD) / NUM_BACK).clamp(0.0, 1.0);
                 let look = 1.0 - back * back * (3.0 - 2.0 * back);
                 let q = back - 1.0;
-                let grow = 1.0 + 2.2 * q * q * q + 1.2 * q * q; // 0 -> 1 with a small overshoot
+                let grow = 1.0 + q * q * q; // 0 -> 1, and no further
                 let small = NUM_SMALL + (1.0 - NUM_SMALL) * grow;
                 ds.color = cs.color.lerp(dim, look);
                 saved = Some(self.p.push_scale(small, x + dw * 0.5, r.cy()));
@@ -1551,6 +1783,11 @@ impl<'p, 'a> Ui<'p, 'a> {
         }
     }
 
+    /// p612: the scrubber at `r` is held: its fill is exactly under the pointer, and goes on from there when let go.
+    pub fn scrub_set(&mut self, r: Rect, frac: f32) {
+        self.glide_set(rect_key(r, "scrub"), frac.clamp(0.0, 1.0));
+    }
+
     /// Scrubber for the media player: a row of ticks that fills as the track
     /// plays (the last few warm towards yellow), with a tall playhead on the edge.
     pub fn scrubber(&mut self, r: Rect, frac: f32, hover: bool) {
@@ -1598,7 +1835,13 @@ impl<'p, 'a> Ui<'p, 'a> {
             self.hot = true;
         }
         // (the light under the pointer comes up and fades out softly)
-        let h = if interactive { self.glide(rect_key(r, "card"), hover as u8 as f32) } else { 0.0 };
+        // (p612: at once, and a little brighter still while it is pressed)
+        let h = if interactive {
+            let p = self.pressed(r);
+            self.light(rect_key(r, "card"), hover) + self.press_light(r, rect_key(r, "card-down"), p) * 0.9
+        } else {
+            0.0
+        };
         if look_alcove() {
             // a soft grey tile, no border
             self.p.fill_rounded(r, 20.0, Color::white(0.07 + 0.04 * h));
@@ -1629,7 +1872,8 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// Flat list row: no background, a hairline underneath and a soft
     /// highlight when hovered, or `tint` for the row that is in use.
     pub fn row_bg(&mut self, row: Rect, hover: bool, tint: Option<Color>) {
-        let h = self.glide(rect_key(row, "row-bg"), hover as u8 as f32);
+        let p = self.pressed(row);
+        let h = self.light(rect_key(row, "row-bg"), hover) + self.press_light(row, rect_key(row, "row-down"), p) * 0.9;
         if look_alcove() {
             let fill = match tint {
                 Some(t) => t,

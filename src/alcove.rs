@@ -6,7 +6,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 use crate::gfx::{Icon, TextStyle};
 use crate::modules::{Module, ModuleId};
@@ -410,8 +409,10 @@ pub fn net_head(
 /// The connected one is lit a little brighter.
 pub fn net_card(ui: &mut Ui, c: Rect, hover: bool, lit: bool) {
     ROW.with(|r| r.borrow_mut().1.push(c));
-    let base = if lit { 0.16 } else { 0.07 };
-    ui.p.fill_rounded(c, 24.0, Color::white(base + if hover { 0.05 } else { 0.0 }));
+    // (p612: lit and connected ease; both jumped)
+    let base = 0.07 + 0.09 * ui.glide(crate::ui::rect_key(c, "net-on"), if lit { 1.0 } else { 0.0 });
+    let h = ui.light(crate::ui::rect_key(c, "net-card"), hover);
+    ui.p.fill_rounded(c, 24.0, Color::white(base + 0.05 * h));
 }
 
 /// The round badge behind a card's icon: a white disc when connected, the quiet page badge otherwise.
@@ -638,7 +639,10 @@ thread_local! {
 
 /// A soft rounded tile.
 pub fn tile(ui: &mut Ui, r: Rect, radius: f32, hover: bool) {
-    let h = ui.glide(crate::ui::rect_key(r, "alcove-tile"), hover as u8 as f32);
+    // (p612: lit at once, a little brighter while it is pressed)
+    let p = hover && ui.pressed(r);
+    let h = ui.light(crate::ui::rect_key(r, "alcove-tile"), hover)
+        + 0.8 * ui.light(crate::ui::rect_key(r, "alcove-down"), p);
     ui.p.fill_rounded(r, radius, Color::white(0.07 + 0.05 * h));
 }
 
@@ -698,8 +702,8 @@ pub fn tab_chip_over(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: 
         return chip(ui, r, label, icon, on);
     }
     let (h, p) = ui.touch(r, "alcove-tab-touch");
-    let a = ui.glide(crate::ui::rect_key(r, "alcove-tab"), if on { 1.0 } else { 0.0 });
-    let rr = r.inset(1.2 * p);
+    let a = ui.glide_in(crate::ui::rect_key(r, "alcove-tab"), if on { 1.0 } else { 0.0 }, 0.09);
+    let (rr, was) = (r, ui.press_begin(r, p));
     if a < 0.99 {
         ui.p.fill_rounded(rr, rr.h * 0.5, Color::white(0.05 * h * (1.0 - a)));
     }
@@ -719,6 +723,7 @@ pub fn tab_chip_over(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: 
         x = r.x + ((r.w - tw) * 0.5).max(6.0);
     }
     ui.p.text(label, Rect::new(x, r.y, (r.right() - x).max(0.0), r.h), &st);
+    ui.press_end(was);
     ui.clicked(r)
 }
 
@@ -750,11 +755,11 @@ pub fn chip_w(ui: &mut Ui, label: &str, icon: Option<Icon>) -> f32 {
 pub fn chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool) -> bool {
     let (h, p) = ui.touch(r, "alcove-chip-touch");
     // the white fill eases in and out when the chosen chip changes
-    let a = ui.glide(crate::ui::rect_key(r, "alcove-chip"), if on { 1.0 } else { 0.0 });
+    let a = ui.glide_in(crate::ui::rect_key(r, "alcove-chip"), if on { 1.0 } else { 0.0 }, 0.09);
     let idle = Color::white(0.10 + 0.07 * h);
     let bg = idle.lerp(Color::white(0.94), a);
-    // a press squeezes the chip a touch
-    let rr = r.inset(1.2 * p);
+    // a press squeezes the chip a touch (p612: with its words)
+    let (rr, was) = (r, ui.press_begin(r, p));
     ui.p.fill_rounded(rr, rr.h * 0.5, bg);
     ui.glow(rr, rr.h * 0.5);
     let fg = Color::white(0.92).lerp(palette::INK, a);
@@ -769,6 +774,7 @@ pub fn chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool) -> 
         x = r.x + ((r.w - tw) * 0.5).max(6.0);
     }
     ui.p.text(label, Rect::new(x, r.y, (r.right() - x).max(0.0), r.h), &st);
+    ui.press_end(was);
     ui.clicked(r)
 }
 
@@ -776,11 +782,13 @@ pub fn chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool) -> 
 pub fn round_button(ui: &mut Ui, r: Rect, icon: Icon, filled: bool) -> bool {
     let (h, p) = ui.touch(r, "alcove-round");
     let bg = if filled { Color::white(0.94 + 0.06 * h) } else { Color::white(0.10 + 0.08 * h) };
-    let d = r.w.min(r.h) * (1.0 + 0.03 * h - 0.07 * p);
+    let d = r.w.min(r.h);
+    let was = ui.press_begin(r, p);
     ui.p.fill_circle(r.cx(), r.cy(), d * 0.5, bg);
     ui.glow(r.center_square(d), d * 0.5);
     let fg = if filled { palette::INK } else { Color::white(0.92) };
     ui.p.icon(icon, r.center_square(d * 0.5), fg);
+    ui.press_end(was);
     ui.clicked(r)
 }
 
@@ -803,18 +811,11 @@ pub fn scroll_x(ui: &mut Ui, area: Rect, content_w: f32, tag: &str) -> f32 {
     });
     let key = gkey(tag, 0);
     let max = (content_w - area.w).max(0.0);
-    let mut target = SCROLL.with(|s| s.borrow().get(&key).copied().unwrap_or(0.0)).clamp(0.0, max);
-    if max > 0.0 {
-        let wheel = ui.wheel(area);
-        if wheel != 0.0 {
-            target = (target - wheel * 100.0).clamp(0.0, max);
-        }
-    }
+    // p612: as every list scrolls; two fingers sideways move it too
+    let mut target = SCROLL.with(|s| s.borrow().get(&key).copied().unwrap_or(0.0));
+    let d = if max > 0.5 { ui.hwheel(area) - ui.wheel(area) } else { 0.0 };
+    let shown = ui.scrolled(key, &mut target, d * 100.0, max, area.w);
     SCROLL.with(|s| s.borrow_mut().insert(key, target));
-    let shown = ui.glide(key, target);
-    if (shown - target).abs() > 0.3 {
-        ui.animate();
-    }
     shown
 }
 
@@ -839,46 +840,19 @@ pub fn empty(ui: &mut Ui, r: Rect, icon: Icon, msg: &str) {
     }
 }
 
-thread_local! {
-    static KICK: RefCell<HashMap<u64, (f32, Instant)>> = RefCell::new(HashMap::new());
-}
-
 /// Wheel scrolling for a list of rows: one row per notch, gliding into place so a row is never
-/// left half cut. Pushing past either end gives a small elastic tug. `off` holds the target
-/// (a whole number of rows); the returned value is the offset to draw with.
+/// left half cut. Pushing past either end gives a small elastic tug. `off` holds the target;
+/// the returned value is the offset to draw with.
+/// p612: a touchpad moves it under the fingers instead (it waited for a whole notch, then jumped a row).
 pub fn scroll_rows(ui: &mut Ui, area: Rect, off: &mut f32, content_h: f32, pitch: f32, tag: &str) -> f32 {
     let max = (content_h - area.h).max(0.0);
-    *off = off.clamp(0.0, max);
-    let (key, acc_key) = (gkey(tag, 0), gkey(tag, 1));
     let wheel = ui.wheel(area);
-    if wheel != 0.0 {
-        let mut acc = SCROLL.with(|s| s.borrow().get(&acc_key).copied().unwrap_or(0.0)) + wheel;
-        if acc.abs() >= 1.0 {
-            let step = if acc > 0.0 { -pitch } else { pitch };
-            let next = (((*off / pitch).round() * pitch) + step).clamp(0.0, max);
-            if (next - *off).abs() < 0.5 && max > 0.0 {
-                let tug = if step > 0.0 { 12.0 } else { -12.0 };
-                KICK.with(|k| k.borrow_mut().insert(key, (tug, ui.now)));
-            }
-            *off = next;
-            acc = 0.0;
-        }
-        SCROLL.with(|s| s.borrow_mut().insert(acc_key, acc));
+    let mut d = -wheel * pitch;
+    if wheel != 0.0 && (wheel - wheel.round()).abs() < 0.001 {
+        // a whole notch: onto the next row
+        d += (*off / pitch).round() * pitch - *off;
     }
-    let shown = ui.glide(key, *off);
-    let tug = KICK.with(|k| {
-        k.borrow()
-            .get(&key)
-            .filter(|(_, at)| {
-                !crate::anim::still() && ui.now.saturating_duration_since(*at) < Duration::from_millis(150)
-            })
-            .map_or(0.0, |(v, _)| *v)
-    });
-    let bump = ui.glide(gkey(tag, 3), tug);
-    if tug != 0.0 || bump.abs() > 0.3 {
-        ui.animate();
-    }
-    shown + bump
+    ui.scrolled(gkey(tag, 0), off, d, max, area.h)
 }
 
 /// How big the unlock greeting's stage is: wide enough for the name, tall enough for two lines.

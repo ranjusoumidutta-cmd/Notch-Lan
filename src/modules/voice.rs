@@ -534,7 +534,7 @@ impl Module for Voice {
             }
         }
         if copied.is_some() {
-            ui.animate();
+            ui.animate_slow();
         }
     }
 }

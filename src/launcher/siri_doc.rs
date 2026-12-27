@@ -634,34 +634,46 @@ impl Field {
 const BAR_STAY: f32 = 0.8;
 const BAR_FADE: f32 = 0.3;
 
-/// How far something is scrolled: it glides to where it was sent, a trackpad moves it directly, and past its ends it
-/// gives and springs back.
+/// How far something is scrolled. p612: the app's one way of scrolling (`motion::Scroll`): a notch of the wheel glides
+/// and keeps its speed when the next one comes, a touchpad is followed closely, and it comes to rest softly at its
+/// ends; with the bar that shows for a moment.
 #[derive(Default)]
 pub struct Scroll {
-    pub pos: f32,
-    pub to: f32,
+    roll: crate::motion::Scroll,
     pub max: f32,
-    over: f32,
-    over_v: f32,
     at: Option<Instant>,
 }
 
 impl Scroll {
     /// The wheel: `raw` as Windows sends it (120 a notch; a trackpad sends finer steps).
     pub fn wheel(&mut self, raw: i32, calm: bool) {
-        self.by(-(raw as f32) / 120.0 * 54.0, raw % 120 != 0, calm);
+        if self.max <= 0.5 {
+            return;
+        }
+        let d = -(raw as f32) / 120.0 * 54.0;
+        if calm {
+            self.by(d, true);
+            return;
+        }
+        self.roll.turn(d, raw % 120 != 0, self.max);
+        self.show();
     }
 
-    pub fn by(&mut self, d: f32, touch: bool, calm: bool) {
-        let to = (self.to + d).clamp(0.0, self.max);
-        if touch && !calm && self.max > 0.5 {
-            self.over = (self.over - (self.to + d - to) * 0.35).clamp(-28.0, 28.0);
+    /// By `d`, and no further than its ends (the keys, a button): it glides there, or is there at once (`calm`, and what
+    /// follows the pointer).
+    pub fn by(&mut self, d: f32, calm: bool) {
+        let to = (self.roll.to() + d).clamp(0.0, self.max);
+        if calm {
+            self.roll.jump(to);
+        } else {
+            self.roll.go(to, self.max);
         }
-        if touch || calm {
-            self.pos = (self.pos + to - self.to).clamp(0.0, self.max);
-        }
-        self.to = to;
         self.show();
+    }
+
+    /// It glides to `v`.
+    pub fn go(&mut self, v: f32) {
+        self.roll.go(v, self.max);
     }
 
     /// The bar shows for a moment.
@@ -671,34 +683,35 @@ impl Scroll {
 
     /// Straight to `v`, with no glide.
     pub fn jump(&mut self, v: f32) {
-        (self.pos, self.to, self.over, self.over_v) = (v, v, 0.0, 0.0);
+        self.roll.jump(v);
     }
 
     pub fn step(&mut self, dt: f32, calm: bool) {
         if calm {
-            self.jump(self.to);
-            return;
+            self.roll.jump(self.roll.to());
+        } else if !self.roll.rests() {
+            self.roll.step(dt);
         }
-        self.pos = super::super::logic::follow(self.pos, self.to, dt, 13.0, 0.3);
-        super::super::spring_k(&mut self.over, &mut self.over_v, 0.0, dt, 170.0, 26.0);
     }
 
     /// It can go this far now (the content or the window changed).
     pub fn fit(&mut self, max: f32) {
         self.max = max.max(0.0);
-        self.to = self.to.clamp(0.0, self.max);
-        self.pos = self.pos.clamp(0.0, self.max);
+        self.roll.fit(self.max);
     }
 
-    /// Where the content is drawn (past the ends too).
+    /// Where it is going.
+    pub fn to(&self) -> f32 {
+        self.roll.to()
+    }
+
+    /// Where the content is drawn.
     pub fn shown(&self) -> f32 {
-        self.pos - self.over
+        self.roll.at(1.0)
     }
 
     pub fn moving(&self) -> bool {
-        self.pos != self.to
-            || self.over != 0.0
-            || self.over_v != 0.0
+        !self.roll.rests()
             || self.max > 1.0 && self.at.is_some_and(|t| t.elapsed().as_secs_f32() < BAR_STAY + BAR_FADE + 0.05)
     }
 
@@ -718,8 +731,9 @@ impl Scroll {
         if self.max <= 1.0 || a <= 0.01 {
             return;
         }
-        let len = ((h * h / (h + self.max)).max(30.0) - self.over.abs()).max(12.0);
-        let y = y + if self.over < 0.0 { h - len } else { (h - len) * self.pos / self.max };
+        let pos = self.shown().clamp(0.0, self.max);
+        let len = (h * h / (h + self.max)).max(30.0);
+        let y = y + (h - len) * pos / self.max;
         p.fill_rounded_live(Rect::new(x - 7.0, y, 5.0, len), 2.5, Color::white(0.45 * a));
     }
 }
@@ -764,6 +778,8 @@ pub struct Menu {
     rows: Vec<Row>,
     pub hot: Option<usize>,
     born: Instant,
+    /// p612: where it was asked for (it grows out of there).
+    from: (f32, f32),
     /// Going: since when, and the row that was chosen (it blinks once).
     gone: Option<(Instant, bool)>,
 }
@@ -780,7 +796,8 @@ impl Menu {
         let mx = if x + mw > w - 8.0 { x - mw } else { x };
         let my = if y + mh > h - 8.0 { y - mh } else { y };
         let r = Rect::new(mx.clamp(8.0, (w - mw - 8.0).max(8.0)), my.clamp(8.0, (h - mh - 8.0).max(8.0)), mw, mh);
-        Menu { r, rows, hot: None, born: Instant::now(), gone: None }
+        let from = (x.clamp(r.x, r.right()), y.clamp(r.y, r.bottom()));
+        Menu { r, rows, hot: None, born: Instant::now(), from, gone: None }
     }
 
     fn row_r(&self, n: usize) -> Rect {
@@ -830,9 +847,9 @@ impl Menu {
         match self.gone {
             // (a chosen row blinks once before the menu fades)
             Some((t, chose)) => {
-                1.0 - ((t.elapsed().as_secs_f32() - if chose { 0.09 } else { 0.0 }) / 0.16).clamp(0.0, 1.0)
+                1.0 - ((t.elapsed().as_secs_f32() - if chose { 0.09 } else { 0.0 }) / 0.13).clamp(0.0, 1.0)
             }
-            None => (self.born.elapsed().as_secs_f32() / 0.10).min(1.0),
+            None => (self.born.elapsed().as_secs_f32() / 0.12).min(1.0),
         }
     }
 
@@ -841,12 +858,16 @@ impl Menu {
     }
 
     pub fn moving(&self) -> bool {
-        self.gone.is_some() || self.born.elapsed().as_secs_f32() < 0.12
+        self.gone.is_some() || self.born.elapsed().as_secs_f32() < 0.14
     }
 
     pub fn paint(&self, p: &mut Painter) {
         let base = p.alpha;
-        p.alpha = base * self.shows();
+        let k = self.shows();
+        p.alpha = base * k;
+        // p612: it grows the last bit out of where it was asked for as it fades in; going, it only fades
+        let in_k = if self.gone.is_some() || crate::anim::still() { 1.0 } else { 1.0 - (1.0 - k) * (1.0 - k) };
+        let grow = p.push_scale(0.94 + 0.06 * in_k, self.from.0, self.from.1);
         p.shadow(self.r, 13.0, 0.45);
         let light = crate::gfx::grey_flip();
         crate::gfx::set_grey_flip(false);
@@ -876,6 +897,7 @@ impl Menu {
             }
             crate::gfx::set_grey_flip(light);
         }
+        p.pop_local(grow);
         p.alpha = base;
     }
 }

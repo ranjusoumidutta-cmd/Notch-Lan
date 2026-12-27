@@ -18,15 +18,15 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicIsize, AtomicU64,
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w, BOOL, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Devices::Radios::RadioKind;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_USE_HOSTBACKDROPBRUSH,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_USE_HOSTBACKDROPBRUSH,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HGDIOBJ, HMONITOR,
     MONITORINFO, SRCCOPY,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{
     GetLocalTime, GetSystemTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -73,7 +73,7 @@ const WM_FRONT: u32 = WM_APP + 9;
 /// Posted by the worker that read Wi-Fi, Bluetooth and the music.
 const WM_DATA: u32 = WM_APP + 10;
 /// Posted once per screen refresh while something moves.
-const WM_FRAME: u32 = WM_APP + 11;
+const WM_FRAME: u32 = crate::window::WM_APP_FRAME;
 /// Posted by the worker that copied the screen behind the tiles.
 const WM_RIMS: u32 = WM_APP + 12;
 /// Seconds the pointer may stay away from the bar (and its panel) before the bar slides away.
@@ -98,20 +98,6 @@ static CPU_PCT: AtomicI32 = AtomicI32::new(0);
 static RAM_PCT: AtomicI32 = AtomicI32::new(0);
 /// A row of the top-programs list: name, what it uses, picture.
 type TopRow = (String, String, Option<ImageData>);
-/// Which frame loop is the current one (a loop ends when this changes), and whether a frame is already posted.
-static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
-static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
-type WaitClockFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
-
-/// The compositor clock the notch is paced with (Windows 11); None on older systems (DwmFlush is used then).
-fn load_wait_clock() -> Option<WaitClockFn> {
-    static CLOCK: std::sync::OnceLock<Option<WaitClockFn>> = std::sync::OnceLock::new();
-    *CLOCK.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("dcomp.dll")).ok()?;
-        let f = GetProcAddress(lib, s!("DCompositionWaitForCompositorClock"))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitClockFn>(f))
-    })
-}
 /// What the worker returns: tile, its place in window pixels, and the glass edge made for it.
 type RimJob = Vec<(Rect, i32, i32, Option<crate::refract::Rim>)>;
 /// What the live blur returns: one small picture of the blurred screen behind all the cards (at screen pixels).
@@ -146,7 +132,7 @@ const WIFI_STOP_CMD: &str = "notchland:wifi-stop";
 static RADIO_FLIP: Mutex<[Option<(Instant, bool)>; 2]> = Mutex::new([None, None]);
 /// How long a flip shows (the glide across, then the glass settling back into a white knob).
 const FLIP_S: f32 = 0.46;
-/// How long the knob takes to get across (it runs a touch past and back in that time).
+/// How long the knob takes to get across.
 const MOVE_S: f32 = 0.34;
 /// The rows of the open list, and their move when some come or go (see `list_move`).
 static LIST: Mutex<Option<ListMove>> = Mutex::new(None);
@@ -190,9 +176,8 @@ fn radio_pos(wifi: bool, on_now: bool) -> f32 {
         return real;
     }
     let t = (el / MOVE_S).min(1.0);
-    // a spring: quick at first, a touch past the end and back (Liquid Glass)
-    const C: f32 = 1.2;
-    let e = 1.0 + (C + 1.0) * (t - 1.0).powi(3) + C * (t - 1.0).powi(2);
+    // (p612: quick at first and softly to the end, no further)
+    let e = 1.0 - (1.0 - t).powi(3);
     let from = if to { 0.0 } else { 1.0 };
     from + ((1.0 - from) - from) * e
 }
@@ -275,11 +260,11 @@ fn cc_lift_moving() -> bool {
     CC_LIFT.lock().map(|g| g.iter().any(|(v, _)| *v > 0.0 && *v < 1.0)).unwrap_or(false)
 }
 
-/// The Control Center's spring as it is (past 1 while it overshoots on opening), for its jelly stretch.
+/// How far the open panel is in (0 - 1).
 static PAN_RAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// The button held down in the Control Center (Liquid Glass: it swells while held and wobbles back after).
+/// The button held down in the Control Center (Liquid Glass: it swells while held and goes softly back after).
 static CC_PRESS: Mutex<Option<Hit>> = Mutex::new(None);
-/// The tiles that are swollen or still wobbling back: (tile, size, speed, last step, size it is going to).
+/// The tiles that are swollen or still going back: (tile, size, speed, last step, size it is going to).
 static CC_JELLY: Mutex<Vec<(usize, f32, f32, Instant, f32)>> = Mutex::new(Vec::new());
 /// The tiles drawn swollen this frame (their lit rims swell with them): rectangle and size.
 static CC_BULGE: Mutex<Vec<(Rect, f32)>> = Mutex::new(Vec::new());
@@ -378,7 +363,10 @@ fn pan_raw() -> f32 {
     f32::from_bits(PAN_RAW.load(Ordering::Relaxed))
 }
 
-/// How big a Control Center tile is drawn: it swells to `goal` while held and wobbles back to 1 when let go (a
+/// The pace of a held tile's swelling (p612).
+const JELLY_W: f32 = 18.0;
+
+/// How big a Control Center tile is drawn: it swells to `goal` while held and goes softly back to 1 when let go (a
 /// spring, stepped by the time since its last frame; tiles at rest cost nothing).
 fn cc_jelly(i: usize, goal: f32) -> f32 {
     // (the jelly setting: how much it swells)
@@ -400,10 +388,14 @@ fn cc_jelly(i: usize, goal: f32) -> f32 {
     while left > 0.0 {
         let h = left.min(0.004);
         left -= h;
-        // soft and a little bouncy: it settles in about half a second
-        let acc = 190.0 * (goal - *v) - 15.5 * *vel;
-        *vel += acc * h;
+        // (p612: softly to its size and no further: it wobbled for half a second)
+        let off = *v - goal;
+        *vel = crate::anim::arriving(off, *vel, JELLY_W);
+        *vel += (-JELLY_W * JELLY_W * off - 2.0 * JELLY_W * *vel) * h;
         *v += *vel * h;
+        if off * (*v - goal) < 0.0 {
+            (*v, *vel) = (goal, 0.0);
+        }
     }
     let (out, speed) = (*v, *vel);
     if goal <= 1.0 && (out - 1.0).abs() < 0.0015 && speed.abs() < 0.02 {
@@ -413,7 +405,7 @@ fn cc_jelly(i: usize, goal: f32) -> f32 {
     out
 }
 
-/// A tile is still swelling or wobbling (one that is held and has swollen is still).
+/// A tile is still swelling or going back (one that is held and has swollen is still).
 fn cc_jelly_moving() -> bool {
     CC_JELLY.lock().map(|g| g.iter().any(|e| (e.1 - e.4).abs() > 0.001 || e.2.abs() > 0.02)).unwrap_or(false)
 }
@@ -2811,6 +2803,11 @@ pub struct MenuBar {
     wedit: bool,
     /// The power mode last picked here (the system has no quick way to ask).
     power: u8,
+    /// p612: the look at the screen behind the bar runs (only while the bar can be seen), and whether the clock, the app in
+    /// front and the load were left alone while the bar was out of sight; when Wi-Fi and Bluetooth were last asked.
+    sampling: bool,
+    asleep: bool,
+    radio_at: Instant,
 }
 
 impl MenuBar {
@@ -2928,6 +2925,9 @@ impl MenuBar {
             cedit: false,
             wedit: false,
             power: 0,
+            sampling: false,
+            asleep: false,
+            radio_at: Instant::now(),
         })
     }
 
@@ -2958,8 +2958,8 @@ impl MenuBar {
         self.probe(P_RADIO);
         unsafe {
             SetTimer(Some(self.hwnd), T_TICK, 1000, None);
-            SetTimer(Some(self.hwnd), T_SAMPLE, 500, None);
         }
+        self.watch(true);
         self.draw(gfx);
     }
 
@@ -3077,6 +3077,11 @@ impl MenuBar {
                 && IsWindowVisible(notch).as_bool()
                 && (GetWindowLongPtrW(notch, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
             let after = if under { notch } else { HWND_TOPMOST };
+            // p612: (looked at every second: it is there already, almost always)
+            let top = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            if under && top(self.hwnd) && GetWindow(self.hwnd, GW_HWNDPREV).is_ok_and(|w| w == notch) {
+                return;
+            }
             let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
@@ -3149,6 +3154,51 @@ impl MenuBar {
     }
 
     // -- what the bar shows ----------------------------------------------------------------------
+
+    /// p612: no part of the bar can be seen (slid away, or put away for a full-screen app): nothing is read for it.
+    fn unseen(&self) -> bool {
+        !self.shown || self.hidden()
+    }
+
+    /// p612: the look at the screen behind the bar, twice a second: only while the bar is in sight.
+    fn watch(&mut self, on: bool) {
+        if self.sampling != on {
+            self.sampling = on;
+            unsafe {
+                if on {
+                    SetTimer(Some(self.hwnd), T_SAMPLE, 500, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), T_SAMPLE);
+                }
+            }
+        }
+    }
+
+    /// p612: the bar comes back into sight: what was left alone meanwhile is read now, so its first frame is right.
+    fn catch_up(&mut self) {
+        self.watch(true);
+        if !std::mem::take(&mut self.asleep) {
+            return;
+        }
+        self.refresh();
+        // (the app changed out of sight: its name is simply there)
+        if let Ok(mut g) = NAME_SWAP.lock() {
+            *g = None;
+        }
+        self.read_loads();
+        self.sample_ink();
+        if self.radio_at.elapsed().as_secs() >= 60 {
+            self.radio_at = Instant::now();
+            self.probe(P_RADIO);
+        }
+    }
+
+    /// The processor's load and the memory in use. True when a number changed.
+    fn read_loads(&mut self) -> bool {
+        let (c, r) = read_load(&mut self.cpu_prev);
+        let (old_c, old_r) = (CPU_PCT.swap(c, Ordering::Relaxed), RAM_PCT.swap(r, Ordering::Relaxed));
+        c != old_c || r != old_r
+    }
 
     /// Read the clock, the battery, the app in front and the input language. True when something changed.
     fn refresh(&mut self) -> bool {
@@ -3393,6 +3443,8 @@ impl MenuBar {
         let under_a = if growing.is_some() { 1.0 - ease_in(0.40, 0.96, grow_e) } else { 0.0 };
         // (only a Control Center button's menu morphs: everything else opens the way it always did)
         let morphing = grown.is_none()
+            // (p612: with "Animation effects" off nothing grows: it only fades)
+            && !STILL.load(Ordering::Relaxed)
             && matches!(self.pan, Some(Panel::Ctl(_) | Panel::Focus))
             && MORPH_O.lock().ok().and_then(|g| *g).is_some();
         // (while it morphs, the contents come in once the shape has nearly formed)
@@ -3470,7 +3522,7 @@ impl MenuBar {
                 *g = None;
             }
         }
-        // iOS 27's liquid morph: grown out of the press's spot from a small drop (the spring's overshoot is the jelly)
+        // iOS 27's liquid morph: grown out of the press's spot from a small drop (p612: in one glide)
         let morph: Option<(f32, f32, f32)> = if morphing {
             MORPH_O.lock().ok().and_then(|g| *g).map(|(ox, oy)| (0.86 + 0.14 * pan_raw().max(0.0), ox, oy))
         } else {
@@ -3855,15 +3907,6 @@ impl MenuBar {
                     }
                     p.alpha = fa;
                     draw_blurs(&mut p, &self.blurs, &cards, blur_a);
-                    // Control Center and Focus: Liquid Glass jelly. While the spring overshoots on opening, the
-                    // panel stretches a little taller from its top and wobbles back
-                    if matches!(pn, Panel::Focus) && grown.is_none() {
-                        let over = (pan_raw() - 1.0).max(0.0);
-                        if over > 0.0005 {
-                            let _ = p.push_scale_y(1.0 + 0.85 * over, oy);
-                            let _ = p.push_scale(1.0 + 0.12 * over, ox, oy);
-                        }
-                    }
                     match pn {
                         Panel::Control => {
                             draw_control(&mut p, win_w, hot, volume, brightness, &ctls, cedit, battery, &mut lay)
@@ -4292,63 +4335,28 @@ impl MenuBar {
         self.hold_keys();
     }
 
-    /// Frames come from a small thread that waits for the screen's refresh (so every frame lands on a vsync) and
-    /// posts a message; the thread ends when the animation is done. A timer would only fire every 15 ms or so and
-    /// is the last message to be served, which is what made the old animation jump.
+    /// Frames come with the screen's refresh, from the app's one clock (p612: a thread was started for every movement). A
+    /// timer would only fire every 15 ms or so and is the last message to be served.
     fn start_anim(&mut self) {
         if self.anim_on {
             return;
         }
+        if self.asleep && self.hide_to < 0.5 {
+            self.catch_up();
+        }
         self.anim_on = true;
         self.last_tick = Instant::now();
-        let gen = FRAME_GEN.fetch_add(1, Ordering::Relaxed) + 1;
-        let hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let wait_clock = load_wait_clock();
-            let mut last = Instant::now();
-            let mut posted = Instant::now();
-            while FRAME_GEN.load(Ordering::Relaxed) == gen {
-                match wait_clock {
-                    Some(f) => unsafe {
-                        f(0, std::ptr::null(), 50);
-                    },
-                    None => unsafe {
-                        let _ = DwmFlush();
-                    },
-                }
-                // a wait that returns at once (no composition running) must not turn into a busy loop
-                let el = last.elapsed();
-                if el < Duration::from_millis(4) {
-                    std::thread::sleep(Duration::from_millis(4) - el);
-                }
-                last = Instant::now();
-                if FRAME_GEN.load(Ordering::Relaxed) != gen {
-                    break;
-                }
-                // (a frame message that arrives while the app is busy inside itself is dropped, and would
-                // otherwise leave the animation standing still half way)
-                let stale = posted.elapsed() > Duration::from_millis(100);
-                if !FRAME_PENDING.swap(true, Ordering::Relaxed) || stale {
-                    posted = Instant::now();
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_FRAME, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
-        });
-        // draw the first frame at once, instead of waiting for the worker to start and for the next refresh
-        if !FRAME_PENDING.swap(true, Ordering::Relaxed) {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
-            }
+        crate::pacer::beat_free(self.hwnd);
+        // draw the first frame at once, instead of waiting for the next refresh
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_FRAME, WPARAM(0), LPARAM(0));
         }
     }
 
     fn stop_anim(&mut self) {
         if self.anim_on {
             self.anim_on = false;
-            FRAME_GEN.fetch_add(1, Ordering::Relaxed);
-            FRAME_PENDING.store(false, Ordering::Relaxed);
+            crate::pacer::rest(self.hwnd);
         }
     }
 
@@ -4374,7 +4382,7 @@ impl MenuBar {
     }
 
     fn step(&mut self, gfx: &Gfx) {
-        let now = Instant::now();
+        let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.0, 0.05);
         self.last_tick = now;
         // springs, like the notch: the speed is the same at any refresh rate and there is no sudden stop
@@ -4383,13 +4391,13 @@ impl MenuBar {
             self.hide_s.velocity = 0.0;
         }
         if self.hide_s.target != self.hide_to {
-            self.hide_s.set_params(if self.hide_to > self.hide_t { 0.30 } else { 0.22 }, 1.0);
+            // (p612: it comes down calmly and goes a little faster)
+            self.hide_s.set_params(if self.hide_to > self.hide_t { 0.24 } else { 0.28 }, 1.0);
             self.hide_s.set_target(self.hide_to);
         }
         self.hide_s.step(dt);
         self.hide_t = self.hide_s.value.clamp(0.0, 1.0);
         self.hide_s.value = self.hide_t;
-        // (past 1 is the spring overshooting as the Control Center opens: it is still "open")
         if self.pan_s.value.min(1.0) != self.pan_t {
             self.pan_s.value = self.pan_t;
             self.pan_s.velocity = 0.0;
@@ -4405,15 +4413,16 @@ impl MenuBar {
             let cc_in = self.pan_to > self.pan_t
                 && matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::Ctl(_) | Panel::Focus));
             if let Some(g) = grown {
+                // (p612: the way back is quicker than the way in, and closing for good quicker still)
                 let s = match (g.closing, self.pan_to > self.pan_t) {
-                    (true, _) => 0.30,
-                    (_, true) => 0.40,
-                    _ => 0.38,
+                    (true, _) => 0.24,
+                    (_, true) => 0.38,
+                    _ => 0.30,
                 };
                 self.pan_s.set_params(s, 1.0);
             } else if cc_in {
-                // (iOS 27: a soft settle, no wobble)
-                self.pan_s.set_params(0.34, 0.9);
+                // (p612: it glides open and stops at its size: it ran a touch past and came back)
+                self.pan_s.set_params(crate::motion::SMOOTH.0, crate::motion::SMOOTH.1);
             } else if self.pan_next.is_some() {
                 // (on the way to another panel: the old one goes softly first; p559: quickly, to or from the Control
                 // Center or the widgets)
@@ -4424,7 +4433,7 @@ impl MenuBar {
                 let open = if self.hop { 0.12 } else { 0.26 };
                 self.pan_s.set_params(if self.pan_to > self.pan_t { open } else { 0.18 }, 1.0);
             } else {
-                self.pan_s.set_params(if self.pan_to > self.pan_t { 0.20 } else { 0.15 }, 1.0);
+                self.pan_s.set_params(if self.pan_to > self.pan_t { 0.22 } else { 0.18 }, 1.0);
             }
             self.pan_s.set_target(self.pan_to);
         }
@@ -5401,7 +5410,10 @@ impl MenuBar {
                 if self.shown && self.keep_top {
                     self.raise();
                 }
-                if self.refresh() {
+                // (p612: out of sight the app in front does not matter; it is read as the bar comes back)
+                if self.unseen() {
+                    self.asleep = true;
+                } else if self.refresh() {
                     self.redraw(gfx);
                 }
                 Some(LRESULT(0))
@@ -5488,6 +5500,10 @@ impl MenuBar {
                 // passing over it to a window's close button does nothing)
                 if self.hide_to > 0.5 && self.reveal.is_none() {
                     self.reveal = Some(Instant::now());
+                    // (p612: the load is measured from here to when the bar is there)
+                    if self.asleep {
+                        let _ = read_load(&mut self.cpu_prev);
+                    }
                     unsafe {
                         SetTimer(Some(self.hwnd), T_REVEAL, 50, None);
                     }
@@ -5580,6 +5596,10 @@ impl MenuBar {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
+                if self.asleep {
+                    self.catch_up();
+                    self.stale = true;
+                }
                 // (not drawn while it was out of sight: its items are found where they are now)
                 if self.stale {
                     self.draw(gfx);
@@ -5797,7 +5817,7 @@ impl MenuBar {
                 if self.anim_on {
                     self.step(gfx);
                 }
-                FRAME_PENDING.store(false, Ordering::Relaxed);
+                crate::pacer::drawn(self.hwnd);
                 Some(LRESULT(0))
             }
             WM_RIMS => {
@@ -5896,6 +5916,11 @@ impl MenuBar {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_SAMPLE => {
+                // p612: only while the bar can be seen (`catch_up` starts it again)
+                if self.unseen() {
+                    self.watch(false);
+                    return Some(LRESULT(0));
+                }
                 if self.shown && !self.anim_on && self.hide_t < 0.5 && self.sample_ink() {
                     self.redraw(gfx);
                 }
@@ -5903,17 +5928,26 @@ impl MenuBar {
             }
             WM_TIMER if wp.0 == T_TICK => {
                 self.ticks = self.ticks.wrapping_add(1);
+                // p612: out of sight nothing is read for the bar: it catches up as it comes back. (Only how fast the battery
+                // goes is still followed, now and then.)
+                let unseen = self.unseen();
+                if unseen {
+                    self.asleep = true;
+                    if let Some((p, ac)) = (self.ticks % 15 == 0).then(battery).flatten() {
+                        track_batt(p, ac);
+                    }
+                } else {
+                    self.watch(true);
+                }
                 // (every minute: each look starts a worker)
-                if self.ticks % 60 == 0 && !self.anim_on {
+                if self.ticks % 60 == 0 && !self.anim_on && !unseen {
+                    self.radio_at = Instant::now();
                     self.probe(P_RADIO);
                 }
                 // (nothing is read from the system while the bar moves: it could stall a frame)
-                let changed = !self.anim_on && self.refresh();
-                let load_changed = !self.anim_on && self.ticks % 2 == 0 && {
-                    let (c, r) = read_load(&mut self.cpu_prev);
-                    let (old_c, old_r) = (CPU_PCT.swap(c, Ordering::Relaxed), RAM_PCT.swap(r, Ordering::Relaxed));
-                    c != old_c || r != old_r
-                };
+                let reads = !self.anim_on && !unseen;
+                let changed = reads && self.refresh();
+                let load_changed = reads && self.ticks % 2 == 0 && self.read_loads();
                 if self.shown && self.keep_top {
                     self.raise();
                 }
@@ -5923,17 +5957,21 @@ impl MenuBar {
                     if fs_hidden && self.open.is_some() {
                         self.open_panel(None);
                     }
+                    // (what changed while it was put away)
+                    if self.shown && !self.hidden() && (self.stale || self.asleep) {
+                        self.catch_up();
+                        self.draw(gfx);
+                    }
                     unsafe {
-                        // (what changed while it was put away)
-                        if self.stale && self.shown {
-                            self.draw(gfx);
-                        }
                         let _ = ShowWindow(self.hwnd, if fs_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     }
                 }
                 // the clock card shows the seconds; the timer counts down in the control center
                 let timer = timer_tick();
                 let timer_shown = timer && matches!(self.open, Some(Panel::Control | Panel::Ctl(Ctl::Timer)));
+                if unseen && self.unseen() {
+                    return Some(LRESULT(0));
+                }
                 // p566: the stopwatch shows its time running (once a second, only while it runs and shows)
                 let timer_shown = timer_shown
                     || (stopwatch().1 && matches!(self.open, Some(Panel::Control | Panel::Ctl(Ctl::Stopwatch))));
@@ -6682,7 +6720,7 @@ impl Drop for MenuBar {
     fn drop(&mut self) {
         self.appbar(false);
         unsafe {
-            FRAME_GEN.fetch_add(1, Ordering::Relaxed);
+            crate::pacer::rest(self.hwnd);
             if let Some(k) = self.procs_keep.take() {
                 k.store(false, Ordering::Relaxed);
             }
@@ -7547,7 +7585,7 @@ fn draw_ctl(
     } else {
         (r.w.min(r.h) * 0.5).min(40.0)
     };
-    // Liquid Glass: a held button swells and wobbles back when let go; a dragged slider swells a little
+    // Liquid Glass: a held button swells and goes softly back when let go; a dragged slider swells a little
     let press = CC_PRESS.lock().ok().and_then(|g| *g);
     let drag = matches!((c, CC_DRAG.load(Ordering::Relaxed)), (Ctl::Sound, 1) | (Ctl::Display, 2));
     let held = !edit && (drag || (press.is_some() && (press == Some(Hit::Tile(i)) || press == own)));

@@ -457,6 +457,8 @@ pub struct Shelf {
     hwnd: Option<crate::util::SendHwnd>,
     /// What Clear or a tile's x took off the shelf (with its place), for a moment.
     undo: super::Undo<(usize, Item)>,
+    /// p612: where the tiles are: when one goes, the others close up.
+    rows: super::widgets::Rows,
 }
 
 impl Shelf {
@@ -475,6 +477,7 @@ impl Shelf {
             has_key: false,
             hwnd: None,
             undo: super::Undo::new(),
+            rows: Default::default(),
         }
     }
 
@@ -834,14 +837,24 @@ impl Module for Shelf {
 
         let cols = (((body.w + GAP) / (TILE_W + GAP)).floor() as usize).max(1);
         let mut remove = None;
+        let items = &self.items;
+        self.rows.place(ui, items.len(), TILE_W + GAP, |i| super::widgets::row_id(&items[i].path));
+        let base = ui.p.alpha;
         for (i, it) in self.items.iter().enumerate() {
-            let (c, row) = (i % cols, i / cols);
-            let tile =
-                Rect::new(body.x + c as f32 * (TILE_W + GAP), body.y + row as f32 * (TILE_H + GAP), TILE_W, TILE_H);
+            // (on its way from one place to the next it may cross to the row above)
+            let (at, shows) = self.rows.at(i);
+            let at = (at / (TILE_W + GAP)).max(0.0);
+            let cell = |i: usize| ((i % cols) as f32 * (TILE_W + GAP), (i / cols) as f32 * (TILE_H + GAP));
+            let (a, b, k) = (cell(at.floor() as usize), cell(at.ceil() as usize), at.fract());
+            let tile = Rect::new(body.x + a.0 + (b.0 - a.0) * k, body.y + a.1 + (b.1 - a.1) * k, TILE_W, TILE_H);
+            ui.p.alpha = base * shows;
             let hover = ui.hovered(tile);
             if hover {
                 ui.hot = true;
-                ui.p.fill_rounded(tile, 12.0, palette::CARD_HOVER);
+            }
+            let lit = ui.light(crate::ui::rect_key(tile, "shelf-tile"), hover);
+            if lit > 0.002 {
+                ui.p.fill_rounded(tile, 12.0, palette::CARD_HOVER.alpha(lit));
             }
             let th = Rect::new(tile.cx() - THUMB * 0.5, tile.y + 10.0, THUMB, THUMB);
             match &it.thumb {
@@ -870,6 +883,7 @@ impl Module for Shelf {
                 sys::shell_open(&it.path);
             }
         }
+        ui.p.alpha = base;
         if let Some(i) = remove {
             self.remove(i, ui.now);
             ui.fx.layout_changed = true;
@@ -971,10 +985,13 @@ impl Shelf {
         let content_w = shown.len() as f32 * (tw + gap) - gap;
         let off = crate::alcove::scroll_x(ui, body, content_w, "shelf-scroll");
         let mut remove = None;
+        let items = &self.items;
+        self.rows.place(ui, shown.len(), tw + gap, |j| super::widgets::row_id(&items[shown[j]].path));
         ui.p.push_clip(body);
         for (j, &i) in shown.iter().enumerate() {
             let it = &self.items[i];
-            let t = Rect::new(body.x + j as f32 * (tw + gap) - off, body.y, tw, body.h);
+            let (at, shows) = self.rows.at(j);
+            let t = Rect::new(body.x + at - off, body.y, tw, body.h);
             if t.right() < body.x - 4.0 || t.x > body.right() + 4.0 {
                 continue;
             }
@@ -991,11 +1008,14 @@ impl Shelf {
             };
             let t = t.translate(0.0, lift);
             let alpha_before = ui.p.alpha;
-            ui.p.alpha = alpha_before * fade;
+            ui.p.alpha = alpha_before * if pop.is_some() { fade } else { shows };
             let hover = ui.hovered(t) && ui.hovered(body);
             if hover {
                 ui.hot = true;
-                ui.p.fill_rounded(t, 20.0, Color::white(0.08));
+            }
+            let lit = ui.light(crate::ui::rect_key(t, "shelf-tile"), hover);
+            if lit > 0.002 {
+                ui.p.fill_rounded(t, 20.0, Color::white(0.08 * lit));
             }
             let th = Rect::new(t.x + 11.0, t.y + 8.0, t.w - 22.0, t.w - 22.0);
             match &it.thumb {
