@@ -14919,14 +14919,6 @@ impl Launcher {
                 }
                 hot.close = close.expand(4.0);
                 hot.expand = ex.expand(4.0);
-                if self.cfg.gemini.see_screen {
-                    // (the screen goes with the questions: said quietly at the top of the card)
-                    p.text(
-                        "Siri can see your screen",
-                        Rect::new(c.x + 50.0, c.y + 18.0, c.w - 100.0, 20.0),
-                        &TextStyle::new(11.0, Color::white(0.62)).center(),
-                    );
-                }
                 // the grabber at the bottom (iOS 27): click it to open the whole conversation in its window
                 // it swells smoothly under the pointer (and while it is held); where it can be grabbed stays the same
                 let gb = Rect::centered(c.cx(), c.bottom() - 10.0, 38.0 + 14.0 * grab_k_now, 4.5 + 1.5 * grab_k_now);

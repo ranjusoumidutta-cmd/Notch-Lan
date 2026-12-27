@@ -94,10 +94,15 @@ pub fn draw(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
         return;
     }
     // monochrome: a coloured icon is drawn white (greys, whites and dark ink stay as they are)
-    let c = if crate::ui::mono_icons() && c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) > 0.12 {
-        Color::white(c.a)
-    } else {
+    // (p609: a colour that is to stay as it is (`keep`) is judged by what it looks like)
+    let (seen, kept) = super::kept(c);
+    let coloured = seen.r.max(seen.g).max(seen.b) - seen.r.min(seen.g).min(seen.b) > 0.12;
+    let c = if !crate::ui::mono_icons() || !coloured {
         c
+    } else if kept {
+        super::keep(Color::white(c.a))
+    } else {
+        Color::white(c.a)
     };
     draw_keep(p, icon, r, c);
 }

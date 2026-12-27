@@ -425,6 +425,7 @@ impl Host {
         // (where the pointer was in the window drawn before is nothing to this one: it says so itself after this, or the
         // light on its glass comes from above)
         crate::gfx::set_pointer(None);
+        crate::gfx::set_ink(0.0);
         LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
         // (its buffers were put away while it was hidden: they come back first)
         if self.park.parked.get() {
@@ -460,6 +461,7 @@ impl Host {
     }
 
     pub fn end_draw(&self) -> Result<()> {
+        crate::gfx::set_ink(0.0);
         unsafe {
             let r = self.dc.EndDraw(None, None);
             // drop the back buffer reference so ResizeBuffers keeps working

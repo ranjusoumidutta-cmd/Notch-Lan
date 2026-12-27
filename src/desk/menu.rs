@@ -55,7 +55,9 @@ const DARK_FROST: f32 = 0.74;
 /// The glass of a menu in `r`, with its rim: `clear` (the clear look), `solid` (no glass at all is set).
 pub(crate) fn glass(p: &Painter, r: Rect, clear: bool, solid: bool) {
     if clear {
-        p.fill_rounded(r, RAD, Color::black(if crate::glasscap::running() { DARK } else { DARK_FLAT }));
+        // (p609: none over something light: the glass stays light there and the words are dark)
+        let dark = if crate::glasscap::running() { DARK } else { DARK_FLAT } * (1.0 - crate::gfx::ink());
+        p.fill_rounded(r, RAD, crate::gfx::keep(Color::black(dark)));
         crate::menubar::glass_skin(p, r, RAD);
     } else {
         p.fill_rounded(r, RAD, Color::rgba(0.08, 0.08, 0.10, if solid { 0.96 } else { DARK_FROST }));
@@ -65,7 +67,7 @@ pub(crate) fn glass(p: &Painter, r: Rect, clear: bool, solid: bool) {
 
 /// A group of rows on that glass.
 pub(crate) fn group(p: &Painter, r: Rect) {
-    p.fill_rounded(r, RAD_IN, Color::white(0.07));
+    crate::menubar::group_fill(p, r, RAD_IN, 0.07);
     crate::menubar::cc_rim(p, r, RAD_IN);
 }
 
@@ -78,6 +80,16 @@ pub(crate) fn lit(p: &Painter, r: Rect, k: f32, red: bool) {
 /// The words of a row.
 pub(crate) fn words() -> TextStyle {
     TextStyle::new(13.5, Color::white(1.0)).medium()
+}
+
+/// p609: the words of the row that is pointed at, `red` for one that can lose something: white on its red on any glass.
+pub(crate) fn words_on(red: bool, lit: bool) -> TextStyle {
+    let st = words();
+    if red && lit {
+        TextStyle { color: crate::gfx::keep(st.color), ..st }
+    } else {
+        st
+    }
 }
 
 /// Its rows' width, and the room round the whole for its shadow (dips).
@@ -254,6 +266,10 @@ impl Menu {
                 self.watch();
                 (done, None)
             }
+            crate::glasscap::WM_INK => {
+                self.draw(gfx);
+                (done, None)
+            }
             WM_ACTIVATE if wp.0 & 0xFFFF == 0 => {
                 self.close();
                 (None, None)
@@ -359,6 +375,7 @@ impl Menu {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             p.smooth = true;
             p.clear();
+            crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
             p.alpha = k;
             p.push_scale(grown, ox, oy);
             p.shadow(card, RAD, 0.22);
@@ -374,7 +391,7 @@ impl Menu {
                 if i == self.lit && glow > 0.0 {
                     lit(&p, row, glow, *cmd == Cmd::Remove);
                 }
-                let st = words();
+                let st = words_on(*cmd == Cmd::Remove, i == self.lit && glow > 0.5);
                 let sign = Rect::new(row.x + 6.0, row.y, 24.0, row.h);
                 match cmd {
                     Cmd::Size(z) if *z == self.size => {

@@ -1052,6 +1052,12 @@ impl Dock {
             let op = if self.cfg.glass { dock_glass.2.max(0.6) * k } else { 0.0 };
             (Rect::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc), MENU_R * g * sc, op)
         };
+        // (p609: on whole pixels, under its one-pixel rim)
+        let dock_glass = {
+            let g = dock_glass.0;
+            let (x0, y0, x1, y1) = (g.x.round(), g.y.round(), g.right().round(), g.bottom().round());
+            (Rect::new(x0, y0, x1 - x0, y1 - y0), dock_glass.1, dock_glass.2)
+        };
         let pieces = [dock_glass, piece(menu_r, menu_a, menu_at), piece(list_r, list_a, list_at)];
         self.host.set_glass(&pieces[..n]);
         let hover = if self.engage_to > 0.5
@@ -1095,6 +1101,8 @@ impl Dock {
                 // liquid glass off: a plain solid bar
                 p.fill_rounded(bar, radius, Color::rgba(0.06, 0.06, 0.08, 0.94));
             }
+            // p609: over something light its lines, dots and words are dark
+            crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
             if clear {
                 // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
                 thin_rims(|| crate::menubar::glass_skin(&p, bar, radius));
@@ -1199,9 +1207,12 @@ impl Dock {
                 let (lw, lh) = (tw + 22.0, 26.0);
                 let lx = (cx - lw * 0.5).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
                 let pill = Rect::new(lx, (top - lh - 8.0).max(2.0), lw, lh);
-                p.fill_rounded(pill, lh * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
-                thin_rims(|| crate::menubar::cc_rim(&p, pill, lh * 0.5));
-                p.text(&text, pill, &st);
+                // (dark with white words on any screen)
+                crate::gfx::raw(|| {
+                    p.fill_rounded(pill, lh * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
+                    thin_rims(|| crate::menubar::cc_rim(&p, pill, lh * 0.5));
+                    p.text(&text, pill, &st);
+                });
                 p.alpha = 1.0;
             }
             if let (Some(mr), Some(m)) = (menu_r, self.dmenu.as_ref()) {
@@ -1221,7 +1232,7 @@ impl Dock {
                         if m.lit == *cmd && glow > 0.0 {
                             look::lit(&p, row, glow, *red);
                         }
-                        let st = look::words();
+                        let st = look::words_on(*red, m.lit == *cmd && glow > 0.5);
                         let words = if *red && m.armed.is_some() { FORCE_AGAIN } else { words };
                         p.glyph(*ic, Rect::new(row.x + 6.0, row.y, 24.0, row.h), 14.5, st.color);
                         p.text(words, Rect::new(row.x + look::WORDS, row.y, row.w - look::WORDS - 4.0, row.h), &st);
@@ -1546,6 +1557,10 @@ impl Dock {
             }
             WM_RBUTTONUP | WM_RBUTTONDOWN => Some(LRESULT(0)),
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+            crate::glasscap::WM_INK => {
+                self.draw(gfx);
+                Some(LRESULT(0))
+            }
             crate::window::WM_APP_FRAME => {
                 if let Some(p) = &self.pacer {
                     p.frame_consumed();
@@ -2794,6 +2809,11 @@ fn grown(r: Rect, k: f32) -> Rect {
 /// An app's icon in `r`, in the look that is set (glass, clear or its own), `seen` (0 - 1) of it; its first letter when
 /// it has none.
 fn draw_icon(p: &mut Painter, cfg: &DockCfg, img: Option<&ImageData>, label: &str, r: Rect, seen: f32) {
+    // (p609: an app's icon is the same on any glass)
+    crate::gfx::raw(|| draw_icon_raw(p, cfg, img, label, r, seen))
+}
+
+fn draw_icon_raw(p: &mut Painter, cfg: &DockCfg, img: Option<&ImageData>, label: &str, r: Rect, seen: f32) {
     let was = p.alpha;
     p.alpha = was * seen;
     match img {

@@ -675,7 +675,7 @@ impl Gfx {
 }
 
 pub fn d2c(c: Color) -> D2D1_COLOR_F {
-    let c = if grey_flip() { flip_grey(c) } else { c };
+    let c = if grey_flip() { flip_grey(c) } else { inked(c) };
     D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
 }
 
@@ -702,6 +702,82 @@ pub fn flipped(c: Color) -> Color {
     } else {
         c
     }
+}
+
+thread_local! {
+    /// p609: how dark the words are on the glass being drawn (0 white words, as over a dark screen; 1 dark ones).
+    static INK: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// p609: Apple's glass stays light over something light, and what is on it turns dark: `k` of the way there from now on, for
+/// every colour drawn on this thread (greys only: colours and pictures stay as they are). Every picture begins with 0.
+pub fn set_ink(k: f32) {
+    INK.with(|c| c.set(if k.is_finite() { k.clamp(0.0, 1.0) } else { 0.0 }));
+}
+
+/// p609: how dark the words are now (see `set_ink`).
+pub fn ink() -> f32 {
+    INK.with(|c| c.get())
+}
+
+/// p609: draws with every colour as it is given (the light on glass, an app's icon).
+pub fn raw<T>(f: impl FnOnce() -> T) -> T {
+    let k = INK.with(|c| c.replace(0.0));
+    let out = f();
+    INK.with(|c| c.set(k));
+    out
+}
+
+/// p609: this colour is drawn as it is, however light the screen is behind the glass (a white word on a blue button). Only
+/// for a colour handed straight to the painter.
+pub fn keep(c: Color) -> Color {
+    if ink() > 0.0 {
+        Color::rgba(c.r + KEPT, c.g, c.b, c.a)
+    } else {
+        c
+    }
+}
+const KEPT: f32 = 4.0;
+
+/// p609: the colour itself, and whether it was to stay as it is (see `keep`).
+fn kept(c: Color) -> (Color, bool) {
+    if c.r >= KEPT {
+        (Color::rgba(c.r - KEPT, c.g, c.b, c.a), true)
+    } else {
+        (c, false)
+    }
+}
+
+/// p609: one colour over something dark, another over something light.
+pub fn either(dark: Color, light: Color) -> Color {
+    keep(dark.lerp(light, ink()))
+}
+
+/// p609: a colour as it shows now, for pictures worked out pixel by pixel.
+pub fn inked(c: Color) -> Color {
+    let (c, stays) = kept(c);
+    if stays {
+        return c;
+    }
+    let k = ink();
+    if k <= 0.0 {
+        return c;
+    }
+    let (hi, lo) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+    if hi - lo > 0.08 {
+        return c;
+    }
+    let f = |v: f32| ((1.0 - v) / (1.0 - DARK_BASE)).clamp(0.0, 1.0);
+    let to = if hi < 0.15 {
+        // (a soft shade: over light glass hardly any of it, or it would be a grey patch there; solid black, as the words on a
+        // white button, turns white with its button)
+        let t = ((c.a - 0.45) / 0.30).clamp(0.0, 1.0);
+        c.alpha(0.30).lerp(Color::rgba(f(c.r), f(c.g), f(c.b), c.a), t * t * (3.0 - 2.0 * t))
+    } else {
+        // (dark words on something light need a little more of themselves than white ones on something dark)
+        Color::rgba(f(c.r), f(c.g), f(c.b), c.a * (1.0 + 0.5 * (1.0 - c.a).max(0.0)))
+    };
+    c.lerp(to, k)
 }
 
 /// p565: the dark grey of a window drawn for dark mode (`DARK_BASE` in each channel), which turns into pure white.
@@ -2204,7 +2280,7 @@ const GLOW_LIGHT: [(f32, f32); 4] = [(0.0, 1.0), (0.3, 0.3), (0.7, 0.3), (1.0, 0
 impl<'a> Painter<'a> {
     /// The dock's rim glow (Settings -> "Glass: rim glow"): lit at the top left and the bottom right, as its rim.
     pub fn glass_glow(&self, r: Rect, radius: f32) {
-        self.rim_glow(r, radius, &GLOW_LIGHT, true, None, 1.0);
+        raw(|| self.rim_glow(r, radius, &GLOW_LIGHT, true, None, 1.0));
     }
 
     /// A rim's glow into its glass: rings just inside the edge, each lit where the rim is (`light`: along the edge, 0 - 1;
@@ -2302,10 +2378,23 @@ impl<'a> Painter<'a> {
         }
         // (Settings -> "Glass: rim glow": the glow into the glass, lit as the rim)
         let lp = (r.cx() + dir.0 * 10_000.0, r.cy() + dir.1 * 10_000.0);
-        self.rim_glow(r, radius, &GLOW_LIGHT, true, Some(lp), k.clamp(0.5, 1.0));
+        raw(|| self.rim_glow(r, radius, &GLOW_LIGHT, true, Some(lp), k.clamp(0.5, 1.0)));
         // (the light turns smoothly as it follows the pointer: between two of the kept directions both are drawn, each by its
         // share. It went round in 32 steps, and a straight edge lost half its light from one step to the next. At rest the light
         // stands exactly on a direction: one is drawn)
+        // p609: light glass (over something light) has the light glass's rim, as an alert's card
+        let k = if PALE_RIMS.with(|c| c.get()) { 0.0 } else { ink() };
+        if k > 0.0 {
+            PALE_RIMS.with(|c| c.set(true));
+            self.glass_rim_lit(r, radius, a * k, dir);
+            PALE_RIMS.with(|c| c.set(false));
+        }
+        if k < 1.0 {
+            self.glass_rim_lit(r, radius, a * (1.0 - k), dir);
+        }
+    }
+
+    fn glass_rim_lit(&self, r: Rect, radius: f32, a: f32, dir: (f32, f32)) {
         let turn = dir.1.atan2(dir.0) / std::f32::consts::TAU * 32.0;
         let (s0, t) = (turn.floor(), turn - turn.floor());
         if t < 0.97 {
@@ -2362,7 +2451,9 @@ impl<'a> Painter<'a> {
         // the glass wherever the glass did not start on a whole pixel)
         let m = self.local * self.base;
         let exact = (m.M11 - sc).abs() < 1e-3 && (m.M22 - sc).abs() < 1e-3 && m.M12.abs() < 1e-6 && m.M21.abs() < 1e-6;
-        let qq = |v: f32| (v * 4.0).round() / 4.0;
+        // p609: the line is one pixel wide now, so it lies on whole pixels (between two it was spread over both, half as
+        // strong on each); the glass at rest is put on whole pixels too
+        let qq = |v: f32| v.round();
         let (dx0, dx1) = (qq(r.x * m.M11 + m.M31), qq(r.right() * m.M11 + m.M31));
         let (dy0, dy1) = (qq(r.y * m.M22 + m.M32), qq(r.bottom() * m.M22 + m.M32));
         let (gx0, gx1, gy0, gy1) = (dx0.floor(), dx1.ceil(), dy0.floor(), dy1.ceil());
@@ -4421,7 +4512,7 @@ type BevelCache = HashMap<(u32, u32, u32, u32, u32), (ID2D1Bitmap1, usize, usize
 /// straight edges, `n` x `n` premultiplied BGRA, made to be stretched over any size (nine pieces: the corners as they
 /// are, the middle row and column stretched). The edge is lit as Apple's is (measured from its Control Center): a line
 /// of light about one px wide right at the edge, bright where it faces the light (`lx`, `ly`: toward it) and where it
-/// faces away, a soft glow inside it, and a thin dark line just outside it, strongest down the sides (p606). The light is mostly
+/// faces away, and a dark one as wide down the sides (p609). The light is mostly
 /// added to what is behind rather than laid over it, so it takes on its colour. It reaches `o` px outside the shape (returned).
 /// `rad` the corner's radius, `p` how far along each edge the corner's curve reaches and `sm` its smoothing (Apple's
 /// continuous corners, as `smooth_rounded_rect` makes them; 0 a plain round corner), all in device px; `px1` one
@@ -4438,8 +4529,6 @@ pub(crate) fn bevel_pixels(
     fx: f32,
     fy: f32,
 ) -> (usize, usize, usize, Vec<u32>) {
-    // (p568: the Control Center's rim as it was before 564)
-    let full = full_rims();
     // (p606: light glass, as a light alert's card)
     let pale = PALE_RIMS.with(|c| c.get());
     // -- the corner's outline, as smooth_rounded_rect draws it, in the corner's own frame: the corner at (0, 0), the
@@ -4585,28 +4674,20 @@ pub(crate) fn bevel_pixels(
             // (turned back for a mirrored corner)
             let (nx, ny) = (nx * fx, ny * fy);
             let f = nx * lx + ny * ly;
-            // p606: Apple's rim, measured from its own kit: two hairlines side by side, one dip wide each. Just inside the
-            // edge a line of light, full along the top and the bottom, still full about 25 degrees round a corner and
-            // gone by about 50, so the sides have none; just outside the edge a separate thin dark line all the way
-            // round, twice as strong down the sides as along the top and the bottom. Each pixel takes the share of
-            // each line it covers (8 x 8 points), so neither breaks up into beads on a curve
-            // (a little finer where the thinner rims are asked for)
-            // p607: thinner, and the dark line down the sides exactly as wide as the light one along the top and the
-            // bottom, with the same soft fall inside it; the two touch at the edge, so nothing shows between them
-            let w = if full { 0.8 * px1 } else { 0.7 * px1 };
-            // p608: that dark line was as wide as the light one alone, and beside the light and dark pair along the top it
-            // was hardly seen: down the sides it now fills the light line's place too
-            let (mut line, mut dark) = (0.0f32, 0.0f32);
-            if sd < w + 1.5 {
+            // p609: one line exactly one pixel of the screen wide, just inside the edge: light along the top and the bottom,
+            // full about 25 degrees round a corner and gone by about 50, dark down the sides, the one turning into the other
+            // as the corner turns. (It was a light and a dark line side by side, about two pixels together.) Each pixel takes
+            // the share of the line it covers (8 x 8 points), so it never breaks up into beads on a curve
+            const W: f32 = 1.0;
+            let mut line = 0.0f32;
+            if sd > -1.5 && sd < W + 1.5 {
                 for sy in 0..8 {
                     let oy = (sy as f32 + 0.5) / 8.0 - 0.5;
                     for sx in 0..8 {
                         let ox = (sx as f32 + 0.5) / 8.0 - 0.5;
                         let t = sd - (ox * nx + oy * ny);
-                        if t >= 0.0 && t < w {
+                        if (0.0..W).contains(&t) {
                             line += 1.0 / 64.0;
-                        } else if t < 0.0 && t >= -w {
-                            dark += 1.0 / 64.0;
                         }
                     }
                 }
@@ -4618,37 +4699,22 @@ pub(crate) fn bevel_pixels(
             };
             let fs = ease((f - 0.57) / 0.35);
             let bs = ease((-f - 0.57) / 0.35);
-            // the light coming off the line into the glass: tight under the top one (gone in about 3 dips), softer and
-            // much longer over the bottom one, as light gathers at the foot of real glass
-            let din = (sd - w * 0.5).max(0.0);
-            let near = |reach: f32| (-(din / (reach * px1)).powi(2)).exp() * cov;
+            let side = 1.0 - fs.max(bs);
+            // the light coming off the line into the glass: only a breath of it, so the line stays one pixel to the eye; a
+            // little more over the bottom one, as light gathers at the foot of real glass
             let tail = if sd > 0.0 && sd < band { (1.0 - sd / band).powi(2) * cov } else { 0.0 };
             let (glow, line_k, shade_k) = if pale {
-                // (light glass: hardly any dark line along the top and the bottom, a third as strong down the sides)
-                let side = (1.0 - f * f).max(0.0);
-                (
-                    fs * (0.075 * near(1.1) + 0.03 * tail) + bs * (0.09 * near(1.8) + 0.10 * tail),
-                    0.125 * fs,
-                    0.29 * side + 0.10 * bs,
-                )
+                // (light glass: the sides' line a third as strong, and a faint one along the foot)
+                (tail * (0.04 * fs + 0.10 * bs), 0.20 * fs, 0.29 * side + 0.10 * bs)
             } else {
-                (
-                    fs * (0.045 * near(0.8) + 0.02 * tail) + bs * (0.045 * near(0.8) + 0.07 * tail),
-                    0.19 * fs + 0.08 * bs,
-                    1.0 - 0.5 * (f * f).min(1.0),
-                )
+                (tail * (0.02 * fs + 0.05 * bs), 0.235 * fs + 0.125 * bs, 0.80 * side)
             };
-            // (the dark line's soft fall into the glass, down the sides)
-            let side = 1.0 - fs.max(bs);
-            let past = (sd - w * 1.5).max(0.0);
-            let fall = 0.12 * side * (-(past / (0.8 * px1)).powi(2)).exp() * cov;
             let lit = line * line_k + glow;
-            let shade = (dark * shade_k + line * side * shade_k * 0.80).min(1.0);
-            let shade = shade + fall * (1.0 - shade);
+            let shade = (line * shade_k).min(1.0);
             // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it
             let aw = lit.clamp(0.0, 1.0);
             let at = (aw * 0.38).clamp(0.0, 1.0);
-            // (the dark line under the light: only its black shows)
+            // (the dark line: only its black shows)
             let at = at + shade * (1.0 - at);
             let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
             // (plain white light, as Apple's)

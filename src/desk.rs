@@ -813,6 +813,10 @@ impl Desk {
                 }
                 Some(LRESULT(0))
             }
+            crate::glasscap::WM_INK => {
+                self.ws[i].draw(gfx);
+                Some(LRESULT(0))
+            }
             WM_SONG => {
                 self.ws[i].song_now();
                 Some(LRESULT(0))
@@ -1441,6 +1445,8 @@ impl Wd {
             let sc = self.scale;
             if clear && !bare {
                 let g = Rect::centered(card.cx(), card.cy(), (card.w - 2.0) * grown, (card.h - 2.0) * grown);
+                // (p609: at rest on whole pixels, under its one-pixel rim)
+                let g = if grown > 0.999 { crate::modules::widgets::px_snap(g, sc) } else { g };
                 let px = Rect::new(g.x * sc, g.y * sc, g.w * sc, g.h * sc);
                 self.host.set_glass_styles(&[8]);
                 self.host.set_glass_bend(crate::host::bend_level());
@@ -1456,6 +1462,7 @@ impl Wd {
                 return;
             }
         };
+        let hwnd = self.hwnd.0 as isize;
         {
             let Self {
                 res,
@@ -1492,6 +1499,10 @@ impl Wd {
             let r = card;
             p.alpha = shown;
             p.push_scale(grown, r.cx(), r.cy());
+            // p609: over a light desktop its glass stays light and its words are dark (not the Glass clock: it is its digits)
+            if clear && !bare {
+                crate::gfx::set_ink(crate::glasscap::ink(hwnd));
+            }
             // (the Glass clock: the glass behind it as set, how dense and, with no live glass, its tint)
             // (p552: the Glass clock has no card)
             if !bare {

@@ -323,6 +323,8 @@ pub fn glass_knob(
     let x1 = tr.right() - pad - base.0 * 0.5;
     let sc = p.scale.max(0.5);
     let trr = tr.h * 0.5;
+    // (p609: its colours as they show now, dark on light glass)
+    let (under, behind) = (crate::gfx::inked(under), crate::gfx::inked(behind));
     let scene = |x: f32, y: f32| -> [f32; 4] {
         let c = (0.5 - rr_sdf(x, y, tr, trr) * sc).clamp(0.0, 1.0);
         [under.r * c, under.g * c, under.b * c, c]
@@ -351,6 +353,8 @@ pub fn glass_slider(
     let filled = Rect::new(track.x, track.y, (track.w * f).max(th.min(track.w)), th);
     p.fill_rounded(track, rr, empty);
     p.fill_rounded(filled, rr, fill);
+    // (p609: its colours as they show now, dark on light glass)
+    let (fill, empty, behind) = (crate::gfx::inked(fill), crate::gfx::inked(empty), crate::gfx::inked(behind));
     let sc = p.scale.max(0.5);
     let scene = |x: f32, y: f32| -> [f32; 4] {
         let ce = (0.5 - rr_sdf(x, y, track, rr) * sc).clamp(0.0, 1.0) * empty.a;
@@ -542,20 +546,20 @@ fn knob_at(
         // the track's colour glows softly round the lifted glass (faint rings, wider and fainter outward)
         for i in 1..=5 {
             let s = 3.0 * i as f32;
-            p.fill_rounded(k.inset(-s), rad + s, glow.with_a(0.03 * e * glow.a));
+            p.fill_rounded(k.inset(-s), rad + s, crate::gfx::keep(glow.with_a(0.03 * e * glow.a)));
         }
         lens(p, k, rad, e, look, behind, scene);
     }
     // the white knob melts into the glass as it lifts, and comes back as it settles
     if e < 0.99 {
-        p.fill_rounded(k, rad, Color::white(0.99 * (1.0 - e)));
+        p.fill_rounded(k, rad, crate::gfx::keep(Color::white(0.99 * (1.0 - e))));
     }
 }
 
 /// p606: the held knob of a slider, worked out per pixel as Apple's kit shows it: clear glass. The line runs straight
 /// through it at its own size and only flares a little right where it goes in and out at the sides (the edge bends what
 /// is under it). The glass is a breath lighter than what is behind, more so toward its foot, and has the rim every piece
-/// of glass has (see `bevel_pixels`): a line of light along the top and the bottom, a thin dark line just outside it.
+/// of glass has (see `bevel_pixels`): a line of light along the top and the bottom, a dark one down the sides.
 /// Returns the place of the picture, its size and its pixels.
 fn clear_lens(
     k: Rect,
@@ -564,7 +568,7 @@ fn clear_lens(
     behind: Color,
     scene: &dyn Fn(f32, f32) -> [f32; 4],
 ) -> (Rect, usize, usize, Vec<u32>) {
-    // (room for the dark line outside the edge)
+    // (a little room round it for the smooth edge)
     let (pw, ph) = (((k.w * sc).ceil() as usize + 7).min(400), ((k.h * sc).ceil() as usize + 7).min(400));
     // (on whole screen pixels, so the fine lines stay crisp while it moves)
     let (ox, oy) = (((k.x * sc).floor() - 3.0) / sc, ((k.y * sc).floor() - 3.0) / sc);
@@ -573,7 +577,8 @@ fn clear_lens(
     let bk = [behind.r * behind.a, behind.g * behind.a, behind.b * behind.a, behind.a];
     // (over a bright panel a third of dark, so the clear knob still reads, as before)
     let lum = 0.2126 * behind.r + 0.7152 * behind.g + 0.0722 * behind.b;
-    let dim = 0.35 * ((lum - 0.55) / 0.25).clamp(0.0, 1.0) * behind.a;
+    // (p609: not on light glass with dark words: nothing is grey there)
+    let dim = 0.35 * ((lum - 0.55) / 0.25).clamp(0.0, 1.0) * behind.a * (1.0 - crate::gfx::ink());
     let ease = |t: f32| {
         let t = t.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
@@ -616,8 +621,12 @@ fn clear_lens(
                     *v = (*v + lit * (1.0 - *v)) * cover;
                 }
             }
-            // the thin dark line just outside, strongest at the sides
-            let shade = part(-1.0, 0.0) * (0.70 - 0.33 * ny * ny) * (1.0 - cover);
+            // p609: the thin dark line down the sides, in the light one's place and as wide (one pixel)
+            let side = 1.0 - ease((ny.abs() - 0.57) / 0.35);
+            let shade = part(0.0, 1.0) * 0.70 * side * cover;
+            for v in c.iter_mut().take(3) {
+                *v *= 1.0 - shade;
+            }
             c[3] += shade * (1.0 - c[3]);
             let to8 = |v: f32| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
             px[j * pw + i] = (to8(c[3]) << 24) | (to8(c[0]) << 16) | (to8(c[1]) << 8) | to8(c[2]);
@@ -652,7 +661,7 @@ fn lens(
     let bk = [behind.r * behind.a, behind.g * behind.a, behind.b * behind.a, behind.a];
     // clear glass over a bright panel gets a 35% dark layer (Apple's), so the knob still reads
     let lum = 0.2126 * behind.r + 0.7152 * behind.g + 0.0722 * behind.b;
-    let dim = 0.35 * ((lum - 0.55) / 0.25).clamp(0.0, 1.0);
+    let dim = 0.35 * ((lum - 0.55) / 0.25).clamp(0.0, 1.0) * (1.0 - crate::gfx::ink());
     let mut px = vec![0u32; pw * ph];
     for j in 0..ph {
         let y = oy + (j as f32 + 0.5) / sc;

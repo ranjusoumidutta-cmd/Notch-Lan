@@ -188,7 +188,7 @@ struct Gpu {
     /// The frosted picture and the same with its bright light rolled off (Direct2D's own effects), and which is set now.
     frosted_img: ID2D1Image,
     toned_img: ID2D1Image,
-    tone_in: Cell<bool>,
+    tone_in: Cell<f32>,
     origin: (i32, i32),
     /// The live picture's buffer as Direct2D draws into it (made once: buffer 0 is always the one to draw into).
     target: ID2D1Bitmap1,
@@ -319,6 +319,91 @@ pub fn set_probe(hwnd: isize) {
 pub fn behind_luma() -> Option<f32> {
     let v = f32::from_bits(LUMA.load(std::sync::atomic::Ordering::Relaxed));
     (v >= 0.0).then_some(v)
+}
+
+/// p609: what a window's glass has behind it: whether that is light (its words are dark then), since when, and how far the
+/// words were on their way when it last changed. Apple's glass does the same: over something light it stays light and its
+/// words turn dark, over something dark the other way round.
+struct Ink {
+    hwnd: isize,
+    /// How bright it is behind it (0 - 1), as last looked at.
+    luma: f32,
+    light: bool,
+    from: f32,
+    since: Option<Instant>,
+    /// Something changed behind it since it was looked at.
+    stale: bool,
+    /// Its glass showed the last time the glass was drawn (new glass takes its look at once, with no fade).
+    shown: bool,
+}
+static INKS: Mutex<Vec<Ink>> = Mutex::new(Vec::new());
+/// Dark words from this brightness up, white ones again below the other (between the two it stays as it is, so it never
+/// flickers back and forth), and how long the change takes (seconds).
+const INK_ON: f32 = 0.55;
+const INK_OFF: f32 = 0.47;
+const INK_TIME: f32 = 0.30;
+/// Told to a window whose words change with what is behind its glass: draw again.
+pub const WM_INK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x3E9;
+
+impl Ink {
+    fn now(&self) -> f32 {
+        let to = f32::from(u8::from(self.light));
+        let Some(t) = self.since else { return to };
+        let t = (t.elapsed().as_secs_f32() / INK_TIME).min(1.0);
+        self.from + (to - self.from) * t * t * (3.0 - 2.0 * t)
+    }
+
+    fn see(&mut self, luma: f32) {
+        let was = self.light;
+        let light = luma >= if self.light { INK_OFF } else { INK_ON };
+        if light != self.light {
+            self.from = self.now();
+            self.light = light;
+            self.since = Some(Instant::now());
+        }
+        // (new glass takes its look at once, and its window is told so)
+        if self.luma < 0.0 || !self.shown {
+            (self.from, self.since) = (f32::from(u8::from(light)), (was != light).then(Instant::now));
+        }
+        self.luma = luma;
+        self.stale = false;
+    }
+}
+
+/// p609: how dark the words on this window's glass are now (0 white, 1 dark). Without the live clear glass always white: nothing
+/// is known of the screen then.
+pub fn ink(hwnd: isize) -> f32 {
+    if !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0.0;
+    }
+    INKS.lock().map(|g| g.iter().find(|i| i.hwnd == hwnd).map_or(0.0, Ink::now)).unwrap_or(0.0)
+}
+
+/// The windows whose words are on their way from one look to the other draw again with the glass, until they are there.
+fn ink_tell() {
+    let Ok(mut g) = INKS.lock() else { return };
+    let mut more = false;
+    for i in g.iter_mut().filter(|i| i.since.is_some()) {
+        // (told once more after the last step, so it ends exactly there)
+        if i.since.is_some_and(|t| t.elapsed().as_secs_f32() >= INK_TIME) {
+            i.since = None;
+        }
+        more = true;
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(HWND(i.hwnd as *mut _)),
+                WM_INK,
+                windows::Win32::Foundation::WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+    // (or something changed behind one too soon after it was looked at: it is looked at again in a moment)
+    more |= g.iter().any(|i| i.stale && i.shown);
+    drop(g);
+    if more {
+        redo();
+    }
 }
 
 thread_local! {
@@ -1228,6 +1313,115 @@ fn read_probe(small: &ID2D1Bitmap1) {
     }
 }
 
+thread_local! {
+    /// p609: as `PROBE`, a cell of 4 x 4 for each window that is looked at.
+    static INK_PIC: RefCell<Option<(usize, ID2D1Bitmap1, ID2D1Bitmap1)>> = const { RefCell::new(None) };
+}
+/// At most this many windows are looked at in one go.
+const INK_CELLS: usize = 8;
+
+fn ink_target(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
+    let id = dc.as_raw() as usize;
+    INK_PIC.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.as_ref().map_or(true, |x| x.0 != id) {
+            *p = None;
+            unsafe {
+                let size = D2D_SIZE_U { width: 4, height: 4 * INK_CELLS as u32 };
+                let t = dc
+                    .CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET))
+                    .ok()?;
+                let read = D2D1_BITMAP_OPTIONS(D2D1_BITMAP_OPTIONS_CPU_READ.0 | D2D1_BITMAP_OPTIONS_CANNOT_DRAW.0);
+                let c = dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_PREMULTIPLIED, read)).ok()?;
+                *p = Some((id, t, c));
+            }
+        }
+        p.as_ref().map(|x| x.1.clone())
+    })
+}
+
+/// Which windows' glass is looked at in this picture (`now`: each window's biggest piece of clear glass; `hit`: whether what
+/// is behind a piece changed).
+fn ink_due(now: &[(isize, f32, (usize, usize))], hit: impl Fn((usize, usize)) -> bool) -> Vec<(isize, (usize, usize))> {
+    thread_local! {
+        static AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let Ok(mut g) = INKS.lock() else { return Vec::new() };
+    if !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+        g.clear();
+        return Vec::new();
+    }
+    for i in g.iter_mut() {
+        i.shown &= now.iter().any(|n| n.0 == i.hwnd);
+    }
+    let due = AT.with(|t| t.get().map_or(true, |a| a.elapsed().as_millis() >= 500));
+    let mut out = Vec::new();
+    for (hwnd, _, pk) in now {
+        let k = match g.iter().position(|i| i.hwnd == *hwnd) {
+            Some(k) => k,
+            None => {
+                // (windows that are gone are not kept)
+                if g.len() >= 32 {
+                    g.retain(|i| i.shown);
+                }
+                g.push(Ink {
+                    hwnd: *hwnd,
+                    luma: -1.0,
+                    light: false,
+                    from: 0.0,
+                    since: None,
+                    stale: true,
+                    shown: false,
+                });
+                g.len() - 1
+            }
+        };
+        let i = &mut g[k];
+        i.stale |= hit(*pk);
+        if out.len() < INK_CELLS && (!i.shown || (due && i.stale)) {
+            // (asked for once: a look that fails is not asked for over and over)
+            i.stale = false;
+            out.push((*hwnd, *pk));
+        }
+    }
+    if due && !out.is_empty() {
+        AT.with(|t| t.set(Some(Instant::now())));
+    }
+    out
+}
+
+/// Reads how bright it is behind each of those windows.
+fn read_inks(strip: &ID2D1Bitmap1, looked: &[(isize, (usize, usize))]) {
+    let Some(cpu) = INK_PIC.with(|p| p.borrow().as_ref().map(|x| x.2.clone())) else { return };
+    let mut lumas = [0.0f32; INK_CELLS];
+    unsafe {
+        if cpu.CopyFromBitmap(None, strip, None).is_err() {
+            return;
+        }
+        let Ok(map) = cpu.Map(D2D1_MAP_OPTIONS_READ) else { return };
+        for (n, l) in lumas.iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            for y in 0..4usize {
+                let row = map.bits.add((n * 4 + y) * map.pitch as usize);
+                for x in 0..4usize {
+                    let px = row.add(x * 4);
+                    sum += 0.0722 * f32::from(*px) + 0.7152 * f32::from(*px.add(1)) + 0.2126 * f32::from(*px.add(2));
+                }
+            }
+            *l = (sum / (16.0 * 255.0)).clamp(0.0, 1.0);
+        }
+        let _ = cpu.Unmap();
+    }
+    if let Ok(mut g) = INKS.lock() {
+        for ((hwnd, _), l) in looked.iter().zip(lumas) {
+            if let Some(i) = g.iter_mut().find(|i| i.hwnd == *hwnd) {
+                i.see(l);
+                i.shown = true;
+            }
+        }
+    }
+}
+
 fn set_f32(e: &ID2D1Effect, index: u32, v: f32) -> Result<()> {
     unsafe { e.SetValue(index, D2D1_PROPERTY_TYPE_FLOAT, &v.to_le_bytes()) }
 }
@@ -1530,7 +1724,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 frost_in: Cell::new(true),
                 frosted_img: frosted_img.clone(),
                 toned_img: toned_img.clone(),
-                tone_in: Cell::new(false),
+                tone_in: Cell::new(0.0),
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
@@ -2076,6 +2270,9 @@ fn draw_in(
         // the biggest piece of the looked-at window: the part of the screen it covers
         let probe_hwnd = PROBE_HWND.load(std::sync::atomic::Ordering::Relaxed);
         let mut probe_from: Option<(f32, D2D_RECT_F)> = None;
+        // p609: the biggest piece of clear glass of each window: what is behind it decides whether its words are dark
+        let mut inky: Vec<(isize, f32, (usize, usize))> = Vec::with_capacity(4);
+        let mut inks: Vec<(isize, f32)> = Vec::with_capacity(4);
         // where each window is (looked up once per window; there are only a few)
         let mut wins: Vec<(isize, Option<(i32, i32)>)> = Vec::with_capacity(4);
         // (where each piece looks, for the next picture's check)
@@ -2153,7 +2350,28 @@ fn draw_in(
                 bottom: (s1.3 - s0.1) / (d * z.1),
             };
             let frost = f32::from(u8::from(frost_on(p.style)));
-            let tone = f32::from(u8::from(tone_on(p.style)));
+            // (p609: and over something light, under dark words, bright light is not turned down at all: the glass stays light)
+            let tone = if tone_on(p.style) {
+                let k = match inks.iter().find(|i| i.0 == p.hwnd) {
+                    Some(i) => i.1,
+                    None => {
+                        let k = (ink(p.hwnd) * 24.0).round() / 24.0;
+                        inks.push((p.hwnd, k));
+                        k
+                    }
+                };
+                if p.op > 0.02 {
+                    let area = p.shape[2] * p.shape[3];
+                    match inky.iter_mut().find(|i| i.0 == p.hwnd) {
+                        Some(i) if i.1 < area => (i.1, i.2) = (area, *pk),
+                        Some(_) => {}
+                        None => inky.push((p.hwnd, area, *pk)),
+                    }
+                }
+                1.0 - k
+            } else {
+                0.0
+            };
             // (a piece with a look of its own: its tint and saturation; else the settings')
             let (t_hue, t_k, t_sat) = match looks.iter().find(|e| e.0 == p.hwnd) {
                 Some(e) => (e.1[0], e.1[1], e.1[2]),
@@ -2281,16 +2499,21 @@ fn draw_in(
         let show = paint || front.as_ref().map_or(true, |f| !f.is_empty());
         // twice a second: the screen behind the looked-at glass, shrunk to 4 x 4 (read after this frame)
         let due = PROBE_AT.with(|t| t.get().map_or(true, |a| a.elapsed().as_millis() >= 500));
+        // p609: which windows' glass is looked at now: new glass at once, else twice a second and only if something changed
+        // behind it (so a screen that stands still costs nothing)
+        let looked = ink_due(&inky, |pk| geo.iter().zip(&hit).any(|(g, h)| *h && g.pk == pk));
         // nothing changed behind or in the glass: the live picture stays exactly as it is
-        if !show && !(due && probe_from.is_some()) {
+        if !show && looked.is_empty() && !(due && probe_from.is_some()) {
             *drawn = last;
+            // (words still on their way from one look to the other go on all the same)
+            ink_tell();
             return Ok(());
         }
         // (the buffer still shows an older picture where `back` says: those parts are drawn too)
         let area = both(&change, &back);
         let dirty = both(&change, &front);
         // (only shown again, the picture is already drawn: no drawing pass at all)
-        let begin = paint || (due && probe_from.is_some());
+        let begin = paint || !looked.is_empty() || (due && probe_from.is_some());
         if begin {
             dc.BeginDraw();
         }
@@ -2342,6 +2565,18 @@ fn draw_in(
             }),
             _ => None,
         };
+        // (p609: from the picture the glass itself is made of, so a widget goes by the desktop under it)
+        let strip = if looked.is_empty() { None } else { ink_target(dc) };
+        if let Some(strip) = &strip {
+            dc.SetTarget(strip);
+            dc.Clear(Some(&CLEAR));
+            for (n, (_, pk)) in looked.iter().enumerate() {
+                let Some(m) = pieces.get(pk).and_then(|p| p.maps.as_ref()) else { continue };
+                let y = n as f32 * 4.0;
+                let to = D2D_RECT_F { left: 0.0, top: y, right: 4.0, bottom: y + 4.0 };
+                dc.DrawBitmap(&m.crop, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            }
+        }
         if paint {
             dc.SetTarget(&gpu.target);
             if gpu.lite.get() != lite {
@@ -2373,13 +2608,14 @@ fn draw_in(
                     gpu.frost_in.set(want);
                 }
                 // (bright light behind it rolled off, or not)
-                let want = m_tone > 0.5;
-                if gpu.tone_in.get() != want {
-                    gpu.fade.SetInput(0, if want { &gpu.toned_img } else { &gpu.frosted_img }, true);
+                // (p609: by as much as asked for, on the way between white and dark words)
+                if gpu.tone_in.get() != m_tone {
+                    gpu.fade.SetInput(0, if m_tone > 0.5 { &gpu.toned_img } else { &gpu.frosted_img }, true);
                     if let Some((fx, _)) = gpu.one.as_ref() {
-                        crate::glassfx::set_tone_on(fx, want.then(tone));
+                        let [start, bend, k, colour] = tone();
+                        crate::glassfx::set_tone_on(fx, (m_tone > 0.0).then_some([start, bend, k * m_tone, colour]));
                     }
-                    gpu.tone_in.set(want);
+                    gpu.tone_in.set(m_tone);
                 }
                 let mk = mat_factor(m_op);
                 for (ch, b) in gpu.bends.iter().enumerate() {
@@ -2543,6 +2779,10 @@ fn draw_in(
         if let Some(small) = probed {
             read_probe(&small);
         }
+        if let Some(strip) = strip {
+            read_inks(&strip, &looked);
+        }
+        ink_tell();
         Ok(())
     }
 }

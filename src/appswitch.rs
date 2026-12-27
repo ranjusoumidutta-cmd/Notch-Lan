@@ -321,6 +321,7 @@ impl AppSwitch {
         };
         let n = self.wins.len();
         let gap = GAP * self.icon / ICON;
+        let light = crate::glasscap::ink(self.hwnd.0 as isize);
         let mut slots = Vec::with_capacity(n);
         {
             let Self { res, wins, icons, sel, icon, press, .. } = &mut *self;
@@ -330,9 +331,12 @@ impl AppSwitch {
             p.alpha = a;
             let prev = p.push_scale(grow, pr.cx(), pr.cy());
             p.shadow(pr, RAD, 0.22);
+            // (p609: over something light the glass stays light; its icons and the name's capsule are the same on both)
+            crate::gfx::set_ink(light);
             crate::menubar::glass_skin(&p, pr, RAD);
-            // a breath of dark, so the icons stand out on a bright screen
-            p.fill_rounded(pr, RAD, Color::black(0.07));
+            crate::gfx::set_ink(0.0);
+            // a breath of dark, so the icons stand out
+            p.fill_rounded(pr, RAD, Color::black(0.07 * (1.0 - light)));
             let ic = *icon;
             let rr = ic * 0.225;
             for (i, w) in wins.iter().enumerate() {
@@ -475,6 +479,12 @@ impl AppSwitch {
                     self.draw(gfx);
                 }
                 self.keys = now;
+                Some(LRESULT(0))
+            }
+            crate::glasscap::WM_INK => {
+                if self.shown {
+                    self.draw(gfx);
+                }
                 Some(LRESULT(0))
             }
             WM_ICONS => {
