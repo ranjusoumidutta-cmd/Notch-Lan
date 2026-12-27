@@ -335,8 +335,6 @@ impl AppSwitch {
             crate::gfx::set_ink(light);
             crate::menubar::glass_skin(&p, pr, RAD);
             crate::gfx::set_ink(0.0);
-            // a breath of dark, so the icons stand out
-            p.fill_rounded(pr, RAD, Color::black(0.07 * (1.0 - light)));
             let ic = *icon;
             let rr = ic * 0.225;
             for (i, w) in wins.iter().enumerate() {

@@ -429,18 +429,12 @@ fn cc_light() -> f32 {
     f32::from_bits(CC_LIGHT.load(Ordering::Relaxed))
 }
 
-/// How dark the soft shade behind the Control Center's small words is over a light screen (over a dark one it is
-/// `gfx::TEXT_SHADE`, as always), and how strong its fainter words are there at least: 4.5 to 1 over a white page, for both.
-const CC_SHADE_LIT: f32 = 0.32;
-/// The same with the clear look off: that glass is frosted white.
-const CC_SHADE_FROST: f32 = 0.46;
 const CC_WORDS_LIT: f32 = 0.82;
 
 /// The shade behind the Control Center's small words now. (Middling screens need hardly more than dark ones: it comes in late.)
 fn cc_shade() -> f32 {
-    let lit = if clear_glass() { CC_SHADE_LIT } else { CC_SHADE_FROST };
-    // (p609: none behind dark words)
-    (crate::gfx::TEXT_SHADE + (lit - crate::gfx::TEXT_SHADE) * cc_light().powi(3)) * (1.0 - crate::gfx::ink())
+    // (p609: none behind dark words; p610: never more than that breath: the words turn dark before it is needed)
+    crate::gfx::TEXT_SHADE * (1.0 - crate::gfx::ink())
 }
 
 /// White for the Control Center's fainter words: `a` strong over a dark screen, stronger the lighter it is behind them.
@@ -738,44 +732,14 @@ fn glass_fill(p: &Painter, r: Rect, rad: f32) {
         let g = TINT_DARK + (0.15 - TINT_DARK) * kk;
         let a = (0.27 + (0.24 - 0.27) * kk) * (1.0 - crate::gfx::ink());
         p.fill_rounded(r, rad, crate::gfx::keep(Color::rgba(g, g, g, a)));
-    } else {
-        // p608: no coat of its own: the glass takes its colour from what is behind it (Apple: Liquid Glass has no colour of
-        // its own). It was painted 17 % black and a little white everywhere, which turned every piece grey. Only over a
-        // bright screen a breath of dark is left, so white words still read
-        // (p609: and that only until its words are dark: then nothing on it is grey)
-        let dim = LIT_DIM * glass_light().powi(2) * (1.0 - crate::gfx::ink());
-        if dim > 0.004 {
-            p.fill_rounded(r, rad, crate::gfx::keep(Color::black(dim)));
-        }
     }
-    // p609: over something light the glass stays light, a touch lighter than what is behind it, as Apple's light glass, and
-    // its words are dark
-    let veil = LIT_VEIL * crate::gfx::ink();
-    if veil > 0.004 {
-        p.fill_rounded(r, rad, crate::gfx::keep(Color::white(veil)));
-    }
+    // p610: else nothing at all: the glass has no colour of its own, over dark or over light (Apple: it takes the colours of
+    // what is behind it). 608 and 609 still laid a breath of black on it over a bright screen, and a breath of white
 }
-
-/// p609: how much white the glass has over something light.
-const LIT_VEIL: f32 = 0.22;
 
 /// p609: a card on the glass for rows that belong together: a breath of white, more of it on light glass (never grey there).
 pub(crate) fn group_fill(p: &Painter, r: Rect, rad: f32, a: f32) {
     p.fill_rounded(r, rad, crate::gfx::either(Color::white(a), Color::white(0.38)));
-}
-
-/// p608: how much the clear glass is darkened over a white screen (over a dark or a middling one: not at all).
-const LIT_DIM: f32 = 0.10;
-
-/// p608: a menu has no dark of its own any more (it was a third black): what is behind it is only blurred more, and turned
-/// down where it is bright.
-const MENU_DARK: f32 = 0.0;
-/// The same over something white, so that white words keep more than the 4.5:1 small words need.
-const MENU_DARK_LIT: f32 = 0.18;
-
-/// A menu's dark now: more the lighter the screen is behind it.
-fn menu_dark() -> f32 {
-    (MENU_DARK + (MENU_DARK_LIT - MENU_DARK) * glass_light()) * (1.0 - crate::gfx::ink())
 }
 
 /// The grey the clear glass is drawn toward over a dark screen (Apple's, as measured: near-black comes out at 42 of 255).
@@ -7214,8 +7178,7 @@ fn dropdown(
     let panel = crate::modules::widgets::px_snap(Rect::new(x, top, w, h), p.scale);
     let menu_r = MENU_R;
     if clear_glass() {
-        // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
-        p.fill_rounded(panel, menu_r, crate::gfx::keep(Color::black(menu_dark())));
+        // (the clear look: clear liquid glass; p610: no tint of its own)
         glass_skin_bare(p, panel, menu_r);
     } else {
         p.fill_rounded(panel.inset(-1.5), menu_r + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
@@ -7871,15 +7834,11 @@ fn draw_control(
         pill(p, lay, add, "Add Control", lit(Hit::AddCtl), Hit::AddCtl);
         pill(p, lay, done, "Done", lit(Hit::DoneC), Hit::DoneC);
         lay.add = add;
-        // (straight on the clear gap between the tiles, which nothing darkens: over a light screen it needs more shade)
-        let was = p.shade;
-        p.shade += (0.62 - p.shade).max(0.0) * cc_light().powi(3) * (1.0 - crate::gfx::ink());
         p.text(
             "Click to resize \u{b7} Drag to move",
             Rect::new(x0, y + 34.0, 362.5, 24.0),
             &TextStyle::new(14.0, cc_soft(0.5)).medium().center(),
         );
-        p.shade = was;
         end = y + 58.0;
     } else {
         let r = Rect::new(x0 + 112.5, y, 137.5, 28.5);
@@ -7903,14 +7862,16 @@ fn draw_control(
     CC_H.store((end - CC_TOP).to_bits(), Ordering::Relaxed);
 }
 
-/// p608: how the rows between two lines of a control's menu are drawn. p609: as Apple's System Settings and its Control Center
-/// draw them: a list on one rounded card, rows as in the bar's menus (what has a look of its own: a switch, a network), a
-/// segmented control, capsules side by side, or capsules so many beside each other.
+/// p608: how the rows between two lines of a control's menu are drawn. p610: all of it on one plain sheet, as Apple's Control
+/// Center opens its controls: the switch beside the page's name, rows with a round symbol, the same in the bar's look (a
+/// network), the levels written under the slider, two little screens to choose from, capsules side by side, round buttons.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
+    Switch,
     List,
     Rows,
-    Segments,
+    Ticks,
+    Looks,
     Pair,
     Grid(usize),
 }
@@ -7934,6 +7895,8 @@ struct Page {
     groups: Vec<Group>,
     /// How tall each row of the menu is when it is a plain row.
     tall: Vec<f32>,
+    /// Where along the slider the levels written under it are (0 - 1).
+    tick: Vec<f32>,
     hero: f32,
     full: f32,
     room: f32,
@@ -7943,16 +7906,24 @@ thread_local! {
     static PAGE: std::cell::RefCell<Page> = std::cell::RefCell::new(Page::default());
 }
 
-/// The bar at a page's top (back, and the control's name).
-const PAGE_HEAD: f32 = 60.0;
-/// Between two groups, between two capsules, round the rows of a card, a group's heading, and under the last group.
-const PAGE_GAP: f32 = 14.0;
-const CAPSULE_GAP: f32 = 8.0;
-const CARD_PAD: f32 = 5.0;
+/// The bar at a page's top (back, the control's name, and its switch or how much it is).
+const PAGE_HEAD: f32 = 64.0;
+/// Between two groups (a thin line lies in the middle of it), between two capsules, a group's heading, under the last group.
+const PAGE_GAP: f32 = 17.0;
+const CAPSULE_GAP: f32 = 10.0;
 const PAGE_TITLE: f32 = 28.0;
-const PAGE_FOOT: f32 = 14.0;
-/// A card's corners: as round as the panel's, less the gap between them (one centre for both, as Apple nests its shapes).
-const CARD_R: f32 = MENU_R - 14.0;
+const PAGE_FOOT: f32 = 10.0;
+/// p610: the one left edge of a page: its name and the names of its rows begin here; a round symbol's middle, and where what
+/// has no symbol begins.
+const LIST_IN: f32 = 63.0;
+const LIST_MID: f32 = 35.0;
+const PAGE_IN: f32 = 20.0;
+/// How far a row's light stays from the sheet's edge, and its corners (one centre with the sheet's own).
+const LIT_IN: f32 = 8.0;
+const LIT_R: f32 = MENU_R - LIT_IN;
+/// The slider's part of the page, and where its line begins and ends.
+const LEVEL_H: f32 = 58.0;
+const TRACK_IN: f32 = 52.0;
 
 impl Group {
     /// How many lines of it there are (without its heading).
@@ -7961,18 +7932,20 @@ impl Group {
         match self.kind {
             Kind::List | Kind::Rows => n,
             Kind::Grid(c) => n.div_ceil(c),
-            Kind::Segments | Kind::Pair => 1,
+            Kind::Switch | Kind::Ticks | Kind::Looks | Kind::Pair => 1,
         }
     }
 
     /// How tall one line of it is with `s` (0 - 1) of the room there is to spare (a plain row: how much taller than in a menu).
     fn line(&self, s: f32) -> f32 {
         let (a, b) = match self.kind {
-            Kind::List => (46.0, 64.0),
-            Kind::Rows => (1.0, 1.18),
-            Kind::Segments => (40.0, 40.0),
-            Kind::Pair => (46.0, 52.0),
-            Kind::Grid(_) => (44.0, 60.0),
+            Kind::Switch => (PAGE_HEAD, PAGE_HEAD),
+            Kind::List => (44.0, 74.0),
+            Kind::Rows => (1.0, 1.30),
+            Kind::Ticks => (28.0, 28.0),
+            Kind::Looks => (112.0, 190.0),
+            Kind::Pair => (46.0, 54.0),
+            Kind::Grid(_) => (58.0, 92.0),
         };
         a + (b - a) * s
     }
@@ -7981,48 +7954,42 @@ impl Group {
         let (n, h) = (self.lines() as f32, self.line(s));
         (if self.head { PAGE_TITLE } else { 0.0 })
             + match self.kind {
-                Kind::List => n * h + 2.0 * CARD_PAD,
-                Kind::Rows => {
-                    tall[self.from + usize::from(self.head)..self.to].iter().sum::<f32>() * h + 2.0 * CARD_PAD
-                }
+                // (it is up in the page's bar)
+                Kind::Switch => 0.0,
+                Kind::List => n * h,
+                Kind::Rows => tall[self.from + usize::from(self.head)..self.to].iter().sum::<f32>() * h,
                 Kind::Grid(_) => n * h + (n - 1.0).max(0.0) * CAPSULE_GAP,
-                Kind::Segments | Kind::Pair => h,
+                Kind::Ticks | Kind::Looks | Kind::Pair => h,
             }
     }
 }
 
 impl Page {
-    /// Lays the groups out in `room` (the page under its top bar), so that they fill it. `hero` is what is at the page's top:
-    /// what of it must stay (a slider), the least it is worth showing at, its best height and its greatest. The room to spare
-    /// goes to it first, then to the rows, then to it again, and the last of it between the groups.
-    fn plan(mut groups: Vec<Group>, tall: Vec<f32>, hero: [f32; 4], room: f32) -> Page {
-        let gaps = groups.len().saturating_sub(1) as f32 * PAGE_GAP + PAGE_FOOT;
+    /// Lays the groups out in `room` (the page under its top bar), so that they fill it. `hero` is what is at the page's top (a
+    /// slider, a clock): the least it needs and its greatest. The room to spare goes to the rows first, then to it, and the
+    /// last of it lies above the last group: what opens Settings is at the foot, as in Apple's menus.
+    fn plan(mut groups: Vec<Group>, tall: Vec<f32>, hero: [f32; 2], room: f32) -> Page {
+        let gap = |g: &Group| if matches!(g.kind, Kind::Switch) { 0.0 } else { PAGE_GAP };
+        let gaps = (groups.iter().map(gap).sum::<f32>() - PAGE_GAP).max(0.0) + PAGE_FOOT;
         let all = |s: f32| groups.iter().map(|g| g.high(&tall, s)).sum::<f32>() + gaps;
         let (h0, h1) = (all(0.0), all(1.0));
-        let [must, least, best, most] = hero;
-        let mut top = if room - h0 >= least { least } else { must };
-        let mut free = (room - h0 - top).max(0.0);
-        let mut give = |much: f32| {
-            let got = free.min(much.max(0.0));
-            free -= got;
-            got
-        };
-        if top >= least {
-            top += give(best - top);
-        }
-        let s = if h1 - h0 > 0.5 { give(h1 - h0) / (h1 - h0) } else { 0.0 };
-        if top >= least {
-            top += give(most - top);
-        }
-        let spare = free / (groups.len() as f32 + 1.0);
-        let mut y = top + spare;
-        for g in groups.iter_mut() {
+        let mut free = (room - h0 - hero[0]).max(0.0);
+        let s = if h1 - h0 > 0.5 { (free / (h1 - h0)).min(1.0) } else { 0.0 };
+        free -= s * (h1 - h0);
+        let top = hero[0] + free.min(hero[1] - hero[0]);
+        free -= top - hero[0];
+        let last = groups.len().saturating_sub(1);
+        let mut y = top;
+        for (i, g) in groups.iter_mut().enumerate() {
+            if i > 0 && i == last {
+                y += free;
+            }
             g.y = y;
             g.row = g.line(s);
-            y += g.high(&tall, s) + PAGE_GAP + spare;
+            y += g.high(&tall, s) + gap(g);
         }
         let full = y - PAGE_GAP + PAGE_FOOT;
-        Page { groups, tall, hero: top, full: if full <= room + 0.5 { room } else { full }, room }
+        Page { groups, tall, tick: Vec::new(), hero: top, full: if full <= room + 0.5 { room } else { full }, room }
     }
 
     /// Where row `k` is, from the page's start, inside a page as wide as `w` (dips): its place, or none (a line, a heading).
@@ -8038,15 +8005,21 @@ impl Page {
             let bw = (w - (c - 1) as f32 * gap) / c as f32;
             Rect::new((n % c) as f32 * (bw + gap), top + (n / c) as f32 * (g.row + gap), bw, g.row)
         };
+        let mid = |r: Rect| Rect::new(PAGE_IN + r.x * (w - 2.0 * PAGE_IN) / w, r.y, r.w * (w - 2.0 * PAGE_IN) / w, r.h);
         Some(match g.kind {
-            Kind::List => Rect::new(0.0, top + CARD_PAD + n as f32 * g.row, w, g.row),
+            Kind::Switch => Rect::new(w - 90.0, -PAGE_HEAD, 90.0, PAGE_HEAD),
+            Kind::List => Rect::new(0.0, top + n as f32 * g.row, w, g.row),
             Kind::Rows => {
                 let above: f32 = self.tall[first..k].iter().sum();
-                Rect::new(0.0, top + CARD_PAD + above * g.row, w, self.tall[k] * g.row)
+                Rect::new(0.0, top + above * g.row, w, self.tall[k] * g.row)
             }
-            Kind::Segments => beside(all, 0.0),
-            Kind::Pair => beside(all, CAPSULE_GAP),
-            Kind::Grid(c) => beside(c, CAPSULE_GAP),
+            // (each under its place on the slider's line)
+            Kind::Ticks => {
+                let at = TRACK_IN + (w - 2.0 * TRACK_IN) * self.tick.get(n).copied().unwrap_or(0.0);
+                Rect::centered(at, top + g.row * 0.5, 36.0, g.row)
+            }
+            Kind::Looks | Kind::Pair => mid(beside(all, CAPSULE_GAP)),
+            Kind::Grid(c) => mid(beside(c, CAPSULE_GAP)),
         })
     }
 
@@ -8069,12 +8042,21 @@ fn page_groups(items: &[It]) -> Vec<Group> {
             let head = items[from].style == 2 && k > from + 1;
             let g = &items[from + usize::from(head)..k];
             let plain = g.iter().all(|m| m.style == 0 && m.img.is_none());
-            // (one of a few, in a word: a segmented control; longer names are a list with a check, as Apple's)
-            let short = g.iter().all(|m| m.check.is_some() && m.label.chars().count() <= 6);
+            // (a control's own switch is beside the page's name, and so is how full the battery is)
+            if g.len() == 1 && g[0].style == 1 {
+                out.push(Group { from, to: k, head: false, kind: Kind::Switch, y: 0.0, row: 0.0 });
+                from = k + 1;
+                continue;
+            }
+            let own = usize::from(g.len() > 1 && g[0].style == 7);
+            from += own;
+            let g = &g[own..];
             let kind = if !plain {
                 Kind::Rows
-            } else if short && (2..=5).contains(&g.len()) {
-                Kind::Segments
+            } else if g.iter().all(|m| matches!(m.act, Act::Level(..))) {
+                Kind::Ticks
+            } else if g.iter().all(|m| matches!(m.act, Act::Dark(_))) {
+                Kind::Looks
             } else if g.iter().all(|m| minutes(&m.label).is_some()) {
                 Kind::Grid(3)
             } else if g.iter().all(|m| main_act(&m.label).is_some()) {
@@ -8168,20 +8150,20 @@ fn act_icon(label: &str) -> Icon {
     }
 }
 
-/// p609: the bar at a page's top: the way back in a round button, and the page's name in the middle, `seen` of it (0 while the
-/// name is large on the page itself, as in System Settings). Returns the button's place.
-fn page_head(p: &mut Painter, at: (f32, f32), w: f32, hot: bool, name: &str, seen: f32) -> Rect {
+/// p610: the bar at a page's top, on one line: the way back in a round button, the page's name, and `much` at its end (how loud,
+/// how bright, how full). Returns the button's place.
+fn page_head(p: &mut Painter, at: (f32, f32), w: f32, hot: bool, name: &str, much: &str) -> Rect {
     let white = Color::white(0.97);
-    let back = Rect::centered(at.0 + 34.0, at.1 + 32.0, 34.0, 34.0);
+    let back = Rect::centered(at.0 + LIST_MID, at.1 + 34.0, 34.0, 34.0);
     p.fill_circle(back.cx(), back.cy(), 17.0, row_lit(if hot { 2.0 } else { 1.0 }));
     // (a chevron in the middle of its circle to the eye: a touch to the left of the true one)
     let (x, y) = (back.cx() - 1.0, back.cy());
     p.line(x + 3.0, y - 6.5, x - 3.5, y, 2.3, white);
     p.line(x - 3.5, y, x + 3.0, y + 6.5, 2.3, white);
-    if seen > 0.004 {
-        let r = Rect::new(at.0 + 60.0, at.1 + 16.0, w - 120.0, 32.0);
-        p.text(name, r, &TextStyle::new(18.0, white.alpha(seen)).semibold().center());
-    }
+    let r = Rect::new(at.0 + LIST_IN, y - 18.0, w - LIST_IN - 92.0, 36.0);
+    p.text(name, r, &TextStyle::new(22.0, white).weight(700));
+    let r = Rect::new(at.0 + w - 100.0, y - 18.0, 100.0 - PAGE_IN, 36.0);
+    p.text(much, r, &TextStyle::new(17.0, cc_soft(0.72)).medium().right());
     back
 }
 
@@ -8190,66 +8172,50 @@ fn row_lit(k: f32) -> Color {
     crate::gfx::either(Color::white(0.12 * k.min(1.0) + 0.09 * (k - 1.0).max(0.0)), Color::black(0.055 * k))
 }
 
-/// p609: what a page is about, large at its top, as the panes of System Settings begin: its symbol in a circle, its name, and
-/// a line about it, in the middle of `h`.
-#[allow(clippy::too_many_arguments)]
-fn page_hero(p: &mut Painter, h: Rect, on: bool, blue: bool, icon: Option<Icon>, name: &str, said: &str) {
-    let d = (h.h * 0.42).clamp(50.0, 78.0);
-    let words = 28.0 + if said.is_empty() { 0.0 } else { 22.0 };
-    let top = h.cy() - (d + 9.0 + words) * 0.5;
-    ctl_circle(p, (h.cx(), top + d * 0.5), d, on, icon, blue);
-    let y = top + d + 9.0;
-    let big = TextStyle::new(22.0, Color::white(0.97)).weight(700).center();
-    p.text(name, Rect::new(h.x, y, h.w, 28.0), &big);
-    p.text(said, Rect::new(h.x, y + 28.0, h.w, 22.0), &TextStyle::new(15.0, cc_soft(0.72)).medium().center());
-}
-
-/// p609: the thin line between two rows of a card: from where the words begin to a little short of the card's edge.
-fn row_line(p: &Painter, r: Rect) {
+/// p610: the thin line between two groups of a page.
+fn page_line(p: &Painter, x: f32, y: f32, w: f32) {
     let px = 1.0 / p.scale.max(0.5);
-    let y = (r.bottom() * p.scale).round() / p.scale.max(0.5);
-    p.fill_rect(Rect::new(r.x + LIST_IN, y, r.w - LIST_IN - 14.0, px), Color::white(0.14));
+    let y = (y * p.scale).round() * px;
+    p.fill_rect(Rect::new(x + PAGE_IN, y, w - 2.0 * PAGE_IN, px), Color::white(0.18));
 }
 
-/// Where a list row's words begin.
-const LIST_IN: f32 = 56.0;
-
-/// p609: one row of a list, as in System Settings: its symbol in a small circle, its name (and a line under it), and at its end
-/// a check or a chevron.
+/// p609: one row of a page: its symbol in a circle, its name (and a line under it), and at its end a check or a chevron. p610: the
+/// circle grows a little with the row.
 #[allow(clippy::too_many_arguments)]
 fn list_row(p: &mut Painter, r: Rect, icon: Icon, name: &str, under: &str, lit: bool, sure: bool, dim: bool, end: End) {
+    let d = (r.h * 0.62).clamp(30.0, 38.0);
+    let (cx, cy) = (r.x + LIST_MID, r.cy());
+    let sym = Rect::centered(cx, cy, d * 0.52, d * 0.52);
+    let light = Rect::new(r.x + LIT_IN, r.y + 1.0, r.w - 2.0 * LIT_IN, r.h - 2.0);
+    let round = LIT_R.min(light.h * 0.5);
     if sure {
         // (white on red, on any glass)
         crate::gfx::raw(|| {
             let c = Color::white(0.97);
-            p.fill_rounded(r.inset_xy(CARD_PAD, 1.0), CARD_R - CARD_PAD, Color::rgba(0.80, 0.20, 0.20, 1.0));
-            p.fill_circle(r.x + 31.0, r.cy(), 16.0, Color::white(0.20));
-            p.icon(icon, Rect::centered(r.x + 31.0, r.cy(), 18.0, 18.0), c);
-            p.text(
-                CONFIRM,
-                Rect::new(r.x + LIST_IN, r.y, r.w - LIST_IN - 14.0, r.h),
-                &TextStyle::new(17.0, c).semibold(),
-            );
+            p.fill_rounded(light, round, Color::rgba(0.80, 0.20, 0.20, 1.0));
+            p.fill_circle(cx, cy, d * 0.5, Color::white(0.20));
+            p.icon(icon, sym, c);
+            let words = Rect::new(r.x + LIST_IN, r.y, r.w - LIST_IN - PAGE_IN, r.h);
+            p.text(CONFIRM, words, &TextStyle::new(17.0, c).semibold());
         });
         return;
     }
     if lit {
-        p.fill_rounded(r.inset_xy(CARD_PAD, 1.0), CARD_R - CARD_PAD, row_lit(1.0));
+        p.fill_rounded(light, round, row_lit(1.0));
     }
     let c = Color::white(if dim { 0.40 } else { 0.97 });
-    let on = end == End::Check;
-    let (ring, glyph) = if on { on_inks(false) } else { (soft_circle(0.16), c) };
-    p.fill_circle(r.x + 31.0, r.cy(), 16.0, ring);
-    p.icon(icon, Rect::centered(r.x + 31.0, r.cy(), 18.0, 18.0), glyph);
-    let words = Rect::new(r.x + LIST_IN, r.y, r.w - LIST_IN - 38.0, r.h);
+    let (ring, glyph) = if end == End::Check { on_inks(false) } else { (soft_circle(0.16), c) };
+    p.fill_circle(cx, cy, d * 0.5, ring);
+    p.icon(icon, sym, glyph);
+    let words = Rect::new(r.x + LIST_IN, r.y, r.w - LIST_IN - 44.0, r.h);
     let st = TextStyle::new(17.0, c).medium();
     if under.is_empty() {
         p.text(name, words, &st);
     } else {
-        p.text(name, Rect::new(words.x, r.cy() - 21.0, words.w, 22.0), &st);
-        p.text(under, Rect::new(words.x, r.cy() + 1.0, words.w, 19.0), &TextStyle::new(14.0, cc_soft(0.66)).medium());
+        p.text(name, Rect::new(words.x, cy - 21.0, words.w, 22.0), &st);
+        p.text(under, Rect::new(words.x, cy + 1.0, words.w, 19.0), &TextStyle::new(14.0, cc_soft(0.66)).medium());
     }
-    let (x, y) = (r.right() - 22.0, r.cy());
+    let (x, y) = (r.right() - PAGE_IN - 6.0, cy);
     match end {
         End::Check => p.icon(Icon::Check, Rect::centered(x, y, 16.0, 16.0), c),
         End::More => {
@@ -8269,64 +8235,69 @@ enum End {
     More,
 }
 
-/// p609: Sound's and Display's level on a card of its own, as Apple's sliders: a small and a large symbol at the ends, the
-/// line between them with a dot at each quarter under it, and how much it is.
-fn level_card(p: &mut Painter, lay: &mut Lay, r: Rect, v: f32, sound: bool) {
+/// p610: Sound's and Display's slider across the page, straight on the sheet: a small and a large symbol at the ends of its line.
+/// How much it is stands beside the page's name, and the levels to jump to are written under it.
+fn page_level(p: &mut Painter, lay: &mut Lay, r: Rect, v: f32, sound: bool) {
     let v = v.clamp(0.0, 1.0);
     let h = if sound { Hit::Sound } else { Hit::Display };
-    group_fill(p, r, CARD_R, 0.08);
-    let words = TextStyle::new(17.0, Color::white(0.97)).semibold();
-    let row = Rect::new(r.x + 16.0, r.y + 12.0, r.w - 32.0, 24.0);
-    p.text(if sound { "Volume" } else { "Brightness" }, row, &words);
-    let much = TextStyle::new(17.0, cc_soft(0.72)).medium().right();
-    p.text(&format!("{:.0}%", v * 100.0), row, &much);
-    let track = Rect::new(r.x + 48.0, r.bottom() - 40.0, r.w - 48.0 - 54.0, 7.0);
-    let soft = Color::white(0.80);
-    let small = if sound && v <= 0.01 {
-        Icon::Mute
-    } else if sound {
-        Icon::Volume
-    } else {
-        Icon::Brightness
-    };
-    p.icon(small, Rect::centered(r.x + 28.0, track.cy(), 17.0, 17.0), soft);
+    let track = Rect::new(r.x + TRACK_IN, r.bottom() - 26.0, r.w - 2.0 * TRACK_IN, 8.0);
+    let c = Color::white(0.90);
+    let small = if sound { Icon::Mute } else { Icon::Brightness };
+    p.icon(small, Rect::centered(r.x + 31.0, track.cy(), 17.0, 17.0), c);
     let big = if sound { Icon::Volume } else { Icon::Brightness };
-    p.icon(big, Rect::centered(track.right() + 28.0, track.cy(), 24.0, 24.0), soft);
-    for q in 0..5 {
-        // (under the middle of the knob at that level)
-        let x = track.x + track.w * q as f32 * 0.25;
-        p.fill_circle(x.clamp(track.x + 2.0, track.right() - 2.0), track.bottom() + 11.0, 1.7, Color::white(0.38));
-    }
+    p.icon(big, Rect::centered(r.right() - 29.0, track.cy(), 23.0, 23.0), c);
     crate::modules::widgets::knob_show(1.0);
-    let (fill, empty) = (crate::modules::widgets::GLASS_BLUE, slider_ink(Color::white(0.20)).1);
+    let (fill, empty) = (crate::modules::widgets::GLASS_BLUE, slider_ink(Color::white(0.24)).1);
     crate::modules::widgets::glass_slider(p, track, v, cc_lift(h), fill, empty, (28.0, 20.0), TILE_BEHIND);
     lay.tracks.push((track.inset_xy(0.0, -14.0), h));
     lay.hits.push((Rect::new(r.x, track.y - 16.0, r.w, 40.0), h));
 }
 
-/// p609: a segmented control: a capsule for all of it, the one chosen in a blue capsule, and thin lines between the others.
-fn segments(p: &mut Painter, all: &[(Rect, &It)], hot: Option<usize>) {
-    let (Some(a), Some(b)) = (all.first(), all.last()) else { return };
-    let r = Rect::new(a.0.x, a.0.y, b.0.right() - a.0.x, a.0.h);
-    p.fill_rounded(r, r.h * 0.5, row_lit(1.0));
-    let on = |i: usize| all[i].1.check == Some(true);
-    for (i, (s, m)) in all.iter().enumerate() {
-        if i > 0 && !on(i) && !on(i - 1) && hot != Some(i) && hot != Some(i - 1) {
-            let px = 1.0 / p.scale.max(0.5);
-            p.fill_rect(Rect::new(s.x, s.y + 11.0, px, s.h - 22.0), Color::white(0.20));
-        }
-        let c = s.inset(3.0);
-        let st = TextStyle::new(15.0, Color::white(0.92)).medium().center();
-        if on(i) {
-            p.fill_rounded(c, c.h * 0.5, BLUE);
-            p.text(&m.label, *s, &TextStyle { color: crate::gfx::keep(Color::white(1.0)), ..st }.semibold());
+/// p610: light or dark, shown as two small screens with a window on each, as in the Appearance pane of System Settings: the
+/// one in use has a blue line round it and a bolder name.
+fn look(p: &mut Painter, r: Rect, name: &str, dark: bool, on: bool, lit: bool) {
+    let pic = Rect::new(r.x + 5.0, r.y + 5.0, r.w - 10.0, r.h - 37.0);
+    crate::gfx::raw(|| {
+        let (a, b) = if dark {
+            (Color::rgba(0.16, 0.18, 0.42, 1.0), Color::rgba(0.05, 0.06, 0.16, 1.0))
         } else {
-            if hot == Some(i) {
-                p.fill_rounded(c, c.h * 0.5, row_lit(1.0));
-            }
-            p.text(&m.label, *s, &st);
+            (Color::rgba(0.48, 0.76, 1.0, 1.0), Color::rgba(0.25, 0.52, 0.95, 1.0))
+        };
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(pic, 14.0)) {
+            p.fill_geometry_vgrad(&g, pic.y, pic.bottom(), &[(0.0, a), (1.0, b)]);
         }
+        let of = |l: f32, d: f32| {
+            Color::rgba(1.0, 1.0, 1.0, 1.0).lerp(Color::rgba(0.0, 0.0, 0.0, 1.0), if dark { d } else { l })
+        };
+        let win = Rect::new(pic.x + pic.w * 0.17, pic.y + pic.h * 0.22, pic.w * 0.66, pic.h * 0.58);
+        p.fill_rounded(win, 7.0, of(0.02, 0.84));
+        for i in 0..3 {
+            p.fill_circle(win.x + 9.0 + i as f32 * 8.0, win.y + 9.0, 2.4, of(0.30, 0.55));
+        }
+        for (i, w) in [0.72, 0.52].into_iter().enumerate() {
+            let y = win.y + win.h * 0.46 + i as f32 * win.h * 0.22;
+            p.fill_rounded(Rect::new(win.x + 8.0, y, (win.w - 16.0) * w, 4.0), 2.0, of(0.16, 0.66));
+        }
+    });
+    if on {
+        p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, BLUE);
+    } else if lit {
+        p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, row_lit(2.0));
     }
+    let st = TextStyle::new(15.0, Color::white(0.97)).center();
+    let words = Rect::new(r.x, r.bottom() - 26.0, r.w, 24.0);
+    p.text(name, words, &if on { st.semibold() } else { st.medium() });
+}
+
+/// p610: one of the round buttons of a page: so many minutes, the number over its unit.
+fn round_act(p: &mut Painter, r: Rect, much: &str, unit: &str, lit: bool, dim: bool) {
+    let d = r.w.min(r.h);
+    let c = Color::white(if dim { 0.40 } else { 0.97 });
+    p.fill_circle(r.cx(), r.cy(), d * 0.5, row_lit(if lit { 2.0 } else { 1.0 }));
+    let num = TextStyle::new((d * 0.31).max(19.0), c).medium().center();
+    p.text(much, Rect::new(r.x, r.cy() - d * 0.34, r.w, d * 0.42), &num);
+    let small = TextStyle::new(12.5, cc_soft(0.72)).medium().center();
+    p.text(unit, Rect::new(r.x, r.cy() + d * 0.09, r.w, 18.0), &small);
 }
 
 /// p609: a capsule button: `main` 0 blue with white words (the thing to do), 1 a red tint with red words (what ends it), 2 grey.
@@ -8345,28 +8316,9 @@ fn capsule(p: &mut Painter, r: Rect, label: &str, main: u8, lit: bool, dim: bool
     p.text(label, r, &TextStyle::new(17.0, words.alpha(k)).semibold().center());
 }
 
-/// What a page's hero says under the control's name.
-fn page_said(c: Ctl) -> &'static str {
-    match c {
-        Ctl::AirDrop => "Share with devices nearby",
-        Ctl::Tasks => "Windows and desktops",
-        Ctl::Cast | Ctl::Project => "Show this PC on another screen",
-        Ctl::Dark => "How windows and menus look",
-        Ctl::Shot => "Take a picture of the screen",
-        Ctl::Record => "Record what is on the screen",
-        Ctl::Lock => "Lock, rest or turn off this PC",
-        Ctl::Apps => "Open an app",
-        Ctl::Access => "Make this PC easier to use",
-        Ctl::Clipboard => "What you copied",
-        Ctl::Tile => "Arrange the window in front",
-        Ctl::Note => "Write something down",
-        _ => "",
-    }
-}
-
-/// p608: a control's menu: a page as big as the Control Center, filled from its top to its bottom. p609: laid out as Apple's:
-/// the way back; the control's symbol, its name and a line about it (Sound and Display: their slider too); then what can be
-/// done, in lists on rounded cards, segmented controls and capsule buttons.
+/// p608: a control's menu: a page as big as the Control Center, filled from its top to its bottom. p610: one sheet of glass with
+/// nothing laid on it but what is said: the way back, the control's name and its switch on one line, then the rows, a thin
+/// line only where one kind of thing ends (609 put a large picture at the top and every group on a card of its own).
 #[allow(clippy::too_many_arguments)]
 fn draw_page(
     p: &mut Painter,
@@ -8387,32 +8339,29 @@ fn draw_page(
     let cut = grow.is_some() && p.push_round_clip(panel, rad);
     p.alpha *= grow.map_or(1.0, |g| g.words);
     let (ox, oy) = page_origin(panel, full);
-    let (icon, name, sub, on) = ctl_info(c, battery);
+    let (_, name, _, on) = ctl_info(c, battery);
     let slider = matches!(c, Ctl::Sound | Ctl::Audio | Ctl::Display);
     let clock = matches!(c, Ctl::Timer | Ctl::Stopwatch);
-    let radio = matches!(c, Ctl::Wifi | Ctl::Bluetooth);
     let sound = c != Ctl::Display;
     let v = if sound { levels.0 } else { levels.1 };
-    let (icon, name) = match c {
-        Ctl::Sound | Ctl::Audio => (Some(if v <= 0.01 { Icon::Mute } else { Icon::Volume }), "Sound"),
-        Ctl::Display => (Some(Icon::Brightness), "Display"),
-        _ => (icon, name),
+    let (name, much) = match c {
+        Ctl::Sound | Ctl::Audio => ("Sound", format!("{:.0}%", v * 100.0)),
+        Ctl::Display => ("Display", format!("{:.0}%", v * 100.0)),
+        Ctl::Battery => (name, battery.map_or(String::new(), |(b, _)| format!("{b}%"))),
+        _ => (name, String::new()),
     };
     // -- the page's layout
-    let area = Rect::new(ox + 14.0, oy + PAGE_HEAD, full.w - 28.0, full.h - PAGE_HEAD);
-    // (the slider's card, with the gap under it)
-    const SLIDER: f32 = 92.0 + PAGE_GAP;
+    let area = Rect::new(ox, oy + PAGE_HEAD, full.w, full.h - PAGE_HEAD);
     let hero = if slider {
-        [SLIDER, SLIDER + 100.0, SLIDER + 150.0, SLIDER + 190.0]
+        [LEVEL_H, LEVEL_H + 26.0]
     } else if clock {
-        [96.0, 96.0, 140.0, 200.0]
-    } else if radio {
-        // (their switch is the first row, with what it is connected to under it: the picture only where there is room)
-        [0.0, 150.0, 160.0, 200.0]
+        [100.0, 230.0]
     } else {
-        [0.0, 104.0, 150.0, 210.0]
+        [0.0, 0.0]
     };
-    let page = Page::plan(page_groups(items), items.iter().map(item_h).collect(), hero, area.h);
+    let mut page = Page::plan(page_groups(items), items.iter().map(item_h).collect(), hero, area.h);
+    page.tick =
+        items.iter().filter_map(|m| if let Act::Level(_, l) = m.act { Some(l as f32 / 100.0) } else { None }).collect();
     let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
         let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
         g.0.fit(page.full, page.room);
@@ -8420,31 +8369,16 @@ fn draw_page(
         g.1 = Some(Instant::now());
         g.0
     });
-    // (the name is large on the page; once that has scrolled away it is in the bar)
-    let pic = page.hero - if slider { SLIDER } else { 0.0 };
-    let large = !clock && pic >= 90.0;
-    let seen = if large { ((scroll.at - pic * 0.5) / 30.0).clamp(0.0, 1.0) } else { 1.0 };
     let hb = Hit::Row(0);
-    let back = page_head(p, (ox, oy), full.w, hot == Some(hb), name, seen);
+    let back = page_head(p, (ox, oy), full.w, hot == Some(hb), name, &much);
     let soft = scroll.max > 0.0 && {
         let (a, b) = scroll.edges();
         p.push_fade_clip(area, a, b)
     };
     let y0 = area.y - scroll.at;
     // -- what is at its top
-    if large {
-        let said = if !sub.is_empty() && !matches!(c, Ctl::AirDrop | Ctl::Dark) { sub.as_str() } else { page_said(c) };
-        let said = match c {
-            Ctl::Battery => {
-                battery.map_or("No battery", |(_, plugged)| if plugged { "Charging" } else { "On battery" })
-            }
-            _ => said,
-        };
-        let lit = on && !slider;
-        page_hero(p, Rect::new(area.x, y0 - 6.0, area.w, pic), lit, radio, icon, name, said);
-    }
     if slider {
-        level_card(p, lay, Rect::new(area.x, y0 + page.hero - SLIDER, area.w, SLIDER - PAGE_GAP), v, sound);
+        page_level(p, lay, Rect::new(area.x, y0, area.w, page.hero), v, sound);
     } else if clock {
         let h = Rect::new(area.x, y0, area.w, page.hero);
         let big = match c {
@@ -8466,36 +8400,54 @@ fn draw_page(
     let st = row_styles();
     let head = TextStyle::new(15.0, cc_soft(0.72)).semibold();
     let mut hits: Vec<(Rect, Hit)> = vec![(back.expand(4.0), hb)];
+    let mut above = slider;
     for g in &page.groups {
         let first = g.from + usize::from(g.head);
-        let at = |k: usize| page.place(k, area.w).map(|q| q.translate(area.x, y0));
+        let up = if g.kind == Kind::Switch { area.y } else { y0 };
+        let at = |k: usize| page.place(k, area.w).map(|q| q.translate(area.x, up));
         let lit = |k: usize| hot == Some(Hit::Row(k)) && !items[k].dim;
-        let (Some(a), Some(b)) = (at(first), at(g.to - 1)) else { continue };
+        // (a line above it: not above what belongs to the slider or the clock)
+        if above && !matches!(g.kind, Kind::Ticks) {
+            page_line(p, area.x, y0 + g.y - PAGE_GAP * 0.5, area.w);
+        }
+        above |= g.kind != Kind::Switch;
         if g.head {
             if let Some(r) = at(g.from) {
-                p.text(&items[g.from].label, Rect::new(r.x + 14.0, r.y, r.w - 28.0, r.h - 5.0), &head);
+                p.text(&items[g.from].label, Rect::new(r.x + PAGE_IN, r.y, r.w - 2.0 * PAGE_IN, r.h - 4.0), &head);
             }
-        }
-        // (rows lie on one soft card)
-        if matches!(g.kind, Kind::List | Kind::Rows) {
-            let card = Rect::new(area.x, a.y - CARD_PAD, area.w, b.bottom() - a.y + 2.0 * CARD_PAD);
-            group_fill(p, card, CARD_R, 0.08);
-        }
-        if g.kind == Kind::Segments {
-            let all: Vec<(Rect, &It)> = (first..g.to).filter_map(|k| at(k).map(|r| (r, &items[k]))).collect();
-            segments(p, &all, (first..g.to).position(lit));
         }
         for k in first..g.to {
             let Some(r) = at(k) else { continue };
+            let m = &items[k];
+            if g.kind == Kind::Switch {
+                // (its switch alone: the name beside it is the page's own)
+                let only = It { label: String::new(), ..m.clone() };
+                let rr = r.translate(-6.0, 2.0);
+                menu_row(p, &st, rr.x, rr, &only, k, false, armed, row_lit(1.0), LIT_R, false);
+                if !m.dim {
+                    hits.push((r, Hit::Row(k)));
+                }
+                continue;
+            }
             if r.bottom() <= area.y || r.y >= area.bottom() {
                 continue;
             }
-            let m = &items[k];
             let sure = armed == Some(k);
             let label = m.label.trim_end_matches('\u{2026}');
             match g.kind {
-                Kind::Segments => {}
-                Kind::Grid(_) => capsule(p, r, label, 2, lit(k), m.dim),
+                Kind::Switch => {}
+                Kind::Ticks => {
+                    let here = m.check == Some(true);
+                    let c = Color::white(if here || lit(k) { 0.97 } else { 0.66 });
+                    let t = TextStyle::new(13.0, c).center();
+                    let words = Rect::new(r.x, r.y - 6.0, r.w, 20.0);
+                    p.text(label.trim_end_matches('%'), words, &if here { t.semibold() } else { t.medium() });
+                }
+                Kind::Looks => look(p, r, label, label == "Dark", m.check == Some(true), lit(k)),
+                Kind::Grid(_) => {
+                    let (n, unit) = label.split_once(' ').unwrap_or((label, ""));
+                    round_act(p, r, n, unit, lit(k), m.dim);
+                }
                 Kind::Pair => capsule(p, r, label, main_act(label).unwrap_or(2), lit(k), m.dim),
                 Kind::List => {
                     let end = match &m.act {
@@ -8504,15 +8456,13 @@ fn draw_page(
                         _ => End::None,
                     };
                     list_row(p, r, act_icon(&m.label), label, "", lit(k), sure, m.dim, end);
-                    // (none beside the row that is pointed at)
-                    if k + 1 < g.to && !lit(k) && !lit(k + 1) && !sure && armed != Some(k + 1) {
-                        row_line(p, r);
-                    }
                 }
                 Kind::Rows => {
-                    let rr = Rect::new(r.x + CARD_PAD, r.y, r.w - 2.0 * CARD_PAD, r.h);
-                    let grey = row_lit(1.0);
-                    menu_row(p, &st, r.x + 1.0, rr, m, k, lit(k), armed, grey, CARD_R - CARD_PAD, false);
+                    let rr = Rect::new(r.x + LIT_IN, r.y + 1.0, r.w - 2.0 * LIT_IN, r.h - 2.0);
+                    let round = LIT_R.min(rr.h * 0.5);
+                    // (their own symbols begin 39 in from where a menu starts, and their words 23)
+                    let x = r.x + if matches!(m.style, 3 | 5 | 9) { LIST_MID - 39.0 } else { PAGE_IN - ROW_IN };
+                    menu_row(p, &st, x, rr, m, k, lit(k), armed, row_lit(1.0), round, false);
                 }
             }
             if !m.dim {
@@ -8547,37 +8497,22 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     p.alpha *= grow.map_or(1.0, |g| g.words);
     // p608: laid out for the whole page and uncovered as the panel grows, about its middle
     let (ox, oy) = page_origin(panel, full);
-    // p609: the same page as every control's: the moon and its name, a list of the Focuses, and the settings
-    let area = Rect::new(ox + 14.0, oy + PAGE_HEAD, full.w - 28.0, full.h - PAGE_HEAD);
-    let n = FOCUS.len() as f32;
-    let fixed = 4.0 * CARD_PAD + PAGE_GAP + PAGE_FOOT;
-    let row = ((area.h - fixed - 150.0) / (n + 1.0)).clamp(54.0, 68.0);
-    let hero = area.h - fixed - (n + 1.0) * row;
-    let large = hero >= 90.0;
-    // (no room for the moon: the rows fill the page)
-    let (row, hero) = if large { (row, hero) } else { ((area.h - fixed) / (n + 1.0), 0.0) };
-    let back = page_head(p, (ox, oy), full.w, hot == Some(Hit::CcBack), "Focus", if large { 0.0 } else { 1.0 });
+    // p610: the same sheet as every control's: a row for each Focus, and the settings at the foot
+    let back = page_head(p, (ox, oy), full.w, hot == Some(Hit::CcBack), "Focus", "");
     lay.hits.push((back.expand(4.0), Hit::CcBack));
-    if large {
-        let h = Rect::new(area.x, area.y - 6.0, area.w, hero);
-        page_hero(p, h, false, false, Some(Icon::Moon), "Focus", "Quiet the things that can wait");
-    }
+    let top = oy + PAGE_HEAD;
+    let n = FOCUS.len() as f32;
+    let row = ((full.h - PAGE_HEAD - PAGE_GAP - PAGE_FOOT) / (n + 1.0)).clamp(44.0, 84.0);
     let icons = [Icon::Moon, Icon::Package, Icon::Moon, Icon::Mouse];
     let subs = ["Silence all notifications", "", "", "Only important notifications"];
-    let top = area.y + hero.max(0.0);
-    group_fill(p, Rect::new(area.x, top, area.w, n * row + 2.0 * CARD_PAD), CARD_R, 0.08);
     for (k, name) in FOCUS.iter().enumerate() {
-        let r = Rect::new(area.x, top + CARD_PAD + k as f32 * row, area.w, row);
+        let r = Rect::new(ox, top + k as f32 * row, full.w, row);
         let hit = Hit::Focus(k);
         list_row(p, r, icons[k], name, subs[k], hot == Some(hit), false, false, End::None);
-        if k + 1 < FOCUS.len() && hot != Some(hit) && hot != Some(Hit::Focus(k + 1)) {
-            row_line(p, r);
-        }
         lay.hits.push((r, hit));
     }
-    let top = top + n * row + 2.0 * CARD_PAD + PAGE_GAP;
-    group_fill(p, Rect::new(area.x, top, area.w, row + 2.0 * CARD_PAD), CARD_R, 0.08);
-    let r = Rect::new(area.x, top + CARD_PAD, area.w, row);
+    let r = Rect::new(ox, oy + full.h - PAGE_FOOT - row, full.w, row);
+    page_line(p, ox, r.y - PAGE_GAP * 0.5, full.w);
     let lit = hot == Some(Hit::FocusSettings);
     list_row(p, r, Icon::Settings, "Focus Settings", "", lit, false, false, End::More);
     lay.hits.push((r, Hit::FocusSettings));

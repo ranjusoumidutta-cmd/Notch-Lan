@@ -45,19 +45,17 @@ pub(crate) const SMALL: f32 = 0.90;
 /// The corners of its groups, and of a lit row (as round as the group round it, less the gap between them).
 pub(crate) const RAD_IN: f32 = RAD - PAD;
 pub(crate) const RAD_ROW: f32 = RAD_IN - 4.0;
-/// How dark the glass of one is, so that its words read over a white window too (6.4:1 there, 5:1 on the lit row), and the
-/// same where nothing takes the glare off the screen behind first: clear glass without the live glass, and the frosted
-/// look (over Windows' own blur).
-const DARK: f32 = 0.44;
+/// How dark a menu is where there is no live glass under it (clear glass without it, and the frosted look over Windows' own blur),
+/// so that its words read. p610: on the live glass it has no dark of its own.
 const DARK_FLAT: f32 = 0.70;
 const DARK_FROST: f32 = 0.74;
 
 /// The glass of a menu in `r`, with its rim: `clear` (the clear look), `solid` (no glass at all is set).
 pub(crate) fn glass(p: &Painter, r: Rect, clear: bool, solid: bool) {
     if clear {
-        // (p609: none over something light: the glass stays light there and the words are dark)
-        let dark = if crate::glasscap::running() { DARK } else { DARK_FLAT } * (1.0 - crate::gfx::ink());
-        p.fill_rounded(r, RAD, crate::gfx::keep(Color::black(dark)));
+        if !crate::glasscap::running() {
+            p.fill_rounded(r, RAD, Color::black(DARK_FLAT));
+        }
         crate::menubar::glass_skin(p, r, RAD);
     } else {
         p.fill_rounded(r, RAD, Color::rgba(0.08, 0.08, 0.10, if solid { 0.96 } else { DARK_FROST }));

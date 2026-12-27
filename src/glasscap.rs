@@ -186,9 +186,6 @@ struct Gpu {
     no_frost: ID2D1Image,
     frost_in: Cell<bool>,
     /// The frosted picture and the same with its bright light rolled off (Direct2D's own effects), and which is set now.
-    frosted_img: ID2D1Image,
-    toned_img: ID2D1Image,
-    tone_in: Cell<f32>,
     origin: (i32, i32),
     /// The live picture's buffer as Direct2D draws into it (made once: buffer 0 is always the one to draw into).
     target: ID2D1Bitmap1,
@@ -339,8 +336,10 @@ struct Ink {
 static INKS: Mutex<Vec<Ink>> = Mutex::new(Vec::new());
 /// Dark words from this brightness up, white ones again below the other (between the two it stays as it is, so it never
 /// flickers back and forth), and how long the change takes (seconds).
-const INK_ON: f32 = 0.55;
-const INK_OFF: f32 = 0.47;
+/// (p610: 0.55 and 0.47 before, when the glass still darkened what was behind it. White and black words are equally easy to read
+/// at 0.46: turned here, either keeps about 4 to 1 or more on plain glass.)
+const INK_ON: f32 = 0.50;
+const INK_OFF: f32 = 0.43;
 const INK_TIME: f32 = 0.30;
 /// Told to a window whose words change with what is behind its glass: draw again.
 pub const WM_INK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x3E9;
@@ -816,23 +815,12 @@ const FROST_SOFT: f32 = 8.0;
 /// How much detail is only grain (a plain wallpaper's, a video's): below it, no frost at all.
 const FROST_FLOOR: f32 = 0.10;
 
-/// Bright light behind the glass is turned down, only as far as its white words need over a white page or a bright sky:
-/// brightness up to `TONE_START` stays as it is, and white comes out at `TONE_WHITE` (big words and symbols then stand out
-/// more than 3 to 1; small words get the rest from the soft shade behind them, `Painter::shade`, and menus from their own
-/// dark). Dark and middling pictures behind keep their life: nothing is laid over them.
-const TONE_START: f32 = 0.25;
-// (p608: 0.63 before, under a black coat of 17 %: the same brightness on a white page, without the grey elsewhere)
-const TONE_WHITE: f32 = 0.55;
-
-/// Whether bright light behind a piece is rolled off: the glass that carries words and symbols of its own (the Control
-/// Center, menus, the dock, the widgets, the pop-ups). The launcher darkens itself over a light screen already; the orbs'
-/// balls and the gaps between the buttons show what is behind them as it is.
-fn tone_on(style: u8) -> bool {
-    matches!(style & 15, 8 | 9)
-}
-
-fn tone() -> [f32; 4] {
-    crate::glassfx::tone_numbers(TONE_START, TONE_WHITE)
+/// p610: the glass that carries words: these turn dark where it is light behind them. The glass itself is only what is behind it,
+/// blurred and bent: nothing on it turns light down any more (609 still brought a white page down to a middling grey: the
+/// drawing thread was never told that the words had turned dark). The orbs' balls, the round lenses and the gaps between the
+/// buttons carry none.
+fn words_on(style: u8) -> bool {
+    !matches!(style & 15, 3 | 6 | 10 | 11)
 }
 
 /// Whether a piece gets the frost: the clear look's glass (the Control Center, the dock, the widgets, the pop-ups).
@@ -1651,20 +1639,6 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         frosted.SetInput(1, &frost_img, true);
         let frosted_img = output(&frosted)?;
         fade.SetInput(0, &frosted_img, true);
-        // (without the one-pass shader: the light rolled off by a table, the same curve; only in the way of the glass that
-        // wants it)
-        let toned = dc.CreateEffect(&CLSID_D2D1TableTransfer)?;
-        {
-            let t = tone();
-            let table: Vec<u8> =
-                (0..=64).flat_map(|i| crate::glassfx::tone_at(&t, i as f32 / 64.0).to_le_bytes()).collect();
-            for i in [0u32, 2, 4] {
-                let _ = toned.SetValue(i, D2D1_PROPERTY_TYPE_BLOB, &table);
-            }
-            let _ = toned.SetValue(7, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes());
-        }
-        toned.SetInput(0, &frosted_img, true);
-        let toned_img = output(&toned)?;
         let out = output(&fade)?;
         // (the one-pass shader: the same picture from one small program on the graphics card, when this PC can make it)
         let one = crate::glassfx::make(&d2d, &dc).and_then(|fx| {
@@ -1722,9 +1696,6 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 frost_img,
                 no_frost,
                 frost_in: Cell::new(true),
-                frosted_img: frosted_img.clone(),
-                toned_img: toned_img.clone(),
-                tone_in: Cell::new(0.0),
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
@@ -2094,7 +2065,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 9], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 8], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -2210,7 +2181,7 @@ struct Geo {
     /// p604: how many times smaller than the screen it is drawn
     d: f32,
     crop: usize,
-    nums: [f32; 9],
+    nums: [f32; 8],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -2272,7 +2243,6 @@ fn draw_in(
         let mut probe_from: Option<(f32, D2D_RECT_F)> = None;
         // p609: the biggest piece of clear glass of each window: what is behind it decides whether its words are dark
         let mut inky: Vec<(isize, f32, (usize, usize))> = Vec::with_capacity(4);
-        let mut inks: Vec<(isize, f32)> = Vec::with_capacity(4);
         // where each window is (looked up once per window; there are only a few)
         let mut wins: Vec<(isize, Option<(i32, i32)>)> = Vec::with_capacity(4);
         // (where each piece looks, for the next picture's check)
@@ -2350,28 +2320,15 @@ fn draw_in(
                 bottom: (s1.3 - s0.1) / (d * z.1),
             };
             let frost = f32::from(u8::from(frost_on(p.style)));
-            // (p609: and over something light, under dark words, bright light is not turned down at all: the glass stays light)
-            let tone = if tone_on(p.style) {
-                let k = match inks.iter().find(|i| i.0 == p.hwnd) {
-                    Some(i) => i.1,
-                    None => {
-                        let k = (ink(p.hwnd) * 24.0).round() / 24.0;
-                        inks.push((p.hwnd, k));
-                        k
-                    }
-                };
-                if p.op > 0.02 {
-                    let area = p.shape[2] * p.shape[3];
-                    match inky.iter_mut().find(|i| i.0 == p.hwnd) {
-                        Some(i) if i.1 < area => (i.1, i.2) = (area, *pk),
-                        Some(_) => {}
-                        None => inky.push((p.hwnd, area, *pk)),
-                    }
+            // (p610: every window with glass that carries words is looked at)
+            if words_on(p.style) && p.op > 0.02 {
+                let area = p.shape[2] * p.shape[3];
+                match inky.iter_mut().find(|i| i.0 == p.hwnd) {
+                    Some(i) if i.1 < area => (i.1, i.2) = (area, *pk),
+                    Some(_) => {}
+                    None => inky.push((p.hwnd, area, *pk)),
                 }
-                1.0 - k
-            } else {
-                0.0
-            };
+            }
             // (a piece with a look of its own: its tint and saturation; else the settings')
             let (t_hue, t_k, t_sat) = match looks.iter().find(|e| e.0 == p.hwnd) {
                 Some(e) => (e.1[0], e.1[1], e.1[2]),
@@ -2404,7 +2361,6 @@ fn draw_in(
                     t_hue,
                     t_k,
                     m.rainbow,
-                    tone,
                 ],
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
@@ -2586,7 +2542,7 @@ fn draw_in(
             }
             let single = geo.len() == 1;
             let job = |g: &Geo| {
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_tone] = g.nums;
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow] = g.nums;
                 let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
                 let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
                 // (the light blur under a fading piece is never stronger than the piece's own)
@@ -2606,16 +2562,6 @@ fn draw_in(
                         fx.SetInput(2, src, true);
                     }
                     gpu.frost_in.set(want);
-                }
-                // (bright light behind it rolled off, or not)
-                // (p609: by as much as asked for, on the way between white and dark words)
-                if gpu.tone_in.get() != m_tone {
-                    gpu.fade.SetInput(0, if m_tone > 0.5 { &gpu.toned_img } else { &gpu.frosted_img }, true);
-                    if let Some((fx, _)) = gpu.one.as_ref() {
-                        let [start, bend, k, colour] = tone();
-                        crate::glassfx::set_tone_on(fx, (m_tone > 0.0).then_some([start, bend, k * m_tone, colour]));
-                    }
-                    gpu.tone_in.set(m_tone);
                 }
                 let mk = mat_factor(m_op);
                 for (ch, b) in gpu.bends.iter().enumerate() {

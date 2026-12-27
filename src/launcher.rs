@@ -3165,6 +3165,13 @@ impl Launcher {
                 }
                 Some(LRESULT(0))
             }
+            // p610: what is behind the glass turned light or dark: its words turn with it
+            crate::glasscap::WM_INK => {
+                if self.visible {
+                    self.draw(gfx);
+                }
+                Some(LRESULT(0))
+            }
             WM_VOICE => {
                 if self.open && self.mac27_on() {
                     self.sp_voice_msg(gfx);

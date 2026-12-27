@@ -294,12 +294,6 @@ pub(crate) fn draw_card(p: &mut Painter, card: Rect, rad: f32, dark: bool) {
     if dark {
         crate::menubar::cc_rim(p, card, rad);
     } else {
-        // (p606: Apple's light card darkens softly toward its edge, inside its line of light)
-        for i in 0..5 {
-            let d = 1.5 + i as f32;
-            let a = 0.085 * (1.0 - i as f32 / 5.0);
-            p.stroke_rounded(card.inset(d), (rad - d).max(0.0), 1.0, Color::black(a));
-        }
         p.pale_rim(card, rad);
     }
 }

@@ -4704,8 +4704,9 @@ pub(crate) fn bevel_pixels(
             // little more over the bottom one, as light gathers at the foot of real glass
             let tail = if sd > 0.0 && sd < band { (1.0 - sd / band).powi(2) * cov } else { 0.0 };
             let (glow, line_k, shade_k) = if pale {
-                // (light glass: the sides' line a third as strong, and a faint one along the foot)
-                (tail * (0.04 * fs + 0.10 * bs), 0.20 * fs, 0.29 * side + 0.10 * bs)
+                // (light glass: p610: one fine dark line all the way round, a little stronger down the sides and along the foot:
+                // the glass is as light as what is behind it now, so that line is all that draws it; no light spread inside it)
+                (0.0, 0.0, 0.17 * side + 0.11 * fs + 0.17 * bs)
             } else {
                 (tail * (0.02 * fs + 0.05 * bs), 0.235 * fs + 0.125 * bs, 0.80 * side)
             };
