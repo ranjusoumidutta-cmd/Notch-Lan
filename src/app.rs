@@ -1020,6 +1020,7 @@ impl App {
             self.cfg.launcher.glass_light_follow,
             self.cfg.launcher.glass_materialize,
         );
+        crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
         crate::glasscap::set_group_blur(
             self.cfg.launcher.lg_blur_dock,
             self.cfg.launcher.lg_blur_bar,
@@ -2545,6 +2546,7 @@ impl App {
                     self.cfg.launcher.glass_light_follow,
                     self.cfg.launcher.glass_materialize,
                 );
+                crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
                 crate::glasscap::set_group_blur(
                     self.cfg.launcher.lg_blur_dock,
                     self.cfg.launcher.lg_blur_bar,

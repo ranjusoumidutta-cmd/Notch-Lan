@@ -2955,7 +2955,8 @@ fn end_pad(base: f32) -> f32 {
 /// p606: Apple's dock, measured, in icon sizes: the gap between two icons, the room over and under them, and the room at
 /// each end (each a little less than there: Windows' icons have a thin clear edge of their own, which adds to it).
 const GAP: f32 = 0.20;
-const PAD: f32 = 0.27;
+// (p607: less over and under the icons, so the bar fits them; it was 0.27)
+const PAD: f32 = 0.19;
 const END: f32 = 0.27;
 
 /// How far the magnification reaches to each side of the pointer, in icon sizes.

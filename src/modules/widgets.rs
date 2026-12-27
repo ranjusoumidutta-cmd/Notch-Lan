@@ -457,32 +457,6 @@ fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
 }
 
 thread_local! {
-    /// While a window with live glass draws (the menu bar): the lifted knobs (rectangle, corner radius, how far up), so
-    /// it can put real glass under them. Their own drawing then leaves the stand-in panel colour out.
-    static LIVE_KNOBS: std::cell::RefCell<Option<Vec<(Rect, f32, f32)>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The knobs drawn from now on get real glass under them; `live_knobs_take` hands them over.
-pub fn live_knobs_begin() {
-    LIVE_KNOBS.with(|k| *k.borrow_mut() = Some(Vec::new()));
-}
-
-/// The lifted knobs drawn since `live_knobs_begin` (and knobs are drawn the usual way again).
-pub fn live_knobs_take() -> Vec<(Rect, f32, f32)> {
-    LIVE_KNOBS.with(|k| k.borrow_mut().take().unwrap_or_default())
-}
-
-fn live_knob(k: Rect, rad: f32, e: f32) -> bool {
-    LIVE_KNOBS.with(|l| match l.borrow_mut().as_mut() {
-        Some(v) => {
-            v.push((k, rad, e));
-            true
-        }
-        None => false,
-    })
-}
-
-thread_local! {
     /// How much the next slider's knob shows (0 - 1), set just before `glass_slider` (see `knob_show`).
     static KNOB_SHOW: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
@@ -562,8 +536,6 @@ fn knob_at(
         p.fill_rounded(k.translate(0.0, 0.5).inset(-0.5), rad + 0.5, Color::black(0.06 * a));
     }
     if e > 0.01 && look.clear {
-        // (over real glass: clear, only the line, the rim and the light are drawn)
-        let behind = if live_knob(k, rad, e) { Color::rgba(0.0, 0.0, 0.0, 0.0) } else { behind };
         let (pic, pw, ph, px) = clear_lens(k, rad, p.scale.max(0.5), behind, scene);
         p.draw_pixels(pic, pw, ph, &px, e);
     } else if e > 0.01 {
@@ -572,8 +544,6 @@ fn knob_at(
             let s = 3.0 * i as f32;
             p.fill_rounded(k.inset(-s), rad + s, glow.with_a(0.03 * e * glow.a));
         }
-        // (over real glass: clear, only the track, the rim and the light are drawn)
-        let behind = if live_knob(k, rad, e) { Color::rgba(0.0, 0.0, 0.0, 0.0) } else { behind };
         lens(p, k, rad, e, look, behind, scene);
     }
     // the white knob melts into the glass as it lifts, and comes back as it settles

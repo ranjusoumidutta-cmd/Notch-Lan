@@ -655,6 +655,8 @@ pub struct LauncherCfg {
     pub lg_blur_bar: f32,
     pub lg_blur_desk: f32,
     pub lg_blur_launcher: f32,
+    /// p607: the launcher's results panel alone, times the launcher's blur (0 - 2; 1 = as it is).
+    pub lg_blur_results: f32,
     /// The tint of the live glass: its hue (degrees) and strength (0 = clear glass).
     pub glass_tint_hue: f32,
     pub glass_tint: f32,
@@ -733,6 +735,7 @@ impl Default for LauncherCfg {
             lg_blur_bar: 1.0,
             lg_blur_desk: 1.0,
             lg_blur_launcher: 1.0,
+            lg_blur_results: 1.0,
             glass_tint_hue: 210.0,
             glass_tint: 0.0,
             glass_jelly: 1.0,

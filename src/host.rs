@@ -928,6 +928,17 @@ impl Host {
         }
     }
 
+    /// p607: piece `idx` of the next `set_glass` is on its way to `full` (pixels): its glass is made once for there, and the
+    /// piece uncovers it as it grows (making it again for every size on the way takes a tenth of a second each time).
+    pub fn set_grown(&self, piece: Option<(usize, Rect, f32)>) {
+        let key = self._root.as_raw() as usize;
+        GROWN.with(|g| match piece {
+            Some((i, r, rad)) => g.set(Some((key, i, r, rad))),
+            None if g.get().is_some_and(|v| v.0 == key) => g.set(None),
+            None => {}
+        });
+    }
+
     pub fn set_glass_styles(&mut self, styles: &[u8]) {
         self.styles.clear();
         self.styles.extend_from_slice(styles);
@@ -1807,7 +1818,11 @@ fn bend_piece(
             cap_look(b, r, style, at);
         }
     }
-    let now = if want { [r.x, r.y, r.w, r.h, rad, op, amt, f32::from(style)] } else { [-1.0; 8] };
+    let now = if want {
+        [r.x, r.y, r.w, r.h, rad, op, amt, f32::from(style) + if crate::menubar::thick_glass() { 0.5 } else { 0.0 }]
+    } else {
+        [-1.0; 8]
+    };
     if now == g.rlast && !restart {
         return;
     }
@@ -1861,10 +1876,18 @@ fn bend_piece(
     }
     let _ = v.SetOpacity(op);
     let _ = sv.SetOpacity(op);
-    crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op);
+    match GROWN.with(|g| g.get()).filter(|g| g.0 == key && g.1 == idx) {
+        Some((_, _, f, frad)) => {
+            crate::glasscap::place(key, idx, Some([f.x, f.y, f.w, f.h, frad, amt]), style, 1.0);
+        }
+        None => crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op),
+    }
     // (the gaps' blur has no bright rim: only the buttons have one)
     // (p604: nor the glass wave orb's ball: it draws its own edge)
+    // (p607: nor the glass whose rim the app draws itself: this second line lay beside it, never quite on it, so the rim
+    // came out thick along the top and with a gap between its dark and its light line)
     let rim_on = !matches!(style & 15, 10 | 11)
+        && !(matches!(style & 15, 8 | 9) && crate::menubar::thick_glass())
         && !(matches!(style & 15, 0 | 2 | 4 | 5 | 7)
             && NO_RIM.lock().unwrap_or_else(|p| p.into_inner()).contains(&key));
     if !rim_on {
@@ -1882,6 +1905,11 @@ fn bend_piece(
         let _ = sv.SetIsVisible(false);
         cap_wait(key, idx, v, rim_on.then_some(sv));
     }
+}
+
+thread_local! {
+    /// p607: the piece of glass (window, piece) that is growing, and the place and corner radius it grows to.
+    static GROWN: std::cell::Cell<Option<(usize, usize, Rect, f32)>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {

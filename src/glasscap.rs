@@ -91,7 +91,12 @@ struct Piece {
 
 /// Made once for a shape (in small pixels): the picture under it with a margin, where each pixel takes its colour
 /// from, and how much of the bent picture shows.
+/// p607: the next number for a shape (0: none).
+static NEXT_MAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 struct Maps {
+    /// p607: its own number, never used twice (its picture's address can come again once it is let go)
+    id: usize,
     key: [i32; 6],
     /// When it was made (a resizing piece keeps its shape for a moment before it is made again).
     made: Instant,
@@ -192,11 +197,71 @@ struct Gpu {
     shot: RefCell<Option<(usize, ID2D1Bitmap1)>>,
     /// The piece the effects were last set up for (its maps), so one piece on screen is not set up every frame.
     last: Cell<usize>,
-    /// The picture of the screen without the widgets, for their own glass while they are in the picture; whether they
-    /// are; and when they left it (the still picture is let go a moment later).
-    still: RefCell<Option<ID2D1Bitmap1>>,
-    widgets_in: Cell<bool>,
-    out_at: Cell<Option<Instant>>,
+    /// p607: a panel is open: Windows has two pictures of the screen to paint into, and the newest one is kept back until
+    /// the next has come (with one, glass that moved could read it while Windows was painting the next picture into it, and
+    /// showed a half-painted screen for a moment). `spare` is the other picture as Direct2D reads it.
+    two: Cell<bool>,
+    held: RefCell<Option<Direct3D11CaptureFrame>>,
+    spare: RefCell<Option<(usize, ID2D1Bitmap1)>>,
+}
+
+impl Gpu {
+    /// The frame's picture becomes the one the glass is drawn from.
+    fn take_shot(&self, frame: &Direct3D11CaptureFrame) -> Result<()> {
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let shot = unsafe { access.GetInterface::<IDXGISurface>() }?;
+        let id = shot.as_raw() as usize;
+        let mut kept = self.shot.borrow_mut();
+        if kept.as_ref().is_some_and(|k| k.0 == id) {
+            return Ok(());
+        }
+        let mut spare = self.spare.borrow_mut();
+        if !spare.as_ref().is_some_and(|k| k.0 == id) {
+            let p = props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE);
+            let b = unsafe { self.dc.CreateBitmapFromDxgiSurface(&shot, Some(&p)) }?;
+            *spare = Some((id, b));
+        }
+        std::mem::swap(&mut *kept, &mut *spare);
+        if !self.two.get() {
+            *spare = None;
+        }
+        Ok(())
+    }
+
+    /// Done with a frame: it goes back to Windows, or (a panel is open) it is kept and the one before it goes back.
+    fn done_with(&self, frame: Direct3D11CaptureFrame) {
+        let back = if self.two.get() { self.held.replace(Some(frame)) } else { Some(frame) };
+        if let Some(f) = back {
+            let _ = f.Close();
+        }
+    }
+
+    /// A panel opened or closed: two pictures to paint into, or one (no more memory than needed while nothing is open).
+    /// The picture in use stays as it is until the next one comes.
+    fn fit_buffers(&self) {
+        let want = PANEL_OPEN.load(std::sync::atomic::Ordering::Relaxed) && !see_through_on();
+        if want == self.two.get() {
+            return;
+        }
+        if let Some(f) = self.held.take() {
+            let _ = f.Close();
+        }
+        let made = (|| -> Result<()> {
+            let dxgi: IDXGIDevice = unsafe { self.swapchain.GetDevice()? };
+            let device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+            let n = if want { 2 } else { 1 };
+            self.pool.Recreate(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, n, self._item.Size()?)
+        })();
+        *self.spare.borrow_mut() = None;
+        match made {
+            Ok(()) => self.two.set(want),
+            // (it stays with one, as before; not asked again until the next panel)
+            Err(e) => {
+                diag(format_args!("the pictures of the screen could not be changed: {e}"));
+                PANEL_OPEN.store(self.two.get(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -578,12 +643,34 @@ pub fn set_group_blur(dock: f32, bar: f32, desk: f32, launcher: f32) {
     }
 }
 
+/// p607: the blur of the launcher's results panel alone (Settings), times the launcher's (0 - 2; 1 = as it is).
+static RESULTS_BLUR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// Settings -> the results panel's blur slider.
+pub fn set_results_blur(v: f32) {
+    let v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+    if RESULTS_BLUR.swap(v.to_bits(), std::sync::atomic::Ordering::Relaxed) != v.to_bits() {
+        moved();
+    }
+}
+
+/// How much more or less the piece blurs than its window: only the results panel (the piece whose blur fades down) does.
+fn results_blur(style: u8) -> f32 {
+    if style & 0x30 != 0 {
+        f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed))
+    } else {
+        1.0
+    }
+}
+
 /// The four sliders in one number, so a change to any of them draws all the glass again.
 fn group_sig() -> u32 {
     GROUP_BLUR
         .iter()
         .enumerate()
-        .fold(0, |s, (i, g)| s ^ g.load(std::sync::atomic::Ordering::Relaxed).rotate_left(i as u32 * 7 + 1))
+        .fold(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed).rotate_left(29), |s, (i, g)| {
+            s ^ g.load(std::sync::atomic::Ordering::Relaxed).rotate_left(i as u32 * 7 + 1)
+        })
 }
 
 /// How much the glass of `hwnd` blurs, times the blur of all glass: its slider (the dock, the menu bar, the desktop
@@ -852,6 +939,7 @@ fn glass_redraw() {
         if see_through_on() {
             st_compose_now(gpu, pieces);
         }
+        gpu.fit_buffers();
         if let Err(e) = draw(gpu, pieces, None) {
             diag(format_args!("drawing the glass failed: {e}"));
             note_lost(&e);
@@ -1442,9 +1530,9 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 target,
                 shot: RefCell::new(None),
                 last: Cell::new(0),
-                still: RefCell::new(None),
-                widgets_in: Cell::new(false),
-                out_at: Cell::new(None),
+                two: Cell::new(false),
+                held: RefCell::new(None),
+                spare: RefCell::new(None),
             })
         });
         redraw_all();
@@ -1533,8 +1621,9 @@ fn on_frame() {
     note_seen(&frame);
     // (nothing new behind the glass: it stays as it is; the picture is kept for the next redraw)
     if !changed && nothing_behind(&frame) {
-        keep_frame(gpu, &frame);
-        let _ = frame.Close();
+        let _ = gpu.take_shot(&frame);
+        gpu.done_with(frame);
+        gpu.fit_buffers();
         return;
     }
     // (with many pieces of glass, such as the Control Center open, a new picture of the screen is used at most 40 times a
@@ -1551,7 +1640,7 @@ fn on_frame() {
     };
     if busy || capped {
         // (the picture is kept, and drawn a moment later if no newer one comes, so the glass never lags behind)
-        keep_frame(gpu, &frame);
+        let _ = gpu.take_shot(&frame);
         TAIL.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
         *w = true;
@@ -1563,7 +1652,8 @@ fn on_frame() {
         }
         LAST_FRAME.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
     }
-    let _ = frame.Close();
+    gpu.done_with(frame);
+    gpu.fit_buffers();
 }
 
 /// Where a window is on the screen, if it shows.
@@ -1744,14 +1834,14 @@ unsafe fn screen_bgra() -> Option<(u32, u32, Vec<u8>)> {
     out
 }
 
-/// The menu bar has a panel or a pop-up open: the desktop widgets are let into the screen's picture, so its glass shows
-/// them (their own glass keeps a picture taken just before, so it never sees itself).
-static SEE_WIDGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// p607: the menu bar has a panel or a pop-up open (see `Gpu::two`). The desktop widgets are no longer let into the glass's
+/// picture of the screen meanwhile: they were put out of it again a moment later by the app's own check, so whatever lay
+/// over them, and sometimes the rest of the glass, flashed.
+static PANEL_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The menu bar's panels are open (true) or closed: the widgets come into the glass's picture of the screen, or leave it.
-pub fn see_widgets(on: bool) {
-    if SEE_WIDGETS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
-        diag(format_args!("the widgets {} the glass's picture", if on { "come into" } else { "leave" }));
+/// The menu bar's panels are open (true) or closed.
+pub fn panel_open(on: bool) {
+    if PANEL_OPEN.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
         redo();
     }
 }
@@ -1792,22 +1882,6 @@ fn widget_affinity(exclude: bool) {
             diag(format_args!("a desktop widget put {} screen copies", if exclude { "out of" } else { "into" }));
             let _ = SetWindowDisplayAffinity(w, if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
             h = FindWindowExW(None, Some(w), class, windows::core::PCWSTR::null()).ok();
-        }
-    }
-}
-
-/// Keeps the newest picture of the screen for the next redraw (without drawing).
-fn keep_frame(gpu: &Gpu, frame: &Direct3D11CaptureFrame) {
-    let Ok(surface) = frame.Surface() else { return };
-    let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else { return };
-    let Ok(shot) = (unsafe { access.GetInterface::<IDXGISurface>() }) else { return };
-    let id = shot.as_raw() as usize;
-    let mut kept = gpu.shot.borrow_mut();
-    if kept.as_ref().map_or(true, |k| k.0 != id) {
-        if let Ok(b) = unsafe {
-            gpu.dc.CreateBitmapFromDxgiSurface(&shot, Some(&props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)))
-        } {
-            *kept = Some((id, b));
         }
     }
 }
@@ -1938,13 +2012,14 @@ struct Geo {
     d: f32,
     crop: usize,
     nums: [f32; 9],
-    hwnd: isize,
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
     /// (small pixels: left, top, right, bottom)
     widget: bool,
     own: [f32; 4],
+    /// p607: how round its corners are (small pixels)
+    round: f32,
     /// p601: how much it is drawn stretched (1 = as made)
     z: (f32, f32),
 }
@@ -1982,50 +2057,15 @@ fn draw_in(
     }
     let dc = &gpu.dc;
     unsafe {
-        let mut kept = gpu.shot.borrow_mut();
         // (no frame: the last picture of the screen is used again, for glass that changed while the screen stood still)
         if let Some(frame) = frame {
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            let shot: IDXGISurface = access.GetInterface()?;
-            let id = shot.as_raw() as usize;
-            if kept.as_ref().map_or(true, |k| k.0 != id) {
-                let b = dc.CreateBitmapFromDxgiSurface(
-                    &shot,
-                    Some(&props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)),
-                )?;
-                *kept = Some((id, b));
-            }
+            gpu.take_shot(frame)?;
         }
+        let kept = gpu.shot.borrow();
         let Some((_, src)) = kept.as_ref() else { return Ok(()) };
         // what changed on the screen since the glass was last drawn (a picture that comes in later counts for the next time)
         let seen = std::mem::replace(&mut *SEEN.lock().unwrap_or_else(|p| p.into_inner()), Some(Vec::new()));
-        let mut full = NEED_FULL.swap(false, std::sync::atomic::Ordering::Relaxed) || seen.is_none();
-        // the menu bar's panels open: a picture without the widgets first (for their own glass), then they come in
-        // (p556: the window by window way never films Notch-Land's widgets: nothing to do for them)
-        let want = SEE_WIDGETS.load(std::sync::atomic::Ordering::Relaxed) && !see_through_on();
-        if want && !gpu.widgets_in.get() {
-            let size = src.GetPixelSize();
-            if let Ok(copy) = dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)) {
-                if copy.CopyFromBitmap(None, src, None).is_ok() {
-                    *gpu.still.borrow_mut() = Some(copy);
-                    widget_affinity(false);
-                    gpu.widgets_in.set(true);
-                    gpu.out_at.set(None);
-                    full = true;
-                }
-            }
-        } else if !want && gpu.widgets_in.get() {
-            widget_affinity(true);
-            gpu.widgets_in.set(false);
-            gpu.out_at.set(Some(Instant::now()));
-            full = true;
-        }
-        if !gpu.widgets_in.get() && gpu.out_at.get().is_some_and(|t| t.elapsed().as_millis() > 400) {
-            *gpu.still.borrow_mut() = None;
-            gpu.out_at.set(None);
-            full = true;
-        }
-        let still: Option<ID2D1Bitmap1> = gpu.still.borrow().clone();
+        let full = NEED_FULL.swap(false, std::sync::atomic::Ordering::Relaxed) || seen.is_none();
         let size = src.GetPixelSize();
         let (fw, fh) = (size.width as f32, size.height as f32);
         // the biggest piece of the looked-at window: the part of the screen it covers
@@ -2131,9 +2171,18 @@ fn draw_in(
                 at,
                 d,
                 z,
-                crop: m.crop.as_raw() as usize,
-                nums: [m.blur * group_blur(p.hwnd), t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow, tone],
-                hwnd: p.hwnd,
+                crop: m.id,
+                nums: [
+                    m.blur * group_blur(p.hwnd) * results_blur(p.style),
+                    t_sat,
+                    m.scale,
+                    p.op,
+                    frost,
+                    t_hue,
+                    t_k,
+                    m.rainbow,
+                    tone,
+                ],
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
                 own: [
@@ -2142,6 +2191,7 @@ fn draw_in(
                     (wl as f32 + p.shape[0] + p.shape[2] - gpu.origin.0 as f32) / DOWN,
                     (wt as f32 + p.shape[1] + p.shape[3] - gpu.origin.1 as f32) / DOWN,
                 ],
+                round: p.shape[4] / DOWN,
             });
         }
         *AREAS.lock().unwrap_or_else(|p| p.into_inner()) = areas;
@@ -2250,11 +2300,6 @@ fn draw_in(
                 continue;
             }
             m.wall_at.set(s0);
-            // (a widget's own glass looks at the picture without the widgets)
-            let src: &ID2D1Bitmap1 = match &still {
-                Some(s) if is_widget(g.hwnd) => s,
-                _ => src,
-            };
             dc.SetTarget(&m.crop);
             dc.Clear(Some(&CLEAR));
             // (past the screen's edge the edge's own pixels carry on: nothing empty is bent in or frosted)
@@ -2396,9 +2441,26 @@ fn draw_in(
                             o.own[3].min(w.at[3]),
                         ];
                         if c[0] < c[2] && c[1] < c[3] {
+                            // p607: only inside the glass's own round shape (a small pixel in from its edge, which its own
+                            // glass covers): the whole rectangle was cleared, and the widget had no glass left under the
+                            // corners: they showed black
                             let clip = D2D_RECT_F { left: c[0], top: c[1], right: c[2], bottom: c[3] };
                             let _ = dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-                            dc.Clear(Some(&CLEAR));
+                            if let Ok(nothing) = dc.CreateSolidColorBrush(&CLEAR, None) {
+                                let shape = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: o.own[0] + 1.0,
+                                        top: o.own[1] + 1.0,
+                                        right: o.own[2] - 1.0,
+                                        bottom: o.own[3] - 1.0,
+                                    },
+                                    radiusX: o.round,
+                                    radiusY: o.round,
+                                };
+                                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                                dc.FillRoundedRectangle(&shape, &nothing);
+                                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                            }
                             let _ = dc.PopAxisAlignedClip();
                         }
                     }
@@ -2842,6 +2904,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
         let grad_b = dc.CreateBitmap(size, Some(grad.as_ptr() as *const _), cw * 4, &plain)?;
         let crop = dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET))?;
         Ok(Maps {
+            id: NEXT_MAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             key,
             made: Instant::now(),
             size: (cw as f32, ch as f32),
@@ -3031,7 +3094,11 @@ fn rebuild_capture() -> Result<()> {
             // the live picture at the new size (its buffer is let go first, then taken again)
             gpu.dc.SetTarget(None);
             *gpu.shot.borrow_mut() = None;
-            *gpu.still.borrow_mut() = None;
+            *gpu.spare.borrow_mut() = None;
+            if let Some(f) = gpu.held.take() {
+                let _ = f.Close();
+            }
+            gpu.two.set(false);
             gpu.last.set(0);
             let spare = gpu.dc.CreateBitmap(
                 D2D_SIZE_U { width: 1, height: 1 },
@@ -3159,6 +3226,9 @@ fn stop_capture() {
         s.gpu.take()
     });
     if let Some(g) = gpu {
+        if let Some(f) = g.held.take() {
+            let _ = f.Close();
+        }
         let _ = g.session.Close();
         let _ = g.pool.Close();
         drop(g);

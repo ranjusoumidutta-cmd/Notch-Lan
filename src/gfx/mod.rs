@@ -4591,7 +4591,9 @@ pub(crate) fn bevel_pixels(
             // round, twice as strong down the sides as along the top and the bottom. Each pixel takes the share of
             // each line it covers (8 x 8 points), so neither breaks up into beads on a curve
             // (a little finer where the thinner rims are asked for)
-            let w = if full { px1 } else { 0.8 * px1 };
+            // p607: thinner, and the dark line down the sides exactly as wide as the light one along the top and the
+            // bottom, with the same soft fall inside it; the two touch at the edge, so nothing shows between them
+            let w = if full { 0.8 * px1 } else { 0.7 * px1 };
             let (mut line, mut dark) = (0.0f32, 0.0f32);
             if sd < w + 1.5 {
                 for sy in 0..8 {
@@ -4629,13 +4631,15 @@ pub(crate) fn bevel_pixels(
                 )
             } else {
                 (
-                    fs * (0.055 * near(1.2) + 0.03 * tail) + bs * (0.055 * near(1.8) + 0.10 * tail),
-                    0.165 * fs + 0.01 * bs,
+                    fs * (0.045 * near(0.8) + 0.02 * tail) + bs * (0.045 * near(0.8) + 0.07 * tail),
+                    0.19 * fs + 0.08 * bs,
                     1.0 - 0.5 * (f * f).min(1.0),
                 )
             };
+            // (the dark line's soft fall into the glass, down the sides)
+            let fall = 0.10 * (1.0 - fs.max(bs)) * near(0.8);
             let lit = line * line_k + glow;
-            let shade = dark * shade_k;
+            let shade = dark * shade_k + fall * (1.0 - dark);
             // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it
             let aw = lit.clamp(0.0, 1.0);
             let at = (aw * 0.38).clamp(0.0, 1.0);

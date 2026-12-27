@@ -291,6 +291,57 @@ static PRESS_AT: Mutex<Option<(f32, f32, std::time::Instant)>> = Mutex::new(None
 /// Where the panel on show grows out of and shrinks back into (iOS 27's liquid morph), when a press opened it.
 static MORPH_O: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 
+/// p607: a control that grew into its menu: where it was in the Control Center and how round, how many pieces of glass the
+/// Control Center had (the menu's glass comes after them, so none of them changes places), and whether the menu is closing
+/// for good (it then fades out as every panel does, without going back into the control).
+#[derive(Clone, Copy)]
+struct Grown {
+    from: Rect,
+    rad: f32,
+    idx: usize,
+    closing: bool,
+}
+
+/// p607: this frame of it: the menu's panel now and its corners, and how much of its words shows.
+#[derive(Clone, Copy)]
+struct Growing {
+    from: Rect,
+    now: Rect,
+    rad: f32,
+    words: f32,
+}
+
+thread_local! {
+    static GROWN: std::cell::Cell<Option<Grown>> = const { std::cell::Cell::new(None) };
+    static GROWING: std::cell::Cell<Option<Growing>> = const { std::cell::Cell::new(None) };
+    /// The panel changed without a break in between (the glass of both is on the screen already).
+    static GROWN_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// p607: the place and size of a control's menu: exactly the Control Center's own.
+fn cc_full(win_w: f32) -> Rect {
+    let h = f32::from_bits(CC_H.load(Ordering::Relaxed)).clamp(460.0, 760.0).min(menu_room(CC_TOP));
+    Rect::new(win_w - 380.0, CC_TOP, 362.5, h)
+}
+
+/// p607: how much a tile still shows as the growing panel comes near it (it is gone before the panel lies over it).
+fn grown_near(r: Rect) -> f32 {
+    let Some(g) = GROWING.with(|g| g.get()) else { return 1.0 };
+    if r == g.from {
+        return 1.0;
+    }
+    let dx = (r.x - g.now.right()).max(g.now.x - r.right()).max(0.0);
+    let dy = (r.y - g.now.bottom()).max(g.now.y - r.bottom()).max(0.0);
+    let t = ((dx * dx + dy * dy).sqrt() / 12.0).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// p607: 0 to 1 between `a` and `b`, eased.
+fn ease_in(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// The panel's transform while it morphs: grown `zs` about (zx, zy), pulled `w` taller and narrower (a drop drawn out
 /// of the button), moved down by `dy`. With `w` = 0 this is just the zoom.
 fn morph_local(p: &mut Painter, zs: f32, zx: f32, zy: f32, dy: f32, w: f32) {
@@ -303,19 +354,6 @@ fn morph_local(p: &mut Painter, zs: f32, zx: f32, zy: f32, dy: f32, w: f32) {
 
 fn pan_raw() -> f32 {
     f32::from_bits(PAN_RAW.load(Ordering::Relaxed))
-}
-
-/// A jelly ease (0 - 1 in): a quick rise, a small overshoot, settled at 1.
-fn jelly_t(t: f32) -> f32 {
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let t = t.max(0.0);
-    // a smooth start, one small overshoot, settled exactly at 1
-    let x = 1.0 - (-3.6 * t).exp() * ((5.0 * t).cos() + 0.72 * (5.0 * t).sin());
-    let s = ((t - 0.75) / 0.25).clamp(0.0, 1.0);
-    let s = s * s * (3.0 - 2.0 * s);
-    x + (1.0 - x) * s
 }
 
 /// How big a Control Center tile is drawn: it swells to `goal` while held and wobbles back to 1 when let go (a
@@ -356,20 +394,6 @@ fn cc_jelly(i: usize, goal: f32) -> f32 {
 /// A tile is still swelling or wobbling (one that is held and has swollen is still).
 fn cc_jelly_moving() -> bool {
     CC_JELLY.lock().map(|g| g.iter().any(|e| (e.1 - e.4).abs() > 0.001 || e.2.abs() > 0.02)).unwrap_or(false)
-}
-
-/// iOS 27's Control Center glass over the blur: a light dark tint for the words, and a milky sheen a little
-/// brighter at the top (the glass catching the light).
-fn milk(p: &Painter, r: Rect, rad: f32) {
-    p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, card_a() * 0.75));
-    if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
-        p.fill_geometry_vgrad(
-            &g,
-            r.y,
-            r.bottom(),
-            &[(0.0, Color::white(0.10)), (0.5, Color::white(0.06)), (1.0, Color::white(0.04))],
-        );
-    }
 }
 
 /// The clear Liquid Glass of the Control Center's tiles (iOS 27): only a breath of dark, so the words stay readable on
@@ -1001,9 +1025,16 @@ const P_MEDIA: u8 = 64;
 /// pause and next, the size of the Control Center.
 fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, seek: Option<f32>) {
     let (x0, w) = (win_w - 380.0, 362.5);
-    let h = f32::from_bits(CC_H.load(Ordering::Relaxed)).clamp(460.0, 760.0);
-    let r = Rect::new(x0, CC_TOP, w, h);
-    tile(p, lay, r, 38.0, false);
+    // p607: (still growing out of its control: the panel as it is now, what is on it riding on its top left corner)
+    let h = cc_full(win_w).h;
+    let grow = GROWING.with(|g| g.get());
+    let whole = crate::modules::widgets::px_snap(Rect::new(x0, CC_TOP, w, h), p.scale);
+    let (panel, rad) = grow.map_or((whole, MENU_R), |g| (g.now, g.rad));
+    tile(p, lay, panel, rad, false);
+    let r = Rect::new(panel.x, panel.y, w, h);
+    let whole_a = p.alpha;
+    let cut = grow.is_some() && p.push_round_clip(panel, rad);
+    p.alpha *= grow.map_or(1.0, |g| g.words);
     let (mt, ma, playing) = MEDIA.lock().map(|m| m.clone()).unwrap_or_default();
     let (pos0, dur, at) = MEDIA_TL.lock().map(|g| *g).unwrap_or((0.0, 0.0, None));
     let pos = if playing { pos0 + at.map_or(0.0, |a| a.elapsed().as_secs_f32()) } else { pos0 };
@@ -1080,6 +1111,10 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
         p.icon(icon, Rect::centered(bx, by, size, size), white);
         lay.hits.push((b, hh));
     }
+    if cut {
+        p.pop_round_clip();
+    }
+    p.alpha = whole_a;
     lay.panel = r;
 }
 
@@ -1524,7 +1559,7 @@ fn draw_wid_gallery(p: &mut Painter, win_w: f32, hot: Option<Hit>, missing: &[Wi
     let white = Color::white(0.96);
     let kind = WGAL_KIND.load(Ordering::Relaxed).min(WGAL_KINDS.len() - 1);
     let (w, h) = (640.0, 440.0);
-    let x = (win_w - 447.4 - w - 24.0).max(16.0);
+    let x = (win_w - 380.0 - w - 24.0).max(16.0);
     let r = Rect::new(x, 110.0, w, h);
     tile(p, lay, r, 28.0, false);
     // the side bar
@@ -2100,6 +2135,9 @@ fn wid_dims(s: Sz) -> (usize, usize) {
 
 const CC_ROWS: usize = 7;
 const WD_ROWS: usize = 3;
+/// p607: how big a widget is beside its first drawings (it is as big as the Control Center's tiles), and its corners.
+const WD_K: f32 = 172.5 / 202.7;
+const WD_R: f32 = 31.0;
 const CC_TOP: f32 = 53.5;
 const CC_COLW: f32 = 77.5;
 const CC_COLG: f32 = 17.5;
@@ -3320,9 +3358,36 @@ impl MenuBar {
         let (pan, hot, armed) = (self.pan, self.hot, self.armed);
         // the spring already eases; the words and fills come in a little faster than the panel grows
         let e = self.pan_t.clamp(0.0, 1.0);
+        // p607: a control growing into its menu (or the menu going back into it)
+        if !matches!(self.pan, Some(Panel::Ctl(_) | Panel::Focus)) {
+            GROWN.with(|g| g.set(None));
+        }
+        let grown = GROWN.with(|g| g.get());
+        let growing = grown.filter(|g| !g.closing);
+        let full = cc_full(win_w);
+        let grow_e = ((e - 0.004) / 0.996).clamp(0.0, 1.0);
+        GROWING.with(|g| {
+            g.set(growing.filter(|_| grow_e < 0.999).map(|v| {
+                let mix = |a: f32, b: f32| a + (b - a) * grow_e;
+                Growing {
+                    from: v.from,
+                    now: Rect::new(
+                        mix(v.from.x, full.x),
+                        mix(v.from.y, full.y),
+                        mix(v.from.w, full.w),
+                        mix(v.from.h, full.h),
+                    ),
+                    rad: mix(v.rad, MENU_R),
+                    words: ease_in(0.30, 0.85, grow_e),
+                }
+            }))
+        });
+        // (the Control Center under it goes first, and comes back last)
+        let under_a = if growing.is_some() { 1.0 - ease_in(0.0, 0.40, grow_e) } else { 0.0 };
         // (only a Control Center button's menu morphs: everything else opens the way it always did)
-        let morphing =
-            matches!(self.pan, Some(Panel::Ctl(_) | Panel::Focus)) && MORPH_O.lock().ok().and_then(|g| *g).is_some();
+        let morphing = grown.is_none()
+            && matches!(self.pan, Some(Panel::Ctl(_) | Panel::Focus))
+            && MORPH_O.lock().ok().and_then(|g| *g).is_some();
         // (while it morphs, the contents come in once the shape has nearly formed)
         let fa = if morphing {
             let u = ((e - 0.10) / 0.55).clamp(0.0, 1.0);
@@ -3331,8 +3396,12 @@ impl MenuBar {
             (e * 1.5).min(1.0)
         };
         // p559: a panel that opens shows once its glass is drawn
+        let swapped = GROWN_SWAP.with(|g| g.replace(false));
+        if swapped {
+            OPEN_HOLD.with(|h| h.set((self.pan, None, false)));
+        }
         let hold = open_hold(self.pan, self.host.glass_waiting());
-        let fa = fa * hold;
+        let fa = if growing.is_some() { 1.0 } else { fa * hold };
         let rim_a = self.rim_a * hold;
         // p561: panels open and close in one piece: while it waits its glass is drawn unseen, and its opening waits too
         let gate = hold < 0.5 && self.pan.is_some();
@@ -3352,8 +3421,7 @@ impl MenuBar {
         crate::glasscap::set_see_through(self.cfg.see_through);
         CC26.store(self.cfg.cc26, Ordering::Relaxed);
         crate::glasscap::set_lite(self.cfg.glass_lite);
-        // (a panel or a pop-up open: its glass shows the desktop widgets)
-        crate::glasscap::see_widgets(self.pan.is_some() || crate::toasts::active());
+        crate::glasscap::panel_open(self.pan.is_some() || crate::toasts::active());
         // (clear glass blurs more gently: 5 px instead of 8)
         // (Apple's measured blur on the clear glass, as in macOS 26's Control Center)
         crate::glasscap::set_cc_blur(if self.cfg.clear_glass { 5.5 } else { 8.0 });
@@ -3411,6 +3479,11 @@ impl MenuBar {
         };
         let cc_zoom = if morph.is_some() {
             morph
+        } else if growing.is_some() {
+            Some((1.0, 0.0, 0.0))
+        } else if grown.is_some() {
+            // (closing for good: as the Control Center goes)
+            Some((1.0 + 0.06 * (1.0 - e), full.cx(), full.cy()))
         } else if let Some(k) = self.pan.filter(|k| k.is_menu()) {
             // a menu unfolds from its title: it grows down and out from the point under it, its top edge staying where it
             // is (from a little larger, its top came down over the bar), and folds back the same way. Moving along the bar
@@ -3464,8 +3537,11 @@ impl MenuBar {
         let mut lay = Lay::default();
         // the pieces of live blur of the pop-ups under the bar (volume, banners, the screenshot thumbnail)
         let toast_glass: Vec<(Rect, f32, f32)>;
+        // p607: the Control Center still showing under a control that grows into its menu
+        let mut under_cc: Option<Lay> = None;
         {
-            crate::modules::widgets::live_knobs_begin();
+            // p607: the sliders' knobs are drawn as glass, but take no piece of the live picture: it is one picture for all the
+            // glass, so while a knob moved, the tile round it showed the knob's bent screen for a moment (a flash)
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             // the menus, their lists and Control Center get Apple's smooth corners
             p.smooth = true;
@@ -3657,6 +3733,15 @@ impl MenuBar {
                     Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_) => cc_shade(),
                     _ => crate::gfx::TEXT_SHADE,
                 };
+                if under_a > 0.002 {
+                    p.set_local(1.0, 0.0, 0.0, 0.0, dy);
+                    p.alpha = under_a;
+                    FOCUS_T.store(1.0f32.to_bits(), Ordering::Relaxed);
+                    let mut u = Lay::default();
+                    draw_control(&mut p, win_w, None, volume, brightness, &ctls, false, battery, &mut u);
+                    FOCUS_T.store(e.to_bits(), Ordering::Relaxed);
+                    under_cc = Some(u);
+                }
                 // it grows from the top and settles
                 let s = 0.90 + 0.10 * e;
                 let off = dy + (1.0 - e) * -10.0;
@@ -3673,7 +3758,7 @@ impl MenuBar {
                     if matches!(pn, Panel::AddCtl | Panel::ClockEdit) {
                         // the panel stays behind, and the gallery opens under its Add button
                         let (ox, oy) =
-                            if pn == Panel::ClockEdit { (win_w - 335.0, 56.0) } else { (win_w - 199.0, 54.0) };
+                            if pn == Panel::ClockEdit { (win_w - 199.0, CC_TOP) } else { (win_w - 199.0, 54.0) };
                         p.set_local(s, ox, oy, 0.0, off);
                         p.alpha = fa;
                         draw_blurs(&mut p, &self.blurs, &cards, blur_a);
@@ -3728,7 +3813,12 @@ impl MenuBar {
                         }
                     } else {
                         let need = list_width(&mut p, items);
-                        let (x, w, top) = drop_geom(pn, capr, win_w, need);
+                        // (p607: a control's menu lies exactly where the Control Center does, as big as it)
+                        let (x, w, top) = if matches!(pn, Panel::Ctl(_)) {
+                            (full.x, full.w, full.y)
+                        } else {
+                            drop_geom(pn, capr, win_w, need)
+                        };
                         // (as the Control Center: in from a little larger, settling as it fades in)
                         match cc_zoom {
                             Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
@@ -3740,10 +3830,10 @@ impl MenuBar {
                         for (r, k) in rows {
                             lay.hits.push((r, Hit::Row(k)));
                         }
-                        lay.panel = panel;
+                        lay.panel = if grown.is_some() { full } else { panel };
                     }
                 } else {
-                    let (ox, oy) = if pn == Panel::Clock { (win_w - 335.0, 56.0) } else { (win_w - 199.0, 54.0) };
+                    let (ox, oy) = if pn == Panel::Clock { (win_w - 199.0, CC_TOP) } else { (win_w - 199.0, 54.0) };
                     match cc_zoom {
                         Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
                         None => p.set_local(s, ox, oy, 0.0, off),
@@ -3752,7 +3842,7 @@ impl MenuBar {
                     draw_blurs(&mut p, &self.blurs, &cards, blur_a);
                     // Control Center and Focus: Liquid Glass jelly. While the spring overshoots on opening, the
                     // panel stretches a little taller from its top and wobbles back
-                    if matches!(pn, Panel::Focus) {
+                    if matches!(pn, Panel::Focus) && grown.is_none() {
                         let over = (pan_raw() - 1.0).max(0.0);
                         if over > 0.0005 {
                             let _ = p.push_scale_y(1.0 + 0.85 * over, oy);
@@ -3781,15 +3871,14 @@ impl MenuBar {
             p.alpha = 1.0;
             toast_glass = crate::toasts::draw(&mut p, win_w, BAR_H);
         }
-        // the lifted knobs of the sliders and switches get real glass (a lens: bent and lightly blurred), over the tiles
         // p552: a very light blur in the gaps between the Control Center's buttons and between the clock's widgets: one
         // piece the size of the panel, under the buttons' own glass (drawn first, and lying under them)
         let gap_first = matches!(self.pan, Some(Panel::Control | Panel::Clock))
             && !lay.glass.is_empty()
             && lay.panel.w > 40.0
             && lay.panel.h > 40.0;
-        if gap_first {
-            // p553: a little past the panel, so its soft fade lies across the edge
+        // p553: a little past the panel, so its soft fade lies across the edge
+        let gap_piece = |lay: &Lay| {
             let pr = lay.panel.expand(8.0);
             // (its corners as round as the button in the panel's top left corner)
             let rad = lay
@@ -3802,16 +3891,34 @@ impl MenuBar {
                 })
                 .map_or(20.0, |g| g.1)
                 + 8.0;
+            (pr, rad)
+        };
+        if gap_first {
+            let (pr, rad) = gap_piece(&lay);
             lay.glass.insert(0, (pr, rad, 1.0));
         }
-        let knob_from = lay.glass.len();
-        lay.glass.extend(crate::modules::widgets::live_knobs_take().into_iter().filter(|k| k.2 > 0.02));
+        // p607: a control's menu: the Control Center's pieces keep their places in the list while they fade, and the menu's
+        // own comes after them, so no piece of glass has to start again on the way
+        if let Some(g) = grown {
+            let own = lay.glass.pop();
+            lay.glass.clear();
+            if let Some(u) = under_cc.take() {
+                let (pr, rad) = gap_piece(&u);
+                lay.glass.push((pr, rad, under_a));
+                lay.glass.extend(u.glass.iter().map(|(r, rad, op)| (*r, *rad, op * under_a * grown_near(*r))));
+                lay.rims.extend(u.rims);
+            }
+            lay.glass.resize(g.idx, (Rect::default(), 0.0, 0.0));
+            lay.glass.extend(own);
+            // (the whole of its place takes the clicks, however small it still is)
+            lay.panel = full;
+        }
         if let Err(err) = self.host.end_draw() {
             crate::log!("menubar: end_draw failed: {err}");
         }
         self.res.end_frame();
         // the blur pieces keep their final shape and only fade: moving the shape of many of them is the costly part
-        let eg = (self.pan_t * 1.6).min(1.0);
+        let eg = if growing.is_some() { 1.0 } else { (self.pan_t * 1.6).min(1.0) };
         let has_blur = !self.blurs.is_empty();
         let shapes: Vec<(Rect, f32, f32)> = lay
             .glass
@@ -3889,11 +3996,9 @@ impl MenuBar {
             .iter()
             .enumerate()
             .map(|(i, (r, rad, _))| {
-                if gap_first && i == 0 {
+                if (gap_first || grown.is_some()) && i == 0 {
                     // p552: the gaps' light blur
                     10
-                } else if i >= knob_from {
-                    6
                 } else if lay.rims.iter().any(|(q, qr)| q == r && qr == rad) {
                     // (clearer than Windows' blur: the app's own light blur, with rich colour)
                     8
@@ -3916,9 +4021,14 @@ impl MenuBar {
         let was_pan = GLASS_PAN.with(|c| c.replace(self.pan));
         // p559: (Windows' plain blur waits with it)
         self.host.hold_base(hold < 0.5);
-        if was_pan.is_some() && self.pan.is_some() && was_pan != self.pan {
+        if was_pan.is_some() && self.pan.is_some() && was_pan != self.pan && !swapped {
             self.host.glass_new();
         }
+        // (p607: a growing menu's glass is made once, for where it is going)
+        self.host.set_grown(growing.map(|g| {
+            let f = crate::modules::widgets::px_snap(full, sc);
+            (g.idx, Rect::new(f.x * sc, (f.y + dy) * sc, f.w * sc, f.h * sc), MENU_R * sc)
+        }));
         self.host.set_glass(&shapes);
         crate::toasts::set_bar(self.hwnd);
         self.set_region();
@@ -3997,6 +4107,21 @@ impl MenuBar {
         }
     }
 
+    /// p607: whether going from the panel `prev` to `k` is a control growing into its menu, or the menu going back into it
+    /// (the control is the piece of glass under the press; none there: the panels change as they did before).
+    fn grow_to(&self, prev: Option<Panel>, k: Panel) -> bool {
+        if k == Panel::Control {
+            return GROWN.with(|g| g.get()).is_some_and(|g| !g.closing);
+        }
+        let press = PRESS_AT.lock().ok().and_then(|g| *g).filter(|p| p.2.elapsed().as_secs_f32() < 3.0);
+        let (Some(Panel::Control), Some((x, y, _))) = (prev, press) else { return false };
+        // (the first piece is the light blur in the gaps between the controls)
+        let hit = self.lay.glass.iter().skip(1).find(|(r, _, _)| r.contains(x, y));
+        let Some(&(from, rad, _)) = hit else { return false };
+        GROWN.with(|g| g.set(Some(Grown { from, rad, idx: self.lay.glass.len(), closing: false })));
+        true
+    }
+
     fn open_panel(&mut self, pn: Option<Panel>) {
         if self.open == pn {
             return;
@@ -4062,7 +4187,20 @@ impl MenuBar {
                 let quick = was && !swap && prev.is_some_and(|q| q != k && (big(q) || big(k)) && !edit(q) && !edit(k));
                 QUICK_SWAP.store(quick, Ordering::Relaxed);
                 let swap = swap || quick;
-                if swap {
+                // p607: a control of the Control Center grows into its menu, and the menu goes back into it
+                let grow = swap && !quick && !STILL.load(Ordering::Relaxed) && self.grow_to(prev, k);
+                if !grow {
+                    GROWN.with(|g| g.set(g.get().map(|v| Grown { closing: true, ..v })));
+                }
+                if grow && k != Panel::Control {
+                    self.pan = Some(k);
+                    self.pan_next = None;
+                    self.pan_t = 0.0;
+                    self.pan_s.value = 0.0;
+                    self.pan_s.velocity = 0.0;
+                    self.pan_to = 1.0;
+                    GROWN_SWAP.with(|g| g.set(true));
+                } else if swap {
                     self.pan_next = Some(k);
                     self.pan_to = 0.0;
                 } else {
@@ -4110,6 +4248,7 @@ impl MenuBar {
             None => {
                 self.pan_to = 0.0;
                 self.pan_next = None;
+                GROWN.with(|g| g.set(g.get().map(|v| Grown { closing: true, ..v })));
             }
         }
         if matches!(pn, Some(Panel::Cpu | Panel::Ram)) {
@@ -4239,9 +4378,10 @@ impl MenuBar {
         if self.pan_s.target != self.pan_to {
             // the Control Center and Focus open with a jelly spring (a small overshoot that settles, Liquid
             // Glass); the menus, and closing, glide without a wobble
-            let jelly = self.pan_to > self.pan_t && matches!(self.pan, Some(Panel::Focus));
-            let cc_in =
-                self.pan_to > self.pan_t && matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::Ctl(_)));
+            let jelly =
+                self.pan_to > self.pan_t && matches!(self.pan, Some(Panel::Focus)) && GROWN.with(|g| g.get()).is_none();
+            let cc_in = self.pan_to > self.pan_t
+                && matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::Ctl(_) | Panel::Focus));
             if jelly {
                 self.pan_s.set_params(0.52, 0.74);
             } else if cc_in {
@@ -4250,7 +4390,18 @@ impl MenuBar {
             } else if self.pan_next.is_some() {
                 // (on the way to another panel: the old one goes softly first; p559: quickly, to or from the Control
                 // Center or the widgets)
-                self.pan_s.set_params(if QUICK_SWAP.load(Ordering::Relaxed) { 0.12 } else { 0.22 }, 1.0);
+                let back = GROWN.with(|g| g.get()).is_some_and(|g| !g.closing);
+                let quick = QUICK_SWAP.load(Ordering::Relaxed);
+                self.pan_s.set_params(
+                    if quick {
+                        0.12
+                    } else if back {
+                        0.30
+                    } else {
+                        0.22
+                    },
+                    1.0,
+                );
             } else if menu {
                 // (a menu: a calm unfold, and a quicker way back; from wherever it is, at the speed it has)
                 let open = if self.hop { 0.12 } else { 0.26 };
@@ -4277,7 +4428,20 @@ impl MenuBar {
         PAN_RAW.store(self.pan_s.value.to_bits(), Ordering::Relaxed);
         // the old panel has gone: the next one comes in
         if let Some(k) = self.pan_next {
-            if self.pan_t <= 0.02 {
+            let back = k == Panel::Control && GROWN.with(|g| g.get()).is_some_and(|g| !g.closing);
+            if back {
+                // p607: the menu is back in its control: the Control Center is all there already
+                if self.pan_t <= 0.004 {
+                    self.pan_next = None;
+                    self.pan = Some(k);
+                    self.pan_t = 1.0;
+                    self.pan_s.value = 1.0;
+                    self.pan_s.velocity = 0.0;
+                    self.pan_to = 1.0;
+                    GROWN.with(|g| g.set(None));
+                    GROWN_SWAP.with(|g| g.set(true));
+                }
+            } else if self.pan_t <= 0.02 {
                 self.pan_next = None;
                 self.pan = Some(k);
                 self.pan_t = 0.0;
@@ -6929,7 +7093,9 @@ fn dropdown(
     // (how far the rows at the end are from their place, riding on the lower edge)
     let shift = h - full;
     // (a list longer than the screen stops above its lower edge, and its rows scroll)
-    let room = menu_room(top);
+    // (p607: a control's menu is as big as the Control Center, however few its rows)
+    let cc = matches!(key, Panel::Ctl(_)).then(|| cc_full(x + 380.0));
+    let room = cc.map_or(menu_room(top), |c| c.h);
     let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
         let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
         g.0.fit(full, room);
@@ -6937,21 +7103,26 @@ fn dropdown(
         g.1 = Some(Instant::now());
         g.0
     });
-    let h = h.min(room);
+    let h = cc.map_or(h.min(room), |c| c.h);
     // p576: on whole screen pixels, so its outline and rim are crisp
     let panel = crate::modules::widgets::px_snap(Rect::new(x, top, w, h), p.scale);
+    // p607: (still growing out of its control: the panel as it is now, its rows riding on its top left corner)
+    let grow = GROWING.with(|g| g.get()).filter(|_| cc.is_some());
+    let (panel, menu_r) = grow.map_or((panel, MENU_R), |g| (g.now, g.rad));
+    let (x, top) = grow.map_or((x, top), |g| (g.now.x, g.now.y));
     if clear_glass() {
         // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
-        p.fill_rounded(panel, MENU_R, Color::black(menu_dark()));
-        glass_skin_bare(p, panel, MENU_R);
+        // (p607: as clear as the control it grows out of at first, its dark coming in with its words)
+        p.fill_rounded(panel, menu_r, Color::black(menu_dark() * grow.map_or(1.0, |g| g.words)));
+        glass_skin_bare(p, panel, menu_r);
     } else {
-        p.fill_rounded(panel.inset(-1.5), MENU_R + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
+        p.fill_rounded(panel.inset(-1.5), menu_r + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
         // (macOS 27 in dark mode: a dark frosted glass)
         // p567: lighter, so the liquid glass under it shows (as the Control Center's: a soft dark, a breath of white at
         // the top); the words still read on any wallpaper
         // p576: more solid (0.36 let what is behind show through the list)
-        p.fill_rounded(panel, MENU_R, Color::rgba(0.07, 0.07, 0.08, 0.58));
-        if let Some(g) = p.path(|b| b.smooth_rounded_rect(panel, MENU_R)) {
+        p.fill_rounded(panel, menu_r, Color::rgba(0.07, 0.07, 0.08, 0.58));
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(panel, menu_r)) {
             p.fill_geometry_vgrad(
                 &g,
                 panel.y,
@@ -6961,13 +7132,16 @@ fn dropdown(
         }
         // (the thick look's rim on the frosted lists too: p595, the Control Center's)
         if thick_glass() {
-            cc_rim(p, panel, MENU_R);
+            cc_rim(p, panel, menu_r);
         }
     }
     // (Apple's interactive light: a soft glow under the pointer across the menu, brighter while it is pressed)
     let on = crate::gfx::pointer().is_some_and(|(x, y)| panel.contains(x, y));
     let press = if PRESS_DOWN.load(Ordering::Relaxed) { 0.26 } else { 0.12 };
-    touch_light(p, panel, MENU_R, 150.0, if on { press } else { 0.0 });
+    touch_light(p, panel, menu_r, 150.0, if on { press } else { 0.0 });
+    let whole_a = p.alpha;
+    let cut = grow.is_some() && p.push_round_clip(panel, menu_r);
+    p.alpha *= grow.map_or(1.0, |g| g.words);
     let st = row_styles();
     let checks = has_checks(items);
     let mut y = top + PANEL_PAD - scroll.at;
@@ -7015,7 +7189,10 @@ fn dropdown(
     if soft {
         p.pop_round_clip();
     }
-    p.alpha = base_a;
+    if cut {
+        p.pop_round_clip();
+    }
+    p.alpha = whole_a;
     (panel, rows)
 }
 
@@ -7091,6 +7268,13 @@ fn menu_list(
         dropdown_glass(p, lay, x, top, w, items, hot, armed)
     } else {
         let out = dropdown(p, key, x, top, w, items, hot, armed);
+        // p607: (a control's menu: the same glass as the control it grew out of)
+        if matches!(key, Panel::Ctl(_)) {
+            let rad = GROWING.with(|g| g.get()).map_or(MENU_R, |g| g.rad);
+            glass(lay, out.0, rad);
+            lay.rims.push((out.0, rad));
+            return out;
+        }
         glass(lay, out.0, MENU_R);
         // p567: the lists have the Control Center's liquid glass (the app's own clear blur with rich colour, bending
         // what is behind at the edge), not only Windows' plain blur
@@ -7117,6 +7301,10 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
 fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
     bglass(lay, r, rad);
     lay.rims.push((r, rad));
+    // (p607: the control that is growing into its menu: the menu's own panel is drawn over it already)
+    if GROWING.with(|g| g.get()).is_some_and(|g| g.from == r) {
+        return;
+    }
     milk_clear(p, r, rad);
     if lit {
         p.fill_rounded(r, rad, Color::white(0.07));
@@ -7288,6 +7476,8 @@ fn draw_ctl(
             1.13
         },
     );
+    // (p607: a control beside one that is growing into its menu makes way for it)
+    p.alpha *= grown_near(r);
     let jprev = if (jk - 1.0).abs() > 0.0005 {
         if let Ok(mut g) = CC_BULGE.lock() {
             g.push((r, jk));
@@ -7594,7 +7784,11 @@ fn draw_control(
         p.shade = was;
         end = y + 58.0;
     } else {
-        pill(p, lay, Rect::new(x0 + 112.5, y, 137.5, 28.5), "Edit Controls", lit(Hit::EditControls), Hit::EditControls);
+        let r = Rect::new(x0 + 112.5, y, 137.5, 28.5);
+        let a0 = p.alpha;
+        p.alpha *= grown_near(r);
+        pill(p, lay, r, "Edit Controls", lit(Hit::EditControls), Hit::EditControls);
+        p.alpha = a0;
         end = y + 28.5;
     }
     // (the size menu of a control: where it is drawn, over everything)
@@ -7612,54 +7806,56 @@ fn draw_control(
 }
 
 fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
-    // iOS 27: every Focus is a glass pill of its own (its symbol, its name, "..."), and they drop in one after
-    // another with a small jelly settle
-    let (x, w) = (win_w - 380.0, 362.5);
+    // p607: one panel, exactly as big as the Control Center, every Focus a row on it (they were glass pills of their own);
+    // it grows out of the Focus control
+    let full = crate::modules::widgets::px_snap(cc_full(win_w), p.scale);
+    let grow = GROWING.with(|g| g.get());
+    let (panel, rad) = grow.map_or((full, MENU_R), |g| (g.now, g.rad));
+    tile(p, lay, panel, rad, false);
+    let whole_a = p.alpha;
+    let cut = grow.is_some() && p.push_round_clip(panel, rad);
+    p.alpha *= grow.map_or(1.0, |g| g.words);
+    let (x, w) = (panel.x + 14.0, full.w - 28.0);
     let (row_h, gap) = (52.0, 10.0);
-    let e = f32::from_bits(FOCUS_T.load(Ordering::Relaxed));
     let white = Color::white(0.97);
+    // back to the Control Center, as the other menus have it
+    let back = Rect::centered(panel.x + 34.0, panel.y + 32.0, 32.0, 32.0);
+    p.fill_circle(back.cx(), back.cy(), 16.0, Color::white(if hot == Some(Hit::CcBack) { 0.26 } else { 0.16 }));
+    p.line(back.cx() + 2.5, back.cy() - 6.0, back.cx() - 3.0, back.cy(), 2.2, white);
+    p.line(back.cx() - 3.0, back.cy(), back.cx() + 2.5, back.cy() + 6.0, 2.2, white);
+    lay.hits.push((back.expand(4.0), Hit::CcBack));
+    p.text(
+        "Focus",
+        Rect::new(panel.x + 60.0, panel.y + 16.0, full.w - 120.0, 32.0),
+        &TextStyle::new(17.0, white).semibold().center(),
+    );
     let icons = [Icon::Moon, Icon::Package, Icon::Moon, Icon::Mouse];
     let subs = ["Silence all notifications", "", "", "Only important notifications"];
-    let base = p.alpha;
     let n = FOCUS.len() + 1;
     for k in 0..n {
-        let r = Rect::new(x, 54.0 + k as f32 * (row_h + gap), w, row_h);
-        let rad = row_h * 0.5;
+        let r = Rect::new(x, panel.y + 64.0 + k as f32 * (row_h + gap), w, row_h);
         let hit = if k < FOCUS.len() { Hit::Focus(k) } else { Hit::FocusSettings };
-        bglass(lay, r, rad);
-        lay.rims.push((r, rad));
         lay.hits.push((r, hit));
-        let t = ((e - 0.07 * k as f32) / 0.62).clamp(0.0, 1.0);
-        p.alpha = base * t;
-        let prev = p.push_scale(0.86 + 0.14 * jelly_t(t), r.cx(), r.cy() - 24.0);
-        milk(p, r, rad);
-        if hot == Some(hit) {
-            p.fill_rounded(r, rad, Color::white(0.08));
-        }
+        p.fill_rounded(r, 20.0, Color::white(if hot == Some(hit) { 0.18 } else { 0.10 }));
         if k < FOCUS.len() {
             p.fill_circle(r.x + 30.0, r.cy(), 17.0, Color::white(0.20));
             p.icon(icons[k], Rect::centered(r.x + 30.0, r.cy(), 18.0, 18.0), white);
-            let tr = Rect::new(r.x + 56.0, r.y, r.w - 112.0, r.h);
+            let tr = Rect::new(r.x + 58.0, r.y, r.w - 72.0, r.h);
             if subs[k].is_empty() {
-                p.text(FOCUS[k], tr, &TextStyle::new(16.0, white).semibold().center());
+                p.text(FOCUS[k], tr, &TextStyle::new(16.0, white).semibold());
             } else {
-                p.text(
-                    FOCUS[k],
-                    Rect::new(tr.x, r.y + 6.0, tr.w, 24.0),
-                    &TextStyle::new(16.0, white).semibold().center(),
-                );
-                p.text(subs[k], Rect::new(tr.x, r.y + 26.0, tr.w, 18.0), &TextStyle::new(11.5, cc_soft(0.55)).center());
-            }
-            for d in 0..3 {
-                p.fill_circle(r.right() - 36.0 + d as f32 * 7.0, r.cy(), 1.9, Color::white(0.85));
+                p.text(FOCUS[k], Rect::new(tr.x, r.y + 6.0, tr.w, 24.0), &TextStyle::new(16.0, white).semibold());
+                p.text(subs[k], Rect::new(tr.x, r.y + 26.0, tr.w, 18.0), &TextStyle::new(11.5, cc_soft(0.55)));
             }
         } else {
             p.text("Focus Settings\u{2026}", r, &TextStyle::new(15.5, white).semibold().center());
         }
-        p.pop_local(prev);
     }
-    p.alpha = base;
-    lay.panel = Rect::new(x, 54.0, w, n as f32 * (row_h + gap) - gap);
+    if cut {
+        p.pop_round_clip();
+    }
+    p.alpha = whole_a;
+    lay.panel = full;
 }
 
 /// A ring that fills clockwise from the top.
@@ -7831,15 +8027,15 @@ fn draw_wid(
     let red = MONO;
     let orange = MONO;
     let green = MONO;
-    bglass(lay, r, 36.0);
-    lay.rims.push((r, 36.0));
+    bglass(lay, r, WD_R);
+    lay.rims.push((r, WD_R));
     // (the same glass as every other piece: grey or not as set)
     if clear_glass() {
-        glass_fill(p, r, 36.0);
+        glass_fill(p, r, WD_R);
     } else {
-        p.fill_rounded(r, 36.0, Color::rgba(0.0, 0.0, 0.0, card_a()));
+        p.fill_rounded(r, WD_R, Color::rgba(0.0, 0.0, 0.0, card_a()));
         // (a smooth light toward the top, with no step halfway down)
-        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, 36.0)) {
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, WD_R)) {
             p.fill_geometry_vgrad(
                 &g,
                 r.y,
@@ -7850,8 +8046,12 @@ fn draw_wid(
     }
     // (the thick look's rim on the notification center's widgets: p595, the Control Center's)
     if thick_glass() && !swollen(r) {
-        cc_rim(p, r, 36.0);
+        cc_rim(p, r, WD_R);
     }
+    // p607: what is on the widget is drawn smaller with it, all in step
+    let out = r;
+    let before = p.push_scale(WD_K, r.x, r.y);
+    let r = Rect::new(r.x, r.y, r.w / WD_K, r.h / WD_K);
     match w {
         Wid::Calendar => match sz {
             Sz::S => calendar_day(p, r, n),
@@ -8062,9 +8262,11 @@ fn draw_wid(
             text_card(p, r, sz, "NETWORK", MONO, &big, &[line]);
         }
     }
+    p.pop_local(before);
+    let r = out;
     if edit {
         lay.hits.push((r, Hit::WTile(i)));
-        edit_chrome(p, lay, r, 36.0, Hit::WRemove(i));
+        edit_chrome(p, lay, r, WD_R, Hit::WRemove(i));
     }
 }
 
@@ -8080,57 +8282,48 @@ fn draw_clock_panel(
     lay: &mut Lay,
 ) {
     let white = Color::white(0.97);
-    let gx = win_w - 447.4;
+    // p607: as wide as the Control Center and on its grid: a small widget is two of its places each way (they were a sixth
+    // bigger than its tiles)
+    let gx = win_w - 380.0;
     // the notifications (grouped by app, dark cards), then the widgets under them
-    let wy = 56.0 + crate::toasts::draw_center(p, gx, 56.0, 427.4) + 20.7;
+    let wy = CC_TOP + crate::toasts::draw_center(p, gx, CC_TOP - 2.0, 362.5) + 8.0;
     let n = now_local();
     let sizes: Vec<(usize, usize)> = wids.iter().map(|&(_, s)| wid_dims(s)).collect();
     let spots = pack(&sizes, 2, WD_ROWS);
-    let mut bottom: f32 = wy - 20.0;
+    let mut bottom: f32 = wy - CC_ROWG;
     for (i, spot) in spots.iter().enumerate() {
         let Some((col, row)) = *spot else { continue };
         let (w, h) = sizes[i];
-        let r = Rect::new(
-            gx + col as f32 * 224.7,
-            wy + row as f32 * 224.0,
-            w as f32 * 202.7 + (w - 1) as f32 * 22.0,
-            h as f32 * 202.0 + (h - 1) as f32 * 22.0,
-        );
+        let r = cc_rect(gx, 2 * col, 2 * row, 2 * w, 2 * h).translate(0.0, wy - CC_TOP);
         bottom = bottom.max(r.bottom());
         draw_wid(p, lay, i, wids[i].0, wids[i].1, r, edit, &n, battery, ram_sum);
     }
-    let y = bottom + 20.0;
+    let y = bottom + 17.5;
     let lit = |h: Hit| hot == Some(h);
     let end;
     if edit {
-        let add = Rect::new(gx + 45.0, y, 160.0, 28.7);
-        let done = Rect::new(gx + 222.7, y, 160.0, 28.7);
+        let add = Rect::new(gx + 25.0, y, 150.0, 28.5);
+        let done = Rect::new(gx + 190.0, y, 147.5, 28.5);
         pill(p, lay, add, "Add Widget", lit(Hit::AddWid), Hit::AddWid);
         pill(p, lay, done, "Done", lit(Hit::DoneW), Hit::DoneW);
         lay.add = add;
         p.text(
             "Click to resize \u{b7} Drag to move",
-            Rect::new(gx, y + 34.0, 427.4, 24.0),
+            Rect::new(gx, y + 34.0, 362.5, 24.0),
             &TextStyle::new(14.0, Color::white(0.5)).medium().center(),
         );
         end = y + 58.0;
     } else {
-        pill(
-            p,
-            lay,
-            Rect::new(win_w - 321.3, y, 136.0, 28.7),
-            "Edit Widgets\u{2026}",
-            lit(Hit::EditWidgets),
-            Hit::EditWidgets,
-        );
-        let gear = Rect::new(win_w - 174.7, y, 29.3, 29.3);
-        p.fill_circle(gear.cx(), gear.cy(), 14.65, Color::rgba(0.0, 0.0, 0.0, 0.30));
-        cc_rim(p, gear, 14.65);
-        p.icon(Icon::Settings, gear.center_square(17.0), white);
+        let edit_r = Rect::new(gx + 94.0, y, 134.0, 28.5);
+        pill(p, lay, edit_r, "Edit Widgets\u{2026}", lit(Hit::EditWidgets), Hit::EditWidgets);
+        let gear = Rect::new(edit_r.right() + 12.0, y, 28.5, 28.5);
+        p.fill_circle(gear.cx(), gear.cy(), 14.25, Color::rgba(0.0, 0.0, 0.0, 0.30));
+        cc_rim(p, gear, 14.25);
+        p.icon(Icon::Settings, gear.center_square(16.5), white);
         lay.hits.push((gear, Hit::Gear));
-        end = y + 29.3;
+        end = y + 28.5;
     }
-    lay.panel = Rect::new(gx, 56.0, 427.4, end - 56.0);
+    lay.panel = Rect::new(gx, CC_TOP, 362.5, end - CC_TOP);
 }
 
 // -- data ------------------------------------------------------------------------------------------

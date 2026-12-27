@@ -1499,6 +1499,8 @@ impl Wd {
                     clock_veil(&mut p, r.inset(1.0), corner, clear);
                 }
                 if clear {
+                    // p607: the whole card is a touch darker instead, evenly, so white words read on any wallpaper
+                    p.fill_rounded(r.inset(1.0), corner, Color::black(CARD_DIM));
                     crate::menubar::with_light(light, || crate::menubar::glass_skin(&p, r.inset(1.0), corner));
                 } else {
                     match blur.as_ref() {
@@ -1533,8 +1535,8 @@ impl Wd {
                     }
                 }
             }
-            // (small words straight on the glass get a soft shade behind them)
-            p.shade = if bare { 0.0 } else { WORD_SHADE };
+            // p607: nothing dark round the words themselves (it showed as a dark smudge behind them)
+            p.shade = 0.0;
             match *was {
                 // changing size: the old contents fade out first, the new ones in after them, both inside the card
                 Some(old) => {
@@ -2109,9 +2111,8 @@ fn uptime_text() -> String {
 
 /// How white the quieter words are (a label, a unit, a time): clearly second, still easy to read.
 const DIM: f32 = 0.88;
-/// The soft shade behind the small words of a widget: with it the quiet ones (`DIM`) come to 4.5:1 over a white wallpaper,
-/// the others to 5.3:1, and the glass itself stays as clear as it was.
-const WORD_SHADE: f32 = 0.24;
+/// p607: how much darker the whole card is, the same everywhere on it (it had a shade round each word before).
+const CARD_DIM: f32 = 0.14;
 /// With the clear look off: how dark the tint over the wallpaper is, over a dark one and over a white one.
 const TINT: (f32, f32) = (0.20, 0.56);
 

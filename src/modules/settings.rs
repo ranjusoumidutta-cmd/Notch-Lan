@@ -690,7 +690,7 @@ fn row_rect(body: Rect, i: impl RowIndex) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 76] = [
+const DOCK_MAP: [(u8, u8); 77] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -769,6 +769,8 @@ const DOCK_MAP: [(u8, u8); 76] = [
     (2, 10),
     (2, 11),
     (2, 12),
+    // p607: the results panel's own blur
+    (2, 13),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2698,6 +2700,17 @@ impl Settings {
             format!("{:.0}%", self.cfg.launcher.lg_blur_launcher * 100.0),
             "launcher",
             "lg_blur_launcher",
+        );
+        // p607
+        slider_row(
+            ui,
+            dock_row(body, 76, page),
+            "Blur: launcher results panel (times the launcher's blur above)",
+            self.cfg.launcher.lg_blur_results,
+            (0.0, 2.0),
+            format!("{:.0}%", self.cfg.launcher.lg_blur_results * 100.0),
+            "launcher",
+            "lg_blur_results",
         );
         toggle_row(
             ui,

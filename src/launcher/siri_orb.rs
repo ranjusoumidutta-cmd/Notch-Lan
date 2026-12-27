@@ -71,17 +71,21 @@ struct Roll {
     struck: bool,
     voice: f32,
     loud: f32,
+    /// p607: a very loud word's burst: how far it is out, how strong it is, and how long since it began (seconds)
+    peak: f32,
+    force: f32,
+    since: f32,
     last_t: f32,
 }
 
 thread_local! {
     static ROLL: Cell<Roll> = const {
-        Cell::new(Roll { roll: 1.9, speed: SPEED.0, amp: AMP.0, talk: 0.0, slow: 0.0, flood: [0.0; 3], burst: [[[0.0; 3]; 2]; 3], beat: 0.0, spot: 0.0, from: [0.0; 3], pulse: [0.0; 3], split: 0.0, lead: 0, struck: false, voice: 0.0, loud: 0.0, last_t: -1.0 })
+        Cell::new(Roll { roll: 1.9, speed: SPEED.0, amp: AMP.0, talk: 0.0, slow: 0.0, flood: [0.0; 3], burst: [[[0.0; 3]; 2]; 3], beat: 0.0, spot: 0.0, from: [0.0; 3], pulse: [0.0; 3], split: 0.0, lead: 0, struck: false, voice: 0.0, loud: 0.0, peak: 0.0, force: 0.0, since: 9.0, last_t: -1.0 })
     };
 }
 
 /// How tall the wave is, and how fast it rolls (radians a second): quiet, and at full voice.
-const AMP: (f32, f32) = (0.166, 0.440);
+const AMP: (f32, f32) = (0.150, 0.480);
 const SPEED: (f32, f32) = (2.8, 14.0);
 /// How far the last ribbon trails the first: at rest, and more with every step of speed.
 const TRAIL: (f32, f32) = (0.050, 0.034);
@@ -113,21 +117,28 @@ pub(super) fn motion(t: f32, level: f32) -> Motion {
             let on = ss(0.12, 0.62, st.voice);
             // (and how loudly, over the last half second: a quiet voice keeps the ball calmer)
             to(&mut st.loud, x, 6.0, 2.2);
-            let body = on * (0.35 + 0.65 * ss(0.15, 0.46, st.loud));
-            to(&mut st.talk, want, 42.0, 11.0);
+            to(&mut st.talk, want, 30.0, 9.0);
             to(&mut st.slow, st.talk, 3.0, 5.0);
             // (every word starts with a kick: what is louder than a moment ago goes further, then settles)
             let kick = (st.talk - st.slow).max(0.0);
-            let k = (0.74 * body + 0.26 * st.talk * on).max(0.82 * st.talk) + 0.70 * kick;
-            to(&mut st.speed, SPEED.0 + (SPEED.1 - SPEED.0) * (0.55 * body + 0.45 * st.talk + 1.4 * kick), 40.0, 11.0);
-            // the ball stays flooded with light for as long as the voice goes on, and every loud word bursts out of that
+            // p607: what the voice does goes into the one wave, word by word: it swells with each and falls back to the thin
+            // line of light in the little gaps between them (it used to stay full for as long as anyone was talking)
+            let k = on * (0.04 + 0.86 * st.talk + 0.46 * kick + 0.22 * st.peak);
+            to(&mut st.speed, SPEED.0 + (SPEED.1 - SPEED.0) * on * (0.62 * st.talk + 0.9 * kick), 26.0, 8.0);
             if kick > 0.16 && !st.struck {
                 st.lead = (st.lead + 1) % 3;
             }
             st.struck = if st.struck { kick > 0.07 } else { kick > 0.16 };
-            let blast = on * (0.40 * body + 0.88 * ss(0.26, 0.76, x));
-            // (while the colours burst apart the white between them stays slim)
-            let full = (body * 0.30 + on * 0.40 * ss(0.36, 0.86, x)) * (1.0 - 0.72 * blast);
+            // the ball fills with colour only for a split second, on a word much louder than those before it, and not again
+            // for a while (Apple's does it about a third of a second; it used to go on all the time)
+            st.since += h;
+            if st.since > 0.85 && x > 0.62 && x > 1.22 * st.loud {
+                st.since = 0.0;
+                st.force = ss(0.45, 0.95, x);
+            }
+            to(&mut st.peak, if st.since < 0.13 { st.force } else { 0.0 }, 24.0, 10.0);
+            let blast = 0.92 * st.peak;
+            let full = 0.30 * st.peak * (1.0 - 0.72 * blast);
             for (c, f) in st.flood.iter_mut().enumerate() {
                 let after = (c + 3 - st.lead) % 3;
                 // (the leader also goes a little further than there is room for, so its colour stands alone out there)
@@ -137,7 +148,7 @@ pub(super) fn motion(t: f32, level: f32) -> Motion {
             // a loud word bursts: every colour takes a part of the ball for itself, above the wave or below it, and they
             // trade places about ten times a second for as long as it is loud
             st.beat = (st.beat + h * (6.0 + 6.5 * blast)) % PARTS.len() as f32;
-            to(&mut st.split, body, 12.0, 4.0);
+            to(&mut st.split, 0.55 * st.peak, 30.0, 14.0);
             // (the light pushes out of one spot along the middle, lets go, and the next push comes from another: it sinks
             // back first and moves while it is thin, so it never slides; the colours follow each other out)
             st.spot = (st.spot + h * (6.0 + 6.5 * blast) * 0.26) % SPOTS.len() as f32;
@@ -355,6 +366,19 @@ pub(super) fn pixels(px: &mut [u32], n: usize, ext: f32, m: &Motion, s: f32) {
     // (the light's edges: crisp, but never finer than the picture can show)
     let crisp = (0.034 + 0.010 * (1.0 - near1)).max(1.1 * px1);
 
+    // p607: in a burst the three colours swell nearly together, so its body is white and they show along its edges only
+    let mut m = *m;
+    let was = m.burst;
+    for (c, sides) in m.burst.iter_mut().enumerate() {
+        for (i, places) in sides.iter_mut().enumerate() {
+            for (j, v) in places.iter_mut().enumerate() {
+                let all = (was[0][i][j] + was[1][i][j] + was[2][i][j]) / 3.0;
+                // (and it swells in the middle: toward the ball's sides the light stays the wave's thin line)
+                *v = (0.72 * all + 0.28 * was[c][i][j]) * if j == 1 { 1.0 } else { 0.45 };
+            }
+        }
+    }
+    let m = &m;
     let mut cols = [[Col::default(); 3]; MAXN];
     // (for each column: how bright the ribbons and the glow are, how soft the ribbons' edges, how near the ends)
     let mut along = [[0f32; 8]; MAXN];
@@ -674,7 +698,7 @@ pub(super) fn pixels(px: &mut [u32], n: usize, ext: f32, m: &Motion, s: f32) {
             let g = g + 0.65 * (r.min(b) - g).max(0.0);
             // (and stands out from them a little)
             let mean = (r + g + b) / 3.0;
-            let [r, g, b] = [r, g, b].map(|l| (l + 0.08 * (l - mean)).max(0.0));
+            let [r, g, b] = [r, g, b].map(|l| (l + (0.10 * m.split - 0.12 * (1.0 - m.split)) * (l - mean)).max(0.0));
             let shade = 0.0333 * over;
             let rgb =
                 [0.975 * r + 0.015 * g + 0.01 * b, 0.012 * r + 0.976 * g + 0.012 * b, 0.03 * r + 0.015 * g + 0.955 * b]
