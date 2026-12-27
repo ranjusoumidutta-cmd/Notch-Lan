@@ -820,7 +820,8 @@ const FROST_FLOOR: f32 = 0.10;
 /// drawing thread was never told that the words had turned dark). The orbs' balls, the round lenses and the gaps between the
 /// buttons carry none.
 fn words_on(style: u8) -> bool {
-    !matches!(style & 15, 3 | 6 | 10 | 11)
+    // (p611: nor the launcher's, its results' and Siri's: they are black at the top fading to clear on every screen)
+    matches!(style & 15, 8 | 9)
 }
 
 /// Whether a piece gets the frost: the clear look's glass (the Control Center, the dock, the widgets, the pop-ups).

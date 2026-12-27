@@ -8253,7 +8253,7 @@ fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, t: f32, k: f32) {
         px.resize(n * n, 0);
         // (the scene's own clock: just before a burst, so it starts gathered and bursts at once)
         dots_pixels(&mut px, n, t.max(0.0) + 9.92);
-        if crate::gfx::grey_flip() || crate::gfx::ink() > 0.5 {
+        if crate::gfx::grey_flip() {
             // p605: in light mode the same drops in ink instead of light (white ones could not be seen on white)
             for q in px.iter_mut() {
                 *q = ink_of(*q);
@@ -9842,9 +9842,7 @@ fn card_btn(p: &mut Painter, key: u8, cx: f32, cy: f32, rad: f32) -> f32 {
     let br = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
     let (hk, dk) = (lhov(p, br), hold_k(p, key, br.expand(4.0)));
     // (over a light screen the glass is tinted dark first, so the white symbol stays plain to see)
-    // (p610: not under a dark one)
-    let dark = 0.34 * LIGHT_BG.with(|c| c.get().0) * (1.0 - crate::gfx::ink());
-    crate::gfx::raw(|| p.fill_circle(cx, cy, rad, Color::black(dark)));
+    p.fill_circle(cx, cy, rad, Color::black(0.34 * LIGHT_BG.with(|c| c.get().0)));
     // (p588: 34 of 255 over the card's black, as Apple's)
     p.fill_circle(cx, cy, rad, Color::white(0.13 + 0.07 * hk + 0.12 * dk));
     dome(p, cx, cy, rad, 1.0);
@@ -10029,7 +10027,7 @@ fn pane(p: &mut Painter, img: Option<&ImageData>, whole: Rect, native: bool, r: 
             p.image_window(i, whole, r, rad, 1.0);
             p.fill_rounded(r, rad, Color::rgba(0.03, 0.03, 0.04, tint));
         }
-        None if native => crate::gfx::raw(|| p.fill_rounded(r, rad, Color::rgba(0.03, 0.03, 0.04, tint * 0.5))),
+        None if native => p.fill_rounded(r, rad, Color::rgba(0.03, 0.03, 0.04, tint * 0.5)),
         None => p.fill_rounded(r, rad, Color::rgba(0.07, 0.07, 0.08, 0.94)),
     }
 }
@@ -10143,8 +10141,7 @@ fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
         return;
     }
     let r = Rect::centered(inner.cx(), inner.cy(), inner.w * 1.15, inner.h * 1.15);
-    // (p610: white on its dark tile, however light the glass is)
-    let ink = crate::gfx::keep(Color::white(0.88));
+    let ink = Color::white(0.88);
     // p566: the Actions list's app actions have their own pictures (New Event: today's date, as Apple's Calendar icon)
     if h.path == "act:event" {
         let day = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wDay;
@@ -10345,12 +10342,9 @@ fn caret(p: &mut Painter, x: f32, cy: f32, h: f32, pulse: f32) {
         p.fill_rounded(
             Rect::new(x - gw * 0.5, cy - h * 0.5 - gw * 0.25, gw, h + gw * 0.5),
             gw * 0.5,
-            crate::gfx::keep(Color::white(ga * a * (1.0 - crate::gfx::ink()))),
+            Color::white(ga * a),
         );
     }
-    // (p610: over light glass the line itself is dark, as the words beside it; its glow keeps its colours)
-    let dark = crate::gfx::ink();
-    let of = |c: Color, d: Color| crate::gfx::keep(c.lerp(d, dark));
     let core = Rect::new(x - 0.95, cy - h * 0.5, 1.9, h);
     if let Some(g) = p.path(|b| rr(b, core, 0.95)) {
         p.fill_geometry_vgrad(
@@ -10358,9 +10352,9 @@ fn caret(p: &mut Painter, x: f32, cy: f32, h: f32, pulse: f32) {
             core.y,
             core.bottom(),
             &[
-                (0.0, of(Color::rgba(0.86, 0.93, 1.0, 0.98 * a), Color::rgba(0.04, 0.16, 0.42, 0.98 * a))),
-                (0.5, of(Color::white(a), Color::rgba(0.20, 0.08, 0.38, a))),
-                (1.0, of(Color::rgba(1.0, 0.92, 0.86, 0.98 * a), Color::rgba(0.42, 0.16, 0.06, 0.98 * a))),
+                (0.0, Color::rgba(0.86, 0.93, 1.0, 0.98 * a)),
+                (0.5, Color::white(a)),
+                (1.0, Color::rgba(1.0, 0.92, 0.86, 0.98 * a)),
             ],
         );
     }
@@ -13787,11 +13781,6 @@ impl Launcher {
                 return;
             }
         };
-        // p610: over something light the launcher is light glass too: its words turn dark and nothing black lies on it any more
-        // (over something dark it stays as it was). The thinking capsule is solid and dark: its words stay white
-        let lit = crate::glasscap::ink(self.hwnd.0 as isize) * (1.0 - self.sp.a_work.clamp(0.0, 1.0));
-        crate::gfx::set_ink(lit);
-        let coat = 1.0 - lit;
         let mut hot = Hot::NONE;
         let found = self.sp.found.clone();
         let mut frows: Vec<Rect> = Vec::new();
@@ -13842,7 +13831,7 @@ impl Launcher {
                 let pscale = p.push_move(0.0, pdy);
                 p.push_scale(pgrow, pr.cx(), pr.y + 6.0);
                 soft_shadow(&mut p, pr, pan_r, self.cfg.glass_shadow, light_bg, None);
-                pane(&mut p, g_img, g_whole, g_native, pr, pan_r, 0.06 * coat);
+                pane(&mut p, g_img, g_whole, g_native, pr, pan_r, 0.06);
                 // black under the pill, clearing toward the bottom: the panel comes out of the pill and blurs
                 // as it goes down
                 if let Some(g) = p.path(|b| rr(b, pr, pan_r)) {
@@ -13856,9 +13845,9 @@ impl Launcher {
                     for s in st.iter_mut() {
                         // the slider clears the lower part (at zero the bottom is clear)
                         let k = s.0 * s.0 * (3.0 - 2.0 * s.0);
-                        s.1 = s.1.alpha((1.0 - lite * k) * coat);
+                        s.1 = s.1.alpha(1.0 - lite * k);
                     }
-                    crate::gfx::raw(|| p.fill_geometry_vgrad(&g, pr.y, pr.bottom().max(pr.y + 1.0), &st));
+                    p.fill_geometry_vgrad(&g, pr.y, pr.bottom().max(pr.y + 1.0), &st);
                     // and a soft frost toward the bottom, the way the glass reads in the video
                     p.fill_geometry_vgrad(
                         &g,
@@ -13866,15 +13855,7 @@ impl Launcher {
                         pr.bottom().max(pr.y + reach * 0.3 + 1.0),
                         &[
                             (0.0, Color::white(0.0)),
-                            (
-                                1.0,
-                                Color::rgba(
-                                    0.95,
-                                    0.93,
-                                    0.9,
-                                    0.05 * glass_k(self.cfg.blur_panel) * (1.0 - light_bg) * coat,
-                                ),
-                            ),
+                            (1.0, Color::rgba(0.95, 0.93, 0.9, 0.05 * glass_k(self.cfg.blur_panel) * (1.0 - light_bg))),
                         ],
                     );
                 }
@@ -14025,13 +14006,7 @@ impl Launcher {
                             p.alpha = base * ra * kn;
                             // p605: what tells it from the others, in grey at the right (its folder, whose action it is)
                             let (note, note_c) = if armed == Some(i) {
-                                (
-                                    "Press again to confirm",
-                                    crate::gfx::either(
-                                        Color::rgba(1.0, 0.62, 0.52, 0.95),
-                                        Color::rgba(0.72, 0.10, 0.05, 1.0),
-                                    ),
-                                )
+                                ("Press again to confirm", Color::rgba(1.0, 0.62, 0.52, 0.95))
                             } else {
                                 (row_note(h), Color::white(0.56))
                             };
@@ -14195,7 +14170,7 @@ impl Launcher {
                 let q = ((1.25 - shape.w / shape.h.max(1.0)) / 0.20).clamp(0.0, 1.0);
                 orb_raw * q * q * (3.0 - 2.0 * q)
             };
-            pane(&mut p, g_img, g_whole, g_native, shape, shape_r, 0.12 * (1.0 - orb_in) * coat);
+            pane(&mut p, g_img, g_whole, g_native, shape, shape_r, 0.12 * (1.0 - orb_in));
             // (the buttons that are lenses are cut out of the black, so their own glass shows through)
             let holes: Vec<(Rect, f32)> = lens.iter().filter(|l| l.2).map(|l| (l.0, l.1)).collect();
             if let Some(g) = p.path(|b| {
@@ -14213,25 +14188,29 @@ impl Launcher {
                 // (while it waits the dark lies at the left, behind the dots, and fades out toward the right)
                 let wk = self.sp.a_work.clamp(0.0, 1.0);
                 let a0 = p.alpha;
-                p.alpha = a0 * (1.0 - wk) * (1.0 - orb_in) * coat;
+                p.alpha = a0 * (1.0 - wk) * (1.0 - orb_in);
                 // p553: Apple's bar: 0.95 easing to 0.50 at the bottom (Siri's card keeps its own fall)
-                crate::gfx::raw(|| p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &card_fade(card_t, light_bg)));
+                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &card_fade(card_t, light_bg));
                 if wk > 0.001 {
                     p.alpha = a0 * wk * (1.0 - orb_in);
                     // p557: the thinking pill is liquid glass: a light tint (darkest behind the dots) lets the live,
                     // blurred glass under it show, like the rest of the launcher
-                    // p586: a solid dark capsule (nothing behind it shows through)
-                    let solid = [
-                        (0.0, Color::rgba(0.04, 0.04, 0.045, 0.97)),
-                        (0.5, Color::rgba(0.06, 0.06, 0.065, 0.96)),
-                        (1.0, Color::rgba(0.08, 0.08, 0.085, 0.96)),
-                    ];
-                    crate::gfx::raw(|| p.fill_geometry_hgrad(&g, shape.x, shape.right(), &solid));
+                    p.fill_geometry_hgrad(
+                        &g,
+                        shape.x,
+                        shape.right(),
+                        &[
+                            // p586: a solid dark capsule (nothing behind it shows through)
+                            (0.0, Color::rgba(0.04, 0.04, 0.045, 0.97)),
+                            (0.5, Color::rgba(0.06, 0.06, 0.065, 0.96)),
+                            (1.0, Color::rgba(0.08, 0.08, 0.085, 0.96)),
+                        ],
+                    );
                 }
                 p.alpha = a0;
                 // and a light frost over the clear part (the bar only: the answer card stays as it is), so the glass
                 // never reads as black over a dark screen
-                let frost = (1.0 - card_t) * (1.0 - orb_raw) * (1.0 - 0.65 * light_bg) * coat;
+                let frost = (1.0 - card_t) * (1.0 - orb_raw) * (1.0 - 0.65 * light_bg);
                 if frost > 0.01 {
                     // (p553: the video's bar has almost no frost)
                     p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &frost_fade(0.03 * frost));
@@ -14262,7 +14241,7 @@ impl Launcher {
                     let q = ((1.25 - asp) / 0.20).clamp(0.0, 1.0);
                     q * q * (3.0 - 2.0 * q)
                 };
-                crate::gfx::raw(|| orb(&mut p, shape, orb_raw, round, now_t, live, heard, heard_tone));
+                orb(&mut p, shape, orb_raw, round, now_t, live, heard, heard_tone);
                 if orb_raw > 0.6 {
                     hot.orb = shape;
                     // what has been heard so far (the PC's recognizer writes it as it goes) under the orb
@@ -14682,8 +14661,6 @@ impl Launcher {
             // p584: as Apple's: a window of its own that pops out of the results (from smaller, a touch past its size,
             // then back) and shrinks back into them; a white page, its name and a close button at the top left, and
             // "Open with ..." at the top right. The launcher stays as it was behind it.
-            // (p610: a solid dark window: white words on it, whatever the glass behind it does)
-            crate::gfx::set_ink(0.0);
             if look_live && self.sp.look.is_some() {
                 let (pm, ps, pa) = look_pop(t_open, t_gone);
                 // it grows out of the middle of the results (or of the card or the bar when there are none)
@@ -14914,8 +14891,6 @@ impl Launcher {
                     p.alpha = base;
                 }
             }
-
-            crate::gfx::set_ink(lit);
 
             // -- the conversation -------------------------------------------------------------------------
             if a_siri > 0.01 {
@@ -15200,7 +15175,7 @@ impl Launcher {
                 let side = if mini_on { 14.0 } else { 58.0 };
                 let inp = Rect::new(c.x + side, iy - 20.0, c.w - side - 58.0, 40.0);
                 // (over a light screen its glass is tinted dark first, so what is typed stays easy to read)
-                crate::gfx::raw(|| p.fill_rounded(inp, 20.0, Color::black(0.34 * light_bg * coat)));
+                p.fill_rounded(inp, 20.0, Color::black(0.34 * light_bg));
                 p.fill_rounded(inp, 20.0, Color::white(0.10));
                 rim(&mut p, inp, 20.0, 0.5);
                 let plus = Rect::centered(c.x + 32.0, iy, 36.0, 36.0);
@@ -15227,7 +15202,7 @@ impl Launcher {
                     p.text(
                         &attach_n.to_string(),
                         Rect::centered(plus.right() - 1.0, plus.y + 1.0, 15.0, 15.0),
-                        &TextStyle::new(10.0, crate::gfx::keep(Color::white(1.0))).semibold().center(),
+                        &TextStyle::new(10.0, Color::white(1.0)).semibold().center(),
                     );
                 }
                 let ist = TextStyle::new(15.0, Color::white(0.96));

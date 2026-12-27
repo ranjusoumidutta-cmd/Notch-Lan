@@ -130,6 +130,8 @@ static SSID: Mutex<String> = Mutex::new(String::new());
 static NETS: Mutex<(bool, Vec<(String, bool)>)> = Mutex::new((false, Vec::new()));
 /// The Wi-Fi menu shows the networks that are not known (Other Networks is open).
 static WIFI_MORE: AtomicBool = AtomicBool::new(false);
+/// p611: on the Control Center's Wi-Fi page they are shown from the start (there is room for them), until closed there.
+static WIFI_LESS: AtomicBool = AtomicBool::new(false);
 const WIFI_MORE_CMD: &str = "notchland:wifi-more";
 /// Joining a network that is not saved yet: its name, the password typed so far and a note under it ("" none).
 static WIFI_PW: Mutex<Option<(String, String, String)>> = Mutex::new(None);
@@ -497,14 +499,6 @@ const THICK_TOPBOT: [(f32, Color); 6] = [
     (1.00, Color::rgba(1.0, 1.0, 1.0, 0.52)),
 ];
 
-/// The video's sides: a thin dark line where the light is gone (none at the very top and bottom).
-const THICK_SIDE: [(f32, Color); 4] = [
-    (0.00, Color::rgba(0.0, 0.0, 0.0, 0.0)),
-    (0.26, Color::rgba(0.0, 0.0, 0.0, 0.17)),
-    (0.74, Color::rgba(0.0, 0.0, 0.0, 0.17)),
-    (1.00, Color::rgba(0.0, 0.0, 0.0, 0.0)),
-];
-
 /// Settings -> "Glass: macOS 26 look": a brighter double rim with a touch of rainbow, and a lighter, milkier body.
 static TAHOE_GLASS: AtomicBool = AtomicBool::new(true);
 
@@ -629,12 +623,10 @@ fn thick_edge_raw(p: &Painter, r: Rect, rad: f32) {
     for (d, a) in [(1.0f32, 0.06f32), (2.2, 0.03)] {
         p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
     }
-    // (the light comes straight from above, so the gradients run from the top edge to the bottom edge)
-    let (lx, ly) = (r.cx(), r.y - 100_000.0);
     // p597: the whole band of lines `k` as wide (the dock's a little thinner): each line's width and its place from the
     // edge shrink together, so the lines still touch and no gap opens between them (1: exactly as always)
     let k = rim_scale();
-    p.stroke_rounded_lit_from(r.inset(k), (rad - k).max(0.0), 2.0 * k, &THICK_SIDE, lx, ly);
+    // (p611: no dark line down the sides)
     thick_light(p, r, rad, k);
 }
 
@@ -4915,15 +4907,25 @@ impl MenuBar {
                     self.open_panel(Some(bars[j].1));
                 }
             }
-            VK_LEFT => self.open_panel(Some(Panel::Control)),
-            VK_UP | VK_DOWN | VK_HOME | VK_END => {
+            VK_LEFT if !matches!((pn, self.hot), (Panel::Ctl(_), Some(Hit::Row(k))) if page_beside(k)) => {
+                self.open_panel(Some(Panel::Control))
+            }
+            VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END => {
                 let rows: Vec<usize> =
                     self.items(pn).iter().enumerate().filter(|(_, m)| !m.dim && !m.sep).map(|(k, _)| k).collect();
                 let now = match self.hot {
                     Some(Hit::Row(k)) => Some(k),
                     _ => None,
                 };
-                if let Some(k) = next_row(&rows, now, vk) {
+                // (p611: on a control's page the keys go where they point: buttons lie beside each other there)
+                let to = match (pn, now, vk) {
+                    (Panel::Ctl(_), Some(k), VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) => {
+                        PAGE.with(|g| g.borrow().toward(&rows, k, vk)).or(now)
+                    }
+                    (_, _, VK_LEFT | VK_RIGHT) => now,
+                    _ => next_row(&rows, now, vk),
+                };
+                if let Some(k) = to {
                     self.hot = Some(Hit::Row(k));
                     if now != Some(k) {
                         self.armed = None;
@@ -5989,7 +5991,8 @@ impl MenuBar {
             }
             Act::Run(ref c) if c == WIFI_MORE_CMD => {
                 // (the row stays where it is, under the pointer, and keeps its highlight)
-                WIFI_MORE.fetch_xor(true, Ordering::Relaxed);
+                let page = self.open == Some(Panel::Ctl(Ctl::Wifi));
+                if page { &WIFI_LESS } else { &WIFI_MORE }.fetch_xor(true, Ordering::Relaxed);
                 return;
             }
             Act::Back => {
@@ -6041,7 +6044,11 @@ impl MenuBar {
                 // the macOS 27 Wi-Fi menu: the switch, the known networks, the others behind a chevron, settings
                 let on = WIFI_ON.load(Ordering::Relaxed) != 0;
                 let ssid = SSID.lock().map(|s| s.clone()).unwrap_or_default();
-                let more = WIFI_MORE.load(Ordering::Relaxed);
+                let more = if self.open == Some(Panel::Ctl(Ctl::Wifi)) {
+                    !WIFI_LESS.load(Ordering::Relaxed)
+                } else {
+                    WIFI_MORE.load(Ordering::Relaxed)
+                };
                 let mut v = vec![It { style: 1, check: Some(on), ..it("Wi-Fi", "", Act::Radio(true)) }];
                 if on {
                     let (read, nets) = NETS.lock().map(|g| g.clone()).unwrap_or_default();
@@ -6989,6 +6996,15 @@ fn menu_row(
     }
 }
 
+/// p611: on the page that shows, something lies to the left of row `k`.
+fn page_beside(k: usize) -> bool {
+    PAGE.with(|g| {
+        let g = g.borrow();
+        let rows: Vec<usize> = (0..g.tall.len()).collect();
+        g.toward(&rows, k, VK_LEFT).is_some()
+    })
+}
+
 /// The row a key goes to, of those that can be picked (`rows`, from the top): it stops at both ends.
 fn next_row(rows: &[usize], now: Option<usize>, vk: VIRTUAL_KEY) -> Option<usize> {
     match (vk, now) {
@@ -7865,6 +7881,8 @@ fn draw_control(
 /// p608: how the rows between two lines of a control's menu are drawn. p610: all of it on one plain sheet, as Apple's Control
 /// Center opens its controls: the switch beside the page's name, rows with a round symbol, the same in the bar's look (a
 /// network), the levels written under the slider, two little screens to choose from, capsules side by side, round buttons.
+/// p611: what a control can do is a round button with its name under it, as the Control Center's own (`Round`: so many beside each
+/// other); what is chosen from (a network, a device, a Focus) is a list.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Switch,
@@ -7874,6 +7892,7 @@ enum Kind {
     Looks,
     Pair,
     Grid(usize),
+    Round(usize),
 }
 
 /// p608: one group of a page: its rows (first, one past the last), whether the first is its heading, how it is drawn, and
@@ -7886,6 +7905,8 @@ struct Group {
     kind: Kind,
     y: f32,
     row: f32,
+    /// p611: it stays where it is while the rest scrolls (the switch, and what is at the page's foot).
+    still: bool,
 }
 
 /// p608: a control's page as it is laid out now: its groups, how tall the picture at its top is, how tall all of it is, and
@@ -7931,7 +7952,7 @@ impl Group {
         let n = self.to - self.from - usize::from(self.head);
         match self.kind {
             Kind::List | Kind::Rows => n,
-            Kind::Grid(c) => n.div_ceil(c),
+            Kind::Grid(c) | Kind::Round(c) => n.div_ceil(c),
             Kind::Switch | Kind::Ticks | Kind::Looks | Kind::Pair => 1,
         }
     }
@@ -7946,6 +7967,9 @@ impl Group {
             Kind::Looks => (112.0, 190.0),
             Kind::Pair => (46.0, 54.0),
             Kind::Grid(_) => (58.0, 92.0),
+            // (three beside each other are a page's foot, or a choice of three)
+            Kind::Round(3) => (86.0, 112.0),
+            Kind::Round(_) => (84.0, 168.0),
         };
         a + (b - a) * s
     }
@@ -7958,6 +7982,7 @@ impl Group {
                 Kind::Switch => 0.0,
                 Kind::List => n * h,
                 Kind::Rows => tall[self.from + usize::from(self.head)..self.to].iter().sum::<f32>() * h,
+                Kind::Round(_) => n * h,
                 Kind::Grid(_) => n * h + (n - 1.0).max(0.0) * CAPSULE_GAP,
                 Kind::Ticks | Kind::Looks | Kind::Pair => h,
             }
@@ -7978,18 +8003,32 @@ impl Page {
         free -= s * (h1 - h0);
         let top = hero[0] + free.min(hero[1] - hero[0]);
         free -= top - hero[0];
+        // p611: the last group is at the foot and stays there, however long what is above it is (a list of networks)
         let last = groups.len().saturating_sub(1);
-        let mut y = top;
-        for (i, g) in groups.iter_mut().enumerate() {
-            if i > 0 && i == last {
-                y += free;
-            }
+        let own = groups.iter().filter(|g| g.kind != Kind::Switch).count();
+        let foot =
+            groups.last().filter(|g| matches!(g.kind, Kind::List | Kind::Round(_))).map_or(0.0, |g| g.high(&tall, s));
+        let keep = (own > 1 || hero[0] > 0.0) && foot > 0.0 && room - foot > 200.0;
+        let end = if keep { last } else { groups.len() };
+        // (what is left over goes evenly above and below each group, so no one gap stands out)
+        let parts = groups[..end].iter().filter(|g| g.kind != Kind::Switch).count() + usize::from(hero[0] > 0.0);
+        let air = (free / (parts as f32 + 1.0)).min(if parts > 1 || !keep { 40.0 } else { 0.0 });
+        let mut y = if hero[0] > 0.0 { top + air } else { top + air * 0.5 };
+        for g in groups[..end].iter_mut() {
             g.y = y;
             g.row = g.line(s);
-            y += g.high(&tall, s) + gap(g);
+            y += g.high(&tall, s) + gap(g) + if g.kind == Kind::Switch { 0.0 } else { air };
         }
-        let full = y - PAGE_GAP + PAGE_FOOT;
-        Page { groups, tall, tick: Vec::new(), hero: top, full: if full <= room + 0.5 { room } else { full }, room }
+        let mut full = y - PAGE_GAP - air + PAGE_FOOT;
+        let mut view = room;
+        if keep {
+            let g = &mut groups[last];
+            (g.y, g.row, g.still) = (room - PAGE_FOOT - foot, g.line(s), true);
+            view = g.y - PAGE_GAP * 0.5;
+            full -= PAGE_FOOT;
+        }
+        let full = if full <= view + 0.5 { view } else { full };
+        Page { groups, tall, tick: Vec::new(), hero: top, full, room: view }
     }
 
     /// Where row `k` is, from the page's start, inside a page as wide as `w` (dips): its place, or none (a line, a heading).
@@ -8020,11 +8059,46 @@ impl Page {
             }
             Kind::Looks | Kind::Pair => mid(beside(all, CAPSULE_GAP)),
             Kind::Grid(c) => mid(beside(c, CAPSULE_GAP)),
+            Kind::Round(c) => {
+                let bw = (w - 2.0 * LIT_IN) / c as f32;
+                Rect::new(LIT_IN + (n % c) as f32 * bw, top + (n / c) as f32 * g.row, bw, g.row)
+            }
         })
+    }
+
+    /// p611: for the keys: the middle of a row, with what stays at the foot under everything that scrolls.
+    fn middle(&self, k: usize) -> Option<(f32, f32)> {
+        if k == 0 {
+            return Some((LIST_MID, -PAGE_HEAD * 0.5));
+        }
+        let g = self.groups.iter().find(|g| k >= g.from && k < g.to)?;
+        let r = self.place(k, 362.0)?;
+        Some((r.cx(), r.cy() + if g.still && g.kind != Kind::Switch { self.full } else { 0.0 }))
+    }
+
+    /// p611: the nearest of `rows` from row `k` the way the arrow points (up and down: the next line, there the one nearest
+    /// across), or none.
+    fn toward(&self, rows: &[usize], k: usize, vk: VIRTUAL_KEY) -> Option<usize> {
+        let (x, y) = self.middle(k)?;
+        let all = rows.iter().filter_map(|&r| self.middle(r).map(|(a, b)| (r, a - x, b - y)));
+        let near = |it: &mut dyn Iterator<Item = (usize, f32, f32)>| {
+            it.min_by(|a, b| (a.2.abs().round() * 1e3 + a.1.abs()).total_cmp(&(b.2.abs().round() * 1e3 + b.1.abs())))
+        };
+        let to = match vk {
+            VK_UP => near(&mut all.filter(|r| r.2 < -4.0)),
+            VK_DOWN => near(&mut all.filter(|r| r.2 > 4.0)),
+            VK_LEFT => near(&mut all.filter(|r| r.2.abs() <= 4.0 && r.1 < -4.0)),
+            _ => near(&mut all.filter(|r| r.2.abs() <= 4.0 && r.1 > 4.0)),
+        };
+        to.map(|r| r.0)
     }
 
     /// For the keys: a row's top and bottom, how tall the page is and the room it has.
     fn row(&self, k: usize) -> Option<(f32, f32, f32, f32)> {
+        // (what stays in its place needs no scrolling to)
+        if self.groups.iter().any(|g| g.still && k >= g.from && k < g.to) {
+            return None;
+        }
         let r = self.place(k, 100.0)?;
         Some((r.y, r.bottom(), self.full, self.room))
     }
@@ -8044,7 +8118,7 @@ fn page_groups(items: &[It]) -> Vec<Group> {
             let plain = g.iter().all(|m| m.style == 0 && m.img.is_none());
             // (a control's own switch is beside the page's name, and so is how full the battery is)
             if g.len() == 1 && g[0].style == 1 {
-                out.push(Group { from, to: k, head: false, kind: Kind::Switch, y: 0.0, row: 0.0 });
+                out.push(Group { from, to: k, head: false, kind: Kind::Switch, y: 0.0, row: 0.0, still: true });
                 from = k + 1;
                 continue;
             }
@@ -8061,10 +8135,12 @@ fn page_groups(items: &[It]) -> Vec<Group> {
                 Kind::Grid(3)
             } else if g.iter().all(|m| main_act(&m.label).is_some()) {
                 Kind::Pair
+            } else if g.len() > 1 {
+                Kind::Round(if g.len() == 3 { 3 } else { 2 })
             } else {
                 Kind::List
             };
-            out.push(Group { from, to: k, head, kind, y: 0.0, row: 0.0 });
+            out.push(Group { from, to: k, head, kind, y: 0.0, row: 0.0, still: false });
         }
         from = k + 1;
     }
@@ -8098,9 +8174,11 @@ fn act_icon(label: &str) -> Icon {
         "Nearby Sharing" | "Wireless Display" => Icon::Send,
         "Mobile Devices" => Icon::Phone,
         "Bluetooth Devices" => Icon::Bluetooth,
-        "Mobile Hotspot" | "Wi-Fi Settings" | "Network Settings" => Icon::Wifi,
+        "Wi-Fi Settings" | "Network Settings" => Icon::Wifi,
+        "Mobile Hotspot" => Icon::Link,
+        "Airplane Mode" => Icon::Send,
         "File Explorer" => Icon::Folder,
-        "Task View" | "Snap Layouts" => Icon::Grid,
+        "Task View" | "Snap Layouts" | "Calculator" => Icon::Grid,
         "Show Desktop" => Icon::Home,
         "Notifications" => Icon::Bell,
         "Quick Settings" | "Project to Screen" => Icon::Control,
@@ -8110,7 +8188,8 @@ fn act_icon(label: &str) -> Icon {
         "Next Desktop" | "Other Screen" => Icon::Next,
         "Duplicate" | "Copy" => Icon::Copy,
         "Extend" | "Second Screen Only" => Icon::Link,
-        "This Screen Only" | "Wallpaper" | "Capture Screen" | "Themes" => Icon::Image,
+        "This Screen Only" | "Wallpaper" | "Capture Screen" => Icon::Image,
+        "Themes" => Icon::Sparkle,
         "Light" | "Contrast" => Icon::Brightness,
         "Dark" | "Night Light" | "Sleep" => Icon::Moon,
         "Colors" | "Color Filters" | "Paint" => Icon::Edit,
@@ -8128,10 +8207,9 @@ fn act_icon(label: &str) -> Icon {
         "Reset" | "Restart" => Icon::Refresh,
         "Lock Screen" | "Sign-in Options" => Icon::Lock,
         "Log Out" => Icon::Unlock,
-        "Shut Down" | "Power Settings" | "Battery Saver" | "Battery Settings" => Icon::Bolt,
+        "Shut Down" | "Battery Saver" | "Battery Settings" => Icon::Bolt,
         "Balanced" => Icon::Control,
         "Best Performance" => Icon::Cpu,
-        "Calculator" => Icon::Plus,
         "Notepad" => Icon::File,
         "Command Prompt" => Icon::Keyboard,
         "Task Manager" => Icon::Pulse,
@@ -8289,6 +8367,27 @@ fn look(p: &mut Painter, r: Rect, name: &str, dark: bool, on: bool, lit: bool) {
     p.text(name, words, &if on { st.semibold() } else { st.medium() });
 }
 
+/// p611: one thing a page can do: a round button as on the Control Center, its name under it. `on`: it is the one in use.
+#[allow(clippy::too_many_arguments)]
+fn round_btn(p: &mut Painter, r: Rect, icon: Icon, name: &str, on: bool, lit: bool, sure: bool, dim: bool) {
+    let d = (r.h * 0.50).clamp(44.0, 74.0);
+    let (cx, cy) = (r.cx(), r.cy() - 13.0);
+    let c = Color::white(if dim { 0.40 } else { 0.97 });
+    let (ring, glyph) = if sure {
+        (Color::rgba(0.86, 0.20, 0.18, 1.0), crate::gfx::keep(Color::white(1.0)))
+    } else if on {
+        (BLUE, crate::gfx::keep(Color::white(1.0)))
+    } else {
+        (row_lit(if lit { 2.4 } else { 1.35 }), c)
+    };
+    p.fill_circle(cx, cy, d * 0.5, ring);
+    p.icon(icon, Rect::centered(cx, cy, d * 0.44, d * 0.44), glyph);
+    let words = Rect::new(r.x, cy + d * 0.5 + 7.0, r.w, 20.0);
+    let name = if sure { "Click to Confirm" } else { name };
+    let st = TextStyle::new(if r.w < 130.0 { 13.0 } else { 14.0 }, c).center();
+    p.text(name, words, &if on || sure { st.semibold() } else { st.medium() });
+}
+
 /// p610: one of the round buttons of a page: so many minutes, the number over its unit.
 fn round_act(p: &mut Painter, r: Rect, much: &str, unit: &str, lit: bool, dim: bool) {
     let d = r.w.min(r.h);
@@ -8369,11 +8468,12 @@ fn draw_page(
         g.1 = Some(Instant::now());
         g.0
     });
+    let view = Rect::new(area.x, area.y, area.w, page.room);
     let hb = Hit::Row(0);
     let back = page_head(p, (ox, oy), full.w, hot == Some(hb), name, &much);
     let soft = scroll.max > 0.0 && {
         let (a, b) = scroll.edges();
-        p.push_fade_clip(area, a, b)
+        p.push_fade_clip(view, a, b)
     };
     let y0 = area.y - scroll.at;
     // -- what is at its top
@@ -8401,14 +8501,19 @@ fn draw_page(
     let head = TextStyle::new(15.0, cc_soft(0.72)).semibold();
     let mut hits: Vec<(Rect, Hit)> = vec![(back.expand(4.0), hb)];
     let mut above = slider;
-    for g in &page.groups {
+    let mut soft = soft;
+    // (what scrolls first, then what stays in its place)
+    for g in page.groups.iter().filter(|g| !g.still).chain(page.groups.iter().filter(|g| g.still)) {
+        if g.still && std::mem::take(&mut soft) {
+            p.pop_round_clip();
+        }
         let first = g.from + usize::from(g.head);
-        let up = if g.kind == Kind::Switch { area.y } else { y0 };
+        let (up, view) = if g.still { (area.y, area) } else { (y0, view) };
         let at = |k: usize| page.place(k, area.w).map(|q| q.translate(area.x, up));
         let lit = |k: usize| hot == Some(Hit::Row(k)) && !items[k].dim;
         // (a line above it: not above what belongs to the slider or the clock)
-        if above && !matches!(g.kind, Kind::Ticks) {
-            page_line(p, area.x, y0 + g.y - PAGE_GAP * 0.5, area.w);
+        if above && !matches!(g.kind, Kind::Ticks | Kind::Switch) {
+            page_line(p, area.x, up + g.y - PAGE_GAP * 0.5, area.w);
         }
         above |= g.kind != Kind::Switch;
         if g.head {
@@ -8429,7 +8534,7 @@ fn draw_page(
                 }
                 continue;
             }
-            if r.bottom() <= area.y || r.y >= area.bottom() {
+            if r.bottom() <= view.y || r.y >= view.bottom() {
                 continue;
             }
             let sure = armed == Some(k);
@@ -8447,6 +8552,12 @@ fn draw_page(
                 Kind::Grid(_) => {
                     let (n, unit) = label.split_once(' ').unwrap_or((label, ""));
                     round_act(p, r, n, unit, lit(k), m.dim);
+                }
+                Kind::Round(_) => {
+                    // ("Wi-Fi Settings" on the Wi-Fi page is just its Settings)
+                    let own = label.strip_prefix(name).is_some_and(|r| r == " Settings");
+                    let (label, icon) = if own { ("Settings", Icon::Settings) } else { (label, act_icon(&m.label)) };
+                    round_btn(p, r, icon, label, m.check == Some(true), lit(k), sure, m.dim);
                 }
                 Kind::Pair => capsule(p, r, label, main_act(label).unwrap_or(2), lit(k), m.dim),
                 Kind::List => {
@@ -8467,7 +8578,7 @@ fn draw_page(
             }
             if !m.dim {
                 // (only the part in view can be clicked)
-                let (a, b) = (r.y.max(area.y), r.bottom().min(area.bottom()));
+                let (a, b) = (r.y.max(view.y), r.bottom().min(view.bottom()));
                 hits.push((Rect::new(r.x, a, r.w, b - a), Hit::Row(k)));
             }
         }
@@ -8502,7 +8613,8 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     lay.hits.push((back.expand(4.0), Hit::CcBack));
     let top = oy + PAGE_HEAD;
     let n = FOCUS.len() as f32;
-    let row = ((full.h - PAGE_HEAD - PAGE_GAP - PAGE_FOOT) / (n + 1.0)).clamp(44.0, 84.0);
+    let last = 58.0;
+    let row = ((full.h - PAGE_HEAD - PAGE_GAP - PAGE_FOOT - last) / n).clamp(40.0, 104.0);
     let icons = [Icon::Moon, Icon::Package, Icon::Moon, Icon::Mouse];
     let subs = ["Silence all notifications", "", "", "Only important notifications"];
     for (k, name) in FOCUS.iter().enumerate() {
@@ -8511,7 +8623,7 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
         list_row(p, r, icons[k], name, subs[k], hot == Some(hit), false, false, End::None);
         lay.hits.push((r, hit));
     }
-    let r = Rect::new(ox, oy + full.h - PAGE_FOOT - row, full.w, row);
+    let r = Rect::new(ox, oy + full.h - PAGE_FOOT - last, full.w, last);
     page_line(p, ox, r.y - PAGE_GAP * 0.5, full.w);
     let lit = hot == Some(Hit::FocusSettings);
     list_row(p, r, Icon::Settings, "Focus Settings", "", lit, false, false, End::More);

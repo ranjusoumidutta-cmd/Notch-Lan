@@ -4697,18 +4697,20 @@ pub(crate) fn bevel_pixels(
                 let t = t.clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
             };
-            let fs = ease((f - 0.57) / 0.35);
-            let bs = ease((-f - 0.57) / 0.35);
+            // (p611: the light runs out more slowly, over the whole turn of a corner)
+            let fs = ease((f - 0.30) / 0.62);
+            let bs = ease((-f - 0.30) / 0.62);
             let side = 1.0 - fs.max(bs);
             // the light coming off the line into the glass: only a breath of it, so the line stays one pixel to the eye; a
             // little more over the bottom one, as light gathers at the foot of real glass
             let tail = if sd > 0.0 && sd < band { (1.0 - sd / band).powi(2) * cov } else { 0.0 };
             let (glow, line_k, shade_k) = if pale {
-                // (light glass: p610: one fine dark line all the way round, a little stronger down the sides and along the foot:
-                // the glass is as light as what is behind it now, so that line is all that draws it; no light spread inside it)
-                (0.0, 0.0, 0.17 * side + 0.11 * fs + 0.17 * bs)
+                // (light glass: p610: one fine line all the way round: the glass is as light as what is behind it now, so that
+                // line is all that draws it; no light spread inside it. p611: not darker down the sides)
+                (0.0, 0.0, 0.10 * side + 0.10 * fs + 0.14 * bs)
             } else {
-                (tail * (0.02 * fs + 0.05 * bs), 0.235 * fs + 0.125 * bs, 0.80 * side)
+                // (p611: no black down the sides any more, on any glass: the same line of light goes on there, faint)
+                (tail * (0.02 * fs + 0.05 * bs), 0.235 * fs + 0.125 * bs + 0.060 * side, 0.0)
             };
             let lit = line * line_k + glow;
             let shade = (line * shade_k).min(1.0);
