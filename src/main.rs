@@ -56,6 +56,7 @@ mod util;
 mod window;
 mod winnative;
 mod winset;
+mod words;
 
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};

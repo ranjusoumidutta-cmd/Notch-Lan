@@ -97,7 +97,7 @@ impl Maker<'_> {
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             let _ = lay.GetMetrics(&mut m);
-            Some(TextLayout { layout: lay, width: m.widthIncludingTrailingWhitespace, height: m.height })
+            Some(TextLayout { layout: lay, width: m.widthIncludingTrailingWhitespace, height: m.height, fade: None })
         }
     }
 }
@@ -576,7 +576,13 @@ impl Field {
                 &TextStyle { wrap: false, ..st }.color(Color::white(0.56)),
             );
         }
-        p.push_clip(Rect::new(r.x - 2.0, r.y, r.w + 4.0, r.h));
+        // (p614: what is typed fades out where there is more of it than the box shows)
+        let view = Rect::new(r.x - 2.0, r.y, r.w + 4.0, r.h);
+        if self.ed.many {
+            p.push_scroll_clip(view, self.off.1, th - r.h - self.off.1);
+        } else {
+            p.push_row_clip(view, self.off.0, tw - r.w - self.off.0);
+        }
         if let Some(l) = &self.lay {
             let (a, b) = self.ed.sel();
             if a != b {

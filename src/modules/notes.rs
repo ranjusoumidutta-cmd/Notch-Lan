@@ -170,10 +170,11 @@ impl Module for Notes {
             }
             return;
         }
-        let off = scroll(ui, area, &mut self.scroll, self.items.len() as f32 * ROW_H);
+        let all = self.items.len() as f32 * ROW_H;
+        let off = scroll(ui, area, &mut self.scroll, all);
         let items = &self.items;
         self.rows.place(ui, items.len(), ROW_H, |i| row_id(&items[i]));
-        ui.p.push_clip(area);
+        ui.p.push_scroll_clip(area, off, all - area.h - off);
         let base = ui.p.alpha;
         let mut delete: Option<usize> = None;
         let mut copied: Option<String> = None;

@@ -692,9 +692,7 @@ impl Module for Media {
         let th = line * lines;
         let ty = row1.cy() - (th + sub_h) * 0.5;
         let tbox = Rect::new(tx, ty, title_w, th);
-        ui.p.push_clip(tbox);
-        ui.p.text(title, tbox, &tst);
-        ui.p.pop_clip();
+        ui.p.text_fit(title, tbox, &tst);
         let sbox = Rect::new(tx, ty + th + 1.0, tw, sub_h);
         ui.p.push_clip(sbox);
         ui.p.text(&sub, sbox, &TextStyle::new(13.5, palette::TEXT_DIM));
@@ -989,7 +987,9 @@ impl Media {
         for j in (0..ci).rev() {
             ys[j] = ys[j + 1] - gap - rows[j].1;
         }
-        ui.p.push_clip(area);
+        // (p614: the lines fade out as they go up and come in from below)
+        let below = ys.last().zip(rows.last()).map_or(0.0, |(y, r)| y + r.1 - area.bottom());
+        ui.p.push_scroll_clip(area, area.y - ys[0], below);
         for (j, (i, h)) in rows.iter().enumerate() {
             let y = ys[j];
             if y + h < area.y || y > area.bottom() {

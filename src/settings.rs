@@ -538,7 +538,7 @@ impl Module for Settings {
         let body = if long {
             let shown =
                 crate::alcove::scroll_rows(ui, page, &mut self.scroll, content_h, ROW_H + ROW_GAP, "settings-scroll");
-            ui.p.push_clip(page);
+            ui.p.push_scroll_clip(page, shown, content_h - page.h - shown);
             // rows scrolled out of view must not answer the pointer
             ui.interactive = was_live && ui.input.mouse.is_some_and(|(x, y)| page.contains(x, y));
             Rect::new(page.x, page.y - shown, page.w, content_h)
@@ -699,12 +699,7 @@ impl Settings {
                     .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
                     .find(|l| !l.is_empty())
                     .unwrap_or("");
-                let short: String = if line.chars().count() > 44 {
-                    line.chars().take(43).collect::<String>() + "…"
-                } else {
-                    line.to_string()
-                };
-                let what = if short.is_empty() { format!("{tag} is available") } else { format!("{tag}: {short}") };
+                let what = if line.is_empty() { format!("{tag} is available") } else { format!("{tag}: {line}") };
                 (what, verb.to_string())
             }
             Update::Installing => ("Installing, the notch will restart".to_string(), String::new()),
@@ -1759,7 +1754,7 @@ impl Settings {
         let was_live = ui.interactive;
         // rows scrolled out of view must not answer the pointer
         ui.interactive = was_live && ui.input.mouse.is_some_and(|(x, y)| area.contains(x, y));
-        ui.p.push_clip(area);
+        ui.p.push_scroll_clip(area, off, content_h - area.h - off);
         let mut chosen: Option<(String, String)> = None;
         for (i, (name, path)) in entries.iter().enumerate() {
             let r = Rect::new(area.x, area.y - off + i as f32 * pitch, area.w, ROW_H);

@@ -50,7 +50,7 @@ use super::widgets::scroll;
 use crate::gfx::{Icon, ImageData, TextStyle};
 use crate::popmenu::Item;
 use crate::ui::{ButtonStyle, Ui};
-use crate::util::{palette, truncate_chars, Color, Rect};
+use crate::util::{palette, Color, Rect};
 
 const HEAD_H: f32 = 44.0;
 const HEAD_GAP: f32 = 10.0;
@@ -709,7 +709,7 @@ impl TrayList {
         } else {
             let used = all.len().min(cols);
             let x0 = area.x + (area.w - (used as f32 * (TILE + GAP) - GAP)) * 0.5;
-            ui.p.push_clip(area);
+            ui.p.push_scroll_clip(area, off, content_h - area.h - off);
             for (k, t) in all.iter().enumerate() {
                 let tile = Rect::new(
                     x0 + (k % cols) as f32 * (TILE + GAP),
@@ -771,7 +771,7 @@ impl TrayList {
         // header: what the pointer is on, else a count
         ui.p.icon(Icon::Grid, Rect::new(head.x + 2.0, head.cy() - 9.0, 18.0, 18.0), palette::TEXT_DIM);
         let text = match (&note, scanning) {
-            (Some(n), _) => truncate_chars(n, 44),
+            (Some(n), _) => n.clone(),
             (None, true) => "Looking for tray icons…".to_string(),
             (None, false) if all.is_empty() => "Tray".to_string(),
             (None, false) => format!("{} tray icons: click to open, right-click for the menu", all.len()),

@@ -618,8 +618,9 @@ fn thick_edge_raw(p: &Painter, r: Rect, rad: f32) {
     // p597: the whole band of lines `k` as wide (the dock's a little thinner): each line's width and its place from the
     // edge shrink together, so the lines still touch and no gap opens between them (1: exactly as always)
     let k = rim_scale();
-    // (p611: no dark line down the sides)
+    // (p611: no dark line down the sides; p614: but on the Control Center, the menu bar's lists and widgets)
     thick_light(p, r, rad, k);
+    p.side_lines(r, rad, RIM_BRIGHT);
 }
 
 /// p597: the band of light along the top and the bottom edge of `thick_edge`, its two lines touching, `k` as wide.
@@ -669,6 +670,7 @@ pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
         thick_rim(p, r, rad);
     } else {
         p.stroke_rounded(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, Color::white(0.07));
+        p.side_lines(r, rad, RIM_BRIGHT);
     }
     crate::gfx::set_rim_squeeze(old);
     crate::gfx::set_full_rims(was);
@@ -699,7 +701,8 @@ pub(crate) fn glass_skin(p: &Painter, r: Rect, rad: f32) {
 
 /// The clear look's glass without its thin edge (the menu bar's lists, the Control Center, the bar's widgets).
 pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
-    skin(p, r, rad, false);
+    // (p614: their dark side lines, always there)
+    crate::gfx::dark_sides(|| skin(p, r, rad, false));
 }
 
 /// Settings -> "Glass: grey tint": the clear glass drawn toward a soft grey, as Apple's Control Center (off: clear and
@@ -780,6 +783,7 @@ fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
             p.stroke_rounded(e, er, 1.0, Color::white(0.07));
         }
     });
+    p.side_lines(r, rad, RIM_BRIGHT);
 }
 
 fn milk_clear(p: &Painter, r: Rect, rad: f32) {
@@ -4075,6 +4079,8 @@ impl MenuBar {
             })
             .collect();
         cc_light_follow(self.hwnd.0 as isize, styles.iter().any(|s| matches!(s & 15, 8 | 9)));
+        // (p614: its buttons, pages and widgets blur more where there is text behind them; the pop-ups' glass does not)
+        crate::glasscap::blur_over_words(self.hwnd.0 as isize, styles.len());
         // (the pop-ups' glass: the volume and brightness pop-up has the Control Center's frosted glass)
         let styles: Vec<u8> = styles.into_iter().chain(crate::toasts::glass_styles()).collect();
         self.host.set_glass_styles(&styles);
@@ -6107,7 +6113,7 @@ impl MenuBar {
                     for (name, _) in known.iter() {
                         let here = is_here(name);
                         let act = if here { Act::Leave } else { Act::Join(name.clone()) };
-                        v.push(It { style: 3, check: Some(here), ..it(&clip(name, 24), "lock", act) });
+                        v.push(It { style: 3, check: Some(here), ..it(name, "lock", act) });
                     }
                     v.push(sep());
                     v.push(It { style: 4, check: Some(more), ..it("Other Networks", "", run(WIFI_MORE_CMD)) });
@@ -6121,7 +6127,7 @@ impl MenuBar {
                             v.push(It {
                                 style: 3,
                                 check: Some(false),
-                                ..it(&clip(name, 24), lock, run(&format!("{WIFI_JOIN_CMD}{name}")))
+                                ..it(name, lock, run(&format!("{WIFI_JOIN_CMD}{name}")))
                             });
                             // its password, typed right here (Enter joins, Esc cancels)
                             if let Some((_, typed, note)) = pw.as_ref().filter(|p| p.0.as_str() == name.as_str()) {
@@ -6157,7 +6163,7 @@ impl MenuBar {
                             v.push(It {
                                 style: 5,
                                 check: Some(*connected),
-                                ..it(&clip(name, 24), "", run("ms-settings:bluetooth"))
+                                ..it(name, "", run("ms-settings:bluetooth"))
                             });
                         }
                     }
@@ -6260,7 +6266,7 @@ impl MenuBar {
                     v.push(info("Reading\u{2026}"));
                 }
                 for (k, val) in &a {
-                    v.push(info(&format!("{k}: {}", clip(val, 38))));
+                    v.push(info(&format!("{k}: {val}")));
                 }
                 v.push(sep());
                 v.push(it("More Info\u{2026}", "", run("ms-settings:about")));
@@ -6270,7 +6276,7 @@ impl MenuBar {
                 let (name, path) =
                     self.tray.get(self.tray_sel).map(|t| (t.0.clone(), tray_path(&t.1))).unwrap_or_default();
                 vec![
-                    title(&clip(&name, 30), ""),
+                    title(&name, ""),
                     sep(),
                     sure("Quit App", Act::Quit(path.clone())),
                     sure("Restart App", Act::Restart(path)),
@@ -6794,7 +6800,7 @@ fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
         if (k - 1.0).abs() > 0.0005 {
             let prev = p.push_scale(k, r.cx(), r.cy());
             if thick {
-                thick_rim(p, *r, *rad);
+                crate::gfx::dark_sides(|| thick_rim(p, *r, *rad));
             } else {
                 lit_edge(p, r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
             }
@@ -6891,6 +6897,10 @@ fn title_gap(words: f32, n: usize, room: f32) -> f32 {
 /// The room of the warning sign in front of its words.
 const WARN_IN: f32 = 27.0;
 
+/// p614: the most room a name, and a line of information, gets in a list.
+const LONG_NAME: f32 = 220.0;
+const LONG_INFO: f32 = 350.0;
+
 fn list_width(p: &mut Painter, items: &[It]) -> f32 {
     let st = row_styles();
     let bold = st.item.semibold();
@@ -6910,6 +6920,11 @@ fn list_width(p: &mut Painter, items: &[It]) -> f32 {
             _ => (&st.item, row_in(m, checks), ROW_IN),
         };
         let mut lw = p.measure(&m.label, words).0;
+        // (p614: a very long name of a network, a device or a program does not make the whole list wide: its end fades out. They
+        // were cut after 24 letters, with three dots)
+        if matches!(m.style, 3 | 5 | 7 | 8) {
+            lw = lw.min(if m.style == 8 { LONG_INFO } else { LONG_NAME });
+        }
         if m.confirm {
             lw = lw.max(p.measure(CONFIRM, words).0);
         }
@@ -7150,7 +7165,9 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
         }
         7 => {
             // a title with its value at the right (the battery and its charge)
-            p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0), &bold);
+            // (p614: a long name ends before the word at the right)
+            let right = if m.hint.is_empty() { 0.0 } else { HINT_GAP + p.measure(&m.hint, &st.hint).0 };
+            p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 30.0 - right, r.h + 8.0), &bold);
             p.text(
                 &m.hint,
                 Rect::new(r.x, r.y - 4.0, r.w - (ROW_IN - PANEL_PAD), r.h + 8.0),
@@ -7251,7 +7268,9 @@ fn dropdown(
         }
         // (the thick look's rim on the frosted lists too: p595, the Control Center's)
         if thick_glass() {
-            cc_rim(p, panel, menu_r);
+            crate::gfx::dark_sides(|| cc_rim(p, panel, menu_r));
+        } else {
+            crate::gfx::dark_sides(|| p.side_lines(panel, menu_r, RIM_BRIGHT));
         }
     }
     // (Apple's interactive light: a soft glow under the pointer across the menu, brighter while it is pressed)
@@ -8763,8 +8782,8 @@ fn gauge_card(p: &mut Painter, r: Rect, sz: Sz, title: &str, accent: Color, frac
             p.text(big, Rect::centered(cx, cy, 80.0, 40.0), &TextStyle::new(27.0, white).semibold().center());
             if let Some(l) = lines.first() {
                 p.text(
-                    &clip(l, 22),
-                    Rect::new(r.x, r.bottom() - 34.0, r.w, 28.0),
+                    l,
+                    Rect::new(r.x + 14.0, r.bottom() - 34.0, r.w - 28.0, 28.0),
                     &TextStyle::new(14.5, sub).medium().center(),
                 );
             }
@@ -8809,13 +8828,11 @@ fn text_card(p: &mut Painter, r: Rect, sz: Sz, title: &str, accent: Color, big: 
         Sz::L => 64.0,
     };
     let top = r.y + r.h * 0.30;
-    let text = if sz == Sz::S { clip(big, 11) } else { clip(big, 22) };
-    p.text(&text, Rect::new(r.x + 19.3, top, r.w - 30.0, fs * 1.6), &TextStyle::new(fs, white).semibold());
+    p.text(big, Rect::new(r.x + 19.3, top, r.w - 30.0, fs * 1.6), &TextStyle::new(fs, white).semibold());
     let max = if sz == Sz::S { 2 } else { 4 };
     for (k, l) in lines.iter().take(max).enumerate() {
-        let shown = if sz == Sz::S { clip(l, 17) } else { clip(l, 40) };
         p.text(
-            &shown,
+            l,
             Rect::new(r.x + 19.3, top + fs * 1.6 + 4.0 + k as f32 * 26.0, r.w - 30.0, 28.0),
             &TextStyle::new(16.0, sub).medium(),
         );
@@ -8861,7 +8878,7 @@ fn draw_wid(
     }
     // (the thick look's rim on the notification center's widgets: p595, the Control Center's)
     if thick_glass() && !swollen(r) {
-        cc_rim(p, r, WD_R);
+        crate::gfx::dark_sides(|| cc_rim(p, r, WD_R));
     }
     // p607: what is on the widget is drawn smaller with it, all in step
     let out = r;
@@ -8955,24 +8972,24 @@ fn draw_wid(
                 Sz::S => {
                     p.icon(icon, Rect::centered(r.right() - 44.0, art.cy(), 30.0, 30.0), white);
                     p.text(
-                        &clip(&name, 14),
+                        &name,
                         Rect::new(r.x + 19.3, r.y + 104.0, r.w - 30.0, 34.0),
                         &TextStyle::new(17.0, white).semibold(),
                     );
                     p.text(
-                        &clip(&ma, 18),
+                        &ma,
                         Rect::new(r.x + 19.3, r.y + 136.0, r.w - 30.0, 30.0),
                         &TextStyle::new(15.0, sub).medium(),
                     );
                 }
                 Sz::M => {
                     p.text(
-                        &clip(&name, 22),
+                        &name,
                         Rect::new(r.x + 156.0, r.cy() - 38.0, r.w - 176.0, 34.0),
                         &TextStyle::new(20.0, white).semibold(),
                     );
                     p.text(
-                        &clip(&ma, 26),
+                        &ma,
                         Rect::new(r.x + 156.0, r.cy() - 8.0, r.w - 176.0, 30.0),
                         &TextStyle::new(16.0, sub).medium(),
                     );
@@ -8980,12 +8997,12 @@ fn draw_wid(
                 }
                 Sz::L => {
                     p.text(
-                        &clip(&name, 26),
+                        &name,
                         Rect::new(r.x + 24.0, r.y + 266.0, r.w - 48.0, 40.0),
                         &TextStyle::new(24.0, white).semibold().center(),
                     );
                     p.text(
-                        &clip(&ma, 34),
+                        &ma,
                         Rect::new(r.x + 24.0, r.y + 304.0, r.w - 48.0, 32.0),
                         &TextStyle::new(18.0, sub).medium().center(),
                     );
@@ -9133,7 +9150,7 @@ fn draw_clock_panel(
         pill(p, lay, edit_r, "Edit Widgets\u{2026}", lit(Hit::EditWidgets), Hit::EditWidgets);
         let gear = Rect::new(edit_r.right() + 12.0, y, 28.5, 28.5);
         p.fill_circle(gear.cx(), gear.cy(), 14.25, Color::rgba(0.0, 0.0, 0.0, 0.30));
-        cc_rim(p, gear, 14.25);
+        crate::gfx::dark_sides(|| cc_rim(p, gear, 14.25));
         p.icon(Icon::Settings, gear.center_square(16.5), white);
         lay.hits.push((gear, Hit::Gear));
         end = y + 28.5;

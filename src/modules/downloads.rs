@@ -323,12 +323,13 @@ impl Downloads {
         let show_done = self.filter != 1;
         let (tw, gap) = (98.0, 8.0);
         let n = if show_active { active.len() } else { 0 } + if show_done { self.recent.len() } else { 0 };
-        let off = crate::alcove::scroll_x(ui, body, n as f32 * (tw + gap) - gap, "dl-scroll");
+        let wide = n as f32 * (tw + gap) - gap;
+        let off = crate::alcove::scroll_x(ui, body, wide, "dl-scroll");
         let name_st = TextStyle::new(12.0, Color::white(0.92)).medium().center();
         let sub_st = TextStyle::new(11.0, palette::TEXT_DIM).center();
         let mut remove = None;
         let mut j = 0usize;
-        ui.p.push_clip(body);
+        ui.p.push_row_clip(body, off, wide - body.w - off);
         if show_active {
             for (ai, a) in active.iter().enumerate() {
                 let t = Rect::new(body.x + j as f32 * (tw + gap) - off, body.y, tw, body.h);

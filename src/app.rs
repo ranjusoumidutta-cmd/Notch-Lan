@@ -3136,7 +3136,7 @@ impl App {
                             .iter()
                             .map(|(ic, tx, _, g)| {
                                 let w = (if ic.is_some() { 17.0 } else { 0.0 })
-                                    + tx.chars().count() as f32 * 8.6
+                                    + tx.chars().count().min(glance_letters(*ic)) as f32 * 8.6
                                     + (if g.is_some() { 34.0 } else { 0.0 })
                                     + 22.0;
                                 w.max(60.0)
@@ -5778,6 +5778,16 @@ fn draw_compact(
 /// One closed-notch widget: icon, text, colour and an optional 0..1 tick gauge.
 type Glance = (Option<Icon>, String, Color, Option<f32>);
 
+/// p614: how many letters' room a name gets there: a network's or a device's long one fades out (it was cut after 9 letters,
+/// with three dots), anything else has all it needs.
+fn glance_letters(icon: Option<Icon>) -> usize {
+    if matches!(icon, Some(Icon::Wifi | Icon::Bluetooth)) {
+        10
+    } else {
+        1000
+    }
+}
+
 fn draw_idle_widgets(ui: &mut Ui, body: Rect, items: &[Glance], base_h: f32) {
     // fades in as the pill grows into a notch
     let k = ((body.h - 8.0) / (base_h - 8.0).max(1.0)).clamp(0.0, 1.0);
@@ -5802,7 +5812,7 @@ fn draw_idle_widgets(ui: &mut Ui, body: Rect, items: &[Glance], base_h: f32) {
         .iter()
         .take(3)
         .map(|(icon, text, _, gauge)| {
-            let (tw, _) = ui.p.measure(text, &base);
+            let tw = ui.p.measure(text, &base).0.min(glance_letters(*icon) as f32 * 8.6);
             let iw = if icon.is_some() { isz + 4.0 } else { 0.0 };
             let gw = if gauge.is_some() {
                 if al {
@@ -5829,7 +5839,7 @@ fn draw_idle_widgets(ui: &mut Ui, body: Rect, items: &[Glance], base_h: f32) {
             ui.p.fill_rounded(Rect::new(slot.x - 0.75, cy - 5.0, 1.5, 10.0), 0.75, Color::white(0.16));
         }
         let (iw, gap) = if icon.is_some() { (isz, 4.0) } else { (0.0, 0.0) };
-        let (tw, _) = ui.p.measure(text, &st);
+        let tw = ui.p.measure(text, &st).0.min(glance_letters(*icon) as f32 * 8.6);
         let gw = if gauge.is_some() {
             if al {
                 28.0
@@ -6042,21 +6052,6 @@ fn dial_sweep(cfg: &Config, level: f32) -> f32 {
 
 /// A device connecting or leaving as one big round dial: the device's icon in a ring that shows
 /// its battery (full when connected without a reading, empty when gone), the name and the state.
-/// `s` cut short with an ellipsis so that it fits `w` wide in style `st`.
-fn fit_text(ui: &mut Ui, mut s: String, st: &TextStyle, w: f32) -> String {
-    if ui.p.measure(&s, st).0 <= w {
-        return s;
-    }
-    while s.chars().count() > 1 {
-        s.pop();
-        let t = format!("{}\u{2026}", s.trim_end());
-        if ui.p.measure(&t, st).0 <= w {
-            return t;
-        }
-    }
-    s
-}
-
 fn draw_device_dial(ui: &mut Ui, body: Rect, pk: &Peek) {
     let on = pk.subtitle.starts_with("Connected");
     let battery = match &pk.trailing {
@@ -6087,8 +6082,7 @@ fn draw_device_dial(ui: &mut Ui, body: Rect, pk: &Peek) {
     // device is connected is shown by the ring and the slash
     let r = Rect::new(cx - 38.0, cy + 3.0, 76.0, 22.0);
     let st = TextStyle::new(12.0, Color::white(0.95)).semibold().center();
-    let name = fit_text(ui, pk.title.to_string(), &st, r.w);
-    ui.p.text(&name, r, &st);
+    ui.p.text(&pk.title, r, &st);
 }
 
 /// "45%" or "45" → ("45", "%") / ("45", ""), when the text is only a number.
@@ -6206,7 +6200,6 @@ fn draw_hud(ui: &mut Ui, body: Rect, pk: &Peek, frac: f32, color: Color, text: O
         if let Some((digits, suffix)) = number_parts(&big) {
             ui.roll_number(r, roll_key(pk), digits, suffix, &st);
         } else {
-            let big = fit_text(ui, big, &st, r.w);
             ui.p.text(&big, r, &st);
         }
         return;
@@ -6682,10 +6675,8 @@ fn draw_bt_pill(ui: &mut Ui, body: Rect, pk: &Peek, t: f32) {
     let state = pk.subtitle.split(" \u{b7} ").next().unwrap_or("");
     let s1 = TextStyle::new(24.0 * u, Color::white(0.88)).medium();
     let s2 = TextStyle::new(29.0 * u, Color::white(0.98)).semibold();
-    let l1 = fit_text(ui, state.to_string(), &s1, room);
-    let l2 = fit_text(ui, pk.title.to_string(), &s2, room);
-    ui.p.text(&l1, Rect::new(tx, cy - 0.07 * h - 0.1 * h, room, 0.2 * h), &s1);
-    ui.p.text(&l2, Rect::new(tx, cy + 0.145 * h - 0.1 * h, room, 0.2 * h), &s2);
+    ui.p.text(state, Rect::new(tx, cy - 0.07 * h - 0.1 * h, room, 0.2 * h), &s1);
+    ui.p.text(&pk.title, Rect::new(tx, cy + 0.145 * h - 0.1 * h, room, 0.2 * h), &s2);
 
     // the battery: a green ring that fills as it appears, with the number rolling inside
     let appear = smoothstep(0.08, 0.40, t);

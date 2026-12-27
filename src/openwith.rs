@@ -825,7 +825,7 @@ impl Picker {
             }
             let rows_box = Rect::new(list_r.x + LIST_IN, list_r.y + LIST_IN, list_r.w - 2.0 * LIST_IN, list_h);
             let scroll = scroll.at(list_h);
-            p.push_clip(rows_box);
+            p.push_scroll_clip(rows_box, scroll, rows.len() as f32 * ROW_H - list_h - scroll);
             for (i, row) in rows.iter().enumerate() {
                 let ry = rows_box.y + i as f32 * ROW_H - scroll;
                 if ry + ROW_H < rows_box.y || ry > rows_box.bottom() {

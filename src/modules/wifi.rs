@@ -200,7 +200,7 @@ impl Module for Wifi {
     fn glance(&self) -> Option<(Icon, String)> {
         let text = match (&self.connected, self.radio_on) {
             (_, Some(false)) => "Off".to_string(),
-            (Some(s), _) => crate::util::truncate_chars(s, 9),
+            (Some(s), _) => s.clone(),
             _ => "—".to_string(),
         };
         Some((Icon::Wifi, text))
@@ -341,7 +341,7 @@ impl Module for Wifi {
         } else {
             let content_h = self.nets.len() as f32 * ROW_H;
             let off = scroll(ui, area, &mut self.scroll, content_h);
-            ui.p.push_clip(area);
+            ui.p.push_scroll_clip(area, off, content_h - area.h - off);
             let mut action: Option<Cmd> = None;
             for (i, n) in self.nets.iter().enumerate() {
                 let row = Rect::new(area.x, area.y + i as f32 * ROW_H - off, area.w, ROW_H - 6.0);

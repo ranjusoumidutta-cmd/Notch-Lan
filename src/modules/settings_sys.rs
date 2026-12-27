@@ -87,7 +87,7 @@ const OURS: [Item; 16] = [
     (12, "Widgets", G::Tiles, 0x5E5CE6, "desktop widgets glass clock size position"),
     (4, "Weather", G::Weather, 0x32ADE6, "city units forecast"),
     (5, "Siri & AI", G::Orb, 0x1C1C1E, "gemini ai key model groq voice"),
-    (13, "Launcher", G::Magnifier, 0x8E8E93, "spotlight search ask blur darkness size tint light siri orb results"),
+    (13, "Launcher", G::Magnifier, 0x8E8E93, "spotlight search ask blur darkness black size tint light siri orb results"),
     (14, "Control Center", G::Toggles, 0x8E8E93, "tiles"),
     (8, "Desktop & Dock", G::Dock, 0x1C1C1E, "dock magnification icons taskbar hide auto-hide size rim switcher alt tab blur"),
     (9, "Liquid Glass", G::Drop, 0x64D2FF, "glass refraction rim blur edge bend fringe frost highlight shadow glow snell screenshots power"),
@@ -757,7 +757,7 @@ impl Settings {
         };
         (self.view_h, self.content_h) = (page.h, content_h);
         self.scroll_bar(ui, false, page.inset_xy(-20.0, 0.0), shown, content_h + 12.0);
-        ui.p.push_clip(page.inset_xy(-20.0, 0.0));
+        ui.p.push_scroll_clip(page.inset_xy(-20.0, 0.0), shown, content_h + 12.0 - page.h - shown);
         ui.interactive = was_live && ui.input.mouse.is_some_and(|(x, y)| page.inset_xy(-20.0, 0.0).contains(x, y));
         let body = Rect::new(page.x, page.y - shown + 2.0, page.w, content_h.max(page.h));
         ORIGIN.with(|o| o.set((body.x, body.y)));
@@ -1030,7 +1030,7 @@ impl Settings {
             let st = TextStyle::new(11.5, super::FAINT).wrap().center();
             ui.p.text("Check the spelling, or try another word.", r, &st);
         }
-        ui.p.push_clip(list);
+        ui.p.push_scroll_clip(list, shown, total - list.h - shown);
         let live = ui.interactive;
         ui.interactive = live && ui.input.mouse.is_some_and(|(x, y)| list.contains(x, y));
         let mut y = list.y - shown;

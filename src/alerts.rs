@@ -1641,7 +1641,7 @@ impl Alert {
             let scroll = scroll.at(view.h);
             let clip = room > 0.5;
             if clip {
-                p.push_clip(view.inset_xy(-2.0, 0.0));
+                p.push_scroll_clip(view.inset_xy(-2.0, 0.0), scroll, room - scroll);
             }
             for (t, r, pt, bold, c) in [
                 (&*head, plan.head, HEAD_PT, false, grey),

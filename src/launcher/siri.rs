@@ -2746,7 +2746,7 @@ impl Win {
                     // room under the last one for the floating buttons
                     let total = col_y[0].max(col_y[1]) + 84.0;
                     self.sc.fit(total - area.h);
-                    p.push_clip(area);
+                    p.push_scroll_clip(area, self.sc.shown(), self.sc.max - self.sc.shown());
                     let y0 = area.y - self.sc.shown();
                     p.text(
                         if self.search { "Search" } else { "Conversations" },
@@ -2814,12 +2814,11 @@ impl Win {
                                 p.push_clip(inner);
                                 // p568: the title's real height (its words never run under the first words of the answer)
                                 let th = title_h(&mut p, &c.title, &title_st, inner.w, 3.0);
-                                p.push_clip(Rect::new(inner.x, inner.y, inner.w, th + 1.0));
-                                p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
-                                p.pop_clip();
+                                p.text_fit(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 1.0), &title_st);
                                 let pv = c.turns.first().map(|(_, a)| preview(a)).unwrap_or_default();
                                 if !pv.is_empty() {
-                                    p.text(&pv, Rect::new(inner.x, inner.y + th + 8.0, inner.w, 200.0), &prev_st);
+                                    let y = inner.y + th + 8.0;
+                                    p.text_fit(&pv, Rect::new(inner.x, y, inner.w, inner.bottom() - y), &prev_st);
                                 }
                                 p.pop_clip();
                                 let del = Rect::centered(r.right() - 20.0, r.y + 21.0, 24.0, 24.0);
@@ -2918,7 +2917,9 @@ impl Win {
                     let chat_a = p.alpha;
                     if let Some((turns, at, was_lay, t)) = &self.old {
                         p.alpha = chat_a * (1.0 - side_ease(t.elapsed().as_secs_f32() / OLD_S));
-                        p.push_clip(area.inset_xy(-24.0, 0.0));
+                        // (p614: with the soft edges it had)
+                        let above = at.first().map_or(0.0, |a| area.y - a.2);
+                        p.push_scroll_clip(area.inset_xy(-24.0, 0.0), above, 0.0);
                         for &(id, x, y) in at {
                             let Some(t) = turns.get(id as usize / 2) else { continue };
                             let (dx, top, bot) = (x - was_lay, area.y - y, area.bottom() - y);
@@ -3162,12 +3163,7 @@ impl Win {
                     // the files that go with the next question
                     let mut cx0 = inp.x + 6.0;
                     for a in &self.atts {
-                        let name: String = if a.name.chars().count() > 18 {
-                            a.name.chars().take(17).collect::<String>() + "\u{2026}"
-                        } else {
-                            a.name.clone()
-                        };
-                        let (tw, _) = p.measure(&name, &TextStyle::new(12.0, Color::white(0.9)));
+                        let tw = p.measure(&a.name, &TextStyle::new(12.0, Color::white(0.9))).0.min(122.0);
                         let chip = Rect::new(cx0, inp.y - CHIPS + 6.0, (tw + 66.0).min(inp.right() - cx0), 30.0);
                         if chip.w < 60.0 {
                             break;
@@ -3180,7 +3176,7 @@ impl Win {
                             Color::white(0.82),
                         );
                         p.text(
-                            &name,
+                            &a.name,
                             Rect::new(chip.x + 32.0, chip.y, chip.w - 32.0 - 26.0, chip.h),
                             &TextStyle::new(12.0, Color::white(0.9)),
                         );
@@ -3424,8 +3420,7 @@ impl Win {
                         let x = back.right() + 14.0;
                         let room = Rect::new(x, 12.0, (w - 2.0 * x).max(20.0), 36.0);
                         let st = TextStyle::new(13.5, Color::white(0.50 + 0.40 * look.front)).semibold().center();
-                        let t = fit(&mut p, &self.turns[0].q, &st, room.w);
-                        p.text(&t, room, &st);
+                        p.text(&one_row(&self.turns[0].q), room, &st);
                     }
                 }
                 // p566: the search at the top right of the chat, as Apple's Siri app (it was at the side list's top)
@@ -3459,8 +3454,7 @@ impl Win {
                     let room = Rect::new(left, 12.0, sb.x - 16.0 - left, 36.0);
                     if !self.turns.is_empty() && room.w > 90.0 && peek_k < 0.01 {
                         let st = TextStyle::new(13.5, Color::white(0.50 + 0.40 * look.front)).semibold();
-                        let t = fit(&mut p, &self.turns[0].q, &st, room.w);
-                        p.text(&t, room, &st);
+                        p.text(&one_row(&self.turns[0].q), room, &st);
                     }
                     hot.side_search = Some(sb.expand(3.0));
                 }
@@ -3655,15 +3649,10 @@ fn side_panel(
                 }
                 let trash = if hk > 0.02 { 26.0 } else { 0.0 };
                 let tr = Rect::new(rr.x + 12.0, rr.y + 10.0, (rr.w - 24.0 - trash).max(1.0), 19.0);
-                p.push_clip(tr);
-                let tt = fit(p, &c.title, &title_st, tr.w);
-                p.text(&tt, tr, &title_st);
-                p.pop_clip();
+                p.text(&one_row(&c.title), tr, &title_st);
                 if let Some((_, a)) = c.turns.first() {
                     let pr = Rect::new(rr.x + 12.0, rr.y + 30.0, (rr.w - 24.0).max(1.0), 30.0);
-                    p.push_clip(pr);
-                    p.text(&preview(a), Rect::new(pr.x, pr.y, pr.w, 60.0), &prev_st);
-                    p.pop_clip();
+                    p.text_fit(&preview(a), pr, &prev_st);
                 }
                 // (a hairline under it, unless it or the next one is on its strip)
                 let next_sel = match lay.get(n + 1) {
@@ -3698,41 +3687,9 @@ fn side_panel(
     max
 }
 
-/// p588: a line of text cut to `w` with "…" at the end when it is longer (each title is worked out once a width).
-fn fit(p: &mut Painter, s: &str, st: &TextStyle, w: f32) -> String {
-    thread_local! {
-        static FIT: RefCell<std::collections::HashMap<(u64, i32), String>> = RefCell::new(Default::default());
-    }
-    // (p612: found by its hash: every title was copied on every frame only to look it up)
-    let key = (super::hash_of(&(s, st.size.to_bits(), st.weight)), w as i32);
-    if let Some(v) = FIT.with(|f| f.borrow().get(&key).cloned()) {
-        return v;
-    }
-    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let out = if p.measure(&one, st).0 <= w {
-        one
-    } else {
-        let ch: Vec<char> = one.chars().collect();
-        let (mut lo, mut hi) = (0usize, ch.len());
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2;
-            let t: String = ch[..mid].iter().collect::<String>().trim_end().to_string() + "\u{2026}";
-            if p.measure(&t, st).0 <= w {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        ch[..lo].iter().collect::<String>().trim_end().to_string() + "\u{2026}"
-    };
-    FIT.with(|f| {
-        let mut f = f.borrow_mut();
-        if f.len() > 400 {
-            f.clear();
-        }
-        f.insert(key, out.clone());
-    });
-    out
+/// p614: the beginning of a question on one line (where there is no room for all of it, it fades out).
+fn one_row(s: &str) -> String {
+    crate::util::one_line(&s.chars().take(240).collect::<String>())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3847,9 +3804,7 @@ fn side_cards(
         // its four lines stops cleanly at the last one)
         let th = title_h(p, &c.title, &title_st, r.w - 24.0, 4.0);
         let inner = Rect::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, (th + 1.0).min((r.h - 40.0).max(1.0)));
-        p.push_clip(inner);
-        p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
-        p.pop_clip();
+        p.text_fit(&c.title, inner, &title_st);
         let by = r.y + 30.0 + th + 8.0;
         let below = Rect::new(r.x + 8.0, by, r.w - 16.0, (r.bottom() - 8.0 - by).max(0.0));
         match tag {
@@ -3866,9 +3821,7 @@ fn side_cards(
             None => {
                 if let Some((_, a)) = c.turns.first() {
                     let pv = preview(a);
-                    p.push_clip(below);
-                    p.text(&pv, Rect::new(below.x + 4.0, below.y, below.w - 8.0, below.h + 40.0), &prev_st);
-                    p.pop_clip();
+                    p.text_fit(&pv, Rect::new(below.x + 4.0, below.y, below.w - 8.0, below.h), &prev_st);
                 }
             }
         }
@@ -4029,8 +3982,9 @@ fn preview(a: &str) -> String {
     if let Some(v) = PREVIEW.with(|m| m.borrow().get(&key).cloned()) {
         return v;
     }
-    let flat = super::plain(a).split_whitespace().take(40).collect::<Vec<_>>().join(" ");
-    let out = if flat.chars().count() > 150 { flat.chars().take(149).collect::<String>() + "\u{2026}" } else { flat };
+    let flat = super::plain(a).split_whitespace().take(80).collect::<Vec<_>>().join(" ");
+    // (p614: more than any row or card has room for: the last line shown fades out)
+    let out = flat.chars().take(320).collect::<String>();
     PREVIEW.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= 200 {

@@ -4098,7 +4098,7 @@ fn draw_clip_preview(p: &mut Painter, r: Rect, h: &Hit, v: &Look) {
                 st = st.center();
             }
             let hh = p.measure_wrapped(&text, &st, view.w);
-            p.push_clip(view);
+            p.push_scroll_clip(view, -y, y + hh - view.h);
             p.text(&text, Rect::new(view.x, view.y + y, view.w, hh), &st);
             p.pop_clip();
         }
@@ -4405,7 +4405,7 @@ fn draw_run(p: &mut Painter, r: Rect, v: &RunView) {
             st = st.center();
         }
         let h = p.measure_wrapped(v.query, &st, view.w);
-        p.push_clip(view);
+        p.push_scroll_clip(view, -v.q.1, v.q.1 + h - view.h);
         p.text(v.query, Rect::new(view.x, view.y + v.q.1, view.w, h), &st);
         p.pop_clip();
     }
@@ -4438,7 +4438,7 @@ fn draw_ai(p: &mut Painter, sub: Rect, act: Rect, v: &AiView) -> f32 {
             st = st.center();
         }
         let h = p.measure_wrapped(v.query, &st, view.w);
-        p.push_clip(view);
+        p.push_scroll_clip(view, -v.q.1, v.q.1 + h - view.h);
         p.text(v.query, Rect::new(view.x, view.y + v.q.1, view.w, h), &st);
         p.pop_clip();
     }
@@ -4464,7 +4464,7 @@ fn draw_ai(p: &mut Painter, sub: Rect, act: Rect, v: &AiView) -> f32 {
         let h = p.measure_wrapped(v.text, &st, text_w);
         max = (h - view.h).max(0.0);
         let off = v.scroll.clamp(0.0, max);
-        p.push_clip(view);
+        p.push_scroll_clip(view, off, max - off);
         p.text(v.text, Rect::new(view.x, view.y + ay - off, text_w, h), &st);
         p.pop_clip();
         if max > 0.0 {
@@ -4567,14 +4567,14 @@ fn draw_peek(p: &mut Painter, r: Rect, h: &Hit, pk: &Peek, v: &Look) {
                 st = st.center();
             }
             let hh = p.measure_wrapped(&text, &st, view.w);
-            p.push_clip(view);
+            p.push_scroll_clip(view, -y, y + hh - view.h);
             p.text(&text, Rect::new(view.x, view.y + y, view.w, hh), &st);
             p.pop_clip();
         }
     }
     p.alpha = a0 * fade;
     p.text(
-        &logic::mid(&h.name, 24),
+        &h.name,
         Rect::new(r.x + 10.0, r.bottom() - 32.0, r.w - 20.0, 18.0),
         &TextStyle::new(10.5, white(0.7)).semibold().center(),
     );
@@ -4602,7 +4602,7 @@ fn draw_target(p: &mut Painter, r: Rect, cur: Option<&Hit>, icon: Option<&ImageD
     p.alpha = a0 * (0.35 + 0.65 * fade);
     p.text(verb, Rect::new(r.x + 10.0, r.y + 106.0, r.w - 20.0, 16.0), &TextStyle::new(10.5, white(0.60)).center());
     p.text(
-        &logic::mid(&h.name, 22),
+        &h.name,
         Rect::new(r.x + 10.0, r.y + 124.0, r.w - 20.0, 22.0),
         &TextStyle::new(11.5, white(0.90)).semibold().center(),
     );
@@ -4702,7 +4702,7 @@ fn draw_proc(p: &mut Painter, r: Rect, h: &Hit, icons: &HashMap<String, Option<I
     card_xf(p, tr);
     p.alpha = a0 * (0.35 + 0.65 * fade);
     p.text(
-        &logic::mid(&h.name, 16),
+        &h.name,
         Rect::new(r.x + 8.0, r.y + 90.0, r.w - 16.0, 24.0),
         &TextStyle::new(16.0, white(0.96)).semibold().center(),
     );
@@ -4894,8 +4894,7 @@ fn draw_list(p: &mut Painter, v: &ListView) {
                 } else if h.kind.has_icon() {
                     underline(p, &h.name, &h.spans, name_r, &name_st, false, 1.0);
                 }
-                let detail = logic::mid(&h.detail, 54);
-                p.text(&detail, Rect::new(row.x + 50.0, row.y + 24.0, row.w - 60.0, 16.0), &sub_st);
+                p.text(&h.detail, Rect::new(row.x + 50.0, row.y + 24.0, row.w - 60.0, 16.0), &sub_st);
             }
         }
     }

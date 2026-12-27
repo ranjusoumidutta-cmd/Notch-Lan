@@ -169,7 +169,9 @@ impl TextField {
             if self.masked { "•".repeat(self.caret) } else { self.chars[..self.caret].iter().collect() };
         let (cx, _) = ui.p.measure(&before, &st);
         let shift = (cx - r.w + 4.0).max(0.0);
-        ui.p.push_clip(r);
+        // (p614: what is typed fades out where there is more of it than the box shows)
+        let more = ui.p.measure(&shown, &st).0 - shift - r.w;
+        ui.p.push_row_clip(r, shift, more);
         if !shown.is_empty() {
             let (tw, _) = ui.p.measure(&shown, &st);
             if self.select_all && focused {
@@ -216,7 +218,8 @@ impl TextField {
             if self.masked { "•".repeat(self.caret) } else { self.chars[..self.caret].iter().collect() };
         let (cx, _) = ui.p.measure(&before, &st);
         let shift = (cx - tr.w + 4.0).max(0.0);
-        ui.p.push_clip(tr);
+        let more = ui.p.measure(&shown, &st).0 - shift - tr.w;
+        ui.p.push_row_clip(tr, shift, more);
         if !shown.is_empty() {
             let (tw, _) = ui.p.measure(&shown, &st);
             if self.select_all && focused {

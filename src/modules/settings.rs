@@ -662,7 +662,7 @@ fn tab_rows(tab: usize) -> f32 {
         10 => 14.0,
         11 => 22.0,
         12 => 28.0,
-        13 => 24.5,
+        13 => 25.5,
         14 => dock_rows(2).max(5.5),
         15 => 5.5,
         _ => 25.0,
@@ -690,7 +690,7 @@ fn row_rect(body: Rect, i: impl RowIndex) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 77] = [
+const DOCK_MAP: [(u8, u8); 78] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -718,25 +718,25 @@ const DOCK_MAP: [(u8, u8); 77] = [
     (1, 7),
     (1, 8),
     (1, 9),
-    (1, 10),
     (1, 11),
-    (3, 0),
     (1, 12),
+    (3, 0),
     (1, 13),
     (1, 14),
     (1, 15),
+    (1, 16),
     (3, 1),
     (3, 2),
-    (1, 16),
     (1, 17),
     (1, 18),
+    (1, 19),
     (3, 3),
     (3, 4),
-    (1, 19),
+    (1, 20),
     (0, 13),
     (2, 1),
-    (1, 20),
     (1, 21),
+    (1, 22),
     (3, 5),
     (3, 6),
     (4, 3),
@@ -756,8 +756,8 @@ const DOCK_MAP: [(u8, u8); 77] = [
     (3, 15),
     (3, 16),
     (2, 4),
-    (1, 22),
     (1, 23),
+    (1, 24),
     (2, 5),
     (2, 6),
     (2, 7),
@@ -771,6 +771,8 @@ const DOCK_MAP: [(u8, u8); 77] = [
     (2, 12),
     // p607: the results panel's own blur
     (2, 13),
+    // p614: the results panel's black, right under its blur (the rows after it one further down)
+    (1, 10),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -895,7 +897,15 @@ fn number_like(shown: &str, val: f32, now: f32, hi: f32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::number_like;
+    use super::{dock_rows, number_like, tab_rows, DOCK_MAP};
+
+    #[test]
+    fn no_two_settings_lie_on_the_same_row() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(DOCK_MAP.iter().all(|e| seen.insert(*e)));
+        // (and the Launcher page is tall enough for all of its own)
+        assert!(tab_rows(13) >= dock_rows(1) - 0.51, "{} for {}", tab_rows(13), dock_rows(1));
+    }
 
     #[test]
     fn numbers_follow_the_knob() {
@@ -1527,12 +1537,7 @@ impl Settings {
                     .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
                     .find(|l| !l.is_empty())
                     .unwrap_or("");
-                let short: String = if line.chars().count() > 44 {
-                    line.chars().take(43).collect::<String>() + "…"
-                } else {
-                    line.to_string()
-                };
-                let what = if short.is_empty() { format!("{tag} is available") } else { format!("{tag}: {short}") };
+                let what = if line.is_empty() { format!("{tag} is available") } else { format!("{tag}: {line}") };
                 (what, verb.to_string())
             }
             Update::Installing => ("Installing, the notch will restart".to_string(), String::new()),
@@ -2341,6 +2346,17 @@ impl Settings {
             "launcher",
             "blur_panel",
         );
+        // p614
+        slider_row(
+            ui,
+            dock_row(body, 77, page),
+            "Results panel: black tint (0% as it is, 100% almost black)",
+            l.results_black,
+            (0.0, 1.0),
+            format!("{:.0}%", l.results_black * 100.0),
+            "launcher",
+            "results_black",
+        );
         toggle_row(
             ui,
             dock_row(body, 27, page),
@@ -3134,7 +3150,7 @@ impl Settings {
         let was_live = ui.interactive;
         // rows scrolled out of view must not answer the pointer
         ui.interactive = was_live && ui.input.mouse.is_some_and(|(x, y)| area.contains(x, y));
-        ui.p.push_clip(area);
+        ui.p.push_scroll_clip(area, off, content_h - area.h - off);
         let mut chosen: Option<(String, String)> = None;
         for (i, (name, path)) in entries.iter().enumerate() {
             let r = Rect::new(area.x, area.y - off + i as f32 * pitch, area.w, ROW_H);

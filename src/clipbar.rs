@@ -1673,9 +1673,7 @@ fn paint_card(
     let ink = Color::white(0.55);
     match kind {
         Kind::Text => {
-            p.push_clip(body);
-            p.text(&r.text, body, &TextStyle::new(11.0, Color::white(0.94)).wrap().top());
-            p.pop_clip();
+            p.text_fit(&r.text, body, &TextStyle::new(11.0, Color::white(0.94)));
             let st = TextStyle::new(10.0, ink).center();
             p.text(&count(r.chars, "character", "characters"), foot, &st);
         }
@@ -1712,9 +1710,7 @@ fn paint_card(
         Kind::Files => {
             p.icon(Icon::File, Rect::centered(c.cx(), c.y + 58.0, 30.0, 30.0), Color::white(0.62));
             let names = Rect::new(c.x + 10.0, c.y + 80.0, c.w - 20.0, 50.0);
-            p.push_clip(names);
-            p.text(&r.text, names, &TextStyle::new(10.0, Color::white(0.9)).wrap().top().center());
-            p.pop_clip();
+            p.text_fit(&r.text, names, &TextStyle::new(10.0, Color::white(0.9)).center());
             p.text(&count(r.chars, "file", "files"), foot, &TextStyle::new(10.0, ink).center());
         }
     }
@@ -1772,9 +1768,11 @@ fn code_block(p: &mut Painter, body: Rect, text: &str) {
         Color::hex(0x7F8C98),
         Color::hex(0x5DD8FF),
     ];
-    p.push_clip(body);
+    // (p614: lines longer than the card fade out at its edge)
+    let long = text.lines().take(max_lines).any(|l| l.trim_end().chars().count() > max_chars);
+    p.push_row_clip(body, 0.0, if long { body.w } else { 0.0 });
     for (n, line) in text.lines().take(max_lines).enumerate() {
-        let line: String = line.trim_end().chars().take(max_chars).collect();
+        let line: String = line.trim_end().chars().take(max_chars + 1).collect();
         let y = body.y + n as f32 * lh;
         let mut x = body.x;
         for (run, k) in code_runs(&line) {

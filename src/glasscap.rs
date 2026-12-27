@@ -115,6 +115,10 @@ struct Maps {
     apart: Option<(ID2D1Image, ID2D1Image)>,
     /// How much of the strong blur shows, top to bottom (none: the piece does not fade, all of it shows).
     grad: Option<ID2D1Image>,
+    /// p615: how much of the middle's stronger blur shows (made the first time there is text behind the piece), and how wide the
+    /// edge is in which the glass bends (small pixels).
+    mid: RefCell<Option<ID2D1Image>>,
+    band: f32,
     /// p613: the part of the picture where any glass shows (whole small pixels: left, top, right, bottom); the room round it is
     /// only there for the blur to look into, and is no longer drawn.
     inner: [f32; 4],
@@ -187,11 +191,14 @@ struct Gpu {
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 8], [u32; 5])>>,
+    told: Cell<Option<([f32; 9], [u32; 5])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
-    frost_in: Cell<bool>,
+    frost_in: Cell<(bool, bool)>,
+    /// p615: glass with text behind it: its picture blurred a little more, in its colours, cut to the piece's middle and laid
+    /// over the bent one (it goes in with the frost, which lies over it; nothing of it is worked out for other glass).
+    mid: Middle,
     /// The frosted picture and the same with its bright light rolled off (Direct2D's own effects), and which is set now.
     origin: (i32, i32),
     /// The live picture's buffer as Direct2D draws into it (made once: buffer 0 is always the one to draw into).
@@ -207,6 +214,79 @@ struct Gpu {
     two: Cell<bool>,
     held: RefCell<Option<Direct3D11CaptureFrame>>,
     spare: RefCell<Option<(usize, ID2D1Bitmap1)>>,
+    /// p614: what is behind the pieces that are looked at for text, as the processor reads it (only while such glass shows).
+    read: RefCell<Option<ID2D1Bitmap1>>,
+}
+
+/// p615: the effects for the middle of a piece with text behind it (see `Gpu::mid`).
+struct Middle {
+    blur: ID2D1Effect,
+    sat: ID2D1Effect,
+    cut: ID2D1Effect,
+    over: ID2D1Effect,
+    img: ID2D1Image,
+}
+
+impl Middle {
+    fn new(dc: &ID2D1DeviceContext) -> Result<Self> {
+        unsafe {
+            let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            set_f32(&blur, 0, BLUR)?;
+            set_enum(&blur, 1, 0)?;
+            set_enum(&blur, 2, 1)?;
+            // (the same colours as the glass round it)
+            let sat = dc.CreateEffect(&CLSID_D2D1ColorMatrix)?;
+            set_enum(&sat, 1, 2)?;
+            sat.SetValue(2, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes())?;
+            sat.SetInput(0, &output(&blur)?, true);
+            let cut = dc.CreateEffect(&CLSID_D2D1AlphaMask)?;
+            cut.SetInput(0, &output(&sat)?, true);
+            let over = dc.CreateEffect(&CLSID_D2D1Composite)?;
+            over.SetInputCount(2)?;
+            over.SetInput(0, &output(&cut)?, true);
+            let img = output(&over)?;
+            Ok(Middle { blur, sat, cut, over, img })
+        }
+    }
+}
+
+/// p615: how much of the middle's stronger blur shows in a piece of this shape (as `Maps::key`), for a picture of `cw` x `ch`:
+/// none in the edge that bends, all of it further in, softly from one to the other.
+fn mid_mask(key: &[i32; 6], cw: u32, ch: u32, band: f32) -> Vec<u8> {
+    let (w, h) = (key[0].max(1) as f32, key[1].max(1) as f32);
+    let rad = (key[2].max(0) as f32).min(w.min(h) * 0.5);
+    let (hx, hy) = (w * 0.5, h * 0.5);
+    let (cp, cn) = crate::gfx::smooth_corner_shape(rad, hx.min(hy), crate::gfx::SMOOTHING);
+    // (the room round the piece, the same on all sides, in whole pixels: as `map_data` lays it out)
+    let (mx, my) = (((cw as f32 - w) * 0.5).round(), ((ch as f32 - h) * 0.5).round());
+    let mut v = Vec::with_capacity((cw * ch * 4) as usize);
+    for j in 0..ch {
+        let py = j as f32 + 0.5 - my - hy;
+        for i in 0..cw {
+            let px = i as f32 + 0.5 - mx - hx;
+            let d = -crate::gfx::smooth_rr_dist(px, py, hx, hy, cp, cn).0;
+            let t = ((d / band.max(1.0) - WORDS_FROM) / (WORDS_FULL - WORDS_FROM)).clamp(0.0, 1.0);
+            v.extend_from_slice(&[(t * t * (3.0 - 2.0 * t) * 255.0 + 0.5) as u8; 4]);
+        }
+    }
+    v
+}
+
+impl Maps {
+    /// p615: the piece's middle as a picture on the graphics card, made the first time it is asked for.
+    fn middle(&self, dc: &ID2D1DeviceContext) -> Option<ID2D1Image> {
+        let mut kept = self.mid.borrow_mut();
+        if kept.is_none() {
+            let (cw, ch) = (self.size.0 as u32, self.size.1 as u32);
+            let px = mid_mask(&self.key, cw, ch, self.band);
+            let plain = props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
+            let size = D2D_SIZE_U { width: cw, height: ch };
+            *kept = unsafe { dc.CreateBitmap(size, Some(px.as_ptr() as *const _), cw * 4, &plain) }
+                .ok()
+                .and_then(|b| b.cast().ok());
+        }
+        kept.clone()
+    }
 }
 
 impl Gpu {
@@ -350,6 +430,117 @@ const INK_OFF: f32 = 0.43;
 const INK_TIME: f32 = 0.30;
 /// Told to a window whose words change with what is behind its glass: draw again.
 pub const WM_INK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x3E9;
+
+/// p614: how much more a button of the Control Center or a widget of the menu bar blurs while there is text behind it (its
+/// neighbour, with none behind it, stays as clear as it was), and how long the change takes (seconds).
+/// p615: only a little more, just so its own words are easy to read (1.7 before), and only in its middle, where they are: the
+/// edge, where the glass bends, keeps its blur, so all of the bend is still seen.
+const WORDS_BLUR: f32 = 1.4;
+/// p615: where that middle starts and where all of it is reached, from the edge in (1 = where the bend has ended).
+const WORDS_FROM: f32 = 0.55;
+const WORDS_FULL: f32 = 1.2;
+const WORDS_TIME: f32 = 0.28;
+/// Text from this share of the piece up, none any more below the other (see `words::share`).
+const WORDS_ON: f32 = 0.05;
+const WORDS_OFF: f32 = 0.025;
+/// The pieces are looked at again no sooner than this after the last time (milliseconds), and only if something changed behind
+/// them.
+const WORDS_AGAIN: u128 = 300;
+
+/// Whether there is text behind a piece, and since when.
+struct Words {
+    pk: (usize, usize),
+    over: bool,
+    from: f32,
+    since: Option<Instant>,
+    /// Something changed behind it since it was looked at.
+    stale: bool,
+    /// It was looked at (a new piece takes its look at once, with no fade).
+    known: bool,
+}
+static WORDS: Mutex<(Option<Instant>, Vec<Words>)> = Mutex::new((None, Vec::new()));
+/// The window whose pieces do this, and how many of its pieces, from the first.
+static WORDS_IN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static WORDS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// p614: the first `n` pieces of this window's glass blur more where there is text behind them.
+pub fn blur_over_words(hwnd: isize, n: usize) {
+    WORDS_IN.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    WORDS_N.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Words {
+    fn now(&self) -> f32 {
+        let to = f32::from(u8::from(self.over));
+        let Some(t) = self.since else { return to };
+        let t = (t.elapsed().as_secs_f32() / WORDS_TIME).min(1.0);
+        self.from + (to - self.from) * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// It was looked at: this share of it is text.
+    fn see(&mut self, share: f32) {
+        let over = share >= if self.over { WORDS_OFF } else { WORDS_ON };
+        if over != self.over {
+            // (a new piece: there at once, and drawn again with it)
+            self.from = if self.known { self.now() } else { f32::from(u8::from(over)) };
+            self.over = over;
+            self.since = Some(Instant::now());
+        }
+        self.known = true;
+    }
+}
+
+/// How much more this piece blurs now, for what is behind it.
+fn words_blur(p: &Piece, pk: (usize, usize)) -> f32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if p.style & 15 != 8 || p.hwnd != WORDS_IN.load(Relaxed) || pk.1 >= WORDS_N.load(Relaxed) || p.op <= 0.02 {
+        return 1.0;
+    }
+    let mut g = WORDS.lock().unwrap_or_else(|p| p.into_inner());
+    match g.1.iter().find(|w| w.pk == pk) {
+        Some(w) => 1.0 + (WORDS_BLUR - 1.0) * w.now(),
+        None => {
+            g.1.push(Words { pk, over: false, from: 0.0, since: None, stale: true, known: false });
+            1.0
+        }
+    }
+}
+
+/// Which pieces are looked at for text now (`here`: the pieces that show, and whether what is behind them changed): a new one
+/// at once, the others after a while and only if something changed.
+fn words_due(here: impl Fn((usize, usize)) -> Option<bool>) -> Vec<(usize, usize)> {
+    let mut g = WORDS.lock().unwrap_or_else(|p| p.into_inner());
+    let (at, all) = &mut *g;
+    all.retain_mut(|w| match here(w.pk) {
+        Some(new) => {
+            w.stale |= new;
+            true
+        }
+        None => false,
+    });
+    let due = at.map_or(true, |a| a.elapsed().as_millis() >= WORDS_AGAIN);
+    all.iter().filter(|w| w.stale && (due || !w.known)).map(|w| w.pk).collect()
+}
+
+/// Goes on for as long as a piece is on its way from one blur to the other, or has to be looked at again.
+fn words_tell() {
+    let mut g = WORDS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut more = false;
+    for w in g.1.iter_mut() {
+        if w.since.is_some() {
+            // (drawn once more after the last step, so it ends exactly there)
+            if w.since.is_some_and(|t| t.elapsed().as_secs_f32() >= WORDS_TIME) {
+                w.since = None;
+            }
+            more = true;
+        }
+        more |= w.stale;
+    }
+    drop(g);
+    if more {
+        redo();
+    }
+}
 
 impl Ink {
     fn now(&self) -> f32 {
@@ -1508,6 +1699,78 @@ fn ink_due(now: &[(isize, f32, (usize, usize))], hit: impl Fn((usize, usize)) ->
     out
 }
 
+/// How big the picture is that the pieces are read from (small pixels): all of the Control Center fits on most screens; what does
+/// not waits for the next time.
+const READ: u32 = 512;
+
+/// p614: looks for text behind these pieces, in the sharp pictures their glass is made of.
+fn read_words(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>, due: &[(usize, usize)]) {
+    if due.is_empty() {
+        return;
+    }
+    let mut kept = gpu.read.borrow_mut();
+    if kept.is_none() {
+        let opts = D2D1_BITMAP_OPTIONS(D2D1_BITMAP_OPTIONS_CPU_READ.0 | D2D1_BITMAP_OPTIONS_CANNOT_DRAW.0);
+        let size = D2D_SIZE_U { width: READ, height: READ };
+        *kept = unsafe { gpu.dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_PREMULTIPLIED, opts)) }.ok();
+    }
+    // (laid side by side in rows)
+    let mut spots: Vec<((usize, usize), [u32; 4])> = Vec::with_capacity(due.len());
+    let (mut x, mut y, mut tall) = (0u32, 0u32, 0u32);
+    if let Some(cpu) = kept.as_ref() {
+        for pk in due {
+            let Some(m) = pieces.get(pk).and_then(|p| p.maps.as_ref()) else { continue };
+            // (the piece itself, from its middle when it is bigger than the picture)
+            let (iw, ih) = ((m.inner[2] - m.inner[0]).max(1.0) as u32, (m.inner[3] - m.inner[1]).max(1.0) as u32);
+            let (w, h) = (iw.min(READ), ih.min(READ));
+            if x + w > READ {
+                (x, y, tall) = (0, y + tall, 0);
+            }
+            if y + h > READ {
+                continue;
+            }
+            let (l, t) = (m.inner[0] as u32 + (iw - w) / 2, m.inner[1] as u32 + (ih - h) / 2);
+            let from = D2D_RECT_U { left: l, top: t, right: l + w, bottom: t + h };
+            if unsafe { cpu.CopyFromBitmap(Some(&D2D_POINT_2U { x, y }), &m.crop, Some(&from)) }.is_ok() {
+                spots.push((*pk, [x, y, w, h]));
+            }
+            x += w;
+            tall = tall.max(h);
+        }
+    }
+    let mut found: Vec<((usize, usize), f32)> = Vec::with_capacity(spots.len());
+    if let (Some(cpu), false) = (kept.as_ref(), spots.is_empty()) {
+        if let Ok(map) = unsafe { cpu.Map(D2D1_MAP_OPTIONS_READ) } {
+            let mut luma = Vec::new();
+            for (pk, [x, y, w, h]) in &spots {
+                luma.clear();
+                for j in *y..y + h {
+                    let row = unsafe {
+                        std::slice::from_raw_parts(map.bits.add((j * map.pitch + x * 4) as usize), (w * 4) as usize)
+                    };
+                    luma.extend(
+                        row.chunks_exact(4).map(|c| {
+                            ((u32::from(c[0]) * 18 + u32::from(c[1]) * 183 + u32::from(c[2]) * 55) >> 8) as u8
+                        }),
+                    );
+                }
+                found.push((*pk, crate::words::share(&luma, *w as usize)));
+            }
+            let _ = unsafe { cpu.Unmap() };
+        }
+    }
+    let mut g = WORDS.lock().unwrap_or_else(|p| p.into_inner());
+    g.0 = Some(Instant::now());
+    for w in g.1.iter_mut().filter(|w| due.contains(&w.pk)) {
+        // (what found no room is looked at the next time; a look that fails is not asked for over and over)
+        w.stale = !found.is_empty() && !found.iter().any(|f| f.0 == w.pk);
+        if let Some((_, share)) = found.iter().find(|f| f.0 == w.pk) {
+            w.see(*share);
+        }
+    }
+    g.1.sort_by_key(|w| !w.stale);
+}
+
 /// Reads how bright it is behind each of those windows.
 fn read_inks(strip: &ID2D1Bitmap1, looked: &[(isize, (usize, usize))]) {
     let Some(cpu) = INK_PIC.with(|p| p.borrow().as_ref().map(|x| x.2.clone())) else { return };
@@ -1781,6 +2044,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE),
             )?
             .cast()?;
+        let mid = Middle::new(&dc)?;
         // an empty first frame, so nothing old shows before the first capture
         let buf: IDXGISurface = swapchain.GetBuffer(0)?;
         let target = dc.CreateBitmapFromDxgiSurface(
@@ -1817,7 +2081,8 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 one,
                 frost_img,
                 no_frost,
-                frost_in: Cell::new(true),
+                frost_in: Cell::new((true, false)),
+                mid,
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
@@ -1829,6 +2094,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 two: Cell::new(false),
                 held: RefCell::new(None),
                 spare: RefCell::new(None),
+                read: RefCell::new(None),
             })
         });
         redraw_all();
@@ -2208,7 +2474,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 8], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 9], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -2324,7 +2590,8 @@ struct Geo {
     /// p604: how many times smaller than the screen it is drawn
     d: f32,
     crop: usize,
-    nums: [f32; 8],
+    /// (the last one: how much more its middle blurs, for text behind it)
+    nums: [f32; 9],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -2513,6 +2780,7 @@ fn draw_in(
                     t_hue,
                     t_k,
                     m.rainbow,
+                    words_blur(p, *pk),
                 ],
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
@@ -2531,6 +2799,8 @@ fn draw_in(
             // (no glass shows: all of it is drawn again when some comes back)
             *drawn = None;
             redraw_all();
+            words_due(|_| None);
+            *gpu.read.borrow_mut() = None;
             return Ok(());
         }
         // p569: the widgets' glass first (it lies on the desktop, under every window)
@@ -2609,11 +2879,18 @@ fn draw_in(
         // p609: which windows' glass is looked at now: new glass at once, else twice a second and only if something changed
         // behind it (so a screen that stands still costs nothing)
         let looked = ink_due(&inky, |pk| geo.iter().zip(&hit).any(|(g, h)| *h && g.pk == pk));
+        // p614: which pieces are looked at for text (from the pictures they are made of, once those are drawn)
+        let reading = words_due(|pk| geo.iter().zip(&hit).find(|(g, _)| g.pk == pk).map(|(_, h)| *h));
+        if gpu.read.borrow().is_some() && WORDS.lock().unwrap_or_else(|p| p.into_inner()).1.is_empty() {
+            *gpu.read.borrow_mut() = None;
+        }
         // nothing changed behind or in the glass: the live picture stays exactly as it is
         if !show && looked.is_empty() && !(due && probe_from.is_some()) {
             *drawn = last;
             // (words still on their way from one look to the other go on all the same)
             ink_tell();
+            read_words(gpu, pieces, &reading);
+            words_tell();
             return Ok(());
         }
         // (the buffer still shows an older picture where `back` says: those parts are drawn too)
@@ -2694,8 +2971,10 @@ fn draw_in(
             let single = geo.len() == 1;
             let job = |g: &Geo| {
                 let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow] = g.nums;
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more] = g.nums;
                 let want = m_frost > 0.5;
+                // p615: text behind it: its middle blurs a little more
+                let mid = if m_more > 1.001 { m.middle(dc) } else { None };
                 let mk = mat_factor(m_op);
                 let one = gpu.one.as_ref().filter(|_| one_on);
                 // (everything the numbers below are made of, so the effects are only told when something of it changed)
@@ -2707,12 +2986,16 @@ fn draw_in(
                     // (the light blur under a fading piece is never stronger than the piece's own)
                     let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
                     let look = look_bytes(m_sat, m_hue, m_k);
+                    if mid.is_some() {
+                        let _ = set_f32(&gpu.mid.blur, 0, m_blur * m_more * blur_k());
+                        let _ = gpu.mid.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
+                    }
                     let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
                     if let Some((fx, _)) = one {
                         // p560: the one-pass shader works out the colour itself; the same three bends, or the one
                         crate::glassfx::set_look_on(fx, &look);
                         let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
-                        crate::glassfx::set_scales_on(fx, reach, lite, want);
+                        crate::glassfx::set_scales_on(fx, reach, lite, want || mid.is_some());
                     } else {
                         let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
                         for (ch, b) in gpu.bends.iter().enumerate() {
@@ -2722,13 +3005,24 @@ fn draw_in(
                     }
                 }
                 // p560: glass without the frost skips its whole making (it came out empty)
-                if gpu.frost_in.get() != want {
+                if gpu.frost_in.get() != (want, mid.is_some()) {
                     let src = if want { &gpu.frost_img } else { &gpu.no_frost };
+                    // (p615: the middle under the frost, both over the bent picture)
+                    let src = if mid.is_some() {
+                        gpu.mid.over.SetInput(1, src, true);
+                        &gpu.mid.img
+                    } else {
+                        src
+                    };
                     gpu.frosted.SetInput(1, src, true);
                     if let Some((fx, _)) = gpu.one.as_ref() {
                         fx.SetInput(2, src, true);
                     }
-                    gpu.frost_in.set(want);
+                    gpu.frost_in.set((want, mid.is_some()));
+                }
+                if let Some(mask) = &mid {
+                    gpu.mid.blur.SetInput(0, &m.crop_img, true);
+                    gpu.mid.cut.SetInput(1, mask, true);
                 }
                 // p613: a piece that does not fade shows the strong blur alone: the light one under it (two more passes over the
                 // whole piece, and two to lay them together) was covered completely
@@ -2903,6 +3197,8 @@ fn draw_in(
             read_inks(&strip, &looked);
         }
         ink_tell();
+        read_words(gpu, pieces, &reading);
+        words_tell();
         Ok(())
     }
 }
@@ -2931,6 +3227,8 @@ struct MapData {
     sat: f32,
     scale: f32,
     rainbow: f32,
+    /// p615: how wide the edge is in which it bends (small pixels)
+    band: f32,
 }
 
 fn map_data(key: [i32; 6]) -> MapData {
@@ -3294,6 +3592,7 @@ fn map_data(key: [i32; 6]) -> MapData {
         } else {
             1.0
         },
+        band,
     }
 }
 
@@ -3385,6 +3684,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool) -> Result<Maps>
             map,
             apart,
             grad,
+            mid: RefCell::new(None),
+            band: d.band,
             inner: d.inner(),
             scale: d.scale,
             rainbow: d.rainbow,
@@ -4338,6 +4639,54 @@ mod tests {
         ([0.0, 0.0, 40.0, 40.0, 20.0, 0.9], 6, "lens"),
         ([0.0, 0.0, 90.0, 90.0, 45.0, 0.9], 11, "ball"),
     ];
+
+    #[test]
+    fn only_glass_over_words_blurs_more_and_it_never_flickers() {
+        let new = || Words { pk: (1, 0), over: false, from: 0.0, since: None, stale: true, known: false };
+        // (a new piece over text blurs more at once, and is drawn again for it)
+        let mut w = new();
+        w.see(0.2);
+        assert!(w.now() == 1.0 && w.since.is_some());
+        // (one that is not over any stays as it was, and asks for nothing)
+        let mut n = new();
+        n.see(0.01);
+        assert!(n.now() == 0.0 && n.since.is_none());
+        // (between the two marks each keeps the look it has)
+        w.see(0.035);
+        n.see(0.035);
+        assert!(w.over && !n.over);
+        // (the text is gone: it goes back softly, not at once)
+        w.see(0.0);
+        assert!(!w.over && w.now() > 0.9);
+        w.since = Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        assert_eq!(w.now(), 0.0);
+    }
+
+    /// p615: the stronger blur over text is laid over the glass unbent, so it must not show where the glass bends: wherever a good
+    /// part of it does, the glass looks (nearly) straight through, and the outermost edge has none of it at all.
+    #[test]
+    fn the_middle_of_a_button_blurs_more_and_its_edge_keeps_its_bend() {
+        for (sh, name) in [
+            ([0.0, 0.0, 78.0, 78.0, 39.0, 0.9], "round button"),
+            ([0.0, 0.0, 168.0, 78.0, 39.0, 0.9], "button"),
+            ([0.0, 0.0, 168.0, 168.0, 28.0, 0.9], "tile"),
+            ([0.0, 0.0, 350.0, 70.0, 26.0, 0.9], "slider"),
+        ] {
+            let key = map_key(&sh, 8);
+            let d = map_data(key);
+            let mid = mid_mask(&key, d.cw, d.ch, d.band);
+            assert_eq!(mid.len(), d.mask.len(), "{name}");
+            let c = ((d.ch / 2 * d.cw + d.cw / 2) * 4) as usize;
+            assert!(mid[c + 3] > 240, "{name}: the middle has only {} of 255", mid[c + 3]);
+            for ((k, m), o) in mid.chunks_exact(4).zip(d.mask.chunks_exact(4)).zip(d.dispf.chunks_exact(4)) {
+                // (how far from right under itself it looks, in small pixels)
+                let far = ((o[0] - 0.5).powi(2) + (o[1] - 0.5).powi(2)).sqrt() * d.scale;
+                assert!(m[3] == 255 || k[3] == 0, "{name}: blurred more at the rim");
+                assert!(far < 5.0 || k[3] == 0, "{name}: {} of 255 where it bends by {far}", k[3]);
+                assert!(k[3] < 128 || far < 0.8, "{name}: {} of 255 where it still bends by {far}", k[3]);
+            }
+        }
+    }
 
     #[test]
     fn nothing_of_the_glass_lies_outside_the_part_that_is_drawn() {

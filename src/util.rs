@@ -203,6 +203,11 @@ pub fn from_wide(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..end])
 }
 
+/// p614: at most the first `max` chars (not bytes), for words that fade out where there is no more room.
+pub fn first_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
 /// Truncate to at most `max` chars (not bytes), appending an ellipsis.
 pub fn truncate_chars(s: &str, max: usize) -> String {
     let mut out = String::new();

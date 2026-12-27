@@ -987,7 +987,7 @@ impl Shelf {
         let mut remove = None;
         let items = &self.items;
         self.rows.place(ui, shown.len(), tw + gap, |j| super::widgets::row_id(&items[shown[j]].path));
-        ui.p.push_clip(body);
+        ui.p.push_row_clip(body, off, content_w - body.w - off);
         for (j, &i) in shown.iter().enumerate() {
             let it = &self.items[i];
             let (at, shows) = self.rows.at(j);
@@ -1029,13 +1029,11 @@ impl Shelf {
                     crate::alcove::file_badge(ui, th.center_square(54.0), &label);
                 }
             }
-            ui.p.push_clip(Rect::new(t.x + 2.0, th.bottom() + 4.0, t.w - 4.0, t.bottom() - th.bottom() - 6.0));
-            ui.p.text(
+            ui.p.text_fit(
                 &it.name,
-                Rect::new(t.x + 4.0, th.bottom() + 6.0, t.w - 8.0, 36.0),
-                &TextStyle::new(12.0, Color::white(0.9)).medium().center().wrap().top(),
+                Rect::new(t.x + 4.0, th.bottom() + 6.0, t.w - 8.0, (t.bottom() - th.bottom() - 8.0).min(36.0)),
+                &TextStyle::new(12.0, Color::white(0.9)).medium().center(),
             );
-            ui.p.pop_clip();
             let xb = Rect::new(t.right() - 28.0, t.y + 4.0, 24.0, 24.0);
             let mut on_x = false;
             if hover {

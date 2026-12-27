@@ -590,7 +590,7 @@ impl Gemini {
             self.stick_bottom = true;
         }
 
-        ui.p.push_clip(area);
+        ui.p.push_scroll_clip(area, self.scroll, max_scroll - self.scroll);
         let mut y = area.y - self.scroll;
         for (k, &(kind, i)) in msgs.iter().enumerate() {
             let h = heights[k];
@@ -838,7 +838,7 @@ impl Gemini {
             self.stick_bottom = true;
         }
 
-        ui.p.push_clip(area);
+        ui.p.push_scroll_clip(area, self.scroll, max_scroll - self.scroll);
         let mut y = area.y - self.scroll;
         for (k, &(kind, i)) in msgs.iter().enumerate() {
             let (h, w) = sizes[k];

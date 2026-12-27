@@ -456,7 +456,8 @@ impl Module for Ai {
         let before: String = self.input[..self.caret].iter().collect();
         let (caret_x, _) = ui.p.measure(&before, &st);
         let shift = (caret_x - text_r.w + 4.0).max(0.0);
-        ui.p.push_clip(text_r);
+        let more = ui.p.measure(&self.input_text(), &st).0 - shift - text_r.w;
+        ui.p.push_row_clip(text_r, shift, more);
         if !self.input.is_empty() {
             let all = self.input_text();
             let (tw, _) = ui.p.measure(&all, &st);
@@ -526,7 +527,7 @@ impl Module for Ai {
                 }
                 self.scroll = self.scroll.clamp(0.0, max_scroll);
                 let ty = resp_area.y - self.scroll;
-                ui.p.push_clip(resp_area);
+                ui.p.push_scroll_clip(resp_area, self.scroll, max_scroll - self.scroll);
                 if let Some(l) = &layout {
                     ui.p.draw_layout(l, resp_area.x, ty, rs.color);
                     // streaming caret: a thin bar after the last token that fades in

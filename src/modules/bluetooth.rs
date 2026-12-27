@@ -263,7 +263,7 @@ impl Module for Bluetooth {
         let text = match (names.first(), self.radio_on) {
             (Some(d), _) => match d.battery {
                 Some(b) => format!("{b}%"),
-                None => crate::util::truncate_chars(&d.name, 9),
+                None => d.name.clone(),
             },
             (None, Some(false)) => "Off".to_string(),
             (None, _) => "—".to_string(),
@@ -401,7 +401,7 @@ impl Module for Bluetooth {
         } else {
             let content_h = self.found.len() as f32 * ROW_H;
             let off = scroll(ui, area, &mut self.scroll, content_h);
-            ui.p.push_clip(area);
+            ui.p.push_scroll_clip(area, off, content_h - area.h - off);
             let mut action: Option<Ctl> = None;
             let (mut ask, mut cancel, mut held) = (None, false, false);
             for (i, f) in self.found.iter().enumerate() {

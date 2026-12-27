@@ -657,6 +657,8 @@ pub struct LauncherCfg {
     pub lg_blur_launcher: f32,
     /// p607: the launcher's results panel alone, times the launcher's blur (0 - 2; 1 = as it is).
     pub lg_blur_results: f32,
+    /// p614: how much more black the launcher's results panel has (0 = as it is, 1 = almost black).
+    pub results_black: f32,
     /// The tint of the live glass: its hue (degrees) and strength (0 = clear glass).
     pub glass_tint_hue: f32,
     pub glass_tint: f32,
@@ -736,6 +738,7 @@ impl Default for LauncherCfg {
             lg_blur_desk: 1.0,
             lg_blur_launcher: 1.0,
             lg_blur_results: 1.0,
+            results_black: 0.0,
             glass_tint_hue: 210.0,
             glass_tint: 0.0,
             glass_jelly: 1.0,
@@ -773,6 +776,7 @@ impl LauncherCfg {
         self.blur_bar = self.blur_bar.clamp(0.0, 1.0);
         self.blur_card = self.blur_card.clamp(0.0, 1.0);
         self.blur_panel = self.blur_panel.clamp(0.0, 1.0);
+        self.results_black = if self.results_black.is_finite() { self.results_black.clamp(0.0, 1.0) } else { 0.0 };
         self.glass_lens = self.glass_lens.clamp(0.0, 1.0);
         // the glass's old starting rim and bend (445) move to Apple's thin, gentle one
         if (self.glass_band - 90.0).abs() < 0.01 && (self.glass_pull - 2.1).abs() < 0.001 {
@@ -1814,6 +1818,8 @@ glow_reach = 0.5
 blur_bar = 0.65
 blur_card = 0.65
 blur_panel = 0.65
+# Mac 27: how much more black the results panel has (0 = as it is, 1 = almost black)
+results_black = 0.0
 # Mac 27: the glassy live blur (richer colour); false = the classic one
 glass_fx = false
 # Mac 27: how much the glass bends what is behind it at its edge, 0 - 1 (0 = off)

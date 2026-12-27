@@ -7653,6 +7653,12 @@ fn black_fade(top: f32, hold: f32, end: f32, floor: f32) -> [(f32, Color); 8] {
     out
 }
 
+/// p614: the black of the results panel at `down` (0 its top, 1 its bottom) with the slider at `more` (0: as it was, 1: almost
+/// black). The top always stays darker than the bottom.
+fn more_black(was: f32, down: f32, more: f32) -> f32 {
+    was + ((0.96 - 0.16 * down) - was).max(0.0) * more.clamp(0.0, 1.0)
+}
+
 /// Black at the top easing out to `floor` over most of the height, with an extra-smooth curve (smootherstep: no
 /// visible start or end) on 16 steps, so it never seems to stop.
 fn black_soft(top: f32, hold: f32, end: f32, floor: f32) -> [(f32, Color); 18] {
@@ -9401,16 +9407,15 @@ pub(crate) fn chat_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1).max(1)
 }
 
-/// The title of a chat: its first question on one line, cut short.
+/// The title of a chat: its first question on one line.
 fn chat_title(turns: &[(String, String)]) -> String {
     let first = turns.first().map(|t| t.0.as_str()).unwrap_or("");
     let one = first.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.is_empty() {
         "New chat".into()
-    } else if one.chars().count() > 46 {
-        one.chars().take(45).collect::<String>() + "\u{2026}"
     } else {
-        one
+        // (p614: no dots: where it is shown it fades out when there is no room for all of it)
+        one.chars().take(90).collect()
     }
 }
 
@@ -14196,6 +14201,8 @@ impl Launcher {
                         // the slider clears the lower part (at zero the bottom is clear)
                         let k = s.0 * s.0 * (3.0 - 2.0 * s.0);
                         s.1 = s.1.alpha(1.0 - lite * k);
+                        // (p614: and the black slider brings all of it closer to black, the top the most)
+                        s.1.a = more_black(s.1.a, k, self.cfg.results_black);
                     }
                     p.fill_geometry_vgrad(&g, pr.y, pr.bottom().max(pr.y + 1.0), &st);
                     // and a soft frost toward the bottom, the way the glass reads in the video
@@ -14205,7 +14212,17 @@ impl Launcher {
                         pr.bottom().max(pr.y + reach * 0.3 + 1.0),
                         &[
                             (0.0, Color::white(0.0)),
-                            (1.0, Color::rgba(0.95, 0.93, 0.9, 0.05 * glass_k(self.cfg.blur_panel) * (1.0 - light_bg))),
+                            (
+                                1.0,
+                                Color::rgba(
+                                    0.95,
+                                    0.93,
+                                    0.9,
+                                    0.05 * glass_k(self.cfg.blur_panel)
+                                        * (1.0 - light_bg)
+                                        * (1.0 - self.cfg.results_black),
+                                ),
+                            ),
                         ],
                     );
                 }
@@ -14247,12 +14264,12 @@ impl Launcher {
                                     Color::white(0.88),
                                 );
                                 p.text(
-                                    &logic::mid(&title_of(q), 34),
+                                    &title_of(q),
                                     Rect::new(row.x + 56.0, row.y + 3.0, row.w - 72.0, 22.0),
                                     &name_st,
                                 );
                                 p.text(
-                                    &logic::mid(&plain(a), 52),
+                                    &crate::util::one_line(&plain(a).chars().take(240).collect::<String>()),
                                     Rect::new(row.x + 56.0, row.y + 24.0, row.w - 72.0, 18.0),
                                     &sub_st,
                                 );
@@ -14302,7 +14319,9 @@ impl Launcher {
                             dragged.is_some() && self.hits.get(self.sel).map(|h| &h.path) == dragged.as_ref();
                         // (p605: rows on their way in or out pass under the chips, not over them)
                         let view = Rect::new(pr.x, y0, pr.w, (pr.bottom() - y0).max(0.0));
-                        p.push_clip(view);
+                        // (p614: at the bottom they fade out while there are more of them)
+                        let all = row_goal(self.hits.len().saturating_sub(1)) + ROW;
+                        p.push_scroll_clip(view, 0.0, if self.hits.len() > VIS { all - lscroll - view.h } else { 0.0 });
                         if hl_a > 0.0 && !sel_dragged {
                             p.alpha = base * hl_a;
                             let hl = Rect::new(pr.x + 8.0, y0 + self.sp.hl_y - lscroll, pr.w - 16.0, ROW - 2.0);
@@ -14385,7 +14404,7 @@ impl Launcher {
                             let name_r = Rect::new(row.x + 56.0, ny, name_w, 24.0);
                             // (the words fade in as the results open: blurring every row's words again on every frame
                             // made the opening stutter)
-                            p.text(&logic::mid(&h.name, (name_w / 8.4) as usize), name_r, &name_st);
+                            p.text(&h.name, name_r, &name_st);
                             p.alpha = base * ra;
                             if h.kind == Kind::Clip {
                                 // the round button of a clipboard item
@@ -14396,7 +14415,6 @@ impl Launcher {
                         }
                         p.pop_clip();
                         p.alpha = base;
-                        let all = row_goal(self.hits.len().saturating_sub(1)) + ROW;
                         let track = Rect::new(pr.x, y0 + 2.0, pr.w - 3.0, view.h - 14.0);
                         if self.hits.len() > VIS {
                             scroll_bar(&mut p, track, lscroll, view.h - 10.0, all, bar_age);
@@ -14453,7 +14471,7 @@ impl Launcher {
                         let rows = n.div_ceil(GCOLS) as f32;
                         let scroll = GSCROLL.with(|s| s.get().at(GVIS * GCELL));
                         let view = Rect::new(pr.x, y0, pr.w, (pr.bottom() - y0).max(0.0));
-                        p.push_clip(view);
+                        p.push_scroll_clip(view, scroll, rows * GCELL - scroll - view.h);
                         // (p612: the highlight under them all, on its way from the one app to the next)
                         let (gc, gr) = self.sp.gsel.unwrap_or(((self.sel % GCOLS) as f32, (self.sel / GCOLS) as f32));
                         let ga = ((lh - head - (gr * GCELL - scroll).max(0.0) * 0.5) / GCELL).clamp(0.0, 1.0);
@@ -15071,7 +15089,7 @@ impl Launcher {
                     hot.chip = open;
                     let name_x = close.right() + 10.0;
                     let tr = Rect::new(name_x, c.y, (open.x - 12.0 - name_x).max(20.0), BAR);
-                    p.text(&logic::mid(&look.name, 40), tr, &TextStyle::new(12.5, ink).semibold());
+                    p.text(&look.name, tr, &TextStyle::new(12.5, ink).semibold());
                     let area = Rect::new(c.x + 14.0, c.y + BAR + 12.0, c.w - 28.0, c.h - BAR - 12.0 - 14.0);
                     hot.area = area;
                     // (the page is dark; the 3D model and the video sit on a plate a shade darker)
@@ -15092,7 +15110,7 @@ impl Launcher {
                                 p.image(i, Rect::centered(area.cx(), area.cy() - 14.0, 96.0, 96.0), 0.0, 1.0);
                             }
                             p.text(
-                                &logic::mid(&look.name, 30),
+                                &look.name,
                                 Rect::new(area.x, area.cy() + 44.0, area.w, 22.0),
                                 &TextStyle::new(14.0, ink).semibold().center(),
                             );
@@ -15105,7 +15123,7 @@ impl Launcher {
                             let hgt = p.measure_wrapped(t, &st, inner.w) + 4.0;
                             look.max_scroll = (hgt - inner.h).max(0.0);
                             look.roll.fit(look.max_scroll);
-                            p.push_clip(inner);
+                            p.push_scroll_clip(inner, look.scroll, look.max_scroll - look.scroll);
                             p.text(t, Rect::new(inner.x, inner.y - look.scroll, inner.w, hgt), &st);
                             p.pop_clip();
                         }
@@ -15117,7 +15135,7 @@ impl Launcher {
                             let hgt = rows as f32 * 28.0;
                             look.max_scroll = (hgt - inner.h).max(0.0);
                             look.roll.fit(look.max_scroll);
-                            p.push_clip(inner);
+                            p.push_scroll_clip(inner, look.scroll, look.max_scroll - look.scroll);
                             let st = TextStyle::new(12.5, ink);
                             for (i, (dir, name)) in items.iter().enumerate() {
                                 let (col, row) = (i % 2, i / 2);
@@ -15132,7 +15150,7 @@ impl Launcher {
                                     Rect::centered(x + 12.0, y + 14.0, 18.0, 18.0),
                                     if *dir { Color::rgba(0.20, 0.50, 0.95, 1.0) } else { Color::white(0.55) },
                                 );
-                                p.text(&logic::mid(name, 24), Rect::new(x + 30.0, y, colw - 36.0, 28.0), &st);
+                                p.text(name, Rect::new(x + 30.0, y, colw - 36.0, 28.0), &st);
                             }
                             if items.is_empty() {
                                 p.text("Empty folder", area, &TextStyle::new(13.0, dim).center());
@@ -15482,13 +15500,13 @@ impl Launcher {
                                 pick_img(&self.icons, h),
                             );
                             p.text(
-                                &logic::mid(&h.name, 32),
+                                &h.name,
                                 Rect::new(row.x + 58.0, row.y + 7.0, row.w - 70.0, 18.0),
                                 &TextStyle::new(13.5, Color::white(0.95)).semibold(),
                             );
                             if let Some(m) = self.sp.meta.get(&h.path) {
                                 p.text(
-                                    &logic::mid(m, 44),
+                                    m,
                                     Rect::new(row.x + 58.0, row.y + 26.0, row.w - 70.0, 16.0),
                                     &TextStyle::new(11.5, Color::white(0.70)),
                                 );
@@ -15615,7 +15633,7 @@ impl Launcher {
                     // the caret (it was cut to its last 30 letters, and jumped a letter at a time)
                     let (qw, _) = p.measure(&self.query, &ist);
                     let off = (qw + 3.0 - ir.w).max(0.0);
-                    p.push_clip(Rect::new(ir.x - 2.0, ir.y, ir.w + 4.0, ir.h));
+                    p.push_row_clip(Rect::new(ir.x - 2.0, ir.y, ir.w + 4.0, ir.h), off, 0.0);
                     p.text(&self.query, Rect::new(ir.x - off, ir.y, qw + 6.0, ir.h), &ist);
                     p.pop_clip();
                     caret(&mut p, ir.x + qw - off + 1.5, inp.cy(), 20.0, pulse);
@@ -15657,7 +15675,6 @@ impl Launcher {
                 p.alpha = base * a_find;
                 let row_y = shape.y - 52.0;
                 let cw = ((pw() - 60.0) / chips.len().max(1) as f32 - 8.0).clamp(84.0, 164.0);
-                let letters = (((cw - 76.0) / 6.6) as usize).max(5);
                 let mut x = cx - pw() * 0.5 + 6.0;
                 for (name, thumb) in &chips {
                     let chip = Rect::new(x, row_y, cw, 40.0);
@@ -15680,13 +15697,8 @@ impl Launcher {
                             );
                         }
                     }
-                    let short: String = if name.chars().count() > letters {
-                        name.chars().take(letters - 1).collect::<String>() + "\u{2026}"
-                    } else {
-                        name.clone()
-                    };
                     p.text(
-                        &short,
+                        name,
                         Rect::new(chip.x + 44.0, chip.y, chip.w - 44.0 - 28.0, chip.h),
                         &TextStyle::new(12.0, Color::white(0.92)),
                     );
@@ -17146,6 +17158,26 @@ impl Launcher {
 #[cfg(test)]
 mod tests_list {
     use super::*;
+
+    #[test]
+    fn the_results_black_slider_only_ever_darkens() {
+        for down in [0.0, 0.3, 0.7, 1.0] {
+            let was = 0.50 - 0.40 * down;
+            assert_eq!(more_black(was, down, 0.0), was, "0%: as it was");
+            let mut last = was;
+            for k in 1..=10 {
+                let v = more_black(was, down, k as f32 / 10.0);
+                assert!(v > last && v <= 0.96, "{down} {k}: {v}");
+                last = v;
+            }
+        }
+        // (at every setting the top is the darkest: black fading to clear)
+        for k in 0..=10 {
+            let v: Vec<f32> =
+                (0..=10).map(|d| more_black(0.50 - 0.040 * d as f32, d as f32 / 10.0, k as f32 / 10.0)).collect();
+            assert!(v.windows(2).all(|w| w[0] > w[1]), "{k}: {v:?}");
+        }
+    }
 
     #[test]
     fn nothing_here_runs_past_its_mark() {

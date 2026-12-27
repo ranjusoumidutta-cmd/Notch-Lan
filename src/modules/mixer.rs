@@ -233,7 +233,7 @@ impl Module for Mixer {
             } else {
                 0.0
             };
-            ui.p.push_clip(area);
+            ui.p.push_scroll_clip(area, off, n as f32 * ROW - area.h - off);
             for i in 0..n {
                 let ry = area.y + i as f32 * ROW - off;
                 if ry + ROW < area.y || ry > area.bottom() {
@@ -338,9 +338,7 @@ fn slider_row(
     // the name
     let tx = ib.right() + 12.0;
     let name_w = (row.w * 0.27).clamp(86.0, 140.0);
-    ui.p.push_clip(Rect::new(tx, row.y, name_w, row.h));
-    ui.p.text(name, Rect::new(tx, row.y, name_w + 40.0, row.h), &TextStyle::new(13.5, Color::white(0.92)).medium());
-    ui.p.pop_clip();
+    ui.p.text(name, Rect::new(tx, row.y, name_w, row.h), &TextStyle::new(13.5, Color::white(0.92)).medium());
 
     // the slider
     let x0 = tx + name_w + 8.0;

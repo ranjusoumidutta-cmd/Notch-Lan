@@ -15,7 +15,7 @@ use super::{CardSize, Cx, Module, ModuleId, Peek, SystemEvent};
 use crate::gfx::{image, Icon, ImageData, TextStyle};
 use crate::sys::clip::{self, with_global};
 use crate::ui::{ButtonStyle, Ui};
-use crate::util::{one_line, palette, truncate_chars, Color, Rect, SendHwnd};
+use crate::util::{first_chars, one_line, palette, Color, Rect, SendHwnd};
 
 const ID: ModuleId = "clipboard";
 const ROW_H: f32 = 36.0;
@@ -39,7 +39,7 @@ struct Item {
 impl Item {
     fn summary(&self) -> String {
         match &self.kind {
-            Kind::Text(t) => truncate_chars(&one_line(t), 160),
+            Kind::Text(t) => first_chars(&one_line(t), 400),
             Kind::Files(f) if f.len() == 1 => file_name(&f[0]),
             Kind::Files(f) => format!("{} and {} more", file_name(&f[0]), f.len() - 1),
             Kind::Image { w, h } => format!("Image  {w} × {h}"),
@@ -434,7 +434,7 @@ impl Clipboard {
         let items = &self.items;
         self.rows.place(ui, visible.len(), card_w + gap, |j| items[visible[j]].id);
         let base = ui.p.alpha;
-        ui.p.push_clip(body);
+        ui.p.push_row_clip(body, off, content_w - body.w - off);
         for (j, &i) in visible.iter().enumerate() {
             let it = &self.items[i];
             let (at, shows) = self.rows.at(j);
@@ -463,10 +463,7 @@ impl Clipboard {
             match &it.thumb {
                 Some(t) => ui.p.image(t, area, 14.0, 1.0),
                 None => {
-                    let st = TextStyle::new(13.0, Color::white(0.93)).wrap().top();
-                    ui.p.push_clip(area);
-                    ui.p.text(&it.summary(), area, &st);
-                    ui.p.pop_clip();
+                    ui.p.text_fit(&it.summary(), area, &TextStyle::new(13.0, Color::white(0.93)));
                 }
             }
             if hover {

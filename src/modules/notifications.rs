@@ -22,7 +22,7 @@ use super::{Cx, Module, ModuleId, Peek, Trailing};
 use crate::bus::Bus;
 use crate::gfx::{Icon, TextStyle};
 use crate::ui::{ButtonStyle, Ui};
-use crate::util::{palette, truncate_chars, Color, Rect};
+use crate::util::{first_chars, palette, Color, Rect};
 
 /// Where Windows lets apps read notifications.
 const ACCESS_PAGE: &str = "ms-settings:privacy-notifications";
@@ -150,15 +150,16 @@ impl Module for Notifications {
             NMsg::New(n) => {
                 let title = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
                 let sub = match (n.title.is_empty(), n.body.is_empty()) {
-                    (true, _) => truncate_chars(&n.body, 80),
+                    (true, _) => first_chars(&n.body, 240),
                     (false, true) => n.app.clone(),
-                    (false, false) => truncate_chars(&format!("{} · {}", n.app, n.body), 80),
+                    (false, false) => first_chars(&format!("{} · {}", n.app, n.body), 240),
                 };
                 // the message itself under the name; the count of kept notices as a red badge
-                let body = if n.body.is_empty() { sub } else { truncate_chars(&n.body, 110) };
+                // (p614: more of it than there is room for: it fades out)
+                let body = if n.body.is_empty() { sub } else { first_chars(&n.body, 240) };
                 let count = (self.items.len() + 1).min(9).to_string();
                 cx.fx.peek(
-                    Peek::new(Icon::Bell, palette::ORANGE, truncate_chars(&title, 40), body)
+                    Peek::new(Icon::Bell, palette::ORANGE, first_chars(&title, 120), body)
                         .key("notify")
                         .trailing(Trailing::Text(count, palette::RED))
                         .duration_ms(5500)
@@ -233,9 +234,10 @@ impl Module for Notifications {
             }
             return;
         }
-        let off = scroll(ui, area, &mut self.scroll, self.items.len() as f32 * ROW_H);
+        let all = self.items.len() as f32 * ROW_H;
+        let off = scroll(ui, area, &mut self.scroll, all);
         self.place(ui, ROW_H);
-        ui.p.push_clip(area);
+        ui.p.push_scroll_clip(area, off, all - area.h - off);
         let base = ui.p.alpha;
         for (i, n) in self.items.iter().enumerate() {
             let (y, shows) = self.rows.at(i);
@@ -312,9 +314,10 @@ impl Notifications {
             return;
         }
         let pitch = 66.0;
-        let off = scroll(ui, body, &mut self.scroll, self.items.len() as f32 * pitch);
+        let all = self.items.len() as f32 * pitch;
+        let off = scroll(ui, body, &mut self.scroll, all);
         self.place(ui, pitch);
-        ui.p.push_clip(body);
+        ui.p.push_scroll_clip(body, off, all - body.h - off);
         // the notch is just above the page: that is where the rows go
         let (nx, ny) = (body.cx(), body.y - 30.0);
         for (i, n) in self.items.iter().enumerate() {

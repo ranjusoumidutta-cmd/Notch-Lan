@@ -1510,14 +1510,14 @@ impl Dock {
             }
             if let Some((cx, top, text, seen)) = label {
                 // (a window's title can be longer than a narrow dock is wide)
-                let text = crate::util::truncate_chars(text, ((self.win_w - 40.0) / 7.5).clamp(12.0, 48.0) as usize);
-                let w = name_w(&mut p, &text);
+                // (p614: it fades out at the end of its pill then)
+                let w = name_w(&mut p, text).min((self.win_w - 40.0).clamp(110.0, 380.0));
                 if fresh || !self.motion {
                     self.tip_w.snap(w);
                 } else if self.tip_w.target != w {
                     self.tip_w.set_target(w);
                 }
-                draw_name(&mut p, self.win_w, (cx, top), (w, self.tip_w.value), &text, seen);
+                draw_name(&mut p, self.win_w, (cx, top), (w, self.tip_w.value), text, seen);
             }
             if let (Some(mr), Some(m)) = (menu_r, self.dmenu.as_ref()) {
                 // p561: the glass right-click menu, as Apple's: rounded groups of rows on a piece of glass
@@ -3428,7 +3428,11 @@ fn draw_name(p: &mut Painter, win_w: f32, at: (f32, f32), wide: (f32, f32), text
     p.alpha = was * seen;
     let x = (at.0 - w * 0.5).clamp(4.0, (win_w - w - 4.0).max(4.0));
     let pill = Rect::new(x, (at.1 - h - 8.0).max(2.0), w, h);
-    let words = Rect::centered(pill.cx(), pill.cy(), wide.0, h);
+    let words = if name_w(p, text) > wide.0 + 0.5 {
+        Rect::centered(pill.cx(), pill.cy(), wide.0 - 22.0, h)
+    } else {
+        Rect::centered(pill.cx(), pill.cy(), wide.0, h)
+    };
     // (dark with white words on any screen)
     crate::gfx::raw(|| {
         p.fill_rounded(pill, h * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));

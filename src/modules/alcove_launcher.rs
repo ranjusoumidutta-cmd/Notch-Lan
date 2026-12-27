@@ -1146,7 +1146,7 @@ impl AlcoveLauncher {
         let first = off.floor().max(0.0) as usize;
         let last = ((off + VIS as f32).ceil() as usize + 1).min(n);
         let slot = |i: f32| list.y + 2.0 + (i - off) * ROW;
-        ui.p.push_clip(list);
+        ui.p.push_scroll_clip(list, off * ROW, (n as f32 - VIS as f32 - off) * ROW);
         // the choice: a soft light that glides from row to row
         let pill = Rect::new(list.x, slot(sel_y), list.w, ROW - 4.0);
         ui.p.fill_rounded(pill, 14.0, Color::white(0.10));
@@ -1191,15 +1191,14 @@ impl AlcoveLauncher {
             // the words
             let tx = ib.right() + 14.0;
             let tw = (row.right() - tx - 96.0).max(40.0);
-            ui.p.push_clip(Rect::new(tx, row.y, tw, row.h));
-            let name_r = Rect::new(tx, row.y + 4.0, tw + 100.0, 20.0);
+            let name_r = Rect::new(tx, row.y + 4.0, tw, 20.0);
             let name_st = TextStyle::new(13.5, palette::TEXT).medium();
             let (detail, dc) = if h.kind == K::System && self.armed == Some(h.idx) {
                 ("Press Enter again to confirm".to_string(), palette::ORANGE)
             } else {
                 (h.detail.clone(), palette::TEXT_FAINT)
             };
-            let det_r = Rect::new(tx, row.y + 23.0, tw + 100.0, 16.0);
+            let det_r = Rect::new(tx, row.y + 23.0, tw, 16.0);
             if soft > 0.2 {
                 ui.p.text_blurred(&h.name, name_r, &name_st, soft);
                 ui.p.text_blurred(&detail, det_r, &TextStyle::new(11.0, dc), soft);
@@ -1207,7 +1206,6 @@ impl AlcoveLauncher {
                 ui.p.text(&h.name, name_r, &name_st);
                 ui.p.text(&detail, det_r, &TextStyle::new(11.0, dc));
             }
-            ui.p.pop_clip();
             // what kind of thing it is
             let a = if i == self.sel { 0.6 } else { 0.34 };
             let kr = Rect::new(row.right() - 100.0, row.y, 88.0, row.h);
@@ -1354,7 +1352,7 @@ impl AlcoveLauncher {
         };
         let off = ui.glide(gkey("alcl-woff", 0), target);
         let sel_x = ui.glide(gkey("alcl-wsel", 0), self.wsel as f32);
-        ui.p.push_clip(list);
+        ui.p.push_row_clip(list, off, total - list.w - off);
         let ring = Rect::new(list.x - off + sel_x * pitch, list.y, CARD_W, CARD_H);
         ui.p.fill_rounded(ring, 18.0, Color::white(0.15));
         ui.p.stroke_rounded(ring.inset(0.5), 17.5, 1.0, Color::white(0.38));
@@ -1394,18 +1392,16 @@ impl AlcoveLauncher {
                 );
             }
             let title = if w.title.trim().is_empty() { app.clone() } else { w.title.clone() };
-            ui.p.push_clip(Rect::new(card.x + 12.0, card.y, CARD_W - 24.0, card.h));
             ui.p.text(
                 &title,
-                Rect::new(card.x + 14.0, card.y + 58.0, CARD_W + 80.0, 20.0),
+                Rect::new(card.x + 14.0, card.y + 58.0, CARD_W - 26.0, 20.0),
                 &TextStyle::new(12.5, palette::TEXT).medium(),
             );
             ui.p.text(
                 &app,
-                Rect::new(card.x + 14.0, card.y + 78.0, CARD_W + 80.0, 16.0),
+                Rect::new(card.x + 14.0, card.y + 78.0, CARD_W - 26.0, 16.0),
                 &TextStyle::new(11.0, palette::TEXT_FAINT),
             );
-            ui.p.pop_clip();
             if ui.clicked(card) {
                 clicked = Some(i);
             }
@@ -1449,7 +1445,7 @@ impl AlcoveLauncher {
         let off = ui.glide(gkey("alcl-woff", 0), target);
         let sel_x = ui.glide(gkey("alcl-wsel", 0), self.wsel as f32);
         let top = r.y + 14.0;
-        ui.p.push_clip(r);
+        ui.p.push_row_clip(r, off, total - r.w - off);
         let lit = Rect::new(r.x - off + sel_x * pitch - 7.0, top - 7.0, SW_ICON + 14.0, SW_ICON + 14.0);
         ui.p.fill_rounded(lit, 20.0, Color::white(0.15));
         ui.p.stroke_rounded(lit.inset(0.5), 19.5, 1.0, Color::white(0.36));

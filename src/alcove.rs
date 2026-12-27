@@ -65,17 +65,12 @@ pub fn home(ui: &mut Ui, full: Rect, modules: &mut [Box<dyn Module>]) {
     let place_style = TextStyle::new(13.0, palette::TEXT_DIM);
     let off_style = TextStyle::new(13.0, palette::TEXT_FAINT);
     let (temp_txt, place) = match &brief {
-        Some(b) => {
-            let mut place = b.place.clone();
-            if place.chars().count() > 18 {
-                place = place.chars().take(17).collect::<String>() + "…";
-            }
-            (format!("{:.0}°{unit}", b.temp), place)
-        }
+        Some(b) => (format!("{:.0}°{unit}", b.temp), b.place.clone()),
         None => (String::new(), String::new()),
     };
     let temp_w = ui.p.measure(&temp_txt, &temp_style).0;
-    let place_w = ui.p.measure(&place, &place_style).0;
+    // (p614: a long name of a place fades out)
+    let place_w = ui.p.measure(&place, &place_style).0.min(122.0);
     let left_w = if brief.is_some() {
         (50.0 + temp_w).max(place_w)
     } else {
@@ -528,13 +523,11 @@ pub fn peek_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     if tall && !pk.subtitle.is_empty() {
         let b =
             Rect::new(inner.x, tile_r.bottom() + 10.0, inner.w, (inner.bottom() - tile_r.bottom() - 10.0).max(24.0));
-        ui.p.push_clip(b);
-        ui.p.text(
+        ui.p.text_fit(
             &pk.subtitle,
             Rect::new(b.x + 2.0, b.y + 4.0, b.w - 4.0, b.h - 8.0),
-            &TextStyle::new(13.5, Color::white(0.88)).wrap().top(),
+            &TextStyle::new(13.5, Color::white(0.88)),
         );
-        ui.p.pop_clip();
     }
 }
 
@@ -577,7 +570,7 @@ fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     let top = inner.cy() - 30.0;
     ui.p.push_clip(Rect::new(tx, top, tw, 62.0));
     ui.p.text(&pk.title, Rect::new(tx, top, tw, 24.0), &TextStyle::new(16.0, Color::white(1.0)).semibold());
-    ui.p.text(&pk.subtitle, Rect::new(tx, top + 25.0, tw, 38.0), &TextStyle::new(13.5, palette::TEXT_DIM).wrap().top());
+    ui.p.text_fit(&pk.subtitle, Rect::new(tx, top + 25.0, tw, 37.0), &TextStyle::new(13.5, palette::TEXT_DIM));
     ui.p.pop_clip();
 
     if pop > 0.02 {

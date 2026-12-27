@@ -934,12 +934,11 @@ impl Radial {
             // the name of the slice under the pointer, in the middle
             if let Some(name) = hover_label {
                 p.alpha = fade * content * hl.alpha;
-                let label = crate::util::truncate_chars(&name, 16);
                 let st = TextStyle::new(12.0, Color::white(0.92)).medium().center();
-                let (tw, _) = p.measure(&label, &st);
+                let (tw, _) = p.measure(&name, &st);
                 let pill = Rect::centered(c, c, (tw + 26.0).min(R_C * 2.0 - 6.0), 26.0);
                 p.fill_rounded(pill, 13.0, pl.pill);
-                p.text(&label, pill, &st);
+                p.text(&name, pill.inset_xy(10.0, 0.0), &st);
             }
             // no apps yet: say what to do instead of an empty disc
             if empty {

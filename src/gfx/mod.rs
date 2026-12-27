@@ -293,7 +293,7 @@ pub struct Res {
     formats: HashMap<FmtKey, Fmt>,
     /// Finished text layouts with (width, height, last frame used): the same text in the same
     /// box is laid out once, not on every frame.
-    layouts: HashMap<LKey, (IDWriteTextLayout, f32, f32, u64)>,
+    layouts: HashMap<LKey, (IDWriteTextLayout, f32, f32, u64, Option<EndFade>)>,
     bitmaps: HashMap<u64, CachedBitmap>,
     tnum: Option<IDWriteTypography>,
     shadow: Option<ID2D1Bitmap1>,
@@ -800,8 +800,9 @@ fn flip_grey(c: Color) -> Color {
 enum ClipRec {
     Rect(D2D_RECT_F, Matrix3x2),
     Layer(ID2D1Geometry, D2D_RECT_F, Matrix3x2),
-    /// The box, and how far in from its top and its bottom it fades out (see `Painter::push_fade_clip`).
-    Fade(Rect, f32, f32, Matrix3x2),
+    /// The box, how far in from its two ends it fades out (see `Painter::push_fade_clip`), and whether those ends are its
+    /// sides (else its top and its bottom).
+    Fade(Rect, f32, f32, bool, Matrix3x2),
 }
 
 fn rf(r: Rect) -> D2D_RECT_F {
@@ -820,6 +821,46 @@ pub struct TextLayout {
     pub layout: IDWriteTextLayout,
     pub width: f32,
     pub height: f32,
+    /// p614: one line longer than its box: where it fades out.
+    pub fade: Option<EndFade>,
+}
+
+/// p614: the end of a line of text that does not fit: as it is up to `from`, gone at `to` (from the text's left).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct EndFade {
+    pub from: f32,
+    pub to: f32,
+    /// It has pictures in it (emoji), which a brush cannot fade.
+    pub pictures: bool,
+}
+
+/// p614: how a line `need` wide in type `size` big fades out at the end of a box `room` wide (None: it fits). Only a little
+/// too long, only its last letter or so fades; much too long, about the last two.
+fn end_fade(need: f32, room: f32, size: f32, pictures: bool) -> Option<EndFade> {
+    let over = need - room;
+    // (a box measured for its words is now and then a hair narrower than they are)
+    if over <= 0.75 || room < 1.0 {
+        return None;
+    }
+    let long = (over + 0.5 * size).min(1.8 * size).min(room * 0.6);
+    Some(EndFade { from: room - long, to: room, pictures })
+}
+
+/// p614: words written from right to left end at the left: they keep the three dots.
+fn right_to_left(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
+/// p614: has emoji or other small pictures among its letters.
+fn has_pictures(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x2300..=0x2BFF | 0xFE0F | 0x1F000..=0x1FFFF))
+}
+
+/// p614: how far a list or a chat fades out at the edges of its view, with `before` and `after` hidden past them: as much as
+/// is hidden, up to a line or so, so nothing changes at once as it starts to scroll, and at its ends nothing is faded.
+fn scroll_fades(room: f32, before: f32, after: f32) -> (f32, f32) {
+    let most = 22.0f32.min(room * 0.3).max(0.0);
+    (before.clamp(0.0, most), after.clamp(0.0, most))
 }
 
 impl TextLayout {
@@ -1000,9 +1041,15 @@ impl<'a> Painter<'a> {
         self.clips.borrow_mut().push(ClipRec::Rect(rf(r), self.now_transform()));
     }
 
+    /// (p614: the end of `push_scroll_clip` and `push_row_clip` too)
     pub fn pop_clip(&self) {
-        unsafe { self.dc.PopAxisAlignedClip() }
-        self.clips.borrow_mut().pop();
+        let last = self.clips.borrow_mut().pop();
+        unsafe {
+            match last {
+                Some(ClipRec::Layer(..) | ClipRec::Fade(..)) => self.dc.PopLayer(),
+                _ => self.dc.PopAxisAlignedClip(),
+            }
+        }
     }
 
     /// p565: the drawing's transform now.
@@ -1048,19 +1095,41 @@ impl<'a> Painter<'a> {
     /// `bot` of it (0: a plain edge), as content fades where it runs under a bar. False (nothing clipped, do not pop)
     /// when it cannot be made.
     pub fn push_fade_clip(&self, r: Rect, top: f32, bot: f32) -> bool {
-        if !self.fade_layer(r, top, bot) {
+        self.push_fade(r, top, bot, false)
+    }
+
+    fn push_fade(&self, r: Rect, first: f32, last: f32, sideways: bool) -> bool {
+        if !self.fade_layer(r, first, last, sideways) {
             return false;
         }
-        self.clips.borrow_mut().push(ClipRec::Fade(r, top, bot, self.now_transform()));
+        self.clips.borrow_mut().push(ClipRec::Fade(r, first, last, sideways, self.now_transform()));
         true
     }
 
+    /// p614: the view of a list or a chat that scrolls: what is drawn until `pop_clip` stays inside `r` and fades out at
+    /// its top and its bottom where more of it is hidden (`above`, `below`: how much).
+    pub fn push_scroll_clip(&self, r: Rect, above: f32, below: f32) {
+        let (a, b) = scroll_fades(r.h, above, below);
+        if (a <= 0.5 && b <= 0.5) || !self.push_fade(r, a, b, false) {
+            self.push_clip(r);
+        }
+    }
+
+    /// p614: the same for a row that scrolls sideways.
+    pub fn push_row_clip(&self, r: Rect, before: f32, after: f32) {
+        let (a, b) = scroll_fades(r.w, before, after);
+        if (a <= 0.5 && b <= 0.5) || !self.push_fade(r, a, b, true) {
+            self.push_clip(r);
+        }
+    }
+
     /// The layer of `push_fade_clip` (made in the drawing's transform now).
-    fn fade_layer(&self, r: Rect, top: f32, bot: f32) -> bool {
-        if r.h < 1.0 {
+    fn fade_layer(&self, r: Rect, top: f32, bot: f32, sideways: bool) -> bool {
+        let long = if sideways { r.w } else { r.h };
+        if long < 1.0 {
             return false;
         }
-        let (a, b) = ((top / r.h).clamp(0.0, 0.5), 1.0 - (bot / r.h).clamp(0.0, 0.5));
+        let (a, b) = ((top / long).clamp(0.0, 0.5), 1.0 - (bot / long).clamp(0.0, 0.5));
         // (eased in and out, so neither end of a fade shows as a line)
         const EASE: [f32; 5] = [0.0, 0.156, 0.5, 0.844, 1.0];
         let mut stops = [D2D1_GRADIENT_STOP::default(); 10];
@@ -1070,17 +1139,44 @@ impl<'a> Painter<'a> {
             stops[i] = D2D1_GRADIENT_STOP { position: a * u, color: d2c(Color::black(vt)) };
             stops[9 - i] = D2D1_GRADIENT_STOP { position: 1.0 - (1.0 - b) * u, color: d2c(Color::black(vb)) };
         }
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, r.y), endPoint: v2(0.0, r.bottom()) };
+        let props = if sideways {
+            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(r.x, 0.0), endPoint: v2(r.right(), 0.0) }
+        } else {
+            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, r.y), endPoint: v2(0.0, r.bottom()) }
+        };
+        let Some(brush) = self.stops_brush(&props, &stops) else { return false };
+        self.push_brush_layer(brush, r);
+        true
+    }
+
+    fn stops_brush(
+        &self,
+        props: &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        stops: &[D2D1_GRADIENT_STOP],
+    ) -> Option<ID2D1LinearGradientBrush> {
         unsafe {
-            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+            let coll = ID2D1RenderTarget::CreateGradientStopCollection(
                 &self.dc,
-                &stops,
+                stops,
                 D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
-            ) else {
-                return false;
-            };
-            let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return false };
+            )
+            .ok()?;
+            self.dc.CreateLinearGradientBrush(props, None, &coll).ok()
+        }
+    }
+
+    /// p614: a brush of `c` up to `from`, gone at `to` (x, eased, so neither end of it shows as a line).
+    fn end_brush(&self, from: f32, to: f32, c: Color) -> Option<ID2D1LinearGradientBrush> {
+        let stop = |position: f32, k: f32| D2D1_GRADIENT_STOP { position, color: d2c(c.alpha(k)) };
+        let stops = [stop(0.0, 1.0), stop(0.25, 0.844), stop(0.5, 0.5), stop(0.75, 0.156), stop(1.0, 0.0)];
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(from, 0.0), endPoint: v2(to, 0.0) };
+        self.stops_brush(&props, &stops)
+    }
+
+    /// A layer inside `r`, as see-through as `brush` is.
+    fn push_brush_layer(&self, brush: ID2D1LinearGradientBrush, r: Rect) {
+        unsafe {
             let params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: rf(r),
                 geometricMask: ManuallyDrop::new(None),
@@ -1093,7 +1189,6 @@ impl<'a> Painter<'a> {
             self.dc.PushLayer(&params, None::<&ID2D1Layer>);
             let _ = ManuallyDrop::into_inner(params.opacityBrush);
         }
-        true
     }
 
     pub fn pop_round_clip(&self) {
@@ -1573,12 +1668,13 @@ impl<'a> Painter<'a> {
         let frame = self.res.frame;
         if let Some(e) = self.res.layouts.get_mut(&key) {
             e.3 = frame;
-            return Some(TextLayout { layout: e.0.clone(), width: e.1, height: e.2 });
+            return Some(TextLayout { layout: e.0.clone(), width: e.1, height: e.2, fade: e.4 });
         }
         let fmt = self.res.format(gfx, style.font, style.size, style.weight)?;
+        let (form, dots) = (fmt.format.clone(), fmt.ellipsis.clone());
         let text = utf16(s);
         unsafe {
-            let layout = gfx.dwrite.CreateTextLayout(&text, &fmt.format, max_w.max(1.0), max_h.max(1.0)).ok()?;
+            let layout = gfx.dwrite.CreateTextLayout(&text, &form, max_w.max(1.0), max_h.max(1.0)).ok()?;
             let _ = layout.SetTextAlignment(match style.align {
                 Align::Start => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1591,14 +1687,6 @@ impl<'a> Painter<'a> {
             });
             if !style.wrap {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                if let Some(e) = &fmt.ellipsis {
-                    let t = DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        delimiter: 0,
-                        delimiterCount: 0,
-                    };
-                    let _ = layout.SetTrimming(&t, e);
-                }
             } else {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             }
@@ -1609,6 +1697,25 @@ impl<'a> Painter<'a> {
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             let _ = layout.GetMetrics(&mut m);
+            // p614: a line that does not fit starts where its box starts and fades out at its end (it ended in three dots)
+            let mut fade = None;
+            if !style.wrap && m.width > max_w {
+                if style.font != Font::Icons && !right_to_left(s) {
+                    fade = end_fade(m.width, max_w, style.size, has_pictures(s));
+                    if fade.is_some() {
+                        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        m.widthIncludingTrailingWhitespace = max_w;
+                    }
+                } else if let Some(e) = &dots {
+                    let t = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let _ = layout.SetTrimming(&t, e);
+                    let _ = layout.GetMetrics(&mut m);
+                }
+            }
             let (width, height) = (m.widthIncludingTrailingWhitespace, m.height);
             // animations produce a new box every frame: keep the cache from growing without bound
             if self.res.layouts.len() >= 300 {
@@ -1617,16 +1724,91 @@ impl<'a> Painter<'a> {
                     self.res.layouts.clear();
                 }
             }
-            self.res.layouts.insert(key, (layout.clone(), width, height, frame));
-            Some(TextLayout { layout, width, height })
+            self.res.layouts.insert(key, (layout.clone(), width, height, frame, fade));
+            Some(TextLayout { layout, width, height, fade })
         }
     }
 
     pub fn draw_layout(&self, l: &TextLayout, x: f32, y: f32, c: Color) {
+        if l.fade.is_some_and(|f| self.draw_faded(l, x, y, c, f)) {
+            return;
+        }
         unsafe { self.dc.DrawTextLayout(v2(x, y), &l.layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
 
-    /// Draw text inside `r` (single line with ellipsis unless style.wrap).
+    /// p614: laid-out text fading out at its end. False (nothing drawn) when it cannot be made.
+    fn draw_faded(&self, l: &TextLayout, x: f32, y: f32, c: Color, f: EndFade) -> bool {
+        if f.pictures {
+            if !self.push_end_layer(l, x, y, f) {
+                return false;
+            }
+            unsafe {
+                self.dc.DrawTextLayout(v2(x, y), &l.layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                self.dc.PopLayer();
+            }
+            return true;
+        }
+        let Some(b) = self.end_brush(x + f.from, x + f.to, c.alpha(self.alpha)) else { return false };
+        unsafe { self.dc.DrawTextLayout(v2(x, y), &l.layout, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+        true
+    }
+
+    /// p614: a layer over a line of text that fades out as the line's end does (`PopLayer` ends it).
+    fn push_end_layer(&self, l: &TextLayout, x: f32, y: f32, f: EndFade) -> bool {
+        let Some(b) = self.end_brush(x + f.from, x + f.to, Color::black(1.0)) else { return false };
+        let tall = l.height.max(unsafe { l.layout.GetMaxHeight() }.min(2000.0));
+        self.push_brush_layer(b, Rect::new(x - 8.0, y - 8.0, f.to + 8.0, tall + 16.0));
+        true
+    }
+
+    /// p614: text on several lines in `r`, from its top: as many whole lines as there is room for, and when there is more of
+    /// it, the last one fades out at its end (it was cut off, now and then through the middle of a line).
+    pub fn text_fit(&mut self, s: &str, r: Rect, style: &TextStyle) {
+        if s.is_empty() || style.color.a * self.alpha <= 0.001 || r.w < 1.0 {
+            return;
+        }
+        let st = TextStyle { wrap: true, valign: Align::Start, ..*style };
+        let Some(l) = self.layout(s, &st, r.w, 100_000.0) else { return };
+        if l.height <= r.h + 1.0 {
+            self.draw_layout(&l, r.x, r.y, st.color);
+            return;
+        }
+        // (the last line there is whole room for: its top, its height and where it ends)
+        let line = |y: f32| {
+            let (mut after, mut inside) = (BOOL(0), BOOL(0));
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            unsafe { l.layout.HitTestPoint(r.w + 1000.0, y, &mut after, &mut inside, &mut m) }.ok()?;
+            Some((m.top, m.height, m.left + m.width))
+        };
+        let Some(mut last) = line(r.h - 0.5) else { return };
+        // (a line whose tails only just reach past the box is whole enough)
+        let fits = |l: &(f32, f32, f32)| l.0 + l.1 <= r.h + 0.2 * l.1;
+        if !fits(&last) && last.0 > 0.5 {
+            let Some(up) = line(last.0 - 0.5) else { return };
+            last = up;
+        }
+        if !fits(&last) {
+            return;
+        }
+        if last.0 + last.1 >= l.height - 0.5 {
+            self.draw_layout(&l, r.x, r.y, st.color);
+            return;
+        }
+        let (top, tall, end) = (last.0, last.1, last.2.clamp(1.0, r.w));
+        if top > 0.5 {
+            self.push_clip(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, top + 2.0));
+            self.draw_layout(&l, r.x, r.y, st.color);
+            self.pop_clip();
+        }
+        self.push_clip(Rect::new(r.x - 2.0, r.y + top, r.w + 4.0, tall));
+        let f = EndFade { from: end - (3.2 * st.size).min(end * 0.6), to: end, pictures: has_pictures(s) };
+        if !self.draw_faded(&l, r.x, r.y, st.color, f) {
+            self.draw_layout(&l, r.x, r.y, st.color);
+        }
+        self.pop_clip();
+    }
+
+    /// Draw text inside `r` (single line, fading out at its end when it is too long, unless style.wrap).
     pub fn text(&mut self, s: &str, r: Rect, style: &TextStyle) {
         if s.is_empty() || style.color.a * self.alpha <= 0.001 {
             return;
@@ -1707,7 +1889,11 @@ impl<'a> Painter<'a> {
                 return;
             };
             let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
+            let cut = l.fade.is_some_and(|f| self.push_end_layer(&l, r.x, r.y, f));
             self.dc.DrawTextLayout(v2(r.x, r.y), &l.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if cut {
+                self.dc.PopLayer();
+            }
         }
     }
 
@@ -2261,6 +2447,27 @@ thread_local! {
 }
 
 thread_local! {
+    /// p614: rims with a dark line down their sides, whatever the light does: on only while the Control Center, the menu
+    /// bar's lists and its widgets draw (0 off, 1 with the light, 2 that line alone).
+    static SIDE_RIMS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// p614: `f`, with that dark line down the sides of every rim drawn in it.
+pub fn dark_sides<T>(f: impl FnOnce() -> T) -> T {
+    with_sides(1, f)
+}
+
+fn with_sides<T>(mode: u8, f: impl FnOnce() -> T) -> T {
+    let was = SIDE_RIMS.with(|c| c.replace(mode));
+    let out = f();
+    SIDE_RIMS.with(|c| c.set(was));
+    out
+}
+
+/// p614: how dark that line is on dark glass and on light glass (0 - 1, before the rim's own strength).
+const SIDE_DARK: (f32, f32) = (0.55, 0.33);
+
+thread_local! {
     /// p583: rims drawn as 582 drew them (as Apple's icons are lit): on only while the Siri window's chat cards draw.
     static ICON_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2365,6 +2572,14 @@ impl<'a> Painter<'a> {
         PALE_RIMS.with(|c| c.set(false));
     }
 
+    /// p614: only the dark line down the sides of a rounded shape (see `dark_sides`), for the looks whose rim is drawn another
+    /// way. Nothing unless `dark_sides` is on.
+    pub fn side_lines(&self, r: Rect, radius: f32, k: f32) {
+        if SIDE_RIMS.with(|c| c.get()) == 1 {
+            with_sides(2, || self.glass_rim(r, radius, k, (0.0, -1.0)));
+        }
+    }
+
     /// Apple's Liquid Glass rim on a rounded shape (`r`, `radius`; smooth corners when `smooth` is on), as measured from
     /// Apple's Control Center: a line of light about one px wide at the edge, bright where it faces the light and on
     /// the far side, mostly added to what is behind so it takes on its colour; a soft glow inside it, strongest on the
@@ -2378,7 +2593,9 @@ impl<'a> Painter<'a> {
         }
         // (Settings -> "Glass: rim glow": the glow into the glass, lit as the rim)
         let lp = (r.cx() + dir.0 * 10_000.0, r.cy() + dir.1 * 10_000.0);
-        raw(|| self.rim_glow(r, radius, &GLOW_LIGHT, true, Some(lp), k.clamp(0.5, 1.0)));
+        if SIDE_RIMS.with(|c| c.get()) != 2 {
+            raw(|| self.rim_glow(r, radius, &GLOW_LIGHT, true, Some(lp), k.clamp(0.5, 1.0)));
+        }
         // (the light turns smoothly as it follows the pointer: between two of the kept directions both are drawn, each by its
         // share. It went round in 32 steps, and a straight edge lost half its light from one step to the next. At rest the light
         // stands exactly on a direction: one is drawn)
@@ -2443,7 +2660,8 @@ impl<'a> Painter<'a> {
                 + if full { 1 << 20 } else { 0 }
                 + if round { 1 << 21 } else { 0 }
                 + if icon { 1 << 22 } else { 0 }
-                + if PALE_RIMS.with(|c| c.get()) { 1 << 27 } else { 0 },
+                + if PALE_RIMS.with(|c| c.get()) { 1 << 27 } else { 0 }
+                + ((SIDE_RIMS.with(|c| c.get()) as u32) << 28),
         );
         // p593: the rim lies exactly on the glass's edge wherever that falls: each corner's picture is worked out for
         // where its two edges fall between device pixels (to a quarter px) and drawn on whole pixels, crisp, never
@@ -2603,9 +2821,9 @@ impl<'a> Painter<'a> {
                         self.dc.SetTransform(t);
                         self.push_layer(g, *b);
                     }
-                    ClipRec::Fade(r, top, bot, t) => {
+                    ClipRec::Fade(r, top, bot, sideways, t) => {
                         self.dc.SetTransform(t);
-                        if !self.fade_layer(*r, *top, *bot) {
+                        if !self.fade_layer(*r, *top, *bot, *sideways) {
                             // (something has to be there to pop: a plain edge)
                             if let Some(g) = self.path(|b| b.rounded_rect(*r, 0.0, true)) {
                                 self.push_layer(&g, rf(*r));
@@ -4531,6 +4749,7 @@ pub(crate) fn bevel_pixels(
 ) -> (usize, usize, usize, Vec<u32>) {
     // (p606: light glass, as a light alert's card)
     let pale = PALE_RIMS.with(|c| c.get());
+    let sides = SIDE_RIMS.with(|c| c.get());
     // -- the corner's outline, as smooth_rounded_rect draws it, in the corner's own frame: the corner at (0, 0), the
     // top edge along +x and the left edge along +y; the glass is at +x, +y
     let s = sm.clamp(0.0, 1.0);
@@ -4711,6 +4930,17 @@ pub(crate) fn bevel_pixels(
             } else {
                 // (p611: no black down the sides any more, on any glass: the same line of light goes on there, faint)
                 (tail * (0.02 * fs + 0.05 * bs), 0.235 * fs + 0.125 * bs + 0.060 * side, 0.0)
+            };
+            // p614: the Control Center, the menu bar's lists and widgets: a dark line down the sides again, and always there. It goes by
+            // which way the edge faces, not by where the light stands: the light follows the pointer, and wherever the pointer
+            // was beside a tall list it wiped the line off that side
+            let (glow, line_k, shade_k) = if sides > 0 {
+                let flat = ease((ny.abs() - 0.30) / 0.62);
+                let dark = if pale { SIDE_DARK.1 } else { SIDE_DARK.0 };
+                let light = if sides == 2 { 0.0 } else { flat };
+                (glow * light, line_k * light, shade_k * light + dark * (1.0 - flat))
+            } else {
+                (glow, line_k, shade_k)
             };
             let lit = line * line_k + glow;
             let shade = (line * shade_k).min(1.0);
@@ -4992,4 +5222,61 @@ pub(crate) fn bevel_pixels_icon(
         }
     }
     (n, cpx, o, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_words_with_no_room_fade_out() {
+        // (they fit, or miss by less than a pixel: nothing fades)
+        assert!(end_fade(80.0, 100.0, 13.0, false).is_none());
+        assert!(end_fade(100.5, 100.0, 13.0, false).is_none());
+        for (need, room, size) in
+            [(101.0, 100.0, 13.0), (300.0, 100.0, 13.0), (300.0, 12.0, 13.0), (900.0, 400.0, 34.0)]
+        {
+            let f = end_fade(need, room, size, false).unwrap();
+            assert_eq!(f.to, room, "gone exactly at the end of its room");
+            // (and never more than its last letters, nor most of a small box)
+            assert!(f.from >= room * 0.39 && f.to - f.from <= size * 1.81 && f.from < f.to, "{need} in {room}");
+        }
+        // (one that hardly misses loses less than one far too long)
+        let len = |need| end_fade(need, 100.0, 13.0, false).map(|f| f.to - f.from).unwrap();
+        assert!(len(102.0) < len(200.0));
+    }
+
+    #[test]
+    fn a_list_fades_only_where_there_is_more_of_it() {
+        assert_eq!(scroll_fades(200.0, 0.0, 0.0), (0.0, 0.0));
+        assert_eq!(scroll_fades(200.0, 0.0, 500.0), (0.0, 22.0));
+        assert_eq!(scroll_fades(200.0, 500.0, 0.0), (22.0, 0.0));
+        // (as much as is hidden while it starts to move, so nothing jumps; pulled past its ends, nothing)
+        assert_eq!(scroll_fades(200.0, 3.0, 497.0), (3.0, 22.0));
+        assert_eq!(scroll_fades(200.0, -8.0, 508.0), (0.0, 22.0));
+        assert_eq!(scroll_fades(40.0, 90.0, 90.0), (12.0, 12.0));
+    }
+
+    /// How black the line down the left and the right side is, half-way down, with the light over there.
+    fn sides_of(lx: f32, ly: f32) -> [f32; 2] {
+        let (n, mid, o, px) = bevel_pixels(18.0, 18.0, 0.0, 6.0, 1.0, lx, ly, false, 0.0, 0.0);
+        let black = |x: usize| {
+            let c = px[mid * n + x];
+            // (black: covers what is behind, and adds no light)
+            ((c >> 24) as f32 - (c & 0xFF) as f32) / 255.0
+        };
+        [black(o), black(n - 1 - o)]
+    }
+
+    #[test]
+    fn the_dark_side_lines_stay_wherever_the_light_is() {
+        for deg in (0..360).step_by(15) {
+            let (y, x) = (deg as f32).to_radians().sin_cos();
+            for (side, v) in dark_sides(|| sides_of(x, y)).into_iter().enumerate() {
+                assert!((v - SIDE_DARK.0).abs() < 0.02, "light at {deg} degrees, side {side}: {v}");
+            }
+            // (everywhere else the glass is as it was: no dark line)
+            assert!(sides_of(x, y).iter().all(|v| *v < 0.02), "{deg}");
+        }
+    }
 }
