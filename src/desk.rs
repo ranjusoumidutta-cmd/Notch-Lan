@@ -1500,7 +1500,8 @@ impl Wd {
                 }
                 if clear {
                     // p607: the whole card is a touch darker instead, evenly, so white words read on any wallpaper
-                    p.fill_rounded(r.inset(1.0), corner, Color::black(CARD_DIM));
+                    // (p608: only over a bright wallpaper; it was the same grey on every one)
+                    p.fill_rounded(r.inset(1.0), corner, Color::black(CARD_DIM * light.unwrap_or(0.0)));
                     crate::menubar::with_light(light, || crate::menubar::glass_skin(&p, r.inset(1.0), corner));
                 } else {
                     match blur.as_ref() {

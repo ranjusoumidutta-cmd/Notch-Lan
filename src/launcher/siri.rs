@@ -51,12 +51,13 @@ const T_BIN: usize = 9;
 const QUICK: u32 = 15;
 const EASY: u32 = 33;
 /// How long the window takes to grow out of the card, and to fade as it closes.
-const GROW_S: f32 = 0.42;
+const GROW_S: f32 = 0.50;
 const SHUT_S: f32 = 0.15;
 /// The window, in dips.
 const WIN_W: f32 = 560.0;
 const WIN_H: f32 = 720.0;
-const RADIUS: f32 = 38.0;
+// (p608: 38 before)
+const RADIUS: f32 = 26.0;
 const HEAD: f32 = 58.0;
 /// The box while it holds one line, and the room round it.
 const BOX_H: f32 = 52.0;
@@ -2414,14 +2415,16 @@ impl Win {
             c.set(Some(at));
             at.elapsed().as_secs_f32()
         });
-        // iOS 27: the window grows out of the launcher's card, with a small jelly settle at the end
+        // iOS 27: the window grows out of the launcher's card
         let gt = match self.from {
             Some(_) => (self.grow_at.elapsed().as_secs_f32() / GROW_S).min(1.0),
             None => 1.0,
         };
         let body = match self.from {
             Some(f) if gt < 1.0 => {
-                let j = 1.0 - (-5.0 * gt).exp() * (1.5 * std::f32::consts::PI * gt).cos();
+                // p608: one glide that slows to its place (it swung past and came back)
+                let q = 7.6 * gt;
+                let j = (1.0 - (1.0 + q) * (-q).exp()) / 0.9957;
                 let l = |a: f32, b: f32| a + (b - a) * j;
                 let (x0, y0) = (l(f.x, 0.0).max(0.0), l(f.y, 0.0).max(0.0));
                 let (x1, y1) = (l(f.right(), w).min(w), l(f.bottom(), h).min(h));
@@ -2434,28 +2437,15 @@ impl Win {
         // behind it; its round buttons bend the window's own picture (see `glass_btn`)
         S_LENS.with(|l| l.borrow_mut().clear());
         let _ = s_lens_step(false);
-        // p588: the side list floats on its own glass, as Apple's Siri app: Windows' own blur of what is behind the
-        // window, very softly tinted (plain blur: no bend, so nothing is filmed and nothing is redrawn for it)
+        // p608: the side list is solid, as the window: no blur of what is behind the window
         let pan = Rect::new(lay - side_w + 8.0, body.y + 8.0, (side_w - 12.0).max(1.0), (body.h - 16.0).max(1.0));
         let pan_r = (body_r - 8.0).max(12.0);
-        let side_glass = self.split && open_k > 0.001 && gt >= 1.0;
         // (closing: all of it fades)
         let fade = self.shut.map_or(1.0, |t| 1.0 - side_ease(t.elapsed().as_secs_f32() / SHUT_S));
-        self.host.set_glass_bend(0.0);
-        // (p589: frostier, as Apple's sidebar: Windows' blur blurred more on top)
-        self.host.set_glass_heavy(16.0 * sc);
-        self.host.set_glass_styles(&[0]);
-        if side_glass {
-            self.host.set_glass(&[(
-                Rect::new(pan.x * sc, pan.y * sc, pan.w * sc, pan.h * sc),
-                pan_r * sc,
-                open_k * fade,
-            )]);
-        } else {
-            self.host.set_glass(&[]);
-        }
+        self.host.set_glass(&[]);
         // the contents come in once the glass has mostly grown
-        let ca = ((gt - 0.35) / 0.5).clamp(0.0, 1.0);
+        // (p608: over more of the way, so they arrive with the window and not after it)
+        let ca = ((gt - 0.20) / 0.70).clamp(0.0, 1.0);
         let ca = ca * ca * (3.0 - 2.0 * ca);
         let mut hot = Hot::default();
         let shown = self.shown();
@@ -2553,10 +2543,6 @@ impl Win {
                 for (hr, hrad) in &holes {
                     b.smooth_rounded_rect_ccw(*hr, *hrad);
                 }
-                // p588: the side list's glass shows through
-                if side_glass {
-                    b.rounded_rect(pan, pan_r, false);
-                }
             }) {
                 // p565: solid, as Windows' apps are set (dark grey, or white), and a hairline edge
                 let solid = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(DB, DB, DB, 1.0) };
@@ -2580,21 +2566,18 @@ impl Win {
             if coming.is_none() {
                 self.reveal = None;
             }
-            // p588: the side list: a floating panel of soft glass (Apple's Siri app), a faint tint and a fine edge over
-            // the blur; while the window grows it is a plain panel
+            // the side list: a panel of its own
             if self.split && open_k > 0.001 {
                 p.push_clip(body);
                 let rc = p.push_round_clip(body, body_r);
                 let base = p.alpha;
                 p.alpha = base * open_k;
-                let tint = match (light, side_glass) {
-                    (true, true) => Color::rgba(0.97, 0.97, 0.98, 0.62),
-                    (true, false) => Color::rgba(0.95, 0.95, 0.96, 1.0),
-                    (false, true) => Color::rgba(0.13, 0.13, 0.15, 0.58),
-                    (false, false) => Color::rgba(0.15, 0.15, 0.17, 1.0),
-                };
+                let tint = if light { Color::rgba(0.95, 0.95, 0.96, 1.0) } else { Color::rgba(0.15, 0.15, 0.17, 1.0) };
+                crate::gfx::set_grey_flip(false);
                 p.fill_rounded(pan, pan_r, tint);
-                // p602: no rim round the side list
+                crate::gfx::set_grey_flip(light);
+                // p608: the chat history has the rim again
+                chat_rim(&p, pan, pan_r);
                 p.alpha = base;
                 // (p563: the edge can be dragged: a line shows while the pointer is on it)
                 if body.right() > lay && lay > 1.0 && (self.side_drag || self.div_hot) {
@@ -2724,7 +2707,10 @@ impl Win {
                                 if rk > 0.001 {
                                     p.fill_rounded(r, 26.0, Color::white(0.04 * rk));
                                 }
-                                // p602: no rim (the open chat keeps its blue outline)
+                                // p608: the rim again (the open chat has its blue outline)
+                                if !open {
+                                    chat_rim(&p, r, 26.0);
+                                }
                                 if open {
                                     p.stroke_rounded(r.inset(1.0), 25.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
                                 }
@@ -2824,7 +2810,8 @@ impl Win {
                         let full = nb.x - 10.0 - (sb.right() + 10.0);
                         let fr = Rect::new(sb.right() + 10.0, sb.y, full * (0.55 + 0.45 * super::glide(sk)), 48.0);
                         p.fill_rounded(fr, 24.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
-                        // p602: the chats' search bar has no rim
+                        // p608: the chats' search bar has the rim again
+                        chat_rim(&p, fr, 24.0);
                         let ir = Rect::new(fr.x + 18.0, fr.y, fr.w - 36.0, fr.h);
                         let st = TextStyle::new(15.0, Color::white(0.96));
                         let one = p.measure("Ag", &st).1;
@@ -3323,6 +3310,8 @@ impl Win {
                     let bw = (rest_w + (open_w - rest_w) * sp).max(60.0);
                     let sb = Rect::new(w - 16.0 - bw, 30.0 - 17.0, bw, 34.0);
                     glass_bar(&mut p, sb, 17.0);
+                    // p608: the chat search has the rim, as Apple's search fields
+                    chat_rim(&p, sb, 17.0);
                     let hk = shov(&p, sb).max(sk);
                     if hk > 0.001 {
                         p.fill_rounded(sb, 17.0, Color::white(0.05 * hk));
@@ -3528,6 +3517,8 @@ fn side_panel(
                 } else if sel {
                     // (fainter behind other windows)
                     p.fill_rounded(strip, 11.0, Color::white(0.08 + 0.06 * look.front + 0.03 * hk));
+                    // p608: (the open chat's strip: the rim)
+                    chat_rim(p, strip, 11.0);
                 } else if hk > 0.001 {
                     p.fill_rounded(strip, 11.0, Color::white(0.06 * hk));
                 }
@@ -3707,9 +3698,12 @@ fn side_cards(
         let shrink = p.push_scale(1.0 - 0.18 * dk, r.cx(), r.cy());
         // p567: a little lighter while the pointer is on it
         p.fill_rounded(r, 22.0, Color::white(0.075 + 0.04 * shov(p, r)));
-        // p602: the chat cards have no rim
         if picked == Some(c.id) {
             p.fill_rounded(r, 22.0, doc::BLUE.alpha(0.30));
+        }
+        // p608: the chat cards have the rim again (the open one has its blue outline)
+        if c.id != open_id {
+            chat_rim(p, r, 22.0);
         }
         if c.id == open_id {
             p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 0.45 + 0.55 * look.front));
@@ -3985,6 +3979,19 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
     crate::gfx::set_grey_flip(false);
     p.fill_rounded(r, rad, if light { Color::black(0.03) } else { Color::white(0.075) });
     // p602: no rim round the box
+    crate::gfx::set_grey_flip(light);
+}
+
+/// p608: the app's rim (the Control Center's) round Siri's chats and their search: softer in a light window, whose white
+/// cards would get a hard black line down their sides.
+fn chat_rim(p: &Painter, r: Rect, rad: f32) {
+    let light = crate::gfx::grey_flip();
+    crate::gfx::set_grey_flip(false);
+    if light {
+        p.pale_rim(r, rad);
+    } else {
+        crate::menubar::cc_rim(p, r, rad);
+    }
     crate::gfx::set_grey_flip(light);
 }
 

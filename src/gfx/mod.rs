@@ -4594,6 +4594,8 @@ pub(crate) fn bevel_pixels(
             // p607: thinner, and the dark line down the sides exactly as wide as the light one along the top and the
             // bottom, with the same soft fall inside it; the two touch at the edge, so nothing shows between them
             let w = if full { 0.8 * px1 } else { 0.7 * px1 };
+            // p608: that dark line was as wide as the light one alone, and beside the light and dark pair along the top it
+            // was hardly seen: down the sides it now fills the light line's place too
             let (mut line, mut dark) = (0.0f32, 0.0f32);
             if sd < w + 1.5 {
                 for sy in 0..8 {
@@ -4637,9 +4639,12 @@ pub(crate) fn bevel_pixels(
                 )
             };
             // (the dark line's soft fall into the glass, down the sides)
-            let fall = 0.10 * (1.0 - fs.max(bs)) * near(0.8);
+            let side = 1.0 - fs.max(bs);
+            let past = (sd - w * 1.5).max(0.0);
+            let fall = 0.12 * side * (-(past / (0.8 * px1)).powi(2)).exp() * cov;
             let lit = line * line_k + glow;
-            let shade = dark * shade_k + fall * (1.0 - dark);
+            let shade = (dark * shade_k + line * side * shade_k * 0.80).min(1.0);
+            let shade = shade + fall * (1.0 - shade);
             // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it
             let aw = lit.clamp(0.0, 1.0);
             let at = (aw * 0.38).clamp(0.0, 1.0);

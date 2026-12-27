@@ -658,6 +658,9 @@ pub fn set_results_blur(v: f32) {
 fn results_blur(style: u8) -> f32 {
     if style & 0x30 != 0 {
         f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed))
+    } else if style & 15 == 9 {
+        // p608: a menu blurs what is behind it more, instead of darkening it, so nothing there can be read through it
+        1.8
     } else {
         1.0
     }
@@ -722,7 +725,8 @@ fn mat_factor(op: f32) -> f32 {
 /// The colour matrix after the blur: colours `s` times as saturated, then tinted (Apple's tinted glass: the tint takes its
 /// brightness from what is behind the glass, so it stays alive), as Direct2D wants it (20 numbers, as bytes).
 /// The clear look's frost at its fullest (where the screen behind is busy), and how softly it fades (small pixels).
-const FROST: f32 = 0.085;
+// (p608: 0.085 before; less white over what is behind, so its colour comes through)
+const FROST: f32 = 0.05;
 const FROST_SOFT: f32 = 8.0;
 /// How much detail is only grain (a plain wallpaper's, a video's): below it, no frost at all.
 const FROST_FLOOR: f32 = 0.10;
@@ -732,7 +736,8 @@ const FROST_FLOOR: f32 = 0.10;
 /// more than 3 to 1; small words get the rest from the soft shade behind them, `Painter::shade`, and menus from their own
 /// dark). Dark and middling pictures behind keep their life: nothing is laid over them.
 const TONE_START: f32 = 0.25;
-const TONE_WHITE: f32 = 0.63;
+// (p608: 0.63 before, under a black coat of 17 %: the same brightness on a white page, without the grey elsewhere)
+const TONE_WHITE: f32 = 0.55;
 
 /// Whether bright light behind a piece is rolled off: the glass that carries words and symbols of its own (the Control
 /// Center, menus, the dock, the widgets, the pop-ups). The launcher darkens itself over a light screen already; the orbs'

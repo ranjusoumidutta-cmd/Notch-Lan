@@ -85,7 +85,8 @@ thread_local! {
 }
 
 /// How tall the wave is, and how fast it rolls (radians a second): quiet, and at full voice.
-const AMP: (f32, f32) = (0.150, 0.480);
+/// (p608: 0.150 and 0.480 before: a thinner line in the pauses, a taller wave on a word)
+const AMP: (f32, f32) = (0.100, 0.520);
 const SPEED: (f32, f32) = (2.8, 14.0);
 /// How far the last ribbon trails the first: at rest, and more with every step of speed.
 const TRAIL: (f32, f32) = (0.050, 0.034);
@@ -105,7 +106,7 @@ pub(super) fn motion(t: f32, level: f32) -> Motion {
         let mut left = if st.last_t < 0.0 { 0.0 } else { (t - st.last_t).clamp(0.0, 0.1) };
         st.last_t = t;
         let x = level / 1.6;
-        let want = ss(0.10, 0.80, x);
+        let want = ss(0.18, 1.00, x);
         while left > 0.0 {
             let h = left.min(1.0 / 120.0);
             left -= h;
@@ -136,9 +137,9 @@ pub(super) fn motion(t: f32, level: f32) -> Motion {
                 st.since = 0.0;
                 st.force = ss(0.45, 0.95, x);
             }
-            to(&mut st.peak, if st.since < 0.13 { st.force } else { 0.0 }, 24.0, 10.0);
-            let blast = 0.92 * st.peak;
-            let full = 0.30 * st.peak * (1.0 - 0.72 * blast);
+            to(&mut st.peak, if st.since < 0.20 { st.force } else { 0.0 }, 24.0, 10.0);
+            let blast = 1.35 * st.peak;
+            let full = 0.55 * st.peak * (1.0 - 0.72 * blast);
             for (c, f) in st.flood.iter_mut().enumerate() {
                 let after = (c + 3 - st.lead) % 3;
                 // (the leader also goes a little further than there is room for, so its colour stands alone out there)
@@ -148,7 +149,7 @@ pub(super) fn motion(t: f32, level: f32) -> Motion {
             // a loud word bursts: every colour takes a part of the ball for itself, above the wave or below it, and they
             // trade places about ten times a second for as long as it is loud
             st.beat = (st.beat + h * (6.0 + 6.5 * blast)) % PARTS.len() as f32;
-            to(&mut st.split, 0.55 * st.peak, 30.0, 14.0);
+            to(&mut st.split, 0.95 * st.peak, 30.0, 14.0);
             // (the light pushes out of one spot along the middle, lets go, and the next push comes from another: it sinks
             // back first and moves while it is thin, so it never slides; the colours follow each other out)
             st.spot = (st.spot + h * (6.0 + 6.5 * blast) * 0.26) % SPOTS.len() as f32;
@@ -374,7 +375,7 @@ pub(super) fn pixels(px: &mut [u32], n: usize, ext: f32, m: &Motion, s: f32) {
             for (j, v) in places.iter_mut().enumerate() {
                 let all = (was[0][i][j] + was[1][i][j] + was[2][i][j]) / 3.0;
                 // (and it swells in the middle: toward the ball's sides the light stays the wave's thin line)
-                *v = (0.72 * all + 0.28 * was[c][i][j]) * if j == 1 { 1.0 } else { 0.45 };
+                *v = (0.80 * all + 0.20 * was[c][i][j]) * if j == 1 { 1.0 } else { 0.45 };
             }
         }
     }

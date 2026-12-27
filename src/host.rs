@@ -69,8 +69,6 @@ pub struct Host {
     lens_amt: f32,
     /// How much this window's pieces of glass bend at their edges (None: the setting for all of them).
     piece_amt: Option<f32>,
-    /// p589: how much more this window's glass is blurred than Windows' own blur (0: not).
-    heavy: f32,
     /// How each piece of glass bends (by its place in the list; 0 = the usual way).
     styles: Vec<u8>,
     lens_failed: bool,
@@ -386,7 +384,6 @@ impl Host {
                 lens_last2: [f32::NAN; 6],
                 lens_amt: 0.0,
                 piece_amt: None,
-                heavy: 0.0,
                 styles: Vec::new(),
                 lens_failed: false,
                 _content: content,
@@ -878,11 +875,7 @@ impl Host {
         let c = &self.compositor;
         let sprite = c.CreateSpriteVisual()?;
         let hb = c.CreateHostBackdropBrush()?;
-        // p589: this window's glass frostier (see `set_glass_heavy`), else Windows' own blur
-        match (self.heavy > 0.0).then(|| glassfx::blur_brush(c, &hb, self.heavy).ok()).flatten() {
-            Some(b) => self.skins.dress(&sprite, &b.cast()?)?,
-            None => self.skins.dress(&sprite, &hb.cast()?)?,
-        }
+        self.skins.dress(&sprite, &hb.cast()?)?;
         sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let geom = RClip::attach(c, &sprite)?;
         sprite.SetIsVisible(false)?;
@@ -1180,7 +1173,8 @@ mod glassfx {
         }
     }
 
-    /// p589: a brush that shows `host` (the live blur) blurred `sigma` more.
+    /// p589: a brush that shows `host` (the live blur) blurred `sigma` more (p608: nothing uses it now).
+    #[allow(dead_code)]
     pub fn blur_brush(c: &Compositor, host: &CompositionBackdropBrush, sigma: f32) -> Result<CompositionEffectBrush> {
         let name = HSTRING::from("backdrop");
         let source: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&name)?.cast()?;
@@ -1666,25 +1660,6 @@ impl Host {
     /// This window's own edge bend (0 - 1) instead of the setting for all (the dock's switch).
     pub fn set_glass_bend(&mut self, amount: f32) {
         self.piece_amt = Some(amount.clamp(0.0, 1.0));
-    }
-
-    /// p589: this window's pieces of glass blurred `sigma` more than Windows' own blur (a frostier glass; 0 is
-    /// Windows' own). Set once; the pieces made from then on take it, and those there now are given it.
-    pub fn set_glass_heavy(&mut self, sigma: f32) {
-        if (sigma - self.heavy).abs() < 0.01 {
-            return;
-        }
-        self.heavy = sigma.max(0.0);
-        let c = self.compositor.clone();
-        for g in self.glass.iter_mut() {
-            let Ok(hb) = c.CreateHostBackdropBrush() else {
-                return;
-            };
-            let _ = match (self.heavy > 0.0).then(|| glassfx::blur_brush(&c, &hb, self.heavy).ok()).flatten() {
-                Some(b) => b.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
-                None => hb.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
-            };
-        }
     }
 }
 

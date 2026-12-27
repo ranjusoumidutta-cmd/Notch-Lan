@@ -157,7 +157,8 @@ const ASK_BOX_MAX: f32 = 250.0;
 const PY: f32 = (FRAME_H - PH) * 0.5;
 const PANEL_GAP: f32 = 8.0;
 /// The soft edge of the answer's wipe from the top (pixels).
-const REVEAL_EDGE: f32 = 96.0;
+// (p608: 96 before)
+const REVEAL_EDGE: f32 = 132.0;
 /// The row of chips at the top of the results (what to show).
 const CHIP_H: f32 = 38.0;
 const PANEL_R: f32 = 24.0;
@@ -2540,31 +2541,46 @@ fn wipe_px(ah: f32, t: f32) -> f32 {
     (ah + REVEAL_EDGE) * (x * x * (3.0 - 2.0 * x))
 }
 
-/// Text that is wiped in from the top: solid down to the front (`shown` pixels from the top of `r`, less the soft
-/// edge), then bands that fade out toward the front and rise a little as they settle.
+/// p608: how far in a line of an answer is whose top lies `y` below the answer's, with the front at `shown` (0 - 1, eased
+/// at both ends): (how much of it shows, how far below its place it still is, how out of focus).
+fn line_in(shown: f32, y: f32) -> (f32, f32, f32) {
+    let k = ((shown - y) / REVEAL_EDGE).clamp(0.0, 1.0);
+    let a = k * k * (3.0 - 2.0 * k);
+    (a, (1.0 - a) * 6.0, 3.6 * (1.0 - a).powf(1.4))
+}
+
+/// Text that comes in from the top, line after line: each line whole, out of a soft blur, rising the last few dips to its
+/// place as it settles (p608: it came in as fourteen thin strips, each with its own place and blur, so every line of words
+/// was cut into three or four slices that did not quite meet).
 fn draw_reveal(p: &mut Painter, text: &str, r: Rect, st: &TextStyle, shown: f32) {
-    const BANDS: usize = 14;
     let a0 = p.alpha;
-    let solid = (shown - REVEAL_EDGE).max(0.0).min(r.h);
-    if solid > 0.0 {
-        p.push_clip(Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, solid + 4.0));
+    let one = p.measure("Ag", st).1.max(8.0);
+    // (an answer's box is 4 dips taller than its lines)
+    let n = ((r.h - 4.0) / one).round().max(1.0);
+    let lh = (r.h - 4.0).max(one) / n;
+    // (the lines that are there already, in one piece)
+    let still = ((shown - REVEAL_EDGE) / lh + 1.0).floor().clamp(0.0, n);
+    if still > 0.0 {
+        let end = if still >= n { 8.0 } else { 4.0 };
+        p.push_clip(Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, still * lh + end));
         p.text(text, r, st);
         p.pop_clip();
     }
-    let bh = REVEAL_EDGE / BANDS as f32;
-    for i in 0..BANDS {
-        let top = shown - REVEAL_EDGE + i as f32 * bh;
-        let (t0, t1) = (top.max(0.0), (top + bh).min(r.h));
-        if t1 <= t0 {
+    for i in still as usize..n as usize {
+        let y = i as f32 * lh;
+        if y >= shown {
+            break;
+        }
+        let (a, dy, sigma) = line_in(shown, y);
+        if a <= 0.004 {
             continue;
         }
-        let k = 1.0 - (i as f32 + 0.5) / BANDS as f32;
-        p.alpha = a0 * k.powf(1.7);
-        let band = Rect::new(r.x - 4.0, r.y + t0, r.w + 8.0, t1 - t0);
+        p.alpha = a0 * a;
+        // (the line and what holds it move together, so no part of it is cut off)
+        let tail = if i + 1 >= n as usize { 4.0 } else { 0.0 };
+        let band = Rect::new(r.x - 4.0, r.y + y + dy, r.w + 8.0, lh + tail);
         p.push_clip(band);
-        // as in macOS 27: the words come in out of a soft blur and sharpen as they settle
-        let tr = Rect::new(r.x, r.y + (1.0 - k) * 10.0, r.w, r.h);
-        let sigma = 4.5 * (1.0 - k).powf(1.3);
+        let tr = r.translate(0.0, dy);
         if sigma > 0.35 {
             p.text_blurred_in(text, tr, st, sigma, band);
         } else {
@@ -7199,6 +7215,8 @@ pub(super) struct Spot {
     pub(super) want_siri: bool,
     /// How many letters of the answer are shown (it types itself out smoothly).
     ans_n: f32,
+    /// p608: how fast it comes in now (pixels a second).
+    ans_v: f32,
     /// How tall the newest answer is, and how long its text was (a shorter text is a new answer).
     ans_h: f32,
     ans_len: usize,
@@ -7360,6 +7378,7 @@ impl Spot {
             note: String::new(),
             want_siri: false,
             ans_n: 0.0,
+            ans_v: 0.0,
             ans_h: 0.0,
             ans_len: 0,
             all_hits: Vec::new(),
@@ -10936,15 +10955,17 @@ impl Launcher {
             // contents come up while it grows)
             let morph = s.phase == Phase::Siri && s.a_work > 0.02;
             let (sk, sd) = if morph {
-                (225.0, 24.0)
+                // p608: a glide with no swing at its end, all three of its springs in step
+                (210.0, 29.0)
             } else if slow {
-                (95.0, 13.5)
+                // (p608: no swing past its size any more, here and below)
+                (95.0, 19.0)
             } else if s.phase == Phase::Find && s.voice.is_none() {
                 // p605: the bar grows for another line, a sum or the weather while it is typed in: it glides there and
                 // stops (it swung past by a twentieth, under the words)
                 (230.0, 30.4)
             } else {
-                (230.0, 20.5)
+                (230.0, 29.0)
             };
             s.lk = logic::follow(s.lk, 1.0, dt, 14.0, 0.004);
             s.gk = if g_on { logic::follow(s.gk, 1.0, dt, 16.0, 0.004) } else { 0.0 };
@@ -11059,7 +11080,8 @@ impl Launcher {
                 },
                 0.004,
             );
-            s.a_siri = logic::follow(s.a_siri, asi, dt, if morph { 6.0 } else { fr }, 0.004);
+            // (p608: its contents come up with the card, not after it)
+            s.a_siri = logic::follow(s.a_siri, asi, dt, if morph { 7.5 } else { fr }, 0.004);
         }
         // the swell of light goes slowly round the dots (once every 2.4 seconds or so)
         s.spin = (s.spin + dt * 0.42).fract();
@@ -11070,6 +11092,9 @@ impl Launcher {
         if len < s.ans_len {
             s.ans_n = 0.0;
         }
+        if s.ans_n <= 0.0 {
+            s.ans_v = 0.0;
+        }
         s.ans_len = len;
         if s.phase == Phase::Siri && len == 0 {
             // (nothing to show yet: the wipe starts with the first words, not while it thinks)
@@ -11077,8 +11102,15 @@ impl Launcher {
         } else if s.phase == Phase::Siri && snap {
             s.ans_n = 1.0e6;
         } else if s.phase == Phase::Siri {
-            let speed = (150.0f32).max((s.ans_h - s.ans_n) * 0.8);
-            s.ans_n = (s.ans_n + speed * dt).min(s.ans_h + REVEAL_EDGE);
+            // p608: the words set off gently and settle gently (they began and ended at full speed, and every piece of an
+            // answer that arrived changed the speed at once)
+            let end = s.ans_h + REVEAL_EDGE;
+            let want = ((end - s.ans_n) * 1.9).clamp(26.0, 620.0);
+            s.ans_v += (want - s.ans_v) * (1.0 - (-5.5 * dt).exp());
+            s.ans_n = (s.ans_n + s.ans_v * dt).min(end);
+            if s.ans_n >= end {
+                s.ans_v = 0.0;
+            }
         } else if s.phase != Phase::Working {
             s.ans_n = 1.0e6;
         } else {
@@ -13478,8 +13510,8 @@ impl Launcher {
         let orb_raw = if self.sp.phase == Phase::Find { self.sp.mk.clamp(0.0, 1.0) } else { 0.0 };
         // (p554: a true capsule, its ends fully round, as in macOS 27)
         let card_t = ((shape.h - PH - q_extra()) / 70.0).clamp(0.0, 1.0);
-        // p591: Siri's card rounder (44 at its corners, from 34), growing with the card
-        let shape_r = (shape.h * 0.5).min(34.0 + 10.0 * card_t + (orb_d() * 0.5 + 7.0 - 34.0).max(14.0) * orb_raw);
+        // p608: Siri's card less round (28 at its corners, 44 before), easing there from the bar's own as it grows
+        let shape_r = (shape.h * 0.5).min(34.0 - 6.0 * card_t + (orb_d() * 0.5 + 7.0 - 34.0).max(14.0) * orb_raw);
         let lh = self.sp.sh.max(0.0);
         let pr = Rect::new(cx - pw() * 0.5, shape.bottom() + PANEL_GAP, pw(), lh);
         let pan_r = PANEL_R.min(lh * 0.5);

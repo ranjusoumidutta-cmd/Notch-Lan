@@ -402,12 +402,41 @@ impl Doc {
         }
     }
 
-    /// Draws the document as it comes in, as far as `shown` from its top: the same motion as `draw_reveal`'s (solid above,
-    /// then bands that fade toward the front, out of focus and a little low, and settle), for all that an answer holds.
+    /// p608: where each line of the document starts, from its top (what stands side by side counts as one line).
+    fn lines(&self) -> Vec<f32> {
+        let mut at: Vec<(f32, f32)> = Vec::new();
+        for i in &self.items {
+            let mut n = 0u32;
+            let mut m = [DWRITE_LINE_METRICS::default(); 256];
+            let ok = unsafe { i.lay.layout.GetLineMetrics(Some(&mut m), &mut n) }.is_ok();
+            let mut y = i.r.y;
+            for l in m.iter().take(if ok { n as usize } else { 0 }) {
+                at.push((y, y + l.height));
+                y += l.height;
+            }
+            if !ok || n == 0 {
+                at.push((i.r.y, i.r.bottom()));
+            }
+        }
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = vec![0.0f32];
+        let mut end = at.first().map_or(0.0, |l| l.1);
+        for (a, b) in at.into_iter().skip(1) {
+            if a >= end - 2.0 {
+                out.push(a);
+            }
+            end = end.max(b);
+        }
+        out
+    }
+
+    /// Draws the document as it comes in, as far as `shown` from its top: the same motion as `draw_reveal`'s, line after
+    /// line, for all that an answer holds.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_front(&self, p: &mut Painter, list: &ID2D1CommandList, x: f32, y: f32, w: f32, shown: f32, edge: f32) {
-        const BANDS: usize = 14;
-        let solid = (shown - edge).max(0.0).min(self.h);
+        let lines = self.lines();
+        let still = lines.iter().position(|l| *l > shown - edge).unwrap_or(lines.len());
+        let solid = lines.get(still).copied().unwrap_or(self.h);
         if solid > 0.0 {
             p.push_clip(Rect::new(x - 4.0, y - 4.0, w + 8.0, solid + 4.0));
             self.paint(p, x, y, None, 0.0, solid, None, BLUE);
@@ -415,25 +444,20 @@ impl Doc {
         }
         let at = p.placed(Rect::new(x, y, 1.0, 1.0));
         let sc = p.scale;
-        let bh = edge / BANDS as f32;
-        for i in 0..BANDS {
-            let top = shown - edge + i as f32 * bh;
-            let (t0, t1) = (top.max(0.0), (top + bh).min(self.h));
-            if t1 <= t0 {
+        for (i, t0) in lines.iter().copied().enumerate().skip(still) {
+            if t0 >= shown {
+                break;
+            }
+            let t1 = lines.get(i + 1).copied().unwrap_or(self.h);
+            let (a, dy, sigma) = super::super::line_in(shown, t0);
+            if a <= 0.004 || t1 <= t0 {
                 continue;
             }
-            let k = 1.0 - (i as f32 + 0.5) / BANDS as f32;
-            let sigma = 4.5 * (1.0 - k).powf(1.3);
-            p.push_clip(Rect::new(x - 4.0, y + t0, w + 8.0, t1 - t0));
+            p.push_clip(Rect::new(x - 4.0, y + t0 + dy, w + 8.0, t1 - t0));
             unsafe {
-                let m = Matrix3x2::translation(at.x * sc, (at.y + (1.0 - k) * 10.0) * sc);
+                let m = Matrix3x2::translation(at.x * sc, (at.y + dy) * sc);
                 p.dc.SetTransform(&m);
-                let fx = faint(
-                    p,
-                    list,
-                    if sigma > 0.35 && sigma * sc >= 0.6 { sigma * sc } else { 0.0 },
-                    p.alpha * k.powf(1.7),
-                );
+                let fx = faint(p, list, if sigma > 0.35 && sigma * sc >= 0.6 { sigma * sc } else { 0.0 }, p.alpha * a);
                 if let Ok(out) = fx {
                     let (mode, over) = (D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                     p.dc.DrawImage(&out, None, None, mode, over);

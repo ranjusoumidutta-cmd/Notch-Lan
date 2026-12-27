@@ -300,6 +300,15 @@ struct Grown {
     rad: f32,
     idx: usize,
     closing: bool,
+    /// p608: how far it had grown (0 - 1) when it began to close for good: it fades from exactly there.
+    held: f32,
+}
+
+impl Grown {
+    /// p608: it closes for good from now on, `e` of the way grown.
+    fn leave(self, e: f32) -> Self {
+        Grown { closing: true, held: if self.closing { self.held } else { e }, ..self }
+    }
 }
 
 /// p607: this frame of it: the menu's panel now and its corners, and how much of its words shows.
@@ -309,6 +318,8 @@ struct Growing {
     now: Rect,
     rad: f32,
     words: f32,
+    /// p608: how far it has grown (0 - 1).
+    e: f32,
 }
 
 thread_local! {
@@ -328,11 +339,20 @@ fn cc_full(win_w: f32) -> Rect {
 fn grown_near(r: Rect) -> f32 {
     let Some(g) = GROWING.with(|g| g.get()) else { return 1.0 };
     if r == g.from {
-        return 1.0;
+        // p608: the control itself: its symbol and words are back just before the panel is all the way in it
+        return 1.0 - ease_in(0.0, 0.40, g.e);
     }
     let dx = (r.x - g.now.right()).max(g.now.x - r.right()).max(0.0);
     let dy = (r.y - g.now.bottom()).max(g.now.y - r.bottom()).max(0.0);
-    let t = ((dx * dx + dy * dy).sqrt() / 12.0).min(1.0);
+    // (p608: it fades as the panel comes over it and is back as the panel leaves it: all there while the gap between two
+    // controls is still open, gone once the panel is a little way over it. It was gone the moment the panel touched it)
+    let gap = if dx > 0.0 || dy > 0.0 {
+        (dx * dx + dy * dy).sqrt()
+    } else {
+        let over = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
+        -over(r.x, r.right(), g.now.x, g.now.right()).min(over(r.y, r.bottom(), g.now.y, g.now.bottom()))
+    };
+    let t = ((gap + 30.0) / 36.0).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -723,25 +743,24 @@ fn glass_fill(p: &Painter, r: Rect, rad: f32) {
         let g = TINT_DARK + (0.15 - TINT_DARK) * kk;
         p.fill_rounded(r, rad, Color::rgba(g, g, g, 0.27 + (0.24 - 0.27) * kk));
     } else {
-        p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, card_a()));
-        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
-            p.fill_geometry_vgrad(
-                &g,
-                r.y,
-                r.bottom(),
-                &[(0.0, Color::white(0.05)), (0.55, Color::white(0.012)), (1.0, Color::white(0.0))],
-            );
+        // p608: no coat of its own: the glass takes its colour from what is behind it (Apple: Liquid Glass has no colour of
+        // its own). It was painted 17 % black and a little white everywhere, which turned every piece grey. Only over a
+        // bright screen a breath of dark is left, so white words still read
+        let dim = LIT_DIM * glass_light().powi(2);
+        if dim > 0.004 {
+            p.fill_rounded(r, rad, Color::black(dim));
         }
     }
 }
 
-/// A menu's light dark on its clear glass, so its words read on any screen (the same whatever is behind the Control
-/// Center).
-// p576: darker (0.10 let words and windows behind show through, as in the screenshot), as Apple's Wi-Fi menu
-const MENU_DARK: f32 = 0.34;
-/// The same over something white: with 0.34 white words on a menu over a white page came out near 3.5:1; this gives them
-/// more than the 4.5:1 small words need.
-const MENU_DARK_LIT: f32 = 0.40;
+/// p608: how much the clear glass is darkened over a white screen (over a dark or a middling one: not at all).
+const LIT_DIM: f32 = 0.10;
+
+/// p608: a menu has no dark of its own any more (it was a third black): what is behind it is only blurred more, and turned
+/// down where it is bright.
+const MENU_DARK: f32 = 0.0;
+/// The same over something white, so that white words keep more than the 4.5:1 small words need.
+const MENU_DARK_LIT: f32 = 0.18;
 
 /// A menu's dark now: more the lighter the screen is behind it.
 fn menu_dark() -> f32 {
@@ -1031,7 +1050,8 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
     let whole = crate::modules::widgets::px_snap(Rect::new(x0, CC_TOP, w, h), p.scale);
     let (panel, rad) = grow.map_or((whole, MENU_R), |g| (g.now, g.rad));
     tile(p, lay, panel, rad, false);
-    let r = Rect::new(panel.x, panel.y, w, h);
+    let (ox, oy) = page_origin(panel, whole);
+    let r = Rect::new(ox, oy, w, h);
     let whole_a = p.alpha;
     let cut = grow.is_some() && p.push_round_clip(panel, rad);
     p.alpha *= grow.map_or(1.0, |g| g.words);
@@ -3363,9 +3383,13 @@ impl MenuBar {
             GROWN.with(|g| g.set(None));
         }
         let grown = GROWN.with(|g| g.get());
-        let growing = grown.filter(|g| !g.closing);
+        // p608: closed for good, the menu keeps the shape it has and goes as one piece, its glass and its words together,
+        // easing at both ends (it jumped to its full size when it was closed on the way, its words went before its glass,
+        // and the glass was cut anew for every frame of a zoom)
+        let leaving = grown.filter(|g| g.closing).map(|g| ease_in(0.0, 1.0, e / g.held.max(0.02)));
+        let growing = grown;
         let full = cc_full(win_w);
-        let grow_e = ((e - 0.004) / 0.996).clamp(0.0, 1.0);
+        let grow_e = ((grown.filter(|g| g.closing).map_or(e, |g| g.held) - 0.004) / 0.996).clamp(0.0, 1.0);
         GROWING.with(|g| {
             g.set(growing.filter(|_| grow_e < 0.999).map(|v| {
                 let mix = |a: f32, b: f32| a + (b - a) * grow_e;
@@ -3378,12 +3402,14 @@ impl MenuBar {
                         mix(v.from.h, full.h),
                     ),
                     rad: mix(v.rad, MENU_R),
-                    words: ease_in(0.30, 0.85, grow_e),
+                    words: ease_in(0.35, 0.92, grow_e),
+                    e: grow_e,
                 }
             }))
         });
-        // (the Control Center under it goes first, and comes back last)
-        let under_a = if growing.is_some() { 1.0 - ease_in(0.0, 0.40, grow_e) } else { 0.0 };
+        // p608: the Control Center makes way as the panel grows over it, and on the way back each control is there again as
+        // soon as the panel has left it (it all came back at the very end, in one go)
+        let under_a = if growing.is_some() { 1.0 - ease_in(0.40, 0.96, grow_e) } else { 0.0 };
         // (only a Control Center button's menu morphs: everything else opens the way it always did)
         let morphing = grown.is_none()
             && matches!(self.pan, Some(Panel::Ctl(_) | Panel::Focus))
@@ -3401,7 +3427,7 @@ impl MenuBar {
             OPEN_HOLD.with(|h| h.set((self.pan, None, false)));
         }
         let hold = open_hold(self.pan, self.host.glass_waiting());
-        let fa = if growing.is_some() { 1.0 } else { fa * hold };
+        let fa = if growing.is_some() { leaving.unwrap_or(1.0) } else { fa * hold };
         let rim_a = self.rim_a * hold;
         // p561: panels open and close in one piece: while it waits its glass is drawn unseen, and its opening waits too
         let gate = hold < 0.5 && self.pan.is_some();
@@ -3480,10 +3506,9 @@ impl MenuBar {
         let cc_zoom = if morph.is_some() {
             morph
         } else if growing.is_some() {
-            Some((1.0, 0.0, 0.0))
-        } else if grown.is_some() {
-            // (closing for good: as the Control Center goes)
-            Some((1.0 + 0.06 * (1.0 - e), full.cx(), full.cy()))
+            // (p608: closing for good, it draws back a little about its own middle as it fades)
+            let at = GROWING.with(|g| g.get()).map_or(full, |g| g.now);
+            Some((1.0 - 0.035 * (1.0 - leaving.unwrap_or(1.0)), at.cx(), at.cy()))
         } else if let Some(k) = self.pan.filter(|k| k.is_menu()) {
             // a menu unfolds from its title: it grows down and out from the point under it, its top edge staying where it
             // is (from a little larger, its top came down over the bar), and folds back the same way. Moving along the bar
@@ -3729,13 +3754,14 @@ impl MenuBar {
                 // (small words on the tiles get a soft shade behind them; a menu has its own dark)
                 let menu = pn.is_dropdown() && !matches!(pn, Panel::AddCtl | Panel::ClockEdit);
                 p.shade = match pn {
-                    _ if menu => 0.0,
+                    // (p608: a menu's words have that shade too, now that the menu has no dark of its own)
+                    _ if menu => cc_shade(),
                     Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_) => cc_shade(),
                     _ => crate::gfx::TEXT_SHADE,
                 };
                 if under_a > 0.002 {
                     p.set_local(1.0, 0.0, 0.0, 0.0, dy);
-                    p.alpha = under_a;
+                    p.alpha = under_a * fa;
                     FOCUS_T.store(1.0f32.to_bits(), Ordering::Relaxed);
                     let mut u = Lay::default();
                     draw_control(&mut p, win_w, None, volume, brightness, &ctls, false, battery, &mut u);
@@ -3811,14 +3837,20 @@ impl MenuBar {
                             let gr = draw_wid_gallery(&mut p, win_w, hot, &wgal, &mut lay);
                             lay.panel = behind.union(&gr);
                         }
+                    } else if let Panel::Ctl(c) = pn {
+                        // (p607: a control's menu lies exactly where the Control Center does, as big as it; p608: laid
+                        // out as a page that fills it)
+                        match cc_zoom {
+                            Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
+                            None => p.set_local(s, full.cx(), full.y, 0.0, off),
+                        }
+                        p.alpha = fa;
+                        draw_blurs(&mut p, &self.blurs, &cards, blur_a);
+                        let v = (volume, brightness);
+                        draw_page(&mut p, full, c, items, hot, armed, v, battery, &mut lay);
                     } else {
                         let need = list_width(&mut p, items);
-                        // (p607: a control's menu lies exactly where the Control Center does, as big as it)
-                        let (x, w, top) = if matches!(pn, Panel::Ctl(_)) {
-                            (full.x, full.w, full.y)
-                        } else {
-                            drop_geom(pn, capr, win_w, need)
-                        };
+                        let (x, w, top) = drop_geom(pn, capr, win_w, need);
                         // (as the Control Center: in from a little larger, settling as it fades in)
                         match cc_zoom {
                             Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
@@ -3830,7 +3862,7 @@ impl MenuBar {
                         for (r, k) in rows {
                             lay.hits.push((r, Hit::Row(k)));
                         }
-                        lay.panel = if grown.is_some() { full } else { panel };
+                        lay.panel = panel;
                     }
                 } else {
                     let (ox, oy) = if pn == Panel::Clock { (win_w - 199.0, CC_TOP) } else { (win_w - 199.0, 54.0) };
@@ -3918,7 +3950,7 @@ impl MenuBar {
         }
         self.res.end_frame();
         // the blur pieces keep their final shape and only fade: moving the shape of many of them is the costly part
-        let eg = if growing.is_some() { 1.0 } else { (self.pan_t * 1.6).min(1.0) };
+        let eg = if growing.is_some() { fa } else { (self.pan_t * 1.6).min(1.0) };
         let has_blur = !self.blurs.is_empty();
         let shapes: Vec<(Rect, f32, f32)> = lay
             .glass
@@ -4035,7 +4067,7 @@ impl MenuBar {
         if menus_moving() {
             self.start_anim();
         }
-        if pan == Some(Panel::Wifi) {
+        if matches!(pan, Some(Panel::Wifi | Panel::Ctl(Ctl::Wifi))) {
             if let Some(t) =
                 WIFI_PW.lock().ok().and_then(|g| g.as_ref().map(|w| crate::ui::caret_clock(CARET_ID, &w.1)))
             {
@@ -4118,7 +4150,7 @@ impl MenuBar {
         // (the first piece is the light blur in the gaps between the controls)
         let hit = self.lay.glass.iter().skip(1).find(|(r, _, _)| r.contains(x, y));
         let Some(&(from, rad, _)) = hit else { return false };
-        GROWN.with(|g| g.set(Some(Grown { from, rad, idx: self.lay.glass.len(), closing: false })));
+        GROWN.with(|g| g.set(Some(Grown { from, rad, idx: self.lay.glass.len(), closing: false, held: 1.0 })));
         true
     }
 
@@ -4133,7 +4165,9 @@ impl MenuBar {
         self.armed = None;
         if pn.is_some() {
             STILL.store(animations_off(), Ordering::Relaxed);
-            if let Ok(mut g) = MENU_SCROLL.lock() {
+            // (p608: a page going back into its control stays scrolled where it is)
+            let stays = pn == Some(Panel::Control) && GROWN.with(|g| g.get()).is_some_and(|g| !g.closing);
+            if let Some(mut g) = MENU_SCROLL.lock().ok().filter(|_| !stays) {
                 *g = Default::default();
             }
         }
@@ -4190,7 +4224,7 @@ impl MenuBar {
                 // p607: a control of the Control Center grows into its menu, and the menu goes back into it
                 let grow = swap && !quick && !STILL.load(Ordering::Relaxed) && self.grow_to(prev, k);
                 if !grow {
-                    GROWN.with(|g| g.set(g.get().map(|v| Grown { closing: true, ..v })));
+                    GROWN.with(|g| g.set(g.get().map(|v| v.leave(self.pan_t))));
                 }
                 if grow && k != Panel::Control {
                     self.pan = Some(k);
@@ -4226,11 +4260,11 @@ impl MenuBar {
                 }
                 let what = match k {
                     Panel::Control | Panel::Focus => P_RADIO | P_NET,
-                    Panel::Wifi => P_RADIO | P_NET | P_WLAN,
+                    Panel::Wifi | Panel::Ctl(Ctl::Wifi) => P_RADIO | P_NET | P_WLAN,
                     Panel::Menu(0) | Panel::About if ABOUT.lock().map(|g| g.is_empty()).unwrap_or(true) => P_ABOUT,
-                    Panel::Bluetooth => P_RADIO,
+                    Panel::Bluetooth | Panel::Ctl(Ctl::Bluetooth) => P_RADIO,
                     Panel::Tray => P_TRAY,
-                    Panel::Battery => P_BATT,
+                    Panel::Battery | Panel::Ctl(Ctl::Battery) => P_BATT,
                     Panel::Ctl(Ctl::Media) => P_MEDIA,
                     _ => 0,
                 };
@@ -4248,7 +4282,7 @@ impl MenuBar {
             None => {
                 self.pan_to = 0.0;
                 self.pan_next = None;
-                GROWN.with(|g| g.set(g.get().map(|v| Grown { closing: true, ..v })));
+                GROWN.with(|g| g.set(g.get().map(|v| v.leave(self.pan_t))));
             }
         }
         if matches!(pn, Some(Panel::Cpu | Panel::Ram)) {
@@ -4376,32 +4410,26 @@ impl MenuBar {
             self.pan_s.set_params(0.12, 1.0);
         }
         if self.pan_s.target != self.pan_to {
-            // the Control Center and Focus open with a jelly spring (a small overshoot that settles, Liquid
-            // Glass); the menus, and closing, glide without a wobble
-            let jelly =
-                self.pan_to > self.pan_t && matches!(self.pan, Some(Panel::Focus)) && GROWN.with(|g| g.get()).is_none();
+            // p608: a menu that grows out of its control, goes back into it or closes: one calm glide with no swing (its
+            // little swing was cut off at full size, which stopped it with a jolt); Focus opens as every other panel does
+            let grown = GROWN.with(|g| g.get());
             let cc_in = self.pan_to > self.pan_t
                 && matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::Ctl(_) | Panel::Focus));
-            if jelly {
-                self.pan_s.set_params(0.52, 0.74);
+            if let Some(g) = grown {
+                let s = match (g.closing, self.pan_to > self.pan_t) {
+                    (true, _) => 0.30,
+                    (_, true) => 0.40,
+                    _ => 0.38,
+                };
+                self.pan_s.set_params(s, 1.0);
             } else if cc_in {
                 // (iOS 27: a soft settle, no wobble)
                 self.pan_s.set_params(0.34, 0.9);
             } else if self.pan_next.is_some() {
                 // (on the way to another panel: the old one goes softly first; p559: quickly, to or from the Control
                 // Center or the widgets)
-                let back = GROWN.with(|g| g.get()).is_some_and(|g| !g.closing);
                 let quick = QUICK_SWAP.load(Ordering::Relaxed);
-                self.pan_s.set_params(
-                    if quick {
-                        0.12
-                    } else if back {
-                        0.30
-                    } else {
-                        0.22
-                    },
-                    1.0,
-                );
+                self.pan_s.set_params(if quick { 0.12 } else { 0.22 }, 1.0);
             } else if menu {
                 // (a menu: a calm unfold, and a quicker way back; from wherever it is, at the speed it has)
                 let open = if self.hop { 0.12 } else { 0.26 };
@@ -4920,9 +4948,19 @@ impl MenuBar {
         let Some(pn) = self.open.filter(|k| k.is_dropdown()) else { return };
         let items = self.items(pn);
         let Some(row) = items.get(k) else { return };
+        if matches!(pn, Panel::Ctl(_)) {
+            let Some((a, b, full, room)) = PAGE.with(|g| g.borrow().row(k)) else { return };
+            if let Ok(mut g) = MENU_SCROLL.lock() {
+                g.0.fit(full, room);
+                g.0.reveal(a, b, room);
+                g.1 = Some(Instant::now());
+            }
+            self.start_anim();
+            return;
+        }
         let above: f32 = items[..k].iter().map(item_h).sum();
         let full = 2.0 * PANEL_PAD + items.iter().map(item_h).sum::<f32>();
-        let room = menu_room(if matches!(pn, Panel::Ctl(_)) { CC_TOP } else { PANEL_TOP });
+        let room = menu_room(PANEL_TOP);
         if let Ok(mut g) = MENU_SCROLL.lock() {
             g.0.fit(full, room);
             g.0.reveal(PANEL_PAD + above, PANEL_PAD + above + item_h(row), full.min(room));
@@ -5039,7 +5077,8 @@ impl MenuBar {
                 self.rows_changed();
                 self.pw_focus(true);
                 // (the field may open below the edge of a long list)
-                if let Some(k) = self.items(Panel::Wifi).iter().position(|m| m.style == 6) {
+                let pn = self.open.unwrap_or(Panel::Wifi);
+                if let Some(k) = self.items(pn).iter().position(|m| m.style == 6) {
                     self.reveal_row(k + 1);
                 }
             }
@@ -5804,7 +5843,9 @@ impl MenuBar {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_CARET);
                 }
-                if self.pan == Some(Panel::Wifi) && WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false) {
+                if matches!(self.pan, Some(Panel::Wifi | Panel::Ctl(Ctl::Wifi)))
+                    && WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false)
+                {
                     self.redraw(gfx);
                 }
                 Some(LRESULT(0))
@@ -6391,99 +6432,45 @@ impl MenuBar {
 
     /// The rows of the menu a control opens.
     fn ctl_items(&self, c: Ctl) -> Vec<It> {
+        // p608: the menu fills a page as big as the Control Center: beside what the control itself does, the things that
+        // belong with it (rows between two lines are one group; plain ones are drawn as buttons)
         let mut v = vec![it("\u{2039}  Control Center", "", Act::Back), sep()];
         let chord = |win: bool, ctrl: bool, shift: bool, alt: bool, vk: u16| Act::Chord { ctrl, shift, alt, win, vk };
+        let levels = |v: &mut Vec<It>, sound: bool, now: f32| {
+            let now = (now * 100.0).round() as i32;
+            let all = [if sound { 0u8 } else { 10 }, 25, 50, 75, 100];
+            let near = all.into_iter().min_by_key(|l| (*l as i32 - now).abs()).unwrap_or(100);
+            for l in all {
+                v.push(It { check: Some(l == near), ..it(&format!("{l}%"), "", Act::Level(sound, l)) });
+            }
+            v.push(sep());
+        };
+        let screens = |v: &mut Vec<It>| {
+            v.push(it("Duplicate", "", run("displayswitch.exe /clone")));
+            v.push(it("Extend", "", run("displayswitch.exe /extend")));
+            v.push(it("This Screen Only", "", run("displayswitch.exe /internal")));
+            v.push(it("Second Screen Only", "", run("displayswitch.exe /external")));
+        };
         match c {
+            // (the whole Wi-Fi, Bluetooth and battery menus of the bar)
             Ctl::Wifi => {
-                let on = WIFI_ON.load(Ordering::Relaxed);
-                let ssid = SSID.lock().map(|s| s.clone()).unwrap_or_default();
-                let head = if on == 0 {
-                    "Off".to_string()
-                } else if ssid.is_empty() {
-                    "Not Connected".to_string()
-                } else {
-                    clip(&ssid, 24)
-                };
-                v.push(title("Wi-Fi", &head));
-                v.push(sep());
-                v.push(it(if on == 0 { "Turn Wi-Fi On" } else { "Turn Wi-Fi Off" }, "", Act::Radio(true)));
-                v.push(it("Network Connections", "", run("ncpa.cpl")));
+                v.extend(self.items(Panel::Wifi));
+                v.push(it("Mobile Hotspot", "", run("ms-settings:network-mobilehotspot")));
+                v.push(it("Airplane Mode", "", run("ms-settings:network-airplanemode")));
             }
             Ctl::Bluetooth => {
-                let on = BT_ON.load(Ordering::Relaxed);
-                v.push(title("Bluetooth", if on == 0 { "Off" } else { "On" }));
-                v.push(sep());
-                v.push(it(if on == 0 { "Turn Bluetooth On" } else { "Turn Bluetooth Off" }, "", Act::Radio(false)));
-                v.push(it("Bluetooth Devices", "", run("control.exe bthprops.cpl")));
-            }
-            Ctl::AirDrop => {
-                v.push(heading("Share with Nearby Devices"));
-                v.push(sep());
-                v.push(it("Nearby Sharing Options\u{2026}", "", run("ms-settings:crossdevice")));
-            }
-            Ctl::Media => {
-                let (mt, ma, playing) = MEDIA.lock().map(|m| m.clone()).unwrap_or_default();
-                v.push(title(&if mt.is_empty() { "Not Playing".to_string() } else { clip(&mt, 30) }, ""));
-                if !ma.is_empty() {
-                    v.push(info(&clip(&ma, 30)));
-                }
-                v.push(sep());
-                v.push(it(if playing { "Pause" } else { "Play" }, "", keys(false, false, false, 0xB3)));
-                v.push(it("Next Track", "", keys(false, false, false, 0xB0)));
-                v.push(it("Previous Track", "", keys(false, false, false, 0xB1)));
-            }
-            Ctl::Tasks => {
-                v.push(it("Task View", "", Act::WinKey(0x09)));
-                v.push(it("Show Desktop", "", Act::WinKey(0x44)));
-                v.push(it("Notifications", "", Act::WinKey(0x4E)));
-                v.push(it("Quick Settings", "", Act::WinKey(0x41)));
-                v.push(it("Widgets", "", Act::WinKey(0x57)));
-            }
-            Ctl::Cast => {
-                v.push(it("Connect to Wireless Display", "", Act::WinKey(0x4B)));
-                v.push(it("Project to Screen", "", Act::WinKey(0x50)));
-            }
-            Ctl::Dark => {
-                let dark = DARK_ON.load(Ordering::Relaxed) == 1;
-                v.push(It { check: Some(!dark), ..it("Light", "", Act::Dark(false)) });
-                v.push(It { check: Some(dark), ..it("Dark", "", Act::Dark(true)) });
-            }
-            Ctl::Shot => {
-                v.push(it("Capture Region", "", chord(true, false, true, false, 0x53)));
-                v.push(it("Capture Screen", "", keys(false, false, false, 0x2C)));
-                v.push(it("Capture Window", "", keys(false, false, true, 0x2C)));
-                v.push(sep());
-                v.push(it("Snipping Tool", "", run("snippingtool.exe")));
-            }
-            Ctl::Focus => {}
-            Ctl::Display => {
-                let now = (self.brightness * 100.0).round() as i32;
-                v.push(title("Brightness", &format!("{now}%")));
-                v.push(sep());
-                let near = [10, 25, 50, 75, 100].into_iter().min_by_key(|l: &i32| (l - now).abs()).unwrap_or(100);
-                for l in [10u8, 25, 50, 75, 100] {
-                    v.push(It { check: Some(l as i32 == near), ..it(&format!("{l}%"), "", Act::Level(false, l)) });
-                }
-            }
-            Ctl::Sound => {
-                let now = (self.volume * 100.0).round() as i32;
-                v.push(title("Volume", &format!("{now}%")));
-                v.push(sep());
-                let near = [0, 25, 50, 75, 100].into_iter().min_by_key(|l: &i32| (l - now).abs()).unwrap_or(100);
-                for l in [0u8, 25, 50, 75, 100] {
-                    v.push(It { check: Some(l as i32 == near), ..it(&format!("{l}%"), "", Act::Level(true, l)) });
-                }
-                v.push(sep());
-                v.push(it("Mute", "", keys(false, false, false, 0xAD)));
-                v.push(it("Volume Mixer", "", run("dn:mixer")));
+                v.extend(self.items(Panel::Bluetooth));
+                v.push(it("Nearby Sharing", "", run("ms-settings:crossdevice")));
+                v.push(it("Sound Settings", "", run("ms-settings:sound")));
             }
             Ctl::Battery => {
-                match self.battery {
-                    Some((pct, ac)) => {
-                        v.push(title("Battery", &format!("{pct}%")));
-                        v.push(info(&format!("Power Source: {}", if ac { "Power Adapter" } else { "Battery" })));
-                    }
-                    None => v.push(info("No battery found")),
+                if self.battery.is_some() {
+                    v.extend(self.items(Panel::Battery));
+                } else {
+                    v.push(info("No battery found"));
+                    v.push(sep());
+                    v.push(it("Power Settings", "", run("ms-settings:powersleep")));
+                    v.push(it("Turn Display Off", "", Act::DisplayOff));
                 }
                 v.push(sep());
                 v.push(heading("Power Mode"));
@@ -6491,43 +6478,104 @@ impl MenuBar {
                     v.push(It { check: Some(self.power as usize == k), ..it(name, "", Act::Power(k as u8)) });
                 }
             }
+            Ctl::AirDrop => {
+                v.push(it("Nearby Sharing", "", run("ms-settings:crossdevice")));
+                v.push(it("Mobile Devices", "", run("ms-settings:mobile-devices")));
+                v.push(it("Bluetooth Devices", "", run("control.exe bthprops.cpl")));
+                v.push(it("Mobile Hotspot", "", run("ms-settings:network-mobilehotspot")));
+                v.push(it("Wireless Display", "", Act::WinKey(0x4B)));
+                v.push(it("File Explorer", "", Act::WinKey(0x45)));
+            }
+            // (it has a page of its own: the player)
+            Ctl::Media => {}
+            Ctl::Tasks => {
+                v.push(it("Task View", "", Act::WinKey(0x09)));
+                v.push(it("Show Desktop", "", Act::WinKey(0x44)));
+                v.push(it("Notifications", "", Act::WinKey(0x4E)));
+                v.push(it("Quick Settings", "", Act::WinKey(0x41)));
+                v.push(it("Widgets", "", Act::WinKey(0x57)));
+                v.push(it("New Desktop", "", chord(true, true, false, false, 0x44)));
+                v.push(it("Previous Desktop", "", chord(true, true, false, false, 0x25)));
+                v.push(it("Next Desktop", "", chord(true, true, false, false, 0x27)));
+            }
+            Ctl::Cast => {
+                v.push(it("Wireless Display", "", Act::WinKey(0x4B)));
+                v.push(it("Project to Screen", "", Act::WinKey(0x50)));
+                v.push(sep());
+                v.push(heading("Screens"));
+                screens(&mut v);
+                v.push(sep());
+                v.push(it("Display Settings\u{2026}", "", run("ms-settings:display")));
+            }
+            Ctl::Dark => {
+                let dark = DARK_ON.load(Ordering::Relaxed) == 1;
+                v.push(It { check: Some(!dark), ..it("Light", "", Act::Dark(false)) });
+                v.push(It { check: Some(dark), ..it("Dark", "", Act::Dark(true)) });
+                v.push(sep());
+                v.push(it("Night Light", "", run("ms-settings:nightlight")));
+                v.push(it("Colors", "", run("ms-settings:personalization-colors")));
+                v.push(it("Wallpaper", "", run("ms-settings:personalization-background")));
+                v.push(it("Themes", "", run("ms-settings:themes")));
+            }
+            Ctl::Shot => {
+                v.push(it("Capture Region", "", chord(true, false, true, false, 0x53)));
+                v.push(it("Capture Screen", "", keys(false, false, false, 0x2C)));
+                v.push(it("Capture Window", "", keys(false, false, true, 0x2C)));
+                v.push(it("Snipping Tool", "", run("snippingtool.exe")));
+                v.push(sep());
+                v.push(heading("Recording"));
+                v.push(it("Start or Stop", "", chord(true, false, false, true, 0x52)));
+                v.push(it("Last 30 Seconds", "", chord(true, false, false, true, 0x47)));
+            }
+            Ctl::Focus => {}
+            Ctl::Display => {
+                levels(&mut v, false, self.brightness);
+                v.push(it("Night Light", "", run("ms-settings:nightlight")));
+                v.push(it("Turn Display Off", "", Act::DisplayOff));
+                v.push(it("Project to Screen", "", Act::WinKey(0x50)));
+                v.push(it("Display Settings", "", run("ms-settings:display")));
+            }
+            Ctl::Sound | Ctl::Audio => {
+                levels(&mut v, true, self.volume);
+                v.push(it("Mute or Unmute", "", keys(false, false, false, 0xAD)));
+                v.push(it("Play or Pause", "", keys(false, false, false, 0xB3)));
+                v.push(it("Volume Mixer", "", run("dn:mixer")));
+                v.push(it("Sound Settings", "", run("ms-settings:sound")));
+            }
             Ctl::Timer => {
-                if let Some((left, _)) = timer_state() {
-                    v.push(title("Timer", &format!("{} left", mmss(left))));
-                    v.push(sep());
+                for m in [1u32, 3, 5, 10, 15, 20, 30, 45, 60] {
+                    v.push(it(&format!("{m} min"), "", Act::Timer(m * 60)));
                 }
-                for (name, secs) in [
-                    ("1 Minute", 60u32),
-                    ("5 Minutes", 300),
-                    ("10 Minutes", 600),
-                    ("15 Minutes", 900),
-                    ("30 Minutes", 1800),
-                    ("1 Hour", 3600),
-                ] {
-                    v.push(it(name, "", Act::Timer(secs)));
-                }
+                v.push(sep());
                 if timer_state().is_some() {
-                    v.push(sep());
                     v.push(it("Stop Timer", "", Act::Timer(0)));
                 }
+                v.push(it("Open Clock", "", run("ms-clock:")));
             }
             Ctl::Lock => {
                 v.push(it("Lock Screen", "", run("rundll32.exe user32.dll,LockWorkStation")));
                 v.push(it("Turn Display Off", "", Act::DisplayOff));
                 v.push(it("Sleep", "", run("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")));
+                v.push(sure("Log Out", run("shutdown /l")));
+                v.push(sure("Restart", run("shutdown /r /t 0")));
+                v.push(sure("Shut Down", run("shutdown /s /t 0")));
                 v.push(sep());
-                v.push(sure(&format!("Log Out {}\u{2026}", self.user), run("shutdown /l")));
+                v.push(it("Power Settings\u{2026}", "", run("ms-settings:powersleep")));
+                v.push(it("Sign-in Options\u{2026}", "", run("ms-settings:signinoptions")));
             }
             Ctl::Project => {
-                v.push(it("Duplicate", "", run("displayswitch.exe /clone")));
-                v.push(it("Extend", "", run("displayswitch.exe /extend")));
-                v.push(it("This Screen Only", "", run("displayswitch.exe /internal")));
-                v.push(it("Second Screen Only", "", run("displayswitch.exe /external")));
+                screens(&mut v);
+                v.push(sep());
+                v.push(it("Wireless Display\u{2026}", "", Act::WinKey(0x4B)));
+                v.push(it("Display Settings\u{2026}", "", run("ms-settings:display")));
             }
             Ctl::Record => {
-                v.push(it("Start or Stop Recording", "", chord(true, false, false, true, 0x52)));
-                v.push(it("Record Last 30 Seconds", "", chord(true, false, false, true, 0x47)));
-                v.push(it("Open Game Bar", "", Act::WinKey(0x47)));
+                v.push(it("Start or Stop", "", chord(true, false, false, true, 0x52)));
+                v.push(it("Last 30 Seconds", "", chord(true, false, false, true, 0x47)));
+                v.push(it("Microphone", "", chord(true, false, false, true, 0x4D)));
+                v.push(it("Screenshot", "", chord(true, false, false, true, 0x2C)));
+                v.push(it("Game Bar", "", Act::WinKey(0x47)));
+                v.push(it("Capture Settings", "", run("ms-settings:gaming-gamedvr")));
             }
             Ctl::Apps => {
                 v.push(it("Calculator", "", run("calc.exe")));
@@ -6536,31 +6584,40 @@ impl MenuBar {
                 v.push(it("Command Prompt", "", run("cmd.exe")));
                 v.push(it("File Explorer", "", Act::WinKey(0x45)));
                 v.push(it("Task Manager", "", run("taskmgr.exe")));
+                v.push(it("Clock", "", run("ms-clock:")));
+                v.push(it("Settings", "", run("ms-settings:")));
             }
             Ctl::Access => {
                 v.push(it("Magnifier", "", run("magnify.exe")));
                 v.push(it("Narrator", "", run("narrator.exe")));
                 v.push(it("On-Screen Keyboard", "", run("osk.exe")));
                 v.push(it("Voice Typing", "", Act::WinKey(0x48)));
+                v.push(it("Live Captions", "", chord(true, true, false, false, 0x4C)));
                 v.push(it("Color Filters", "", chord(true, true, false, false, 0x43)));
+                v.push(it("Text Size", "", run("ms-settings:easeofaccess-display")));
+                v.push(it("Contrast", "", run("ms-settings:easeofaccess-highcontrast")));
             }
             Ctl::Clipboard => {
                 v.push(it("Clipboard History", "", Act::WinKey(0x56)));
                 v.push(it("Emoji and Symbols", "", Act::WinKey(0xBE)));
+                v.push(it("Copy", "", ctrl(b'C')));
+                v.push(it("Paste", "", ctrl(b'V')));
+                v.push(it("New Sticky Note", "", run(STICKY)));
+                v.push(it("Clipboard Settings", "", run("ms-settings:clipboard")));
             }
             Ctl::Tile => {
                 v.push(it("Snap Left", "", Act::WinKey(0x25)));
                 v.push(it("Snap Right", "", Act::WinKey(0x27)));
                 v.push(it("Maximize", "", Act::WinKey(0x26)));
                 v.push(it("Minimize", "", Act::WinKey(0x28)));
-                v.push(sep());
                 v.push(it("Snap Layouts", "", Act::WinKey(0x5A)));
+                v.push(it("Other Screen", "", chord(true, false, true, false, 0x27)));
+                v.push(it("Task View", "", Act::WinKey(0x09)));
+                v.push(it("Show Desktop", "", Act::WinKey(0x44)));
             }
             Ctl::Stopwatch => {
-                let (t, run) = stopwatch();
-                v.push(title("Stopwatch", &mmss(t.floor())));
-                v.push(sep());
-                let start = if run {
+                let (t, run_on) = stopwatch();
+                let start = if run_on {
                     "Stop"
                 } else if t > 0.0 {
                     "Resume"
@@ -6568,20 +6625,22 @@ impl MenuBar {
                     "Start"
                 };
                 v.push(it(start, "", Act::Stopwatch(0)));
-                if t > 0.0 {
-                    v.push(it("Reset", "", Act::Stopwatch(1)));
+                v.push(It { dim: t <= 0.0, ..it("Reset", "", Act::Stopwatch(1)) });
+                v.push(sep());
+                v.push(heading("Timer"));
+                for m in [1u32, 5, 10] {
+                    v.push(it(&format!("{m} min"), "", Act::Timer(m * 60)));
                 }
+                v.push(sep());
+                v.push(it("Open Clock", "", run("ms-clock:")));
             }
             Ctl::Note => {
                 v.push(it("New Sticky Note", "", run(STICKY)));
                 v.push(it("Notepad", "", run("notepad.exe")));
-            }
-            Ctl::Audio => {
-                v.push(it("Mute or Unmute", "", keys(false, false, false, 0xAD)));
-                v.push(it("Volume Up", "", keys(false, false, false, 0xAF)));
-                v.push(it("Volume Down", "", keys(false, false, false, 0xAE)));
-                v.push(sep());
-                v.push(it("Volume Mixer", "", run("dn:mixer")));
+                v.push(it("Voice Typing", "", Act::WinKey(0x48)));
+                v.push(it("Clipboard History", "", Act::WinKey(0x56)));
+                v.push(it("Capture Region", "", chord(true, false, true, false, 0x53)));
+                v.push(it("Emoji and Symbols", "", Act::WinKey(0xBE)));
             }
         }
         v
@@ -6749,14 +6808,10 @@ fn drop_geom(pn: Panel, capr: Rect, win_w: f32, need: f32) -> (f32, f32, f32) {
         Panel::Wifi | Panel::Bluetooth | Panel::Battery => 372.0,
         Panel::About => 420.0,
         Panel::Tray | Panel::TrayMenu | Panel::Cpu | Panel::Ram => 340.0,
-        Panel::Ctl(_) => 290.0,
         _ => MENU_W,
     };
     let w = need.clamp(least, MENU_W_MAX).ceil();
-    let (x, top) = match pn {
-        Panel::Ctl(_) => (win_w - 18.0 - w, CC_TOP),
-        _ => (capr.x, PANEL_TOP),
-    };
+    let (x, top) = (capr.x, PANEL_TOP);
     (x.min(win_w - w - 6.0).max(6.0), w, top)
 }
 
@@ -7093,9 +7148,7 @@ fn dropdown(
     // (how far the rows at the end are from their place, riding on the lower edge)
     let shift = h - full;
     // (a list longer than the screen stops above its lower edge, and its rows scroll)
-    // (p607: a control's menu is as big as the Control Center, however few its rows)
-    let cc = matches!(key, Panel::Ctl(_)).then(|| cc_full(x + 380.0));
-    let room = cc.map_or(menu_room(top), |c| c.h);
+    let room = menu_room(top);
     let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
         let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
         g.0.fit(full, room);
@@ -7103,17 +7156,13 @@ fn dropdown(
         g.1 = Some(Instant::now());
         g.0
     });
-    let h = cc.map_or(h.min(room), |c| c.h);
+    let h = h.min(room);
     // p576: on whole screen pixels, so its outline and rim are crisp
     let panel = crate::modules::widgets::px_snap(Rect::new(x, top, w, h), p.scale);
-    // p607: (still growing out of its control: the panel as it is now, its rows riding on its top left corner)
-    let grow = GROWING.with(|g| g.get()).filter(|_| cc.is_some());
-    let (panel, menu_r) = grow.map_or((panel, MENU_R), |g| (g.now, g.rad));
-    let (x, top) = grow.map_or((x, top), |g| (g.now.x, g.now.y));
+    let menu_r = MENU_R;
     if clear_glass() {
         // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
-        // (p607: as clear as the control it grows out of at first, its dark coming in with its words)
-        p.fill_rounded(panel, menu_r, Color::black(menu_dark() * grow.map_or(1.0, |g| g.words)));
+        p.fill_rounded(panel, menu_r, Color::black(menu_dark()));
         glass_skin_bare(p, panel, menu_r);
     } else {
         p.fill_rounded(panel.inset(-1.5), menu_r + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
@@ -7140,8 +7189,6 @@ fn dropdown(
     let press = if PRESS_DOWN.load(Ordering::Relaxed) { 0.26 } else { 0.12 };
     touch_light(p, panel, menu_r, 150.0, if on { press } else { 0.0 });
     let whole_a = p.alpha;
-    let cut = grow.is_some() && p.push_round_clip(panel, menu_r);
-    p.alpha *= grow.map_or(1.0, |g| g.words);
     let st = row_styles();
     let checks = has_checks(items);
     let mut y = top + PANEL_PAD - scroll.at;
@@ -7187,9 +7234,6 @@ fn dropdown(
         }
     }
     if soft {
-        p.pop_round_clip();
-    }
-    if cut {
         p.pop_round_clip();
     }
     p.alpha = whole_a;
@@ -7268,13 +7312,6 @@ fn menu_list(
         dropdown_glass(p, lay, x, top, w, items, hot, armed)
     } else {
         let out = dropdown(p, key, x, top, w, items, hot, armed);
-        // p607: (a control's menu: the same glass as the control it grew out of)
-        if matches!(key, Panel::Ctl(_)) {
-            let rad = GROWING.with(|g| g.get()).map_or(MENU_R, |g| g.rad);
-            glass(lay, out.0, rad);
-            lay.rims.push((out.0, rad));
-            return out;
-        }
         glass(lay, out.0, MENU_R);
         // p567: the lists have the Control Center's liquid glass (the app's own clear blur with rich colour, bending
         // what is behind at the edge), not only Windows' plain blur
@@ -7805,6 +7842,459 @@ fn draw_control(
     CC_H.store((end - CC_TOP).to_bits(), Ordering::Relaxed);
 }
 
+/// p608: how the rows between two lines of a control's menu are drawn: rows as in the bar's menus, buttons (so many beside
+/// each other), or a strip of levels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Rows,
+    Tiles(usize),
+    Levels,
+}
+
+/// p608: one group of a page: its rows (first, one past the last), whether the first is its heading, how it is drawn, and
+/// where it goes (its top below the page's start, and how tall one row or button of it is).
+#[derive(Clone, Copy, Debug)]
+struct Group {
+    from: usize,
+    to: usize,
+    head: bool,
+    kind: Kind,
+    y: f32,
+    row: f32,
+}
+
+/// p608: a control's page as it is laid out now: its groups, how tall the picture at its top is, how tall all of it is, and
+/// the room it has.
+#[derive(Default)]
+struct Page {
+    groups: Vec<Group>,
+    /// How tall each row of the menu is when it is a plain row.
+    tall: Vec<f32>,
+    hero: f32,
+    full: f32,
+    room: f32,
+}
+
+thread_local! {
+    static PAGE: std::cell::RefCell<Page> = std::cell::RefCell::new(Page::default());
+}
+
+/// The bar at a page's top (back, and the control's name).
+const PAGE_HEAD: f32 = 60.0;
+/// Between two groups, between two buttons, and a group's heading.
+const PAGE_GAP: f32 = 12.0;
+const TILE_GAP: f32 = 10.0;
+const PAGE_TITLE: f32 = 26.0;
+
+impl Page {
+    /// Lays the groups out in `room` (the page under its top bar), so that they fill it: the buttons grow first, then the
+    /// plain rows a little, and the picture at the top takes the rest. `hero` is that picture's height: least and most.
+    fn plan(mut groups: Vec<Group>, tall: Vec<f32>, hero: (f32, f32), room: f32) -> Page {
+        let lines = |g: &Group| {
+            let n = g.to - g.from - usize::from(g.head);
+            match g.kind {
+                Kind::Rows => n,
+                Kind::Tiles(c) => n.div_ceil(c),
+                Kind::Levels => 1,
+            }
+        };
+        // (its height with buttons `t` tall and plain rows `k` times as tall as in a menu)
+        let high = |g: &Group, t: f32, k: f32| {
+            let n = lines(g) as f32;
+            let head = if g.head { PAGE_TITLE } else { 0.0 };
+            head + match g.kind {
+                Kind::Rows => tall[g.from + usize::from(g.head)..g.to].iter().sum::<f32>() * k + 10.0,
+                Kind::Tiles(_) => n * t + (n - 1.0).max(0.0) * TILE_GAP,
+                Kind::Levels => 44.0,
+            }
+        };
+        let gaps = groups.len().saturating_sub(1) as f32 * PAGE_GAP + 14.0;
+        let all = |t: f32, k: f32| groups.iter().map(|g| high(g, t, k)).sum::<f32>() + gaps;
+        let (t0, t1, k1) = (64.0f32, 112.0f32, 1.22f32);
+        let rows: f32 = groups.iter().filter(|g| matches!(g.kind, Kind::Tiles(_))).map(|g| lines(g) as f32).sum();
+        // (the picture stays small while the buttons are not yet at their best size)
+        let want = room - all(t0, 1.0);
+        let small = hero.0.min(want.max(0.0)).max(if want < hero.0 * 0.6 { 0.0 } else { hero.0 * 0.6 });
+        let free = (room - all(t0, 1.0) - hero.0.max(small)).max(0.0);
+        let t = if rows > 0.0 { (t0 + free / rows).min(t1) } else { t0 };
+        let left = (room - all(t, 1.0) - hero.0).max(0.0);
+        let more = all(t, k1) - all(t, 1.0);
+        let k = if more > 1.0 { 1.0 + (k1 - 1.0) * (left / more).min(1.0) } else { 1.0 };
+        let tall_hero = (room - all(t, k)).clamp(small, hero.1.max(small));
+        // (what is still left goes between the groups, so nothing gathers at the bottom)
+        let spare = (room - all(t, k) - tall_hero).max(0.0) / (groups.len() as f32 + 1.0);
+        let mut y = tall_hero + spare;
+        let hs: Vec<f32> = groups.iter().map(|g| high(g, t, k)).collect();
+        for (g, h) in groups.iter_mut().zip(hs) {
+            g.y = y;
+            g.row = match g.kind {
+                Kind::Tiles(_) => t,
+                Kind::Levels => 44.0,
+                Kind::Rows => k,
+            };
+            y += h + PAGE_GAP + spare;
+        }
+        let full = (y - PAGE_GAP - spare + 14.0).max(room.min(y));
+        Page { groups, tall, hero: tall_hero, full: if full <= room + 0.5 { room } else { full }, room }
+    }
+
+    /// Where row `k` is, from the page's start, inside a page as wide as `w` (dips): its place, or none (a line, a heading).
+    fn place(&self, k: usize, w: f32) -> Option<Rect> {
+        let g = self.groups.iter().find(|g| k >= g.from && k < g.to)?;
+        let first = g.from + usize::from(g.head);
+        let top = g.y + if g.head { PAGE_TITLE } else { 0.0 };
+        if k < first {
+            return Some(Rect::new(0.0, g.y, w, PAGE_TITLE));
+        }
+        let n = k - first;
+        let beside = |c: usize, gap: f32, line: usize, h: f32| {
+            let bw = (w - (c - 1) as f32 * gap) / c as f32;
+            Rect::new((n % c) as f32 * (bw + gap), top + line as f32 * (h + gap), bw, h)
+        };
+        Some(match g.kind {
+            Kind::Rows => {
+                let above: f32 = self.tall[first..k].iter().sum();
+                Rect::new(0.0, top + 5.0 + above * g.row, w, self.tall[k] * g.row)
+            }
+            Kind::Tiles(c) => {
+                // (one left over in the last line takes the whole of it)
+                let all = g.to - first;
+                if n + 1 == all && all % c == 1 && c > 1 {
+                    Rect::new(0.0, top + (n / c) as f32 * (g.row + TILE_GAP), w, g.row)
+                } else {
+                    beside(c, TILE_GAP, n / c, g.row)
+                }
+            }
+            Kind::Levels => beside(g.to - first, 6.0, 0, g.row),
+        })
+    }
+
+    /// For the keys: a row's top and bottom, how tall the page is and the room it has.
+    fn row(&self, k: usize) -> Option<(f32, f32, f32, f32)> {
+        let r = self.place(k, 100.0)?;
+        Some((r.y, r.bottom(), self.full, self.room))
+    }
+}
+
+/// p608: the groups of a control's menu (what lies between its lines; the way back at its top is drawn by itself).
+fn page_groups(items: &[It]) -> Vec<Group> {
+    let mut out = Vec::new();
+    let mut from = 1;
+    for k in 1..=items.len() {
+        if k < items.len() && !items[k].sep {
+            continue;
+        }
+        if k > from {
+            let head = items[from].style == 2 && k > from + 1;
+            let g = &items[from + usize::from(head)..k];
+            let plain = g.iter().all(|m| m.style == 0 && m.img.is_none());
+            let mins = plain && g.iter().all(|m| minutes(&m.label).is_some());
+            let kind = if !plain {
+                Kind::Rows
+            } else if g.iter().any(|m| m.check.is_some()) {
+                if g.len() >= 4 {
+                    Kind::Levels
+                } else {
+                    Kind::Tiles(g.len())
+                }
+            } else if mins {
+                Kind::Tiles(3)
+            } else {
+                Kind::Tiles(if g.len() == 1 { 1 } else { 2 })
+            };
+            out.push(Group { from, to: k, head, kind, y: 0.0, row: 0.0 });
+        }
+        from = k + 1;
+    }
+    out
+}
+
+/// A button's label that is a number of minutes.
+fn minutes(label: &str) -> Option<&str> {
+    label.strip_suffix(" min")
+}
+
+/// p608: what is on a growing panel lies where it will be on the whole one, about the panel's middle: it is uncovered, and
+/// does not slide along with a corner.
+fn page_origin(now: Rect, full: Rect) -> (f32, f32) {
+    (now.cx() - full.w * 0.5, now.cy() - full.h * 0.5)
+}
+
+/// The symbol on a button of a control's menu.
+fn act_icon(label: &str) -> Icon {
+    match label.trim_end_matches('\u{2026}') {
+        "Nearby Sharing" | "Wireless Display" => Icon::Send,
+        "Mobile Devices" => Icon::Phone,
+        "Bluetooth Devices" => Icon::Bluetooth,
+        "Mobile Hotspot" | "Wi-Fi Settings" | "Network Settings" => Icon::Wifi,
+        "File Explorer" => Icon::Folder,
+        "Task View" | "Snap Layouts" => Icon::Grid,
+        "Show Desktop" => Icon::Home,
+        "Notifications" => Icon::Bell,
+        "Quick Settings" | "Project to Screen" => Icon::Control,
+        "Widgets" => Icon::Package,
+        "New Desktop" | "New Sticky Note" | "Connect Device" => Icon::Plus,
+        "Previous Desktop" => Icon::Prev,
+        "Next Desktop" | "Other Screen" => Icon::Next,
+        "Duplicate" | "Copy" => Icon::Copy,
+        "Extend" | "Second Screen Only" => Icon::Link,
+        "This Screen Only" | "Wallpaper" | "Capture Screen" | "Themes" => Icon::Image,
+        "Light" | "Contrast" => Icon::Brightness,
+        "Dark" | "Night Light" | "Sleep" => Icon::Moon,
+        "Colors" | "Color Filters" | "Paint" => Icon::Edit,
+        "Capture Region" | "Capture Window" | "Screenshot" => Icon::Camera,
+        "Snipping Tool" => Icon::Sparkle,
+        "Start or Stop" => Icon::Pulse,
+        "Last 30 Seconds" => Icon::Refresh,
+        "Microphone" | "Voice Typing" => Icon::Mic,
+        "Game Bar" => Icon::Gamepad,
+        "Turn Display Off" | "Stop" | "Stop Timer" => Icon::Stop,
+        "Mute or Unmute" => Icon::Mute,
+        "Play or Pause" | "Start" | "Resume" => Icon::Play,
+        "Volume Mixer" => Icon::Volume,
+        "Open Clock" | "Clock" => Icon::Timer,
+        "Reset" | "Restart" => Icon::Refresh,
+        "Lock Screen" | "Sign-in Options" => Icon::Lock,
+        "Log Out" => Icon::Unlock,
+        "Shut Down" | "Power Settings" | "Battery Saver" | "Battery Settings" => Icon::Bolt,
+        "Balanced" => Icon::Control,
+        "Best Performance" => Icon::Cpu,
+        "Calculator" => Icon::Plus,
+        "Notepad" => Icon::File,
+        "Command Prompt" => Icon::Keyboard,
+        "Task Manager" => Icon::Pulse,
+        "Magnifier" => Icon::Plus,
+        "Narrator" => Icon::Volume,
+        "On-Screen Keyboard" => Icon::Keyboard,
+        "Live Captions" => Icon::Chat,
+        "Text Size" => Icon::CapsLock,
+        "Clipboard History" | "Paste" => Icon::Clipboard,
+        "Emoji and Symbols" => Icon::Sparkle,
+        "Snap Left" => Icon::Prev,
+        "Snap Right" => Icon::Next,
+        "Maximize" => Icon::Plus,
+        "Minimize" => Icon::Minus,
+        _ => Icon::Settings,
+    }
+}
+
+/// p608: a control's menu: a page as big as the Control Center, filled from its top to its bottom. The way back and the
+/// control's name; a picture of it with what it is doing (Sound and Display: their slider, large); then what can be done.
+#[allow(clippy::too_many_arguments)]
+fn draw_page(
+    p: &mut Painter,
+    full: Rect,
+    c: Ctl,
+    items: &[It],
+    hot: Option<Hit>,
+    armed: Option<usize>,
+    levels: (f32, f32),
+    battery: Option<(u8, bool)>,
+    lay: &mut Lay,
+) {
+    let full = crate::modules::widgets::px_snap(full, p.scale);
+    let grow = GROWING.with(|g| g.get());
+    let (panel, rad) = grow.map_or((full, MENU_R), |g| (g.now, g.rad));
+    tile(p, lay, panel, rad, false);
+    let whole_a = p.alpha;
+    let cut = grow.is_some() && p.push_round_clip(panel, rad);
+    p.alpha *= grow.map_or(1.0, |g| g.words);
+    let (ox, oy) = page_origin(panel, full);
+    let white = Color::white(0.97);
+    // -- the way back, and the name
+    let hb = Hit::Row(0);
+    let back = Rect::centered(ox + 34.0, oy + 32.0, 32.0, 32.0);
+    p.fill_circle(back.cx(), back.cy(), 16.0, Color::white(if hot == Some(hb) { 0.26 } else { 0.16 }));
+    p.line(back.cx() + 2.5, back.cy() - 6.0, back.cx() - 3.0, back.cy(), 2.2, white);
+    p.line(back.cx() - 3.0, back.cy(), back.cx() + 2.5, back.cy() + 6.0, 2.2, white);
+    let (icon, name, sub, on) = ctl_info(c, battery);
+    let slider = matches!(c, Ctl::Sound | Ctl::Audio | Ctl::Display);
+    let name = match c {
+        Ctl::Sound | Ctl::Audio => "Sound",
+        Ctl::Display => "Display",
+        _ => name,
+    };
+    p.text(
+        name,
+        Rect::new(ox + 60.0, oy + 16.0, full.w - 120.0, 32.0),
+        &TextStyle::new(17.0, white).semibold().center(),
+    );
+    // -- the page's layout
+    let area = Rect::new(ox + 14.0, oy + PAGE_HEAD, full.w - 28.0, full.h - PAGE_HEAD);
+    let hero = match c {
+        // (their switch is the first row, with what it is connected to under it)
+        Ctl::Wifi | Ctl::Bluetooth => (0.0, 150.0),
+        Ctl::Battery => (96.0, 190.0),
+        _ if slider => (190.0, 330.0),
+        Ctl::Timer | Ctl::Stopwatch => (120.0, 210.0),
+        _ => (110.0, 200.0),
+    };
+    let page = Page::plan(page_groups(items), items.iter().map(item_h).collect(), hero, area.h);
+    let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
+        let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
+        g.0.fit(page.full, page.room);
+        g.0.step(dt, STILL.load(Ordering::Relaxed));
+        g.1 = Some(Instant::now());
+        g.0
+    });
+    let soft = scroll.max > 0.0 && {
+        let (a, b) = scroll.edges();
+        p.push_fade_clip(area, a, b)
+    };
+    let y0 = area.y - scroll.at;
+    // -- the picture at the top
+    if page.hero > 70.0 {
+        let h = Rect::new(area.x, y0, area.w, page.hero);
+        if slider {
+            // (iOS 27's tall slider, large)
+            let sound = c != Ctl::Display;
+            let r = Rect::centered(h.cx(), h.cy() - 4.0, 108.0, h.h - 26.0);
+            p.fill_rounded(r, 34.0, Color::white(0.12));
+            let v = if sound { levels.0 } else { levels.1 };
+            ios_slider(p, lay, r, 34.0, v, sound, if sound { Hit::Sound } else { Hit::Display }, false);
+            cc_rim(p, r, 34.0);
+        } else if matches!(c, Ctl::Timer | Ctl::Stopwatch) {
+            let big = match c {
+                Ctl::Stopwatch => mmss(stopwatch().0.floor()),
+                _ => timer_state().map_or("0:00".to_string(), |(l, _)| mmss(l)),
+            };
+            let note = match (c, on) {
+                (Ctl::Timer, true) => "left",
+                (Ctl::Timer, _) => "Choose how long",
+                (_, true) => "Running",
+                _ => "Stopped",
+            };
+            let st = TextStyle::new(58.0, Color::white(if on { 0.97 } else { 0.80 })).weight(300).center();
+            p.text(&big, Rect::new(h.x, h.cy() - 50.0, h.w, 72.0), &st);
+            p.text(
+                note,
+                Rect::new(h.x, h.cy() + 26.0, h.w, 22.0),
+                &TextStyle::new(14.0, cc_soft(0.70)).medium().center(),
+            );
+        } else {
+            let said = match c {
+                Ctl::Wifi | Ctl::Bluetooth | Ctl::Dark | Ctl::Battery => sub.as_str(),
+                Ctl::AirDrop => "Share with devices nearby",
+                Ctl::Tasks => "Windows and desktops",
+                Ctl::Cast | Ctl::Project => "Show this PC on another screen",
+                Ctl::Shot => "Take a picture of the screen",
+                Ctl::Record => "Record what is on the screen",
+                Ctl::Lock => "Lock, rest or turn off this PC",
+                Ctl::Apps => "Open an app",
+                Ctl::Access => "Make this PC easier to use",
+                Ctl::Clipboard => "What you copied",
+                Ctl::Tile => "Arrange the window in front",
+                Ctl::Note => "Write something down",
+                _ => "",
+            };
+            let d = (page.hero - 56.0).clamp(52.0, 84.0);
+            let cy = h.cy() - 16.0;
+            ctl_circle(p, (h.cx(), cy), d, on, icon, matches!(c, Ctl::Wifi | Ctl::Bluetooth));
+            p.text(
+                said,
+                Rect::new(h.x, cy + d * 0.5 + 9.0, h.w, 22.0),
+                &TextStyle::new(14.5, cc_soft(0.80)).medium().center(),
+            );
+        }
+    }
+    // -- the groups
+    let st = row_styles();
+    let checks = false;
+    let bright = Color::rgba(0.10, 0.10, 0.12, 1.0);
+    let mut hits: Vec<(Rect, Hit)> = vec![(back.expand(4.0), hb)];
+    for g in &page.groups {
+        if g.kind == Kind::Rows {
+            // (plain rows lie on one soft card)
+            let first = g.from + usize::from(g.head);
+            if let (Some(a), Some(b)) = (page.place(first, area.w), page.place(g.to - 1, area.w)) {
+                let r = Rect::new(area.x, y0 + a.y - 5.0, area.w, b.bottom() - a.y + 10.0);
+                p.fill_rounded(r, 20.0, Color::white(0.08));
+            }
+        }
+        for k in g.from..g.to {
+            let Some(q) = page.place(k, area.w) else { continue };
+            let r = q.translate(area.x, y0);
+            if r.bottom() <= area.y || r.y >= area.bottom() {
+                continue;
+            }
+            let m = &items[k];
+            let lit = hot == Some(Hit::Row(k)) && !m.dim;
+            let sure = armed == Some(k);
+            if g.head && k == g.from {
+                p.text(&m.label, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h - 4.0), &st.head);
+                continue;
+            }
+            if g.kind == Kind::Rows {
+                let rr = Rect::new(r.x + 5.0, r.y, r.w - 10.0, r.h);
+                let blue = Color::rgba(0.0, 0.533, 1.0, 1.0);
+                menu_row(p, &st, r.x + 5.0 - PANEL_PAD, rr, m, k, lit, armed, blue, 15.0, checks);
+            } else {
+                let picked = m.check == Some(true);
+                let rad = if g.kind == Kind::Levels { r.h * 0.5 } else { 20.0f32.min(r.h * 0.5) };
+                let fill = if sure {
+                    Color::rgba(0.80, 0.20, 0.20, 1.0)
+                } else if picked {
+                    Color::white(0.94)
+                } else {
+                    Color::white(if m.dim {
+                        0.05
+                    } else if lit {
+                        0.20
+                    } else {
+                        0.11
+                    })
+                };
+                p.fill_rounded(r, rad, fill);
+                let ink = if picked && !sure { bright } else { Color::white(if m.dim { 0.40 } else { 0.97 }) };
+                // (dark words on the white of the one chosen: no shade behind them)
+                let shade = p.shade;
+                if picked && !sure {
+                    p.shade = 0.0;
+                }
+                let label = if sure { CONFIRM } else { m.label.trim_end_matches('\u{2026}') };
+                if g.kind == Kind::Levels {
+                    p.text(label, r, &TextStyle::new(14.0, ink).semibold().center());
+                } else if let Some(n) = minutes(label) {
+                    p.text(n, Rect::new(r.x, r.cy() - 24.0, r.w, 32.0), &TextStyle::new(25.0, ink).semibold().center());
+                    p.text(
+                        "min",
+                        Rect::new(r.x, r.cy() + 6.0, r.w, 18.0),
+                        &TextStyle::new(12.5, cc_soft(0.70)).medium().center(),
+                    );
+                } else if r.w > 220.0 {
+                    // (a wide one: its symbol in front of its words)
+                    p.icon(act_icon(&m.label), Rect::centered(r.x + 34.0, r.cy(), 22.0, 22.0), ink);
+                    p.text(label, Rect::new(r.x + 62.0, r.y, r.w - 76.0, r.h), &TextStyle::new(15.0, ink).semibold());
+                } else {
+                    p.icon(act_icon(&m.label), Rect::centered(r.cx(), r.cy() - 12.0, 24.0, 24.0), ink);
+                    p.text(
+                        label,
+                        Rect::new(r.x + 6.0, r.cy() + 6.0, r.w - 12.0, 22.0),
+                        &TextStyle::new(if sure { 12.0 } else { 13.5 }, ink).semibold().center(),
+                    );
+                }
+                p.shade = shade;
+            }
+            if !m.dim {
+                // (only the part in view can be clicked)
+                let (a, b) = (r.y.max(area.y), r.bottom().min(area.bottom()));
+                hits.push((Rect::new(r.x, a, r.w, b - a), Hit::Row(k)));
+            }
+        }
+    }
+    if soft {
+        p.pop_round_clip();
+    }
+    if cut {
+        p.pop_round_clip();
+    }
+    p.alpha = whole_a;
+    // (nothing on it is pressed while it is only half grown)
+    lay.hits.extend(hits);
+    lay.panel = full;
+    PAGE.with(|g| *g.borrow_mut() = page);
+}
+
 fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     // p607: one panel, exactly as big as the Control Center, every Focus a row on it (they were glass pills of their own);
     // it grows out of the Focus control
@@ -7815,8 +8305,27 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     let whole_a = p.alpha;
     let cut = grow.is_some() && p.push_round_clip(panel, rad);
     p.alpha *= grow.map_or(1.0, |g| g.words);
+    // p608: laid out for the whole page and uncovered as the panel grows, about its middle
+    let origin = page_origin(panel, full);
+    let panel = Rect::new(origin.0, origin.1, full.w, full.h);
     let (x, w) = (panel.x + 14.0, full.w - 28.0);
-    let (row_h, gap) = (52.0, 10.0);
+    // p608: the rows and the moon above them share the whole height (a third of the page was empty)
+    let gap = 10.0;
+    let rows = (FOCUS.len() + 1) as f32;
+    let row_h = ((full.h - 64.0 - 14.0 - 132.0) / rows - gap).clamp(50.0, 76.0);
+    let moon = full.h - 64.0 - 14.0 - rows * (row_h + gap) + gap;
+    if moon > 70.0 {
+        let cy = panel.y + 58.0 + moon * 0.5 - 12.0;
+        p.fill_circle(panel.cx(), cy - 10.0, 34.0, Color::white(0.18));
+        p.icon(Icon::Moon, Rect::centered(panel.cx(), cy - 10.0, 34.0, 34.0), Color::white(0.97));
+        if moon > 108.0 {
+            p.text(
+                "Quiet the things that can wait",
+                Rect::new(x, cy + 32.0, w, 20.0),
+                &TextStyle::new(13.0, cc_soft(0.70)).medium().center(),
+            );
+        }
+    }
     let white = Color::white(0.97);
     // back to the Control Center, as the other menus have it
     let back = Rect::centered(panel.x + 34.0, panel.y + 32.0, 32.0, 32.0);
@@ -7833,7 +8342,7 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     let subs = ["Silence all notifications", "", "", "Only important notifications"];
     let n = FOCUS.len() + 1;
     for k in 0..n {
-        let r = Rect::new(x, panel.y + 64.0 + k as f32 * (row_h + gap), w, row_h);
+        let r = Rect::new(x, panel.bottom() - 14.0 - (n - k) as f32 * (row_h + gap) + gap, w, row_h);
         let hit = if k < FOCUS.len() { Hit::Focus(k) } else { Hit::FocusSettings };
         lay.hits.push((r, hit));
         p.fill_rounded(r, 20.0, Color::white(if hot == Some(hit) { 0.18 } else { 0.10 }));
@@ -7844,8 +8353,8 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
             if subs[k].is_empty() {
                 p.text(FOCUS[k], tr, &TextStyle::new(16.0, white).semibold());
             } else {
-                p.text(FOCUS[k], Rect::new(tr.x, r.y + 6.0, tr.w, 24.0), &TextStyle::new(16.0, white).semibold());
-                p.text(subs[k], Rect::new(tr.x, r.y + 26.0, tr.w, 18.0), &TextStyle::new(11.5, cc_soft(0.55)));
+                p.text(FOCUS[k], Rect::new(tr.x, r.cy() - 20.0, tr.w, 24.0), &TextStyle::new(16.0, white).semibold());
+                p.text(subs[k], Rect::new(tr.x, r.cy() + 1.0, tr.w, 18.0), &TextStyle::new(11.5, cc_soft(0.55)));
             }
         } else {
             p.text("Focus Settings\u{2026}", r, &TextStyle::new(15.5, white).semibold().center());
