@@ -1567,10 +1567,9 @@ impl Wd {
             let r = card;
             p.alpha = shown;
             p.push_scale(grown, r.cx(), r.cy());
-            // p609: over a light desktop its glass stays light and its words are dark (not the Glass clock: it is its digits)
-            if clear && !bare {
-                crate::gfx::set_ink(crate::glasscap::ink(hwnd));
-            }
+            // p616: its words are always white, as asked (609 to 615 turned them dark over a light desktop). There they get a
+            // thin soft edge, so they can still be read; over anything else nothing is drawn round them
+            p.drop = if clear && !bare { crate::glasscap::ink(hwnd) } else { 0.0 };
             // (the Glass clock: the glass behind it as set, how dense and, with no live glass, its tint)
             // (p552: the Glass clock has no card)
             if !bare {

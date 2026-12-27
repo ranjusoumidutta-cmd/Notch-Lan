@@ -8004,6 +8004,42 @@ thread_local! {
     static RIM_MOTION: std::cell::Cell<(f32, Option<Instant>)> = const { std::cell::Cell::new((0.0, None)) };
 }
 
+/// p616: how far the bar's glass is gone from under the settled Siri orb (0 there - 1 gone), and whether it is still on its way.
+/// It goes once the orb's own glass is on the screen (`drawn`; `round`: the orb has its shape), and comes back as soon as the
+/// shape changes.
+fn orb_bare(drawn: bool, round: bool) -> (f32, bool) {
+    thread_local! {
+        // (how far, when that was, since when the orb has been round)
+        static AT: std::cell::Cell<(f32, Option<Instant>, Option<Instant>)> = const { std::cell::Cell::new((0.0, None, None)) };
+    }
+    let (was, at, since) = AT.with(|c| c.get());
+    let now = Instant::now();
+    let gap = at.map_or(0.0, |t| (now - t).as_secs_f32());
+    // (the launcher was closed in between: it opens with all of its glass)
+    let was = if gap > 0.25 && !round { 0.0 } else { was };
+    let dt = gap.min(0.05);
+    let to = if drawn && round { 1.0 } else { 0.0 };
+    let k = bare_step(was, to, dt);
+    let since = if round { since.or(Some(now)) } else { None };
+    AT.with(|c| c.set((k, Some(now), since)));
+    if k >= 1.0 && was < 1.0 {
+        crate::glasscap::afresh();
+    }
+    // (its glass not drawn yet: looked for again for a second, not for ever, as there may be no live glass at all)
+    let waits = round && !drawn && since.is_some_and(|t| (now - t).as_secs_f32() < 1.0);
+    let smooth = k * k * (3.0 - 2.0 * k);
+    (smooth, k != to || waits)
+}
+
+/// One step of `orb_bare`: away in 0.16 s, back in 0.10 s.
+fn bare_step(was: f32, to: f32, dt: f32) -> f32 {
+    if to > was {
+        (was + dt / 0.16).min(to)
+    } else {
+        (was - dt / 0.10).max(to)
+    }
+}
+
 /// The launcher's speed this frame (pixels a second, all its springs together): the rims light up while it moves and settle
 /// after. True while it is still settling (so it keeps drawing).
 fn rim_motion(speed: f32) -> bool {
@@ -14013,6 +14049,13 @@ impl Launcher {
                 // (p604: the glass wave orb is a clear ball: what is behind it stays upright)
                 styles.push(if siri_orb::on() { 11 } else { 3 });
             }
+            // p616: the settled orb is its glass ball alone. The bar's own glass stayed on over it, blurring all of it once
+            // more, and could be left behind it in the shape it had on its way there: a blurred box round the orb
+            let (bare, more) = orb_bare(ball_k > 0.99 && self.host.glass_drawn(glass.len() - 1), ball_k > 0.99);
+            glass[0].2 *= 1.0 - bare;
+            if more {
+                self.kick();
+            }
             // (p554: no bright rim on the bar and the results, as in macOS 27)
             // p595: the thin line Windows draws under the glass, as the Control Center has it
             // p597: no rims on the launcher (not even Windows' hairline round its glass)
@@ -17247,4 +17290,20 @@ mod tests_list {
         assert_eq!((b[0], b[16], b[20], b[21]), (20, 1, b'C', 0));
         assert_eq!(&b[28..], &[0, 0, 0, 0]);
     }
+}
+
+/// p616: the bar's glass is quite gone from under the settled orb (exactly 1: nothing of it is drawn), and is back quickly.
+#[test]
+fn the_bars_glass_goes_from_under_the_orb() {
+    let run = |mut k: f32, to: f32| {
+        let mut n = 0;
+        while k != to {
+            let next = bare_step(k, to, 1.0 / 60.0);
+            assert!((next - to).abs() < (k - to).abs() && (0.0..=1.0).contains(&next));
+            k = next;
+            n += 1;
+        }
+        n
+    };
+    assert!((9..=11).contains(&run(0.0, 1.0)) && (6..=7).contains(&run(1.0, 0.0)));
 }

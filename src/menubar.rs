@@ -427,8 +427,9 @@ const CC_WORDS_LIT: f32 = 0.82;
 
 /// The shade behind the Control Center's small words now. (Middling screens need hardly more than dark ones: it comes in late.)
 fn cc_shade() -> f32 {
-    // (p609: none behind dark words; p610: never more than that breath: the words turn dark before it is needed)
-    crate::gfx::TEXT_SHADE * (1.0 - crate::gfx::ink())
+    // (p609: none behind dark words; p610: never more than that breath: the words turn dark before it is needed; p616: the
+    // drawing itself leaves it out behind dark words, as each button has its own)
+    crate::gfx::TEXT_SHADE
 }
 
 /// White for the Control Center's fainter words: `a` strong over a dark screen, stronger the lighter it is behind them.
@@ -609,6 +610,9 @@ pub(crate) fn thick_rim(p: &Painter, r: Rect, rad: f32) {
 /// p594: that edge whichever look is set (the launcher's "Show Results" button has it: a real rim, not a hairline).
 pub(crate) fn thick_edge(p: &Painter, r: Rect, rad: f32) {
     crate::gfx::raw(|| thick_edge_raw(p, r, rad));
+    // (p611: no dark line down the sides; p614: but on the Control Center, the menu bar's lists and widgets. p616: by itself,
+    // after the rest: with it, it never knew that the glass is light, and drew the line for dark glass there, far too hard)
+    p.side_lines(r, rad, RIM_BRIGHT);
 }
 
 fn thick_edge_raw(p: &Painter, r: Rect, rad: f32) {
@@ -618,17 +622,18 @@ fn thick_edge_raw(p: &Painter, r: Rect, rad: f32) {
     // p597: the whole band of lines `k` as wide (the dock's a little thinner): each line's width and its place from the
     // edge shrink together, so the lines still touch and no gap opens between them (1: exactly as always)
     let k = rim_scale();
-    // (p611: no dark line down the sides; p614: but on the Control Center, the menu bar's lists and widgets)
     thick_light(p, r, rad, k);
-    p.side_lines(r, rad, RIM_BRIGHT);
 }
 
 /// p597: the band of light along the top and the bottom edge of `thick_edge`, its two lines touching, `k` as wide.
 fn thick_light(p: &Painter, r: Rect, rad: f32, k: f32) {
     let (lx, ly) = (r.cx(), r.y - 100_000.0);
     let half: Vec<(f32, Color)> = THICK_TOPBOT.iter().map(|(t, c)| (*t, c.alpha(0.45))).collect();
-    p.stroke_rounded_lit_from(r.inset(1.9 * k), (rad - 1.9 * k).max(0.0), k, &half, lx, ly);
-    p.stroke_rounded_lit_from(r.inset(0.75 * k), (rad - 0.75 * k).max(0.0), 1.5 * k, &THICK_TOPBOT, lx, ly);
+    // (p616: on every piece of glass the light ends where the corners turn down)
+    crate::gfx::light_off_corners(r, rad, || {
+        p.stroke_rounded_lit_from(r.inset(1.9 * k), (rad - 1.9 * k).max(0.0), k, &half, lx, ly);
+        p.stroke_rounded_lit_from(r.inset(0.75 * k), (rad - 0.75 * k).max(0.0), 1.5 * k, &THICK_TOPBOT, lx, ly);
+    });
 }
 
 thread_local! {
@@ -659,26 +664,14 @@ pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
     // (the Control Center itself draws with its full rims on: there it stays exactly as it is)
     let was = crate::gfx::full_rims();
     crate::gfx::set_full_rims(true);
-    // p596: everywhere else the light fades out just before the corners, as on the Control Center's big tiles (gone
-    // about 1.33 corner radii from the edge), however tall the glass is: it used to reach a fifth of the height, which
-    // ran it far down the sides of a tall panel. Capsules and short glass are as they were. Every value stays the same.
-    let squeeze =
-        if was { 1.0 } else { (CORNER_REACH * rad.min(r.w * 0.5).min(r.h * 0.5) / (0.2 * r.h).max(0.01)).min(1.0) };
-    let old = crate::gfx::rim_squeeze();
-    crate::gfx::set_rim_squeeze(squeeze);
     if thick_glass() {
         thick_rim(p, r, rad);
     } else {
         p.stroke_rounded(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, Color::white(0.07));
         p.side_lines(r, rad, RIM_BRIGHT);
     }
-    crate::gfx::set_rim_squeeze(old);
     crate::gfx::set_full_rims(was);
 }
-
-/// p596: how far from the edge the rim's light has faded out, in corner radii (the Control Center's 173-point tiles with
-/// 26-point corners: a fifth of 173 is 1.33 times 26), just before the smooth corner meets the straight side.
-const CORNER_REACH: f32 = 1.33;
 
 /// A Control Center tile being held swells: its rim is drawn swollen with it (by the rims), not here.
 fn swollen(r: Rect) -> bool {
@@ -3632,8 +3625,9 @@ impl MenuBar {
             }
             let cy = BAR_H * 0.5;
             let capsule = |p: &Painter, r: Rect, dark: bool| {
+                // (p616: no line round it over something light, and less of it: it was a grey box there)
                 let (fill, edge) = if dark {
-                    (Color::black(0.13), Color::black(0.08))
+                    (Color::black(0.08), Color::black(0.0))
                 } else {
                     (Color::white(0.23), Color::white(0.14))
                 };
@@ -3796,7 +3790,7 @@ impl MenuBar {
                     // (p608: a menu's words have that shade too, now that the menu has no dark of its own)
                     _ if menu => cc_shade(),
                     Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_) => cc_shade(),
-                    _ => crate::gfx::TEXT_SHADE * (1.0 - crate::gfx::ink()),
+                    _ => crate::gfx::TEXT_SHADE,
                 };
                 if under_a > 0.002 {
                     p.set_local(1.0, 0.0, 0.0, 0.0, dy);
@@ -3920,6 +3914,7 @@ impl MenuBar {
                     }
                 }
                 draw_rims(&mut p, &lay, &self.rims, rim_a);
+                panel_ink();
                 if pn == Panel::Control {
                     if let Some((tr, c, cur)) = SIZE_MENU_AT.lock().ok().and_then(|g| *g) {
                         // (a dark panel of its own, on any screen)
@@ -4821,10 +4816,12 @@ impl MenuBar {
         let pick = |cur: bool, lum: Option<f32>| match lum {
             Some(v) => {
                 let v = v * wash;
+                // (p616: dark from the same lightness up as on the glass below it: 0.58 before, so over a middling light
+                // screen the bar's words were still white and hard to read)
                 if cur {
-                    v > 0.42
+                    v > 0.43
                 } else {
-                    v > 0.58
+                    v > 0.50
                 }
             }
             None => cur,
@@ -6772,6 +6769,7 @@ fn draw_blurs(p: &mut Painter, blurs: &[(Rect, RimPic)], cards: &[(Rect, f32)], 
 
 fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
     for (r, rad) in &lay.rims {
+        own_ink(p, *r);
         if a > 0.002 {
             let same = |k: &Rect| (k.x - r.x).abs() < 0.6 && (k.y - r.y).abs() < 0.6 && (k.w - r.w).abs() < 0.6;
             if let Some((_, pic)) = rims.iter().find(|(k, _)| same(k)) {
@@ -6849,6 +6847,17 @@ fn ink(dark: bool) -> Color {
 fn glass(lay: &mut Lay, r: Rect, rad: f32) {
     // the blur is solid: nothing of the unblurred screen shows through it
     lay.glass.push((r, rad, 1.0));
+}
+
+/// p616: what is drawn next is on the button (or the widget) `r`: its words go by what is behind that button.
+fn own_ink(p: &Painter, r: Rect) {
+    let (x, y) = p.in_window(r.cx(), r.cy());
+    crate::gfx::set_ink(crate::glasscap::ink_at(x, y));
+}
+
+/// p616: what is drawn next is on no button: its words go by the whole panel again.
+fn panel_ink() {
+    crate::gfx::set_ink(crate::glasscap::ink_at(-1.0, -1.0));
 }
 
 /// The blur behind one button or card (strong, so the words on it read on any wallpaper).
@@ -7426,6 +7435,7 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
 /// A glass tile of the control center.
 fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
     bglass(lay, r, rad);
+    own_ink(p, r);
     lay.rims.push((r, rad));
     // (p607: the control that is growing into its menu: the menu's own panel is drawn over it already)
     if GROWING.with(|g| g.get()).is_some_and(|g| g.from == r) {
@@ -7482,7 +7492,8 @@ fn on_inks(blue: bool) -> (Color, Color) {
 
 /// p609: the soft circle behind a symbol, `a` strong on dark glass.
 fn soft_circle(a: f32) -> Color {
-    crate::gfx::either(Color::white(a), Color::black(0.10))
+    // (p616: 0.10 before, a grey patch on light glass)
+    crate::gfx::either(Color::white(a), Color::black(0.07))
 }
 
 /// A round picture on a tile: white with a colored symbol while on, grey with a white symbol while off.
@@ -7535,6 +7546,7 @@ fn edit_chrome(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, remove: Hit) {
 fn pill(p: &mut Painter, lay: &mut Lay, r: Rect, label: &str, lit: bool, h: Hit) {
     let rad = r.h * 0.5;
     bglass(lay, r, rad);
+    own_ink(p, r);
     lay.rims.push((r, rad));
     milk_clear(p, r, rad);
     if lit {
@@ -7868,6 +7880,7 @@ fn draw_control(
         draw_ctl(p, lay, hot, i, ctls[i].0, ctls[i].1, r, volume, brightness, battery, edit);
         p.alpha = a0;
     }
+    panel_ink();
     let y = bottom + 17.5;
     let lit = |h: Hit| hot == Some(h);
     let end;
@@ -7907,6 +7920,7 @@ fn draw_control(
         pill(p, lay, add, "Add Control", lit(Hit::AddCtl), Hit::AddCtl);
         pill(p, lay, done, "Done", lit(Hit::DoneC), Hit::DoneC);
         lay.add = add;
+        panel_ink();
         p.text(
             "Click to resize \u{b7} Drag to move",
             Rect::new(x0, y + 34.0, 362.5, 24.0),
@@ -8860,6 +8874,7 @@ fn draw_wid(
     let orange = MONO;
     let green = MONO;
     bglass(lay, r, WD_R);
+    own_ink(p, r);
     lay.rims.push((r, WD_R));
     // (the same glass as every other piece: grey or not as set)
     if clear_glass() {
@@ -9139,6 +9154,7 @@ fn draw_clock_panel(
         pill(p, lay, add, "Add Widget", lit(Hit::AddWid), Hit::AddWid);
         pill(p, lay, done, "Done", lit(Hit::DoneW), Hit::DoneW);
         lay.add = add;
+        panel_ink();
         p.text(
             "Click to resize \u{b7} Drag to move",
             Rect::new(gx, y + 34.0, 362.5, 24.0),

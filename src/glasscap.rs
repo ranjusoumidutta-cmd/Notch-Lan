@@ -191,7 +191,7 @@ struct Gpu {
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 9], [u32; 5])>>,
+    told: Cell<Option<([f32; 9], [u32; 6])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -410,6 +410,11 @@ pub fn behind_luma() -> Option<f32> {
 /// words turn dark, over something dark the other way round.
 struct Ink {
     hwnd: isize,
+    /// p616: one button of the Control Center or one widget of the menu bar (which piece of glass), with a colour of its own for
+    /// its words; `None`: the window's.
+    piece: Option<usize>,
+    /// Where that button is in its window (pixels: left, top, width, height).
+    at: [f32; 4],
     /// How bright it is behind it (0 - 1), as last looked at.
     luma: f32,
     light: bool,
@@ -490,10 +495,15 @@ impl Words {
     }
 }
 
+/// A button of the Control Center or a widget of the menu bar that shows (see `blur_over_words`).
+fn has_words_of_its_own(p: &Piece, pk: (usize, usize)) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    p.style & 15 == 8 && p.hwnd == WORDS_IN.load(Relaxed) && pk.1 < WORDS_N.load(Relaxed) && p.op > 0.02
+}
+
 /// How much more this piece blurs now, for what is behind it.
 fn words_blur(p: &Piece, pk: (usize, usize)) -> f32 {
-    use std::sync::atomic::Ordering::Relaxed;
-    if p.style & 15 != 8 || p.hwnd != WORDS_IN.load(Relaxed) || pk.1 >= WORDS_N.load(Relaxed) || p.op <= 0.02 {
+    if !has_words_of_its_own(p, pk) {
         return 1.0;
     }
     let mut g = WORDS.lock().unwrap_or_else(|p| p.into_inner());
@@ -560,7 +570,9 @@ impl Ink {
         }
         // (new glass takes its look at once, and its window is told so)
         if self.luma < 0.0 || !self.shown {
-            (self.from, self.since) = (f32::from(u8::from(light)), (was != light).then(Instant::now));
+            // (p616: a button always: until now it went by the window, which may be the other way round)
+            let tell = was != light || self.piece.is_some();
+            (self.from, self.since) = (f32::from(u8::from(light)), tell.then(Instant::now));
         }
         self.luma = luma;
         self.stale = false;
@@ -573,19 +585,47 @@ pub fn ink(hwnd: isize) -> f32 {
     if !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
         return 0.0;
     }
-    INKS.lock().map(|g| g.iter().find(|i| i.hwnd == hwnd).map_or(0.0, Ink::now)).unwrap_or(0.0)
+    INKS.lock().map(|g| g.iter().find(|i| i.hwnd == hwnd && i.piece.is_none()).map_or(0.0, Ink::now)).unwrap_or(0.0)
+}
+
+/// p616: the same for the one button or widget of the Control Center's window with (`x`, `y`) in it (pixels in the window): each
+/// goes by what is behind itself, as Apple's do. With the Control Center half over a light page and half over something dark, all
+/// of it went by its biggest button, and the words on the others could not be read.
+pub fn ink_at(x: f32, y: f32) -> f32 {
+    let hwnd = WORDS_IN.load(std::sync::atomic::Ordering::Relaxed);
+    if !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0.0;
+    }
+    let one = INKS.lock().ok().and_then(|g| Some(nearest_ink(&g, hwnd, x, y)?.now()));
+    one.unwrap_or_else(|| ink(hwnd))
+}
+
+/// The button that (`x`, `y`) is in (two lie over each other only while a menu grows out of one: then the one whose middle is
+/// nearest).
+fn nearest_ink(all: &[Ink], hwnd: isize, x: f32, y: f32) -> Option<&Ink> {
+    let off = |i: &Ink| (i.at[0] + i.at[2] * 0.5 - x).abs() + (i.at[1] + i.at[3] * 0.5 - y).abs();
+    all.iter()
+        .filter(|i| i.hwnd == hwnd && i.piece.is_some() && i.shown)
+        .filter(|i| x >= i.at[0] && x <= i.at[0] + i.at[2] && y >= i.at[1] && y <= i.at[1] + i.at[3])
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
 }
 
 /// The windows whose words are on their way from one look to the other draw again with the glass, until they are there.
 fn ink_tell() {
     let Ok(mut g) = INKS.lock() else { return };
     let mut more = false;
+    // (a window is told once, however many of its buttons change)
+    let mut told: Vec<isize> = Vec::new();
     for i in g.iter_mut().filter(|i| i.since.is_some()) {
         // (told once more after the last step, so it ends exactly there)
         if i.since.is_some_and(|t| t.elapsed().as_secs_f32() >= INK_TIME) {
             i.since = None;
         }
         more = true;
+        if told.contains(&i.hwnd) {
+            continue;
+        }
+        told.push(i.hwnd);
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(HWND(i.hwnd as *mut _)),
@@ -925,7 +965,8 @@ pub fn set_group_blur(dock: f32, bar: f32, desk: f32, launcher: f32) {
     }
 }
 
-/// p607: the blur of the launcher's results panel alone (Settings), times the launcher's (0 - 2; 1 = as it is).
+/// p607: the blur of the launcher's results panel (Settings; 0 - 2, 1 = as it is). p616: its own slider alone: it was
+/// multiplied with the launcher's, so with both at 24% the results had 24% of 24%, next to nothing.
 static RESULTS_BLUR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
 /// Settings -> the results panel's blur slider.
@@ -936,11 +977,43 @@ pub fn set_results_blur(v: f32) {
     }
 }
 
-/// How much more or less the piece blurs than its window: only the results panel (the piece whose blur fades down) does.
-fn results_blur(style: u8) -> f32 {
+/// How much a piece of glass of `hwnd` blurs, times the blur of all glass: its window's slider, or, for the results panel
+/// (the piece whose blur fades down), the results' own.
+fn piece_blur(hwnd: isize, style: u8) -> f32 {
     if style & 0x30 != 0 {
-        f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed))
-    } else if style & 15 == 9 {
+        most_blur(f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)))
+    } else {
+        group_blur(hwnd) * more_blur(style)
+    }
+}
+
+/// Never past three times the usual blur in all.
+fn most_blur(v: f32) -> f32 {
+    let all = blur_k();
+    if all > 0.0 {
+        v.min(3.0 / all)
+    } else {
+        v
+    }
+}
+
+/// p616: how much of its blur the results panel keeps at its foot. The launcher's bar blurs 0.57 to 0.63 as much as the top of
+/// the results, so this much is the bar's own blur: no part of the panel blurs less than the bar at the same setting. (0.35
+/// before, and never more than a light blur.) `strong`: the setting that fades it all the way to a light blur keeps doing so.
+const FOOT_BLUR: f32 = 0.62;
+
+fn foot_blur(blur: f32, strong: bool) -> f32 {
+    let v = blur * FOOT_BLUR;
+    if strong {
+        v.min(BLUR)
+    } else {
+        v
+    }
+}
+
+/// How much more or less a piece blurs than its window's slider says.
+fn more_blur(style: u8) -> f32 {
+    if style & 15 == 9 {
         // p608: a menu blurs what is behind it more, instead of darkening it, so nothing there can be read through it
         1.8
     } else {
@@ -984,13 +1057,7 @@ fn group_blur(hwnd: isize) -> f32 {
     let Some(slot) = GROUP_BLUR.get(kind as usize) else {
         return 1.0;
     };
-    let v = f32::from_bits(slot.load(std::sync::atomic::Ordering::Relaxed));
-    let all = blur_k();
-    if all > 0.0 {
-        v.min(3.0 / all)
-    } else {
-        v
-    }
+    most_blur(f32::from_bits(slot.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// How much of the refraction shows for a piece that is `op` of the way in (materialize: it grows in as the glass appears).
@@ -1626,8 +1693,11 @@ thread_local! {
     /// p609: as `PROBE`, a cell of 4 x 4 for each window that is looked at.
     static INK_PIC: RefCell<Option<(usize, ID2D1Bitmap1, ID2D1Bitmap1)>> = const { RefCell::new(None) };
 }
-/// At most this many windows are looked at in one go.
-const INK_CELLS: usize = 8;
+/// At most this many windows and buttons are looked at in one go.
+const INK_CELLS: usize = 32;
+
+/// Whose words are looked at: a window (`None`) or one of its buttons, its piece of glass, and where that is in the window.
+type InkOf = (isize, Option<usize>, (usize, usize), [f32; 4]);
 
 fn ink_target(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
     let id = dc.as_raw() as usize;
@@ -1649,9 +1719,9 @@ fn ink_target(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
     })
 }
 
-/// Which windows' glass is looked at in this picture (`now`: each window's biggest piece of clear glass; `hit`: whether what
-/// is behind a piece changed).
-fn ink_due(now: &[(isize, f32, (usize, usize))], hit: impl Fn((usize, usize)) -> bool) -> Vec<(isize, (usize, usize))> {
+/// Which windows' glass is looked at in this picture (`now`: each window's biggest piece of clear glass, and each button of the
+/// Control Center; `hit`: whether what is behind a piece changed).
+fn ink_due(now: &[InkOf], hit: impl Fn((usize, usize)) -> bool) -> Vec<InkOf> {
     thread_local! {
         static AT: Cell<Option<Instant>> = const { Cell::new(None) };
     }
@@ -1661,20 +1731,22 @@ fn ink_due(now: &[(isize, f32, (usize, usize))], hit: impl Fn((usize, usize)) ->
         return Vec::new();
     }
     for i in g.iter_mut() {
-        i.shown &= now.iter().any(|n| n.0 == i.hwnd);
+        i.shown &= now.iter().any(|n| (n.0, n.1) == (i.hwnd, i.piece));
     }
     let due = AT.with(|t| t.get().map_or(true, |a| a.elapsed().as_millis() >= 500));
     let mut out = Vec::new();
-    for (hwnd, _, pk) in now {
-        let k = match g.iter().position(|i| i.hwnd == *hwnd) {
+    for of @ (hwnd, piece, pk, at) in now {
+        let k = match g.iter().position(|i| (i.hwnd, i.piece) == (*hwnd, *piece)) {
             Some(k) => k,
             None => {
                 // (windows that are gone are not kept)
-                if g.len() >= 32 {
+                if g.len() >= 64 {
                     g.retain(|i| i.shown);
                 }
                 g.push(Ink {
                     hwnd: *hwnd,
+                    piece: *piece,
+                    at: *at,
                     luma: -1.0,
                     light: false,
                     from: 0.0,
@@ -1686,11 +1758,17 @@ fn ink_due(now: &[(isize, f32, (usize, usize))], hit: impl Fn((usize, usize)) ->
             }
         };
         let i = &mut g[k];
+        // (another button in its place, in another panel: a new one)
+        let moved = (0..2).any(|n| (i.at[n] + i.at[n + 2] * 0.5 - at[n] - at[n + 2] * 0.5).abs() > 40.0);
+        if piece.is_some() && moved {
+            i.shown = false;
+        }
+        i.at = *at;
         i.stale |= hit(*pk);
         if out.len() < INK_CELLS && (!i.shown || (due && i.stale)) {
             // (asked for once: a look that fails is not asked for over and over)
             i.stale = false;
-            out.push((*hwnd, *pk));
+            out.push(*of);
         }
     }
     if due && !out.is_empty() {
@@ -1772,7 +1850,7 @@ fn read_words(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>, due: &[(usize,
 }
 
 /// Reads how bright it is behind each of those windows.
-fn read_inks(strip: &ID2D1Bitmap1, looked: &[(isize, (usize, usize))]) {
+fn read_inks(strip: &ID2D1Bitmap1, looked: &[InkOf]) {
     let Some(cpu) = INK_PIC.with(|p| p.borrow().as_ref().map(|x| x.2.clone())) else { return };
     let mut lumas = [0.0f32; INK_CELLS];
     unsafe {
@@ -1794,8 +1872,8 @@ fn read_inks(strip: &ID2D1Bitmap1, looked: &[(isize, (usize, usize))]) {
         let _ = cpu.Unmap();
     }
     if let Ok(mut g) = INKS.lock() {
-        for ((hwnd, _), l) in looked.iter().zip(lumas) {
-            if let Some(i) = g.iter_mut().find(|i| i.hwnd == *hwnd) {
+        for ((hwnd, piece, ..), l) in looked.iter().zip(lumas) {
+            if let Some(i) = g.iter_mut().find(|i| (i.hwnd, i.piece) == (*hwnd, *piece)) {
                 i.see(l);
                 i.shown = true;
             }
@@ -2484,6 +2562,12 @@ struct Drawn {
 }
 static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
 
+/// p616: the picture all the glass is drawn in is cleared and drawn once more: nothing is left in it of a shape that is gone.
+pub fn afresh() {
+    redraw_all();
+    moved();
+}
+
 /// All the glass is drawn again next time.
 fn redraw_all() {
     NEED_FULL.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2580,6 +2664,8 @@ fn both(a: &Option<Vec<[f32; 4]>>, b: &Option<Vec<[f32; 4]>>) -> Option<Vec<[f32
 /// One piece of glass as it is drawn this time.
 struct Geo {
     pk: (usize, usize),
+    /// p616: its blur fades all the way down to a light one (the setting)
+    strong: bool,
     /// the part of the screen its picture covers (full pixels), and that part kept inside the screen
     s0: (f32, f32, f32, f32),
     s1: (f32, f32, f32, f32),
@@ -2656,6 +2742,8 @@ fn draw_in(
         let mut probe_from: Option<(f32, D2D_RECT_F)> = None;
         // p609: the biggest piece of clear glass of each window: what is behind it decides whether its words are dark
         let mut inky: Vec<(isize, f32, (usize, usize))> = Vec::with_capacity(4);
+        // p616: and each button of the Control Center, each widget of the menu bar, for its own words
+        let mut tiles: Vec<InkOf> = Vec::new();
         // where each window is (looked up once per window; there are only a few)
         let mut wins: Vec<(isize, Option<(i32, i32)>)> = Vec::with_capacity(4);
         // (where each piece looks, for the next picture's check)
@@ -2746,6 +2834,10 @@ fn draw_in(
                     Some(_) => {}
                     None => inky.push((p.hwnd, area, *pk)),
                 }
+                if has_words_of_its_own(p, *pk) {
+                    let s = p.shape;
+                    tiles.push((p.hwnd, Some(pk.1), *pk, [s[0], s[1], s[2], s[3]]));
+                }
             }
             // (a piece with a look of its own: its tint and saturation; else the settings')
             let (t_hue, t_k, t_sat) = match looks.iter().find(|e| e.0 == p.hwnd) {
@@ -2762,6 +2854,7 @@ fn draw_in(
             }
             geo.push(Geo {
                 pk: *pk,
+                strong: p.style & 0x20 != 0,
                 s0,
                 s1,
                 from,
@@ -2772,7 +2865,7 @@ fn draw_in(
                 inner: n,
                 crop: m.id,
                 nums: [
-                    m.blur * group_blur(p.hwnd) * results_blur(p.style),
+                    m.blur * piece_blur(p.hwnd, p.style),
                     t_sat,
                     m.scale,
                     p.op,
@@ -2878,7 +2971,8 @@ fn draw_in(
         let due = PROBE_AT.with(|t| t.get().map_or(true, |a| a.elapsed().as_millis() >= 500));
         // p609: which windows' glass is looked at now: new glass at once, else twice a second and only if something changed
         // behind it (so a screen that stands still costs nothing)
-        let looked = ink_due(&inky, |pk| geo.iter().zip(&hit).any(|(g, h)| *h && g.pk == pk));
+        let now: Vec<InkOf> = inky.iter().map(|i| (i.0, None, i.2, [0.0; 4])).chain(tiles).collect();
+        let looked = ink_due(&now, |pk| geo.iter().zip(&hit).any(|(g, h)| *h && g.pk == pk));
         // p614: which pieces are looked at for text (from the pictures they are made of, once those are drawn)
         let reading = words_due(|pk| geo.iter().zip(&hit).find(|(g, _)| g.pk == pk).map(|(_, h)| *h));
         if gpu.read.borrow().is_some() && WORDS.lock().unwrap_or_else(|p| p.into_inner()).1.is_empty() {
@@ -2954,11 +3048,15 @@ fn draw_in(
         if let Some(strip) = &strip {
             dc.SetTarget(strip);
             dc.Clear(Some(&CLEAR));
-            for (n, (_, pk)) in looked.iter().enumerate() {
+            for (n, (_, piece, pk, _)) in looked.iter().enumerate() {
                 let Some(m) = pieces.get(pk).and_then(|p| p.maps.as_ref()) else { continue };
                 let y = n as f32 * 4.0;
                 let to = D2D_RECT_F { left: 0.0, top: y, right: 4.0, bottom: y + 4.0 };
-                dc.DrawBitmap(&m.crop, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                // (a small button: only what is under it, not the room round it)
+                let n = m.inner;
+                let from = D2D_RECT_F { left: n[0], top: n[1], right: n[2], bottom: n[3] };
+                let from = piece.is_some().then_some(&from as *const _);
+                dc.DrawBitmap(&m.crop, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, from, None);
             }
         }
         if paint {
@@ -2978,13 +3076,14 @@ fn draw_in(
                 let mk = mat_factor(m_op);
                 let one = gpu.one.as_ref().filter(|_| one_on);
                 // (everything the numbers below are made of, so the effects are only told when something of it changed)
-                let ways = [lite.into(), one_on.into(), blur_k().to_bits(), split().to_bits(), mk.to_bits()];
+                let ways =
+                    [lite.into(), one_on.into(), blur_k().to_bits(), split().to_bits(), mk.to_bits(), g.strong.into()];
                 let tell = Some((g.nums, ways));
                 if gpu.told.get() != tell {
                     gpu.told.set(tell);
                     let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
-                    // (the light blur under a fading piece is never stronger than the piece's own)
-                    let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
+                    // (the blur a fading piece ends with at its foot)
+                    let _ = set_f32(&gpu.blur_light, 0, foot_blur(m_blur * blur_k(), g.strong));
                     let look = look_bytes(m_sat, m_hue, m_k);
                     if mid.is_some() {
                         let _ = set_f32(&gpu.mid.blur, 0, m_blur * m_more * blur_k());
@@ -4752,6 +4851,50 @@ mod tests {
         for i in 0..QUIET_AFTER_N as u64 - 1 {
             assert_eq!(p.seen(false, i * 5000, false), 0);
         }
+    }
+
+    /// p616: the results panel's blur is its own slider's alone, and with both at the same number no part of it blurs less than
+    /// the launcher's bar.
+    #[test]
+    fn the_results_blur_as_much_as_the_bar_at_the_same_setting() {
+        let was = RESULTS_BLUR.swap(0.24f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let own = piece_blur(0, 7 | 0x10 | 0x40);
+        RESULTS_BLUR.store(was, std::sync::atomic::Ordering::Relaxed);
+        assert!((own - 0.24).abs() < 1e-4, "{own}");
+        // (the bar 8 to 15 px, the results 14 to 24 px, by how much blur the launcher has)
+        for lb in [0.0f32, 0.3, 0.6, 1.0] {
+            let (bar, panel) = (0.24 * (8.0 + 7.0 * lb), own * (14.0 + 10.0 * lb));
+            assert!(panel > bar && foot_blur(panel, false) > bar * 0.98, "{lb}: {bar} {panel}");
+            assert!(foot_blur(panel, true) <= BLUR);
+        }
+    }
+
+    /// p616: each button of the Control Center has its own words' colour: the one the point is in, never another window's.
+    #[test]
+    fn a_button_goes_by_what_is_behind_itself() {
+        let ink = |hwnd, piece, at, light| Ink {
+            hwnd,
+            piece,
+            at,
+            luma: 0.5,
+            light,
+            from: 0.0,
+            since: None,
+            stale: false,
+            shown: true,
+        };
+        let all = [
+            ink(7, None, [0.0; 4], false),
+            ink(7, Some(1), [0.0, 0.0, 100.0, 50.0], false),
+            ink(7, Some(2), [0.0, 60.0, 100.0, 50.0], true),
+            ink(9, Some(1), [0.0, 0.0, 300.0, 300.0], true),
+        ];
+        let at = |x, y| nearest_ink(&all, 7, x, y).map(Ink::now);
+        assert_eq!(at(50.0, 25.0), Some(0.0));
+        assert_eq!(at(50.0, 85.0), Some(1.0));
+        // (between two buttons: none of them, so the window's)
+        assert_eq!(at(50.0, 55.0), None);
+        assert_eq!(at(-1.0, -1.0), None);
     }
 
     /// The maps of those shapes in files, for measuring the shader (only when asked for: GLASS_DUMP is the folder).

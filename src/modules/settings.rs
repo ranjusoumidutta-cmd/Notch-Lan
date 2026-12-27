@@ -2721,7 +2721,7 @@ impl Settings {
         slider_row(
             ui,
             dock_row(body, 76, page),
-            "Blur: launcher results panel (times the launcher's blur above)",
+            "Blur: launcher results panel (its own: the same number blurs as much as the launcher)",
             self.cfg.launcher.lg_blur_results,
             (0.0, 2.0),
             format!("{:.0}%", self.cfg.launcher.lg_blur_results * 100.0),

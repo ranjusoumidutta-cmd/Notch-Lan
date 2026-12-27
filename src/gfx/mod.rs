@@ -902,6 +902,8 @@ pub struct Painter<'a> {
     pub smoothing: f32,
     /// How dark the soft shade behind small light words is (0: none). For words that lie straight on clear glass.
     pub shade: f32,
+    /// p616: a thin soft edge just under white words (0 none - 1): for words that stay white over something light too.
+    pub drop: f32,
     /// p565: the clips in force, oldest first.
     clips: std::cell::RefCell<Vec<ClipRec>>,
 }
@@ -944,6 +946,7 @@ impl<'a> Painter<'a> {
             smooth: true,
             smoothing: SMOOTHING,
             shade: 0.0,
+            drop: 0.0,
             clips: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -1827,6 +1830,12 @@ impl<'a> Painter<'a> {
             {
                 self.text_shade(&l, r, style);
             }
+            if self.drop > 0.01 && style.color.r.min(style.color.g).min(style.color.b) > 0.6 {
+                // (the words themselves twice, close under them: an edge, not a dark patch round them)
+                for (dy, a) in [(1.5, 0.16), (0.7, 0.30)] {
+                    self.draw_layout(&l, r.x, r.y + dy, Color::black(a * self.drop * style.color.a));
+                }
+            }
             self.draw_layout(&l, r.x, r.y, style.color);
         }
     }
@@ -1851,7 +1860,11 @@ impl<'a> Painter<'a> {
         let xs = [x - px, x - px + cap, x + w + px - cap, x + w + px];
         let from = [0.0, n * 0.5 - 0.5, n * 0.5 + 0.5, n];
         // (fainter words need it as much: only words fading in or out bring it with them)
-        let opacity = self.shade * (style.color.a * 2.0).min(1.0) * self.alpha;
+        // (p616: none behind dark words: each button goes by its own)
+        let opacity = self.shade * (1.0 - ink()) * (style.color.a * 2.0).min(1.0) * self.alpha;
+        if opacity <= 0.002 {
+            return;
+        }
         for i in 0..3 {
             if xs[i + 1] - xs[i] <= 0.01 {
                 continue;
@@ -2427,7 +2440,27 @@ thread_local! {
 
 /// p596: the lit outlines drawn from now on fade `s` as far from their ends (1: as they always did).
 pub fn set_rim_squeeze(s: f32) {
-    RIM_SQUEEZE.with(|c| c.set(if s.is_finite() { s.clamp(0.05, 1.0) } else { 1.0 }));
+    RIM_SQUEEZE.with(|c| c.set(if s.is_finite() { s.clamp(0.005, 1.0) } else { 1.0 }));
+}
+
+/// p616: how deep down a corner the light along the top (and up from the foot) goes, in corner radii: it fades as the corner
+/// turns and is gone about 42 degrees round it, where the dark side begins. It never runs on round the corner.
+const CORNER_LIGHT: f32 = 0.26;
+
+/// p616: `draw` with the lit outlines' light kept to the top and the foot of `r`, out of its corners (see `CORNER_LIGHT`). It
+/// went by the glass's height: on a tall button a fifth of it is more than the whole corner.
+pub fn light_off_corners(r: Rect, radius: f32, draw: impl FnOnce()) {
+    let old = rim_squeeze();
+    set_rim_squeeze(corner_squeeze(r, radius));
+    draw();
+    set_rim_squeeze(old);
+}
+
+fn corner_squeeze(r: Rect, radius: f32) -> f32 {
+    // (small corners: never so short that the line itself is dimmed)
+    let gone = (CORNER_LIGHT * radius.min(r.w * 0.5).min(r.h * 0.5)).max(4.0);
+    // (a lit outline is dark from a fifth of its height on)
+    (gone / (0.2 * r.h).max(0.01)).min(1.0)
 }
 
 /// p596: how far the lit outlines' light reaches now (see `set_rim_squeeze`).
@@ -2464,8 +2497,13 @@ fn with_sides<T>(mode: u8, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// p614: how dark that line is on dark glass and on light glass (0 - 1, before the rim's own strength).
-const SIDE_DARK: (f32, f32) = (0.55, 0.33);
+/// p614: how dark that line is on dark glass and on light glass (0 - 1, before the rim's own strength). p616: on light glass 0.33
+/// before, one hard pencil line: part of it is in the glow now.
+const SIDE_DARK: (f32, f32) = (0.55, 0.20);
+/// p616: the dark line's glow, as the light has one: darkest at the line (this much, on dark and on light glass), gone this far
+/// into the glass (dips).
+const SIDE_GLOW: (f32, f32) = (0.34, 0.16);
+const SIDE_GLOW_W: f32 = 7.0;
 
 thread_local! {
     /// p583: rims drawn as 582 drew them (as Apple's icons are lit): on only while the Siri window's chat cards draw.
@@ -2481,13 +2519,22 @@ pub fn set_icon_rims(on: bool) {
 /// p568: the glow's rings as they were before 564 (the Control Center's).
 const GLOW_RINGS_FULL: [(f32, f32); 4] = [(1.2, 0.055), (2.4, 0.034), (3.6, 0.018), (4.8, 0.007)];
 
-/// Where a glass rim (Apple's Liquid Glass edge) is lit, along its edge (0 facing the light, 1 the far side).
-const GLOW_LIGHT: [(f32, f32); 4] = [(0.0, 1.0), (0.3, 0.3), (0.7, 0.3), (1.0, 0.75)];
+/// Where a glass rim's glow (Apple's Liquid Glass edge) is, along its edge (0 facing the light, 1 the far side). p616: none
+/// of it down the sides any more (0.3 before).
+const GLOW_ENDS: [(f32, f32); 6] = [(0.0, 1.0), (0.22, 0.3), (0.38, 0.0), (0.62, 0.0), (0.78, 0.25), (1.0, 0.75)];
 
 impl<'a> Painter<'a> {
-    /// The dock's rim glow (Settings -> "Glass: rim glow"): lit at the top left and the bottom right, as its rim.
+    /// p616: where a point of the drawing is in the window (pixels).
+    pub fn in_window(&self, x: f32, y: f32) -> (f32, f32) {
+        let m = self.local * self.base;
+        (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
+    }
+
+    /// The dock's rim glow (Settings -> "Glass: rim glow"), as its rim: along the top and the foot (p616: its sides are dark).
     pub fn glass_glow(&self, r: Rect, radius: f32) {
-        raw(|| self.rim_glow(r, radius, &GLOW_LIGHT, true, None, 1.0));
+        light_off_corners(r, radius, || {
+            raw(|| self.rim_glow(r, radius, &GLOW_ENDS, true, Some((r.cx(), r.cy() - 10_000.0)), 1.0))
+        });
     }
 
     /// A rim's glow into its glass: rings just inside the edge, each lit where the rim is (`light`: along the edge, 0 - 1;
@@ -2593,8 +2640,15 @@ impl<'a> Painter<'a> {
         }
         // (Settings -> "Glass: rim glow": the glow into the glass, lit as the rim)
         let lp = (r.cx() + dir.0 * 10_000.0, r.cy() + dir.1 * 10_000.0);
-        if SIDE_RIMS.with(|c| c.get()) != 2 {
-            raw(|| self.rim_glow(r, radius, &GLOW_LIGHT, true, Some(lp), k.clamp(0.5, 1.0)));
+        match SIDE_RIMS.with(|c| c.get()) {
+            0 => light_off_corners(r, radius, || {
+                raw(|| self.rim_glow(r, radius, &GLOW_ENDS, true, Some(lp), k.clamp(0.5, 1.0)))
+            }),
+            // p616: with dark sides the light's glow is at the top and the foot alone: down the sides it is the dark line's
+            1 => light_off_corners(r, radius, || {
+                raw(|| self.rim_glow(r, radius, &GLOW_ENDS, true, Some((r.cx(), r.cy() - 10_000.0)), k.clamp(0.5, 1.0)))
+            }),
+            _ => {}
         }
         // (the light turns smoothly as it follows the pointer: between two of the kept directions both are drawn, each by its
         // share. It went round in 32 steps, and a straight edge lost half its light from one step to the next. At rest the light
@@ -4636,6 +4690,9 @@ impl<'a> Painter<'a> {
         };
         let mut buf = [D2D1_GRADIENT_STOP::default(); 10];
         let squeeze = rim_squeeze();
+        // p616: light that goes only a little way down a tall piece of glass: one brush over all of its height is too coarse for
+        // it (a few of its steps, and the line itself would come out dim), so each lit end has a short one of its own
+        let apart = squeeze < 0.25 && color_at(0.5).a < 0.001;
         let n = if squeeze < 0.999 {
             // p596: the same light, its fades drawn nearer the ends (the top half's stops pulled toward the start, the
             // bottom half's toward the end, the middle held between them)
@@ -4706,17 +4763,34 @@ impl<'a> Painter<'a> {
             * self.base;
         let restore = self.local * self.base;
         unsafe {
-            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.dc,
-                &buf[..n],
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) else {
-                return;
+            let light = |stops: &[D2D1_GRADIENT_STOP], props: &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES| {
+                let c = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.dc,
+                    stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                );
+                c.and_then(|c| self.dc.CreateLinearGradientBrush(props, None, &c))
             };
-            let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
             self.dc.SetTransform(&at);
-            dc1.DrawGeometryRealization(&entry.0, &brush);
+            if apart {
+                let f = 0.5 * squeeze;
+                for (from, to, far) in [(start, end, false), (end, start, true)] {
+                    let to = v2(from.X + (to.X - from.X) * f, from.Y + (to.Y - from.Y) * f);
+                    let mut stops = [D2D1_GRADIENT_STOP::default(); 5];
+                    for (slot, &pos) in stops.iter_mut().zip(AT.iter()) {
+                        let c = color_at(warp(if far { 1.0 - pos } else { pos }));
+                        *slot = D2D1_GRADIENT_STOP { position: pos * 2.0, color: d2c(c.alpha(self.alpha)) };
+                    }
+                    if let Ok(b) =
+                        light(&stops, &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: from, endPoint: to })
+                    {
+                        dc1.DrawGeometryRealization(&entry.0, &b);
+                    }
+                }
+            } else if let Ok(b) = light(&buf[..n], &props) {
+                dc1.DrawGeometryRealization(&entry.0, &b);
+            }
             self.dc.SetTransform(&restore);
         }
     }
@@ -4916,9 +4990,9 @@ pub(crate) fn bevel_pixels(
                 let t = t.clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
             };
-            // (p611: the light runs out more slowly, over the whole turn of a corner)
-            let fs = ease((f - 0.30) / 0.62);
-            let bs = ease((-f - 0.30) / 0.62);
+            // (p616: gone before a corner is half way round, it does not run on round it. p611: over the whole turn of it)
+            let fs = ease((f - 0.72) / 0.24);
+            let bs = ease((-f - 0.72) / 0.24);
             let side = 1.0 - fs.max(bs);
             // the light coming off the line into the glass: only a breath of it, so the line stays one pixel to the eye; a
             // little more over the bottom one, as light gathers at the foot of real glass
@@ -4934,16 +5008,19 @@ pub(crate) fn bevel_pixels(
             // p614: the Control Center, the menu bar's lists and widgets: a dark line down the sides again, and always there. It goes by
             // which way the edge faces, not by where the light stands: the light follows the pointer, and wherever the pointer
             // was beside a tall list it wiped the line off that side
-            let (glow, line_k, shade_k) = if sides > 0 {
+            let (glow, line_k, shade_k, dusk) = if sides > 0 {
                 let flat = ease((ny.abs() - 0.30) / 0.62);
-                let dark = if pale { SIDE_DARK.1 } else { SIDE_DARK.0 };
-                let light = if sides == 2 { 0.0 } else { flat };
-                (glow * light, line_k * light, shade_k * light + dark * (1.0 - flat))
+                let (dark, soft) = if pale { (SIDE_DARK.1, SIDE_GLOW.1) } else { (SIDE_DARK.0, SIDE_GLOW.0) };
+                let light = if sides == 2 { 0.0 } else { ease((ny.abs() - 0.72) / 0.24) };
+                // p616: and its glow into the glass, the same way the light has one
+                let far = (SIDE_GLOW_W * px1).min(band + 2.5 * px1);
+                let dusk = if sd > 0.0 && sd < far { (1.0 - sd / far).powi(2) * cov } else { 0.0 };
+                (glow * light, line_k * light, shade_k * light + dark * (1.0 - flat), dusk * soft * (1.0 - flat))
             } else {
-                (glow, line_k, shade_k)
+                (glow, line_k, shade_k, 0.0)
             };
             let lit = line * line_k + glow;
-            let shade = (line * shade_k).min(1.0);
+            let shade = (line * shade_k + dusk * (1.0 - line * shade_k)).min(1.0);
             // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it
             let aw = lit.clamp(0.0, 1.0);
             let at = (aw * 0.38).clamp(0.0, 1.0);
@@ -5273,10 +5350,60 @@ mod tests {
         for deg in (0..360).step_by(15) {
             let (y, x) = (deg as f32).to_radians().sin_cos();
             for (side, v) in dark_sides(|| sides_of(x, y)).into_iter().enumerate() {
-                assert!((v - SIDE_DARK.0).abs() < 0.02, "light at {deg} degrees, side {side}: {v}");
+                // (p616: the line with the start of its glow on it)
+                let all = 1.0 - (1.0 - SIDE_DARK.0) * (1.0 - SIDE_GLOW.0);
+                assert!((SIDE_DARK.0 - 0.02..=all + 0.01).contains(&v), "light at {deg} degrees, side {side}: {v}");
             }
             // (everywhere else the glass is as it was: no dark line)
             assert!(sides_of(x, y).iter().all(|v| *v < 0.02), "{deg}");
         }
+    }
+
+    /// p616: the white light along the top and the foot never runs on round a corner: gone before 45 degrees on a button, a
+    /// capsule, a tall list and the dock alike (a small corner: within 4 points of the edge).
+    #[test]
+    fn the_light_stays_off_the_corners() {
+        for (w, h, rad) in
+            [(158.0, 160.0, 28.0), (158.0, 71.0, 35.5), (320.0, 760.0, 26.0), (900.0, 66.0, 21.0), (60.0, 30.0, 8.0)]
+        {
+            let gone = corner_squeeze(Rect::new(0.0, 0.0, w, h), rad) * 0.2 * h;
+            assert!(gone <= (0.293 * rad).max(4.01) && gone > 3.5, "{w} x {h}: {gone}");
+        }
+        // (a rim worked out pixel by pixel: full light in the middle of the top, none of it past half way round the corner)
+        let (n, mid, o, px) = dark_sides(|| bevel_pixels(24.0, 24.0, 0.0, 6.0, 1.0, 0.0, -1.0, false, 0.0, 0.0));
+        let white = |x: usize, y: usize| px[y * n + x] & 0xFF;
+        assert!(white(mid, o) > 40);
+        // (the corner's outline from its middle, 24 round it: where it stands at 50 degrees and more from the top)
+        for deg in (50..=90).step_by(5) {
+            let (s, c) = (deg as f32).to_radians().sin_cos();
+            let at = |v: f32| (o as f32 + 24.0 - 23.5 * v) as usize;
+            assert!(white(at(s), at(c)) <= 3, "{deg}: {}", white(at(s), at(c)));
+        }
+    }
+
+    /// p616: the dark sides have a glow into the glass, as the light has: softer with every pixel, never as strong as the line,
+    /// gone after a few pixels, less of it on light glass, and none at the top and the foot of the glass.
+    #[test]
+    fn the_dark_sides_glow_into_the_glass() {
+        let row = |pale: bool| {
+            PALE_RIMS.with(|c| c.set(pale));
+            let (n, mid, o, px) = dark_sides(|| bevel_pixels(24.0, 24.0, 0.0, 6.0, 1.0, 0.0, -1.0, false, 0.0, 0.0));
+            PALE_RIMS.with(|c| c.set(false));
+            let black = |x: usize, y: usize| {
+                let c = px[y * n + x];
+                ((c >> 24) as f32 - (c & 0xFF) as f32) / 255.0
+            };
+            let left: Vec<f32> = (0..12).map(|i| black(o + i, mid)).collect();
+            let top: Vec<f32> = (1..9).map(|i| black(mid, o + i)).collect();
+            (left, top)
+        };
+        let ((dark, top), (pale, _)) = (row(false), row(true));
+        for v in [&dark, &pale] {
+            assert!(v.windows(2).all(|w| w[1] <= w[0] + 0.005), "{v:?}");
+            assert!(v[2] > 0.04 && v[2] < v[0] * 0.6, "{v:?}");
+            assert!(v[9..].iter().all(|k| *k < 0.005), "{v:?}");
+        }
+        assert!(dark[2] > pale[2] * 1.4 && dark[0] > pale[0] * 1.4);
+        assert!(top.iter().all(|k| *k < 0.02), "{top:?}");
     }
 }

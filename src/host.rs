@@ -1021,6 +1021,11 @@ impl Host {
         self.commit_now();
     }
 
+    /// p616: this piece's live glass is on the screen now, drawn for where the piece is.
+    pub fn glass_drawn(&self, idx: usize) -> bool {
+        crate::glasscap::shown(self._root.as_raw() as usize, idx)
+    }
+
     /// p559: some live glass of this window is still waiting to be drawn for the first time.
     pub fn glass_waiting(&self) -> bool {
         let key = self._root.as_raw() as usize;

@@ -1362,7 +1362,8 @@ impl Dock {
             crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
             if clear {
                 // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
-                thin_rims(|| crate::menubar::glass_skin(&p, bar, radius));
+                // (p616: with the Control Center's dark sides)
+                thin_rims(|| crate::gfx::dark_sides(|| crate::menubar::glass_skin(&p, bar, radius)));
             } else if self.cfg.glass {
                 // cheap liquid glass: Windows' own blur behind, a black wash (the slider), a soft light along the
                 // top and a thin highlight just inside the edge (no screen copy, so it costs next to nothing)
@@ -1397,7 +1398,7 @@ impl Dock {
                     }
                 } else {
                     // p595: the Control Center's rim
-                    thin_rims(|| crate::menubar::cc_rim(&p, bar, radius));
+                    thin_rims(|| crate::gfx::dark_sides(|| crate::menubar::cc_rim(&p, bar, radius)));
                 }
             }
             let icon_bottom = bar.bottom() - pad;
@@ -3436,7 +3437,7 @@ fn draw_name(p: &mut Painter, win_w: f32, at: (f32, f32), wide: (f32, f32), text
     // (dark with white words on any screen)
     crate::gfx::raw(|| {
         p.fill_rounded(pill, h * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
-        thin_rims(|| crate::menubar::cc_rim(p, pill, h * 0.5));
+        thin_rims(|| crate::gfx::dark_sides(|| crate::menubar::cc_rim(p, pill, h * 0.5)));
         // (its pill still on the way to the width of a longer name: what is over its end does not show yet)
         let tight = w < wide.0 - 0.5;
         if tight {
