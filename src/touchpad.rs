@@ -81,8 +81,8 @@ const FINGERS: u32 = 3;
 /// How far (share of the pad's width) the fingers must go for one step, and to decide the direction.
 const STEP: f32 = 0.07;
 const DECIDE: f32 = 0.03;
-/// How far up (share of the pad's height) three fingers go to open Mission Control.
-const UP: f32 = 0.10;
+/// p617: how far back (seconds) the speed of the fingers is measured as they are lifted.
+const SPEED_OVER: f32 = 0.07;
 
 /// What one raw input message turned out to be.
 pub struct Out {
@@ -92,8 +92,10 @@ pub struct Out {
     pub steps: i32,
     /// The fingers were lifted after the switcher was moved: choose.
     pub end: bool,
-    /// Three fingers went up the pad: Mission Control.
-    pub up: bool,
+    /// p617: three fingers go up (or down: less than 0) the pad: how far since it was clear that they do (share of its height).
+    pub climb: Option<f32>,
+    /// They were lifted: how far they had gone, and how fast they were going (pad heights a second, up is more than 0).
+    pub let_go: Option<(f32, f32)>,
 }
 
 struct Dev {
@@ -116,8 +118,8 @@ struct Pad {
     sy: f32,
     last_x: f32,
     moved: bool,
-    /// This swipe already opened Mission Control.
-    fired: bool,
+    /// p617: where the fingers were lately (seconds, how far up).
+    path: Vec<(f32, f32)>,
 }
 
 static PAD: Mutex<Pad> = Mutex::new(Pad {
@@ -129,7 +131,7 @@ static PAD: Mutex<Pad> = Mutex::new(Pad {
     sy: 0.0,
     last_x: 0.0,
     moved: false,
-    fired: false,
+    path: Vec::new(),
 });
 
 /// Ask Windows for the touchpad reports, also while this window is not in front.
@@ -247,11 +249,16 @@ fn read_report(d: &Dev, rep: &[u8]) -> (u32, f32, f32, u32) {
 }
 
 impl Pad {
-    fn update(&mut self, fingers: u32, x: f32, y: f32, xs: f32, ys: f32, out: &mut Out) {
+    /// `now`: seconds on any clock.
+    #[allow(clippy::too_many_arguments)]
+    fn update(&mut self, fingers: u32, x: f32, y: f32, xs: f32, ys: f32, now: f32, out: &mut Out) {
         if fingers != FINGERS {
             if self.active {
                 self.active = false;
                 out.end |= self.moved;
+                if self.mode == 2 {
+                    out.let_go = Some(self.speed(now));
+                }
             }
             return;
         }
@@ -262,15 +269,15 @@ impl Pad {
             self.sy = y;
             self.last_x = x;
             self.moved = false;
-            self.fired = false;
+            self.path.clear();
             return;
         }
         if self.mode == 2 {
             // the fingers climbing the pad (its Y grows downwards)
-            if !self.fired && (self.sy - y) / ys > UP {
-                self.fired = true;
-                out.up = true;
-            }
+            let up = (self.sy - y) / ys;
+            self.path.retain(|p| now - p.0 <= SPEED_OVER);
+            self.path.push((now, up));
+            out.climb = Some(up);
             return;
         }
         if self.mode == 0 {
@@ -280,6 +287,10 @@ impl Pad {
             }
             self.mode = if dx.abs() > dy.abs() * 1.3 { 1 } else { 2 };
             if self.mode == 2 {
+                // (it begins here: what they went until it was clear is not made up for in one jump)
+                self.sy = y;
+                self.path.push((now, 0.0));
+                out.climb = Some(0.0);
                 return;
             }
         }
@@ -300,9 +311,22 @@ impl Pad {
     }
 }
 
+impl Pad {
+    /// How far up the fingers have gone and how fast they were going at the end. (Held still before they were lifted: 0.)
+    fn speed(&self, now: f32) -> (f32, f32) {
+        let Some(&(t1, y1)) = self.path.last() else { return (0.0, 0.0) };
+        let from = self.path.iter().find(|p| t1 - p.0 <= SPEED_OVER);
+        let v = match from {
+            Some(&(t0, y0)) if t1 - t0 > 0.004 && now - t1 < SPEED_OVER => (y1 - y0) / (t1 - t0),
+            _ => 0.0,
+        };
+        (y1, v)
+    }
+}
+
 /// Look at a WM_INPUT message (`lp` is its LPARAM). Touchpad reports are used up here (`hid` is set).
 pub fn feed(lp: isize) -> Out {
-    let mut out = Out { hid: false, steps: 0, end: false, up: false };
+    let mut out = Out { hid: false, steps: 0, end: false, climb: None, let_go: None };
     let mut hdr = RawHdr { kind: 0, size: 0, device: 0, wparam: 0 };
     let mut hs = size_of::<RawHdr>() as u32;
     let n = unsafe {
@@ -344,6 +368,8 @@ pub fn feed(lp: isize) -> Out {
         }
         reports.push(read_report(dev, &raw[a..a + each]));
     }
+    static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
     for (tips, x, y, c) in reports {
         // a continuation (the pad has more fingers than one report holds) says nothing new
         if c == 0 && tips > 0 {
@@ -353,7 +379,65 @@ pub fn feed(lp: isize) -> Out {
         if tips != c && c != 0 {
             continue;
         }
-        pad.update(c, x, y, xs, ys, &mut out);
+        pad.update(c, x, y, xs, ys, now, &mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Three fingers along `path` (seconds, x and y as shares of the pad), then lifted at `lift`.
+    fn swipe(path: &[(f32, f32, f32)], lift: f32) -> (Vec<f32>, Option<(f32, f32)>) {
+        let mut p = Pad {
+            dev: None,
+            buf: Vec::new(),
+            active: false,
+            mode: 0,
+            sx: 0.0,
+            sy: 0.0,
+            last_x: 0.0,
+            moved: false,
+            path: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        for &(t, x, y) in path {
+            let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
+            p.update(3, x * 1000.0, y * 600.0, 1000.0, 600.0, t, &mut o);
+            seen.extend(o.climb);
+        }
+        let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
+        p.update(2, 0.0, 0.0, 1000.0, 600.0, lift, &mut o);
+        let end = o.let_go;
+        // (said once, however many more fingers go)
+        let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
+        p.update(0, 0.0, 0.0, 1000.0, 600.0, lift + 0.01, &mut o);
+        assert!(o.let_go.is_none());
+        (seen, end)
+    }
+
+    #[test]
+    fn a_slow_swipe_is_followed_and_a_flick_is_told_by_its_speed() {
+        // slowly up, half the pad in a second
+        let slow: Vec<_> = (0..=100).map(|i| (i as f32 * 0.01, 0.5, 0.9 - i as f32 * 0.005)).collect();
+        let (seen, end) = swipe(&slow, 1.01);
+        assert!(seen[0] == 0.0 && seen.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.01));
+        let (up, v) = end.unwrap();
+        assert!((0.44..0.48).contains(&up) && (v - 0.5).abs() < 0.05);
+        // a small quick flick
+        let flick: Vec<_> = (0..=8).map(|i| (i as f32 * 0.008, 0.5, 0.8 - i as f32 * 0.012)).collect();
+        let (up, v) = swipe(&flick, 0.07).1.unwrap();
+        assert!(up < 0.09 && v > 1.2);
+        // down
+        let down: Vec<_> = (0..=8).map(|i| (i as f32 * 0.008, 0.5, 0.3 + i as f32 * 0.012)).collect();
+        assert!(swipe(&down, 0.07).1.unwrap().1 < -1.2);
+        // held still before they were lifted: no speed left
+        let mut held = flick.clone();
+        held.extend((0..20).map(|i| (0.08 + i as f32 * 0.01, 0.5, 0.704)));
+        assert_eq!(swipe(&held, 0.29).1.unwrap().1, 0.0);
+        // sideways: not ours
+        let side: Vec<_> = (0..=20).map(|i| (i as f32 * 0.01, 0.2 + i as f32 * 0.02, 0.5)).collect();
+        assert!(swipe(&side, 0.3) == (vec![], None));
+    }
 }

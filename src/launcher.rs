@@ -3037,6 +3037,7 @@ impl Launcher {
                     if !self.timer_on {
                         return Some(LRESULT(0));
                     }
+                    crate::pacer::turn(self.hwnd);
                 }
                 let more = self.tick();
                 // the old contents have shrunk away: the next mode takes over and grows in
@@ -3314,6 +3315,11 @@ impl Launcher {
 
     fn draw(&mut self, gfx: &Gfx) {
         if !self.visible || self.win_px.2 == 0 {
+            return;
+        }
+        // p617: one picture a refresh, however many steps of a wheel or a pointer there were
+        if crate::pacer::later(self.hwnd) {
+            self.kick();
             return;
         }
         if self.mac27_on() {
@@ -4159,30 +4165,59 @@ fn alt_down() -> bool {
 
 // -- click outside --------------------------------------------------------------------------------------
 
-/// The launcher window the click watcher reports to, and the watcher itself (0 = none). The watcher
-/// exists only while the launcher is open, so a closed launcher costs nothing.
+/// The launcher window the click watcher reports to (0: nobody watches).
 static CLICK_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static CLICK_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// p617: the watcher's thread: which watch this is, and the thread's number once it listens.
+static CLICK_WATCH: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
 
 /// Tell the launcher about every mouse click that lands outside it (the click itself goes on to where it was aimed).
+///
+/// p617: on a small thread of its own. Windows asks the watcher about every step of the mouse in every program and waits for
+/// the answer; it was asked on the thread that draws, so while the launcher or Siri's panel was open the whole PC's pointer,
+/// clicks and wheel stood still for as long as each picture took. The thread exists only while they are open.
 fn watch_clicks(hwnd: HWND) {
     use std::sync::atomic::Ordering::Relaxed;
-    if CLICK_HOOK.load(Relaxed) != 0 {
+    if CLICK_HWND.swap(hwnd.0 as isize, Relaxed) != 0 {
         return;
     }
-    CLICK_HWND.store(hwnd.0 as isize, Relaxed);
-    if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(click_hook), None, 0) } {
-        CLICK_HOOK.store(h.0 as isize, Relaxed);
+    let me = {
+        let mut w = CLICK_WATCH.lock().unwrap_or_else(|p| p.into_inner());
+        w.0 = w.0.wrapping_add(1);
+        w.1 = 0;
+        w.0
+    };
+    let ok = std::thread::Builder::new().name("clicks".into()).stack_size(128 * 1024).spawn(move || unsafe {
+        let mut msg = MSG::default();
+        // (the thread's messages exist before anyone can send it one)
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        {
+            let mut w = CLICK_WATCH.lock().unwrap_or_else(|p| p.into_inner());
+            if w.0 != me {
+                // (closed again before it began)
+                return;
+            }
+            w.1 = windows::Win32::System::Threading::GetCurrentThreadId();
+        }
+        let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(click_hook), None, 0) else { return };
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+        let _ = UnhookWindowsHookEx(h);
+    });
+    if ok.is_err() {
+        CLICK_HWND.store(0, Relaxed);
     }
 }
 
 fn unwatch_clicks() {
     use std::sync::atomic::Ordering::Relaxed;
-    let h = CLICK_HOOK.swap(0, Relaxed);
     CLICK_HWND.store(0, Relaxed);
-    if h != 0 {
+    let tid = {
+        let mut w = CLICK_WATCH.lock().unwrap_or_else(|p| p.into_inner());
+        w.0 = w.0.wrapping_add(1);
+        std::mem::take(&mut w.1)
+    };
+    if tid != 0 {
         unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
 }

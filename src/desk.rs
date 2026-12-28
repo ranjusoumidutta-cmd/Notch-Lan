@@ -1576,8 +1576,12 @@ impl Wd {
                 if spec.id == "glassclock" {
                     clock_veil(&mut p, r.inset(1.0), corner, clear);
                 }
+                // p617: and the soft dark line down its sides, as the dock and the Control Center have (as asked)
+                let pale = crate::glasscap::ink(hwnd);
                 if clear {
-                    crate::menubar::with_light(light, || crate::menubar::glass_skin(&p, r.inset(1.0), corner));
+                    crate::menubar::with_light(light, || {
+                        crate::gfx::dark_sides_on(pale, || crate::menubar::glass_skin(&p, r.inset(1.0), corner))
+                    });
                 } else {
                     match blur.as_ref() {
                         // the wallpaper, blurred, under a light dark tint (the words stay readable on any picture)
@@ -1605,7 +1609,7 @@ impl Wd {
                     }
                     // (the thick look's rim, or the old thin light)
                     if crate::menubar::thick_glass() {
-                        crate::menubar::cc_rim(&p, r.inset(1.0), corner);
+                        crate::gfx::dark_sides_on(0.0, || crate::menubar::cc_rim(&p, r.inset(1.0), corner));
                     } else {
                         p.stroke_rounded_lit(r.inset(0.75), corner - 0.75, 1.6, &LIT);
                     }

@@ -19,7 +19,7 @@ use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject, INFINITE, THREAD_PRIORITY_HIGHEST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible, PostMessageW};
 
 use crate::util::SendHwnd;
 use crate::window::WM_APP_FRAME;
@@ -37,6 +37,107 @@ struct Seat {
     free: bool,
     /// When its last frame was asked for (microseconds on the clock's own scale).
     posted: AtomicU64,
+    /// p617: since when its window is out of sight while it still asks for frames (0: it is in sight).
+    unseen: AtomicU64,
+}
+
+/// p617: what the pointer moves (the dock's magnification, the light on the Control Center) keeps its place at the clock for
+/// this long after the pointer last moved. It used to leave and come back between two steps of a moving pointer, and each time
+/// waited for the next refresh again. (Frames in which nothing changed are not drawn, and after this it costs nothing.)
+pub const TAIL: Duration = Duration::from_millis(240);
+
+/// p617: a window out of sight that still asks for frames gets this few (microseconds between two): whatever it is waiting for
+/// goes on, but it cannot slow down what is in sight. It is left alone for the first moments (a window draws before it shows).
+const UNSEEN_AFTER_US: u64 = 2_000_000;
+const UNSEEN_GAP_US: u64 = 250_000;
+
+/// Whether a frame may be asked for now, by how long the window has been out of sight and when it had its last one.
+fn may_post(unseen_for: u64, since: u64) -> bool {
+    unseen_for < UNSEEN_AFTER_US || since >= UNSEEN_GAP_US
+}
+
+/// p617: this thread draws what is on the screen: Windows is not to run it slowly to save power (it does that by itself with
+/// programs that have been in the background for long, until they are started again). It changes nothing while the app rests.
+pub fn full_speed() {
+    use windows::Win32::System::Threading::{
+        SetThreadInformation, ThreadPowerThrottling, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+    };
+    let want = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    unsafe {
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            &want as *const _ as *const _,
+            std::mem::size_of_val(&want) as u32,
+        );
+    }
+}
+
+/// p617: how long the app draws, window by window. When it is at it most of the time for a while, one line in the log says which
+/// windows it was (at most every five minutes), so a slow spell can be traced afterwards.
+#[derive(Default)]
+pub struct Load {
+    from: Option<Instant>,
+    busy: Duration,
+    by: Vec<(isize, u32, Duration)>,
+    told: Option<Instant>,
+}
+
+impl Load {
+    /// A frame of window `h` took from `at` to `end`. Gives the windows and their shares when the last seconds were too full.
+    fn add(&mut self, h: isize, at: Instant, end: Instant) -> Option<(f32, Vec<(isize, u32, f32)>)> {
+        let took = end.saturating_duration_since(at);
+        // (a new spell: the app rested in between)
+        if self.from.is_none_or(|f| end.saturating_duration_since(f) > Duration::from_secs(6)) {
+            (self.from, self.busy) = (Some(at), Duration::ZERO);
+            self.by.clear();
+        }
+        self.busy += took;
+        match self.by.iter_mut().find(|e| e.0 == h) {
+            Some(e) => {
+                e.1 += 1;
+                e.2 += took;
+            }
+            None => self.by.push((h, 1, took)),
+        }
+        let gone = end.saturating_duration_since(self.from?);
+        if gone < Duration::from_secs(3) {
+            return None;
+        }
+        self.from = None;
+        let share = self.busy.as_secs_f32() / gone.as_secs_f32();
+        let quiet = self.told.is_some_and(|t| end.saturating_duration_since(t) < Duration::from_secs(300));
+        if share < 0.7 || quiet {
+            return None;
+        }
+        self.told = Some(end);
+        Some((share, self.by.iter().map(|e| (e.0, e.1, e.2.as_secs_f32() * 1000.0 / e.1.max(1) as f32)).collect()))
+    }
+
+    /// The same, written to the log.
+    pub fn frame(&mut self, h: HWND, at: Instant) {
+        let Some((share, by)) = self.add(h.0 as isize, at, Instant::now()) else { return };
+        let name = |h: isize| {
+            let mut b = [0u16; 48];
+            let n = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetClassNameW(HWND(h as *mut _), &mut b).max(0) as usize
+            };
+            String::from_utf16_lossy(&b[..n.min(b.len())]).replace("DynamicNotch.", "")
+        };
+        let list: Vec<String> =
+            by.iter().map(|(h, n, ms)| format!("{} {n} frames, {ms:.1} ms each", name(*h))).collect();
+        crate::log!(
+            "slow: the app was drawing {:.0}% of the last 3 seconds ({}; the screen takes one every {:.1} ms)",
+            share * 100.0,
+            list.join("; "),
+            PERIOD_US.load(Ordering::Relaxed) as f32 / 1000.0
+        );
+    }
 }
 
 /// Every window that has asked for frames, and the event the clock sleeps on.
@@ -91,6 +192,7 @@ fn seat(hwnd: isize, free: bool) -> Arc<Seat> {
         gap_us: AtomicU32::new(0),
         free,
         posted: AtomicU64::new(0),
+        unseen: AtomicU64::new(0),
     })
 }
 
@@ -129,6 +231,64 @@ pub fn drawn(h: HWND) {
             s.pending.store(false, Ordering::Release);
         }
     });
+}
+
+thread_local! {
+    /// p617: the window whose frame this is (`turn`), and when each window last drew (microseconds on the clock's scale).
+    static TURN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static DREW: std::cell::RefCell<Vec<(isize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// p617: window `h` has its frame now: its next drawing is due whatever `later` would say.
+pub fn turn(h: HWND) {
+    TURN.with(|t| t.set(h.0 as isize));
+}
+
+/// p617: window `h` has drawn since the screen's last refresh, or a frame is on its way to it: whatever changed is shown with
+/// that one.
+pub fn busy(h: HWND) -> bool {
+    let key = h.0 as isize;
+    // (a window draws before it shows: nothing waits then)
+    if !unsafe { IsWindowVisible(h).as_bool() } {
+        return false;
+    }
+    let t = since_epoch();
+    let drew = DREW.with(|d| d.borrow().iter().find(|e| e.0 == key).map(|e| t.saturating_sub(e.1)));
+    let coming = seats(|v| {
+        v.iter()
+            .find(|s| s.hwnd == key && s.active.load(Ordering::Acquire))
+            .map(|s| t.saturating_sub(s.posted.load(Ordering::Relaxed)))
+    });
+    waits(drew, coming, PERIOD_US.load(Ordering::Relaxed) as u64)
+}
+
+/// How long ago it drew, and how long ago its running clock last gave it a frame: whether it waits for the next one. (A clock
+/// that has only just been started has given none yet: the first change is drawn at once. One that has stopped giving them
+/// holds nothing back.)
+fn waits(drew: Option<u64>, coming: Option<u64>, period: u64) -> bool {
+    drew.is_some_and(|d| d < period * 9 / 10) || coming.is_some_and(|c| c < (period * 4).max(60_000))
+}
+
+/// p617: window `h` wants to draw because of a key, a click, the wheel or the pointer: true when it is to wait for its next
+/// frame (which it then asks for). A touchpad sends its steps 120 times a second and more, a mouse up to a thousand: each one
+/// drew the whole window, and the second picture between two refreshes waits for the screen, so the steps piled up and
+/// scrolling, clicks and the whole pointer ran behind the hand.
+pub fn later(h: HWND) -> bool {
+    let key = h.0 as isize;
+    let mine = TURN.with(|t| t.get() == key);
+    if !mine && busy(h) {
+        return true;
+    }
+    if mine {
+        TURN.with(|t| t.set(0));
+    }
+    let t = since_epoch();
+    DREW.with(|d| {
+        let mut d = d.borrow_mut();
+        d.retain(|e| e.0 != key && t.saturating_sub(e.1) < 1_000_000);
+        d.push((key, t));
+    });
+    false
 }
 
 /// Nothing moves in window `h` any more (or it is closed).
@@ -232,6 +392,7 @@ fn run(ev: isize) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    full_speed();
     let mut last = 0u64;
     let mut period = 16_667f32;
     let mut on: Vec<Arc<Seat>> = Vec::new();
@@ -285,6 +446,14 @@ fn run(ev: isize) {
             if (since as f32) < (n - 0.5) * period {
                 continue;
             }
+            // (p617: a window out of sight that never came to rest took its share of every frame until the app was restarted)
+            let hidden = unsafe { !IsWindowVisible(HWND(s.hwnd as *mut _)).as_bool() };
+            let from = if hidden { s.unseen.load(Ordering::Relaxed) } else { 0 };
+            if from == 0 {
+                s.unseen.store(if hidden { t.max(1) } else { 0 }, Ordering::Relaxed);
+            } else if !may_post(t.saturating_sub(from), since) {
+                continue;
+            }
             // A frame message that was never consumed (dropped while the UI
             // thread was busy re-entrantly) must not stall frames forever.
             let stale = since > 150_000;
@@ -321,6 +490,56 @@ mod tests {
         assert_eq!(every(0, hz(144.0)), 1);
         assert_eq!(every(26_666, hz(60.0)), 2);
         assert_eq!(every(6_666, hz(144.0)), 1);
+    }
+
+    #[test]
+    fn one_picture_a_refresh_however_many_steps_come() {
+        let p = 16_667;
+        // (nothing was drawn lately and no frame is coming: at once)
+        assert!(!waits(None, None, p) && !waits(Some(40_000), None, p));
+        // its clock has just been started and has given nothing yet: the first step shows at once, the next ones wait
+        assert!(!waits(Some(900_000), Some(5_000_000), p));
+        assert!(waits(Some(2_000), Some(5_000_000), p));
+        assert!(waits(Some(15_500), Some(8_000), p) && waits(None, Some(16_000), p));
+        // a clock that has stopped giving frames holds nothing back
+        assert!(!waits(Some(200_000), Some(200_000), p));
+        // a touchpad at 125 steps a second on a 60 Hz screen: no more pictures than refreshes
+        let (mut drew, mut n) = (0u64, 0);
+        for k in 1..=125u64 {
+            let t = 1_000_000 + k * 8_000;
+            if !waits(Some(t - drew), None, p) {
+                (drew, n) = (t, n + 1);
+            }
+        }
+        assert!((40..=63).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn a_window_out_of_sight_cannot_slow_the_others_down() {
+        // (it draws at full pace while it is about to show, then four times a second)
+        assert!(may_post(0, 1));
+        assert!(may_post(1_900_000, 16_667));
+        assert!(!may_post(2_100_000, 16_667));
+        assert!(may_post(2_100_000, 260_000));
+    }
+
+    #[test]
+    fn a_slow_spell_is_told_once_and_by_window() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut l = Load::default();
+        // (4 ms of every 16: nothing to tell)
+        assert!((0..400u64).all(|i| l.add(1, ms(i * 16), ms(i * 16 + 4)).is_none()));
+        // (two windows, 14 ms of every 16 between them)
+        let mut told = Vec::new();
+        for i in 1000..1800u64 {
+            told.extend(l.add(1, ms(i * 16), ms(i * 16 + 4)));
+            told.extend(l.add(2, ms(i * 16 + 4), ms(i * 16 + 14)));
+        }
+        assert_eq!(told.len(), 1, "once");
+        let (share, by) = &told[0];
+        assert!((0.8..0.95).contains(share), "{share}");
+        assert_eq!(by.iter().map(|e| (e.0, e.2.round() as i32)).collect::<Vec<_>>(), [(1, 4), (2, 10)]);
     }
 
     /// A hidden window that asks for frames gets them, one at a time, and none any more once it rests.

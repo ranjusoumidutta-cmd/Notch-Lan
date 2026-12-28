@@ -78,6 +78,61 @@ impl Timer {
         self.end = Some(Instant::now() + d);
         self.paused_left = None;
         self.mode = Mode::Timer;
+        self.keep();
+    }
+
+    fn file() -> std::path::PathBuf {
+        crate::util::app_dir().join("timer.txt")
+    }
+
+    /// p617: written down whenever it is started, paused or stopped, so a timer and the stopwatch go on over a restart or an
+    /// update: when it ends, what is left while paused, how long it was set to, when the stopwatch was started and what it had
+    /// already (milliseconds; 0: not).
+    fn keep(&self) {
+        if cfg!(test) {
+            return;
+        }
+        if !self.timer_active() && !self.sw_active() {
+            let _ = std::fs::remove_file(Self::file());
+            return;
+        }
+        let _ = std::fs::write(Self::file(), self.line(unix_ms()));
+    }
+
+    fn line(&self, now: u64) -> String {
+        let ms = |d: Duration| d.as_millis() as u64;
+        format!(
+            "{} {} {} {} {}\n",
+            self.end.map_or(0, |e| now + ms(e.saturating_duration_since(Instant::now()))),
+            self.paused_left.map_or(0, ms),
+            ms(self.total),
+            self.sw_start.map_or(0, |s| now - ms(s.elapsed()).min(now)),
+            ms(self.sw_accum)
+        )
+    }
+
+    /// Take back what `line` says. A timer that ran out while the app was closed rings now if that was in the last ten minutes.
+    fn restore(&mut self, line: &str, now: u64) {
+        let v: Vec<u64> = line.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        let [end, left, total, sw, had] = v[..] else { return };
+        let ms = Duration::from_millis;
+        if total > 0 {
+            self.total = ms(total);
+        }
+        if end + 600_000 > now && end > 0 {
+            self.end = Some(Instant::now() + ms(end.saturating_sub(now)));
+        } else if left > 0 {
+            self.paused_left = Some(ms(left));
+        }
+        self.sw_accum = ms(had);
+        if sw > 0 && sw <= now {
+            // (the time it was closed counts: a stopwatch does not stop)
+            self.sw_accum += ms(now - sw);
+            self.sw_start = Some(Instant::now());
+        }
+        if self.sw_active() && !self.timer_active() {
+            self.mode = Mode::Stopwatch;
+        }
     }
 
     fn pause_resume(&mut self) {
@@ -88,11 +143,13 @@ impl Timer {
         } else {
             self.start(self.total);
         }
+        self.keep();
     }
 
     fn reset(&mut self) {
         self.end = None;
         self.paused_left = None;
+        self.keep();
     }
 
     fn sw_toggle(&mut self) {
@@ -100,11 +157,13 @@ impl Timer {
             Some(s) => self.sw_accum += s.elapsed(),
             None => self.sw_start = Some(Instant::now()),
         }
+        self.keep();
     }
 
     fn sw_reset(&mut self) {
         self.sw_start = None;
         self.sw_accum = Duration::ZERO;
+        self.keep();
     }
 
     fn progress(&self) -> f32 {
@@ -113,6 +172,10 @@ impl Timer {
             _ => 0.0,
         }
     }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn fmt_countdown(d: Duration) -> String {
@@ -150,6 +213,11 @@ impl Module for Timer {
         self.presets = cx.cfg.timer.presets_min.clone();
         self.sound = cx.cfg.timer.sound;
         self.sound_volume = cx.cfg.timer.sound_volume;
+        if !self.timer_active() && !self.sw_active() {
+            if let Ok(l) = std::fs::read_to_string(Self::file()) {
+                self.restore(&l, unix_ms());
+            }
+        }
     }
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
@@ -211,6 +279,7 @@ impl Module for Timer {
             if Instant::now() + Duration::from_millis(5) >= end {
                 self.end = None;
                 self.paused_left = None;
+                self.keep();
                 crate::log!("timer done ({})", fmt_countdown(self.total));
                 cx.fx.peek(
                     Peek::new(Icon::Bell, TIMER_COLOR, "Timer done", format!("{} elapsed", fmt_countdown(self.total)))
@@ -528,5 +597,40 @@ mod tests {
         assert_eq!(fmt_countdown(Duration::from_millis(299_100)), "5:00");
         assert_eq!(fmt_countdown(Duration::from_secs(3725)), "1:02:05");
         assert_eq!(fmt_stopwatch(Duration::from_millis(83_450), true), "1:23.4");
+    }
+}
+
+#[cfg(test)]
+mod kept {
+    use super::*;
+
+    #[test]
+    fn a_timer_and_the_stopwatch_go_on_over_a_restart() {
+        let near = |a: Duration, s: f32| (a.as_secs_f32() - s).abs() < 0.5;
+        let mut t = Timer::new();
+        t.start(Duration::from_secs(600));
+        t.sw_toggle();
+        let l = t.line(1_000_000);
+        // (closed for a minute)
+        let mut b = Timer::new();
+        b.restore(&l, 1_060_000);
+        assert!(near(b.remaining().unwrap(), 540.0) && near(b.sw_elapsed(), 60.0) && b.total == t.total);
+        // paused: it waits as it was
+        t.pause_resume();
+        t.sw_toggle();
+        let mut b = Timer::new();
+        b.restore(&t.line(1_000_000), 9_000_000);
+        assert!(b.end.is_none() && near(b.remaining().unwrap(), 600.0) && b.sw_start.is_none());
+        // over since long ago: not a word; since a moment ago: it rings
+        let mut b = Timer::new();
+        b.restore(&l, 90_000_000);
+        assert!(!b.timer_active());
+        let mut b = Timer::new();
+        b.restore(&l, 1_700_000);
+        assert!(b.end.is_some() && near(b.remaining().unwrap(), 0.0));
+        // nonsense
+        let mut b = Timer::new();
+        b.restore("1 2 x", 5);
+        assert!(!b.timer_active() && !b.sw_active());
     }
 }

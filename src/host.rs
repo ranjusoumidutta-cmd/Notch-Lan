@@ -427,20 +427,7 @@ impl Host {
         crate::gfx::set_pointer(None);
         crate::gfx::set_ink(0.0);
         LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
-        // (its buffers were put away while it was hidden: they come back first)
-        if self.park.parked.get() {
-            let (w, h) = self.size;
-            unsafe {
-                self.swapchain.ResizeBuffers(
-                    2,
-                    w.max(1) as u32,
-                    h.max(1) as u32,
-                    DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )?;
-            }
-            self.park.parked.set(false);
-        }
+        self.unpark()?;
         unsafe {
             let buf: IDXGISurface = self.swapchain.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -458,6 +445,35 @@ impl Host {
             self.dc.BeginDraw();
         }
         Ok((self.dc.clone(), POINT::default()))
+    }
+
+    fn unpark(&self) -> Result<()> {
+        // (its buffers were put away while it was hidden: they come back first)
+        if self.park.parked.get() {
+            let (w, h) = self.size;
+            unsafe {
+                self.swapchain.ResizeBuffers(
+                    2,
+                    w.max(1) as u32,
+                    h.max(1) as u32,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+            }
+            self.park.parked.set(false);
+        }
+        Ok(())
+    }
+
+    /// p617: the picture that is shown next, to be drawn into by something other than Direct2D (then `show`).
+    pub fn buffer(&self) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+        LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
+        self.unpark()?;
+        unsafe { self.swapchain.GetBuffer(0) }
+    }
+
+    pub fn show(&self) -> Result<()> {
+        unsafe { self.swapchain.Present(0, DXGI_PRESENT(0)).ok() }
     }
 
     pub fn end_draw(&self) -> Result<()> {

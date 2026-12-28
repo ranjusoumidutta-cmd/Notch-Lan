@@ -14,7 +14,8 @@ use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -220,6 +221,9 @@ struct Win {
     scale: f32,
     w: f32,
     h: f32,
+    /// p617: how wide the "Ask Siri" box was drawn last (its glass is put under it), and how many more frames wait for the glass.
+    box_w: f32,
+    foot_wait: u32,
     cfg: crate::config::GeminiCfg,
     /// p602: this chat has used the screen (a fresh picture of it goes with every question from then on)
     screen_chat: bool,
@@ -486,6 +490,8 @@ pub fn open(
         ask_gate: Default::default(),
         ask_sc: Scroll::default(),
         shut: None,
+        box_w: 0.0,
+        foot_wait: 90,
         chat_id,
         list: None,
         search: false,
@@ -824,6 +830,7 @@ impl Win {
             }
             WM_TIMER if wp.0 == T_BEAT => (Some(LRESULT(0)), self.frame(gfx)),
             crate::window::WM_APP_FRAME => {
+                crate::pacer::turn(self.hwnd);
                 let shut = self.live && self.frame(gfx);
                 crate::pacer::drawn(self.hwnd);
                 (Some(LRESULT(0)), shut)
@@ -866,7 +873,12 @@ impl Win {
             }
             // p566: the three lights show their signs while the pointer is over them
             WM_MOUSEMOVE if self.edge.is_some() => {
-                self.edge_drag(gfx);
+                // (p617: sized once a refresh too: see `frame`)
+                if crate::pacer::busy(self.hwnd) {
+                    self.quick();
+                } else {
+                    self.edge_drag(gfx);
+                }
                 DONE
             }
             WM_MOUSEMOVE => {
@@ -984,6 +996,15 @@ impl Win {
                 read_calm();
                 self.draw(gfx);
                 (None, false)
+            }
+            // p617: the window is moved: its clear foot shows what is behind it there at once
+            WM_MOVE => {
+                self.host.glass_follow();
+                (None, false)
+            }
+            crate::glasscap::WM_INK => {
+                self.draw(gfx);
+                DONE
             }
             // p566: in front or behind: the window lights are coloured, or grey
             WM_ACTIVATE => {
@@ -1914,6 +1935,9 @@ impl Win {
             self.from = None;
         }
         self.drag_on();
+        if self.edge.is_some() {
+            self.edge_drag(gfx);
+        }
         // (the caret only pulses in the window being typed in: nothing to show while it is in the background)
         let front = unsafe { GetForegroundWindow() } == self.hwnd;
         // p566: nothing to draw while the window is put away in the taskbar (it drew 30 times a second while an
@@ -2009,6 +2033,7 @@ impl Win {
         self.fit_side();
         self.lights_on = false;
         self.quick();
+        crate::pacer::turn(self.hwnd);
         self.draw(gfx);
     }
 
@@ -2077,6 +2102,8 @@ impl Win {
         if was != self.hid() {
             self.quick();
         }
+        // (its buffers are new and empty: drawn right away)
+        crate::pacer::turn(self.hwnd);
         self.draw(gfx);
     }
 
@@ -2449,6 +2476,11 @@ impl Win {
     }
 
     fn draw(&mut self, gfx: &Gfx) {
+        // p617: one picture a refresh, however many steps of a wheel or a pointer there were
+        if crate::pacer::later(self.hwnd) {
+            self.quick();
+            return;
+        }
         let (dc, _) = match self.host.begin_draw() {
             Ok(v) => v,
             Err(err) => {
@@ -2531,7 +2563,41 @@ impl Win {
         let pan_r = (body_r - 8.0).max(12.0);
         // (closing: all of it fades)
         let fade = self.shut.map_or(1.0, |t| 1.0 - side_ease(t.elapsed().as_secs_f32() / SHUT_S));
-        self.host.set_glass(&[]);
+        // p617: the window's foot, where the "Ask Siri" box is, is clear glass: what is behind the window shows there, hardly blurred
+        // and bent at its edges, and the box itself is a lens on it. Everywhere else the window stays solid (p565). It is solid all
+        // the way down while there is no live glass to put there (Windows' transparency or the app's liquid glass is off, or the
+        // screen's picture has not come yet), over the list of chats, and while another window covers it (then nothing is drawn)
+        let chat = self.list.is_none();
+        let foot_on = chat && self.box_h > 0.0 && !crate::host::contrast() && !unsafe { IsIconic(self.hwnd) }.as_bool();
+        let foot_on = foot_on && (self.active || !covered(self.hwnd));
+        let foot_top = (body.bottom() - self.foot_h - CLEAR_RISE).max(body.y + HEAD);
+        let foot_r = Rect::new(body.x, foot_top, body.w, body.bottom() - foot_top);
+        let boxed = Rect::new(
+            lay + (w - lay) * 0.5 - self.box_w * 0.5,
+            body.bottom() - 16.0 - self.box_h,
+            self.box_w,
+            self.box_h,
+        );
+        let px = |r: Rect| Rect::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc);
+        if foot_on {
+            // (8: the Control Center's bend; 0x80: hardly any blur)
+            self.host.set_no_rim(true);
+            self.host.set_glass_styles(&[8 | 0x80, 8]);
+            let on = if self.box_w > 1.0 && gt >= 1.0 { fade } else { 0.0 };
+            self.host.set_glass(&[(px(foot_r), body_r * sc, fade), (px(boxed), 26.0 * sc, on)]);
+        } else {
+            self.host.set_glass(&[]);
+        }
+        let foot_there = foot_on && self.host.glass_drawn(0);
+        if foot_on && !foot_there && self.foot_wait > 0 {
+            // (asked for, not there yet: the next frames look again, for a moment)
+            self.foot_wait -= 1;
+            self.quick();
+        } else if !foot_on || foot_there {
+            self.foot_wait = 90;
+        }
+        // (how light what is behind it is: the box's own glass is darker over something light, so its words can be read)
+        let behind = if foot_there { crate::glasscap::ink(self.hwnd.0 as isize) } else { 0.0 };
         // the contents come in once the glass has mostly grown
         // (p608: over more of the way, so they arrive with the window and not after it)
         let ca = ((gt - 0.20) / 0.70).clamp(0.0, 1.0);
@@ -2555,7 +2621,10 @@ impl Win {
         let stop_k = glide(20, waiting, 0.18);
         let more_k = glide(21, more, 0.18);
         let bin_k = glide(22, self.bin.is_some(), 0.2);
+        // (p617: solid at once when its glass goes, clear softly as it comes)
+        let clear_k = if foot_there { glide(23, true, 0.3) } else { glide(23, false, 0.0) };
         self.placed.clear();
+        let mut again = false;
         // p591: a command waits for a yes: since when
         let asked = self.asked();
         if self.ask_gate.show(asked.as_ref().map_or(0, |c| c.id), false, now) {
@@ -2590,6 +2659,11 @@ impl Win {
             let col_w = COLUMN.min(w - lay.max(to) - 48.0).max(120.0);
             let box_w = (col_w + 32.0).min(w - lay - 32.0).max(120.0);
             let text_w = (box_w - 110.0 - if self.cfg.see_screen { 36.0 } else { 0.0 }).max(40.0);
+            if (self.box_w - box_w).abs() > 0.1 {
+                // (its glass is put there with the next frame)
+                self.box_w = box_w;
+                again = foot_on;
+            }
             let ist = TextStyle::new(15.0, Color::white(0.96));
             let cmd_st = TextStyle::new(12.0, Color::white(0.88)).mono().top().wrap();
             let (tall, box_one) = self.ask.tall(&mut p, &ist, text_w);
@@ -2635,7 +2709,16 @@ impl Win {
             }) {
                 // p565: solid, as Windows' apps are set (dark grey, or white), and a hairline edge
                 let solid = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(DB, DB, DB, 1.0) };
-                p.fill_geometry(&g, solid);
+                if clear_k > 0.001 {
+                    p.fill_geometry_vgrad(
+                        &g,
+                        foot_top,
+                        body.bottom(),
+                        &foot_fade(solid, foot_r.h, self.foot_h, clear_k),
+                    );
+                } else {
+                    p.fill_geometry(&g, solid);
+                }
             }
             // p602: no rim round the window
             // (in light mode everything drawn on it from here on has its greys turned round: black words on white)
@@ -2803,7 +2886,7 @@ impl Win {
                                     chat_rim(&p, r, 26.0);
                                 }
                                 if open {
-                                    p.stroke_rounded(r.inset(1.0), 25.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
+                                    p.stroke_rounded(r.inset(0.5), 25.5, 1.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
                                 }
                                 p.text(
                                     &super::chat_when(c.at),
@@ -3120,7 +3203,7 @@ impl Win {
                                     // p566: in a faint capsule that starts where the answer's words do (as macOS 27
                                     // has it; it was cut off at the left), and a tick for a moment once it is copied
                                     let cap = Rect::new(x, y + 8.0, 42.0, 30.0);
-                                    copy_btn(&mut p, cap, 0.04, self.copied, i);
+                                    copy_btn(&mut p, cap, 0.07, self.copied, i);
                                     hot.copies.push((cap.expand(1.0), i));
                                     x = cap.right() + 8.0;
                                 }
@@ -3128,7 +3211,7 @@ impl Win {
                                     let r = Rect::new(x, y + 8.0, 88.0, 30.0);
                                     let (hk, dk) = (shov(&p, r), held(&p, r));
                                     let dip = p.push_scale(crate::motion::press_scale(r.w, dk), r.cx(), r.cy());
-                                    p.fill_rounded(r, 15.0, Color::white(0.07 + 0.06 * hk + 0.07 * dk));
+                                    glass_pill(&mut p, r, 0.07, hk, dk);
                                     p.text("Try Again", r, &TextStyle::new(13.0, Color::white(0.92)).medium().center());
                                     p.pop_local(dip);
                                     hot.again.push((r.expand(1.0), i));
@@ -3151,13 +3234,20 @@ impl Win {
                     let inp = Rect::new((w - box_w) * 0.5, h - 16.0 - self.box_h, box_w, self.box_h);
                     let by = inp.bottom() - BOX_H * 0.5;
                     // (the same smoky glass as the window's buttons, lighter: the window still shows faintly through it)
+                    if clear_k > 0.001 {
+                        // (p617: on the clear foot: the window's own colour, thin enough for the bent picture to show)
+                        let l = crate::gfx::grey_flip();
+                        crate::gfx::set_grey_flip(false);
+                        let (dark, pale) = (0.26 + 0.40 * behind, 0.74 - 0.30 * behind);
+                        let c = if l { Color::rgba(1.0, 1.0, 1.0, pale) } else { Color::rgba(DB, DB, DB, dark) };
+                        p.fill_rounded(inp, 26.0, c.alpha(clear_k));
+                        crate::gfx::set_grey_flip(l);
+                    }
                     glass_bar(&mut p, inp, 26.0);
                     let plus = Rect::centered(inp.x + 26.0, by, 30.0, 30.0);
-                    // p567: a soft round light behind it while the pointer is on it
-                    let pk = shov(&p, plus) + 0.8 * held(&p, plus);
-                    if pk > 0.001 {
-                        p.fill_circle(plus.cx(), plus.cy(), 15.0, Color::white(0.09 * pk));
-                    }
+                    // p617: a round button of glass on the box's glass (p567: only a light behind it under the pointer)
+                    let (ph, pd) = (shov(&p, plus), held(&p, plus));
+                    glass_pill(&mut p, plus, 0.07, ph, pd);
                     p.icon(Icon::Plus, plus.inset(7.5), Color::white(0.94));
                     hot.plus = Some(plus.expand(4.0));
                     // the files that go with the next question
@@ -3168,8 +3258,7 @@ impl Win {
                         if chip.w < 60.0 {
                             break;
                         }
-                        p.fill_rounded(chip, 15.0, Color::white(0.12));
-                        // p602: no rim
+                        glass_pill(&mut p, chip, 0.12, 0.0, 0.0);
                         p.icon(
                             if a.mime.starts_with("image/") { Icon::Image } else { Icon::File },
                             Rect::centered(chip.x + 17.0, chip.cy(), 14.0, 14.0),
@@ -3208,6 +3297,14 @@ impl Win {
                     let rk = ready_k;
                     // (pressed, it gives a little)
                     let dip = p.push_scale(1.0 - 0.06 * held(&p, sbr), sbr.cx(), sbr.cy());
+                    if rk < 0.999 {
+                        // (p617: glass, as the +, until there is something to send)
+                        let a0 = p.alpha;
+                        p.alpha = a0 * (1.0 - rk.clamp(0.0, 1.0));
+                        let (sh, sd) = (shov(&p, sbr), held(&p, sbr));
+                        glass_pill(&mut p, Rect::centered(sbr.cx(), sbr.cy(), 30.0, 30.0), 0.07, sh, sd);
+                        p.alpha = a0;
+                    }
                     if rk > 0.001 {
                         p.fill_circle(
                             sbr.cx(),
@@ -3296,7 +3393,7 @@ impl Win {
                     let u = Rect::new(r.right() - 64.0, r.y + 4.0, 60.0, 28.0);
                     let (hk, dk) = (shov(&p, u), held(&p, u));
                     let dip = p.push_scale(crate::motion::press_scale(u.w, dk), u.cx(), u.cy());
-                    p.fill_rounded(u, 14.0, Color::white(0.08 + 0.07 * hk + 0.08 * dk));
+                    glass_pill(&mut p, u, 0.08, hk, dk);
                     p.text("Undo", u, &TextStyle::new(13.0, Color::white(0.96)).semibold().center());
                     p.pop_local(dip);
                     p.alpha = base;
@@ -3436,8 +3533,6 @@ impl Win {
                     let bw = (rest_w + (open_w - rest_w) * sp).max(60.0);
                     let sb = Rect::new(w - 16.0 - bw, 30.0 - 17.0, bw, 34.0);
                     glass_bar(&mut p, sb, 17.0);
-                    // p608: the chat search has the rim, as Apple's search fields
-                    chat_rim(&p, sb, 17.0);
                     let hk = shov(&p, sb).max(sk);
                     if hk > 0.001 {
                         p.fill_rounded(sb, 17.0, Color::white(0.05 * hk));
@@ -3500,6 +3595,9 @@ impl Win {
             }
         }
         crate::gfx::set_grey_flip(false);
+        if again {
+            self.quick();
+        }
         if let Err(err) = self.host.end_draw() {
             crate::log!("siri window: end_draw failed: {err}");
         }
@@ -3797,7 +3895,7 @@ fn side_cards(
             chat_rim(p, r, 22.0);
         }
         if c.id == open_id {
-            p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 0.45 + 0.55 * look.front));
+            p.stroke_rounded(r.inset(0.5), 21.5, 1.0, Color::rgba(0.26, 0.53, 1.0, 0.45 + 0.55 * look.front));
         }
         p.text(&super::chat_when(c.at), Rect::new(r.x + 12.0, r.y + 11.0, r.w - 40.0, 15.0), &when_st);
         // p568: the title's real height, so the picture or the words under it never cover it (and a title longer than
@@ -4066,8 +4164,58 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
     p.fill_rounded(r, rad, if light { Color::black(0.03) } else { Color::white(0.075) });
-    // p602: no rim round the box
+    // p617: the window's boxes are glass too: one soft pixel of a rim (p602: they had none)
+    crate::menubar::fine_rim(p, r, rad, light);
     crate::gfx::set_grey_flip(light);
+}
+
+/// p617: how far above the box and what stands on it the window begins to clear (dips).
+const CLEAR_RISE: f32 = 26.0;
+
+/// p617: the window's own colour over its clear foot, `tall` dips of it of which the last `foot` are under the conversation: solid
+/// where the conversation still is, then falling softly to a trace of it (`k`: how far the glass has come in).
+fn foot_fade(c: Color, tall: f32, foot: f32, k: f32) -> [(f32, Color); 10] {
+    let from = ((tall - foot) / tall.max(1.0)).clamp(0.0, 0.9);
+    // (all of the fall in the first 70 dips or so: from the box down there is only glass)
+    let to = (from + 70.0 / tall.max(1.0)).min(1.0);
+    let mut out = [(0.0, c); 10];
+    for (i, o) in out.iter_mut().enumerate().skip(1) {
+        let u = (i - 1) as f32 / 8.0;
+        let s = u * u * (3.0 - 2.0 * u);
+        *o = (from * 0.5 + (to - from * 0.5) * u, c.alpha(1.0 - (1.0 - CLEAR_LEFT) * s * k));
+    }
+    out
+}
+
+/// p617: how much of the window's colour is left at its very foot.
+const CLEAR_LEFT: f32 = 0.07;
+
+/// p617: another window lies over all of the window's foot (then its glass is not drawn at all).
+fn covered(h: HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    unsafe {
+        let mut me = RECT::default();
+        if GetWindowRect(h, &mut me).is_err() {
+            return false;
+        }
+        me.top = me.bottom - (me.bottom - me.top) / 4;
+        let mut over = GetWindow(h, GW_HWNDPREV).ok();
+        for _ in 0..200 {
+            let Some(w) = over else { break };
+            let (mut r, mut cloak) = (RECT::default(), 0u32);
+            let see = IsWindowVisible(w).as_bool()
+                && !IsIconic(w).as_bool()
+                && GetWindowLongW(w, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOPMOST.0)
+                    == 0
+                && GetWindowRect(w, &mut r).is_ok()
+                && (DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloak as *mut _ as _, 4).is_err() || cloak == 0);
+            if see && r.left <= me.left && r.top <= me.top && r.right >= me.right && r.bottom >= me.bottom {
+                return true;
+            }
+            over = GetWindow(w, GW_HWNDPREV).ok();
+        }
+    }
+    false
 }
 
 /// p608: the app's rim (the Control Center's) round Siri's chats and their search: softer in a light window, whose white
@@ -4075,12 +4223,16 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
 fn chat_rim(p: &Painter, r: Rect, rad: f32) {
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
-    if light {
-        p.pale_rim(r, rad);
-    } else {
-        crate::menubar::cc_rim(p, r, rad);
-    }
+    // (p617: one soft pixel; it had the Control Center's double line)
+    crate::menubar::fine_rim(p, r, rad, light);
     crate::gfx::set_grey_flip(light);
+}
+
+/// p617: a small button of the window's glass that is not round (Try Again, Copy, a file, Undo): a flat breath of light over
+/// what is under it, lit a little under the pointer and while it is pressed, and the fine rim.
+fn glass_pill(p: &mut Painter, r: Rect, rest: f32, hk: f32, dk: f32) {
+    p.fill_rounded(r, r.h * 0.5, Color::white(rest + 0.06 * hk + 0.07 * dk));
+    chat_rim(p, r, r.h * 0.5);
 }
 
 /// A round button of glass (lit while its mode is on).
@@ -4121,7 +4273,8 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     if dk > 0.001 {
         p.fill_circle(cx, cy, rad, if light { Color::black(0.07 * dk) } else { Color::white(0.10 * dk) });
     }
-    // p602: no rim round the button (its soft shadow stays)
+    // p617: the fine rim again, one soft pixel (p602: none)
+    crate::menubar::fine_rim(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad, light);
     super::glass_shadow(p, cx, cy, rad, if light { 0.04 } else { 0.16 });
     crate::gfx::set_grey_flip(light);
 }
@@ -4166,7 +4319,11 @@ fn copy_btn(p: &mut Painter, r: Rect, rest: f32, copied: Option<(usize, Instant)
     let ck = shov(p, r);
     let dk = held(p, r);
     let dip = p.push_scale(crate::motion::press_scale(r.w.max(r.h), dk), r.cx(), r.cy());
-    p.fill_rounded(r, r.h * 0.5, Color::white(rest + 0.06 * ck + 0.07 * dk));
+    if rest > 0.0 {
+        glass_pill(p, r, rest, ck, dk);
+    } else {
+        p.fill_rounded(r, r.h * 0.5, Color::white(0.06 * ck + 0.07 * dk));
+    }
     let age = copied.filter(|(c, _)| *c == tag).map_or(9.0, |(_, at)| at.elapsed().as_secs_f32());
     let done = age < 1.4;
     let (ic, ia) = if done { (Icon::Check, 0.85) } else { (Icon::Copy, 0.62 + 0.3 * ck) };
@@ -4339,5 +4496,23 @@ impl Drop for Win {
             let _ = KillTimer(Some(self.hwnd), T_BIN);
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod foot_tests {
+    use super::*;
+
+    #[test]
+    fn the_foot_clears_softly() {
+        let c = Color::rgba(0.1, 0.1, 0.1, 1.0);
+        let all = foot_fade(c, 126.0, 100.0, 1.0);
+        assert_eq!((all[0].0, all[0].1.a), (0.0, 1.0));
+        assert!((all[9].1.a - CLEAR_LEFT).abs() < 1e-4 && all[9].0 <= 1.0);
+        for w in all.windows(2) {
+            assert!(w[1].0 >= w[0].0 && w[1].1.a <= w[0].1.a + 1e-6 && w[0].1.a - w[1].1.a < 0.2);
+        }
+        // (without the glass it stays solid)
+        assert!(foot_fade(c, 126.0, 100.0, 0.0).iter().all(|s| s.1.a == 1.0));
     }
 }

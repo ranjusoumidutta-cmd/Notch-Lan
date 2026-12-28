@@ -141,10 +141,31 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 pub fn run_message_loop() {
     unsafe {
+        crate::pacer::full_speed();
+        let mut load = crate::pacer::Load::default();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
+            if msg.message != WM_APP_FRAME {
+                DispatchMessageW(&msg);
+                continue;
+            }
+            let at = std::time::Instant::now();
             DispatchMessageW(&msg);
+            load.frame(msg.hwnd, at);
+            // p617: after each frame the mouse has its turn. Windows hands out frames before the mouse, so with several windows
+            // moving at once the pointer's steps (and clicks) waited until there was a moment without any frame.
+            for _ in 0..4 {
+                let mut m = MSG::default();
+                if !PeekMessageW(&mut m, None, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE).as_bool() {
+                    break;
+                }
+                if m.message == WM_QUIT {
+                    PostQuitMessage(m.wParam.0 as i32);
+                    return;
+                }
+                DispatchMessageW(&m);
+            }
         }
     }
 }

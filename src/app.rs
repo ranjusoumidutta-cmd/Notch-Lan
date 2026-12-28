@@ -1069,7 +1069,7 @@ impl App {
         // p576: plain Windows message boxes become macOS alerts
         crate::alerts::set_on(self.cfg.general.mac_alerts);
         crate::corners::configure(self.hwnd, &self.cfg.menubar);
-        crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
+        self.genie_ready();
         crate::host::access_changed();
         crate::anim::set_still(!crate::launcher::windows_animates());
         crate::host::set_bend(self.cfg.launcher.glass_lens);
@@ -1160,6 +1160,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        crate::cliphist::flush();
         // p576: any Windows box behind a macOS alert shows again
         crate::alerts::close_all();
         for (i, m) in self.modules.iter_mut().enumerate() {
@@ -1465,11 +1466,14 @@ impl App {
 
     fn on_raw_input(&mut self, lp: LPARAM) {
         if self.cfg.hotkeys.switch_swipe {
-            // a touchpad report: three fingers up opens Mission Control
+            // a touchpad report: three fingers up open Mission Control, down close it, and it follows them on the way
             let o = crate::touchpad::feed(lp.0);
             if o.hid {
-                if o.up {
-                    self.mission_toggle();
+                if let Some(up) = o.climb {
+                    self.mission_swipe(up, None);
+                }
+                if let Some((up, v)) = o.let_go {
+                    self.mission_swipe(up, Some(v));
                 }
                 // p569: three fingers sideways no longer drive the app's window switcher (as asked)
                 let _ = (o.steps, o.end);
@@ -2732,7 +2736,7 @@ impl App {
                 crate::ui::set_white_beams(self.cfg.appearance.white_beams);
                 crate::haptic::set_enabled(self.cfg.general.haptics);
                 crate::corners::configure(self.hwnd, &self.cfg.menubar);
-                crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
+                self.genie_ready();
                 crate::host::set_bend(self.cfg.launcher.glass_lens);
                 crate::host::set_bend_dock(self.cfg.launcher.glass_dock);
                 crate::gfx::set_rim_glow(self.cfg.menubar.rim_glow);
@@ -5400,20 +5404,52 @@ impl App {
         m.handle(&self.gfx, msg, wp, lp)
     }
 
-    /// Win+Tab or three fingers up: every open window in a grid, or put it away again.
-    fn mission_toggle(&mut self) {
+    /// p617: the genie, on or off as the settings say, with what it draws with and the notch, which stays in front of it.
+    fn genie_ready(&mut self) {
+        let on = self.cfg.dock.enabled && self.cfg.dock.genie;
+        crate::genie::configure(on);
+        if on {
+            crate::genie::equip(&self.gfx, &self.host.compositor, self.hwnd);
+        }
+    }
+
+    /// Mission Control, made at its first use, told what stands in front of it (the notch and the dock).
+    fn mission_ready(&mut self) -> Option<&mut crate::mission::Mission> {
         if self.mission.is_none() {
             match crate::mission::Mission::new(&self.gfx, self.host.compositor.clone()) {
                 Ok(m) => self.mission = Some(m),
                 Err(e) => {
                     log!("mission control failed to start: {e}");
-                    return;
+                    return None;
                 }
             }
         }
-        let scale = self.cfg.appearance.scale;
-        if let Some(m) = self.mission.as_mut() {
-            m.toggle(&self.gfx, scale);
+        let dock = self.dock.as_ref().and_then(|d| d.stands());
+        let (notch, scale) = (self.hwnd, self.cfg.appearance.scale);
+        let m = self.mission.as_mut()?;
+        m.stand(notch, dock, scale);
+        Some(m)
+    }
+
+    /// Win+Tab: every open window beside the others, or put it away again.
+    fn mission_toggle(&mut self) {
+        if self.mission_ready().is_some() {
+            if let Some(m) = self.mission.as_mut() {
+                m.toggle(&self.gfx);
+            }
+        }
+    }
+
+    /// p617: three fingers on the touchpad, so far up (or down); `gone`: lifted, going that fast.
+    fn mission_swipe(&mut self, up: f32, gone: Option<f32>) {
+        // (nothing is made for a swipe down with nothing open)
+        if self.mission.as_ref().is_none_or(|m| !m.busy()) && (up <= 0.0 || gone.is_some()) {
+            return;
+        }
+        if self.mission_ready().is_some() {
+            if let Some(m) = self.mission.as_mut() {
+                m.swipe(&self.gfx, up, gone);
+            }
         }
     }
 
@@ -5727,6 +5763,7 @@ impl App {
             if let Some(d) = self.desk.as_mut() {
                 d.recover(&self.gfx);
             }
+            crate::genie::recover(&self.gfx);
             // p566: and the Siri window (it stayed frozen)
             crate::launcher::mac27::siri::recover(&self.gfx);
             crate::alerts::recover(&self.gfx);

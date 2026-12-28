@@ -51,6 +51,18 @@ impl Glide {
         Self { x, v: 0.0 }
     }
 
+    /// p617: it goes on as fast as the fingers that let it go (a second).
+    pub fn push(&mut self, v: f32) {
+        self.v = v;
+    }
+
+    /// p617: never past `lo` or `hi`, however hard it was pushed.
+    pub fn within(&mut self, lo: f32, hi: f32) {
+        if self.x < lo || self.x > hi {
+            *self = Self::at(self.x.clamp(lo, hi));
+        }
+    }
+
     /// One step of `dt` seconds towards `to`, `w` its pace (22: nearly there after 0.22 s). True while it still moves.
     pub fn step(&mut self, to: f32, dt: f32, w: f32, eps: f32) -> bool {
         let d = self.x - to;

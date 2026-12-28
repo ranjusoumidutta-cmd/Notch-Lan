@@ -2042,7 +2042,10 @@ impl<'a> Painter<'a> {
         let size = 2.0 * src_corner + 2.0;
         // destination corner scales with the current corner radius
         let dst_corner = (radius.max(1.0) + SHADOW_B).min(r.w * 0.5 + SHADOW_B).min(r.h * 0.5 + SHADOW_B);
-        let outer = r.expand(SHADOW_B);
+        // (p617: drawn smaller for smaller corners, its fall is shorter by as much. It was always put a whole fall away from
+        // the shape, so round small corners it began up to ten dips outside the shape: a dark line with a light gap)
+        let k = (dst_corner / (SHADOW_R + SHADOW_B)).min(1.0);
+        let outer = r.expand(SHADOW_B * k);
         let xs_d = [outer.x, outer.x + dst_corner, outer.right() - dst_corner, outer.right()];
         let ys_d = [outer.y, outer.y + dst_corner, outer.bottom() - dst_corner, outer.bottom()];
         let xs_s = [0.0, src_corner, size - src_corner, size];
@@ -2236,6 +2239,24 @@ impl<'a> Painter<'a> {
             self.fill_cached_with(key, ox, oy, &brush, |b| {
                 b.smooth_rounded_rect(Rect::new(0.0, 0.0, uq(key.1), uq(key.2)), uq(key.3))
             });
+        }
+    }
+
+    /// p617: a shape filled with a picture that lies stretched over `dest`.
+    pub fn image_in(&mut self, img: &ImageData, dest: Rect, g: &ID2D1Geometry, opacity: f32) {
+        if !self.res.bitmaps.contains_key(&img.id) {
+            let Some(cb) = self.create_bitmap(img) else { return };
+            self.res.bitmaps.insert(img.id, cb);
+        }
+        let frame = self.res.frame;
+        let Some(cb) = self.res.bitmaps.get_mut(&img.id) else { return };
+        cb.last_used = frame;
+        let (sx, sy) = (dest.w / cb.w as f32, dest.h / cb.h as f32);
+        let m = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: dest.x, M32: dest.y };
+        unsafe {
+            cb.brush.SetTransform(&m);
+            cb.brush.SetOpacity(opacity * self.alpha);
+            self.dc.FillGeometry(g, &cb.brush, None);
         }
     }
 
@@ -2490,6 +2511,20 @@ pub fn dark_sides<T>(f: impl FnOnce() -> T) -> T {
     with_sides(1, f)
 }
 
+thread_local! {
+    /// p617: how light the glass is where that line is drawn, for a window whose words do not follow it (a desktop widget).
+    static SIDE_INK: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// p617: `dark_sides` for glass that is `light` (0 dark - 1 light) whatever colour its words are: over a white wallpaper the line
+/// is the soft one of light glass.
+pub fn dark_sides_on<T>(light: f32, f: impl FnOnce() -> T) -> T {
+    let was = SIDE_INK.with(|c| c.replace(Some(light)));
+    let out = dark_sides(f);
+    SIDE_INK.with(|c| c.set(was));
+    out
+}
+
 fn with_sides<T>(mode: u8, f: impl FnOnce() -> T) -> T {
     let was = SIDE_RIMS.with(|c| c.replace(mode));
     let out = f();
@@ -2501,9 +2536,10 @@ fn with_sides<T>(mode: u8, f: impl FnOnce() -> T) -> T {
 /// before, one hard pencil line: part of it is in the glow now.
 const SIDE_DARK: (f32, f32) = (0.55, 0.20);
 /// p616: the dark line's glow, as the light has one: darkest at the line (this much, on dark and on light glass), gone this far
-/// into the glass (dips).
-const SIDE_GLOW: (f32, f32) = (0.34, 0.16);
-const SIDE_GLOW_W: f32 = 7.0;
+/// into the glass (dips). p617: 0.34 / 0.16 and 7 dips before; it could hardly be seen beside the line, least of all over a dark
+/// page.
+const SIDE_GLOW: (f32, f32) = (0.52, 0.20);
+const SIDE_GLOW_W: f32 = 11.0;
 
 thread_local! {
     /// p583: rims drawn as 582 drew them (as Apple's icons are lit): on only while the Siri window's chat cards draw.
@@ -2619,11 +2655,29 @@ impl<'a> Painter<'a> {
         PALE_RIMS.with(|c| c.set(false));
     }
 
+    /// p617: the quiet rim of Siri's glass and of "Show Results": one line exactly one pixel of the screen wide, a soft light along
+    /// the top and the foot that fades round the corners, a breath of it down the sides, `k` strong; no second line inside it and
+    /// no glow (`light`: on light glass, one fine dark line).
+    pub fn fine_rim(&self, r: Rect, radius: f32, k: f32, light: bool) {
+        let a = k * self.alpha;
+        if a <= 0.002 || r.w < 2.0 || r.h < 2.0 {
+            return;
+        }
+        let was = PALE_RIMS.with(|c| c.replace(light));
+        with_sides(0, || self.glass_rim_lit(r, radius, a, (0.0, -1.0)));
+        PALE_RIMS.with(|c| c.set(was));
+    }
+
     /// p614: only the dark line down the sides of a rounded shape (see `dark_sides`), for the looks whose rim is drawn another
     /// way. Nothing unless `dark_sides` is on.
     pub fn side_lines(&self, r: Rect, radius: f32, k: f32) {
         if SIDE_RIMS.with(|c| c.get()) == 1 {
+            let was = ink();
+            if let Some(light) = SIDE_INK.with(|c| c.get()) {
+                set_ink(light);
+            }
             with_sides(2, || self.glass_rim(r, radius, k, (0.0, -1.0)));
+            set_ink(was);
         }
     }
 
@@ -5013,7 +5067,7 @@ pub(crate) fn bevel_pixels(
                 let (dark, soft) = if pale { (SIDE_DARK.1, SIDE_GLOW.1) } else { (SIDE_DARK.0, SIDE_GLOW.0) };
                 let light = if sides == 2 { 0.0 } else { ease((ny.abs() - 0.72) / 0.24) };
                 // p616: and its glow into the glass, the same way the light has one
-                let far = (SIDE_GLOW_W * px1).min(band + 2.5 * px1);
+                let far = (SIDE_GLOW_W * px1).min(rad.max(band + 2.5 * px1));
                 let dusk = if sd > 0.0 && sd < far { (1.0 - sd / far).powi(2) * cov } else { 0.0 };
                 (glow * light, line_k * light, shade_k * light + dark * (1.0 - flat), dusk * soft * (1.0 - flat))
             } else {
@@ -5401,7 +5455,7 @@ mod tests {
         for v in [&dark, &pale] {
             assert!(v.windows(2).all(|w| w[1] <= w[0] + 0.005), "{v:?}");
             assert!(v[2] > 0.04 && v[2] < v[0] * 0.6, "{v:?}");
-            assert!(v[9..].iter().all(|k| *k < 0.005), "{v:?}");
+            assert!(v[11..].iter().all(|k| *k < 0.005), "{v:?}");
         }
         assert!(dark[2] > pale[2] * 1.4 && dark[0] > pale[0] * 1.4);
         assert!(top.iter().all(|k| *k < 0.02), "{top:?}");

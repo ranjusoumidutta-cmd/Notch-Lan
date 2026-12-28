@@ -673,6 +673,17 @@ pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
     crate::gfx::set_full_rims(was);
 }
 
+/// p617: Siri's rims (the panel's, the window's and "Show Results"): one soft line a pixel wide, where they had the Control
+/// Center's double one.
+pub(crate) fn fine_rim(p: &Painter, r: Rect, rad: f32, light: bool) {
+    // (a contrast theme: one plain, even, clearly visible edge)
+    if crate::host::contrast() {
+        p.stroke_rounded(r.inset(0.75), (rad - 0.75).max(0.0), 1.5, Color::white(0.85));
+        return;
+    }
+    p.fine_rim(r, rad, 0.80, light);
+}
+
 /// A Control Center tile being held swells: its rim is drawn swollen with it (by the rims), not here.
 fn swollen(r: Rect) -> bool {
     CC_BULGE.lock().ok().and_then(|g| g.iter().find(|(q, _)| *q == r).map(|(_, k)| (*k - 1.0).abs() > 0.0005))
@@ -2129,6 +2140,8 @@ const WD_ROWS: usize = 3;
 const WD_K: f32 = 172.5 / 202.7;
 const WD_R: f32 = 31.0;
 const CC_TOP: f32 = 53.5;
+/// p617: how far the blur behind the Control Center reaches past it, fading out on the way (as asked).
+const BACK_REACH: f32 = 96.0;
 const CC_COLW: f32 = 77.5;
 const CC_COLG: f32 = 17.5;
 const CC_ROWH: f32 = 78.0;
@@ -2762,6 +2775,11 @@ pub struct MenuBar {
     poll_on: bool,
     anim_on: bool,
     last_tick: Instant,
+    /// p617: the clock runs on for a moment after the pointer stopped, with nothing drawn (`pacer::TAIL`); where the pointer
+    /// was at the last frame (screen pixels) and when it last moved over the open panel.
+    quiet: bool,
+    ptr: (i32, i32),
+    ptr_at: Instant,
     tracking: bool,
     // the glass edge of the tiles
     rims: Vec<(Rect, RimPic)>,
@@ -2886,6 +2904,9 @@ impl MenuBar {
             poll_on: false,
             anim_on: false,
             last_tick: Instant::now(),
+            quiet: false,
+            ptr: (i32::MIN, 0),
+            ptr_at: Instant::now(),
             tracking: false,
             rims: Vec::new(),
             blurs: Vec::new(),
@@ -3063,6 +3084,10 @@ impl MenuBar {
     }
 
     fn raise(&self) {
+        // p617: (Mission Control lies over the bar while it is open, as on a Mac)
+        if crate::mission::covers() {
+            return;
+        }
         unsafe {
             // right under the notch when the notch is a topmost window (then the bar's blur goes under it),
             // otherwise on top as before
@@ -3952,8 +3977,12 @@ impl MenuBar {
                 + 8.0;
             (pr, rad)
         };
+        // p617: behind the Control Center everything is blurred, under the panel and past it, less and less until it is gone
+        crate::glasscap::set_back_reach(BACK_REACH * sc);
+        let back_piece = |r: Rect| (r.expand(BACK_REACH), MENU_R + BACK_REACH);
+        let backdrop = self.pan == Some(Panel::Control) || grown.is_some();
         if gap_first {
-            let (pr, rad) = gap_piece(&lay);
+            let (pr, rad) = if backdrop { back_piece(lay.panel) } else { gap_piece(&lay) };
             lay.glass.insert(0, (pr, rad, 1.0));
         }
         // p607: a control's menu: the Control Center's pieces keep their places in the list while they fade, and the menu's
@@ -3961,9 +3990,10 @@ impl MenuBar {
         if let Some(g) = grown {
             let own = lay.glass.pop();
             lay.glass.clear();
+            // (p617: the blur behind it stays while one of its menus is open)
+            let (pr, rad) = back_piece(full);
+            lay.glass.push((pr, rad, 1.0));
             if let Some(u) = under_cc.take() {
-                let (pr, rad) = gap_piece(&u);
-                lay.glass.push((pr, rad, under_a));
                 lay.glass.extend(u.glass.iter().map(|(r, rad, op)| (*r, *rad, op * under_a * grown_near(*r))));
                 lay.rims.extend(u.rims);
             }
@@ -4060,8 +4090,12 @@ impl MenuBar {
             .enumerate()
             .map(|(i, (r, rad, _))| {
                 if (gap_first || grown.is_some()) && i == 0 {
-                    // p552: the gaps' light blur
-                    10
+                    // p552: the gaps' light blur (p617: or the blur behind the whole Control Center)
+                    if backdrop {
+                        10 | 0x20
+                    } else {
+                        10
+                    }
                 } else if lay.rims.iter().any(|(q, qr)| q == r && qr == rad) {
                     // (clearer than Windows' blur: the app's own light blur, with rich colour)
                     8
@@ -4122,6 +4156,7 @@ impl MenuBar {
             self.stale = true;
             return;
         }
+        self.quiet = false;
         // (an animation that has stopped delivering frames does not hold back drawing)
         if !self.anim_on || self.last_tick.elapsed() > Duration::from_millis(100) {
             self.draw(gfx);
@@ -4338,7 +4373,32 @@ impl MenuBar {
 
     /// Frames come with the screen's refresh, from the app's one clock (p612: a thread was started for every movement). A
     /// timer would only fire every 15 ms or so and is the last message to be served.
+    /// p617: where the pointer is over the open panel at this very frame (its messages come later, and later still while the
+    /// app is busy: the light lagged behind it), and what it is on. True when it has moved.
+    fn follow_pointer(&mut self) -> bool {
+        if !self.tracking || self.open.is_none() || self.drag.is_some() || self.by_key.is_some() {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() || (pt.x, pt.y) == self.ptr {
+            return false;
+        }
+        let (x, y) = ((pt.x - self.win_px.0) as f32 / self.scale, (pt.y - self.win_px.1) as f32 / self.scale);
+        if !self.in_panel(x, y) {
+            return false;
+        }
+        self.ptr = (pt.x, pt.y);
+        self.ptr_at = Instant::now();
+        let hot = self.hit_at(x, y).filter(|h| !matches!(h, Hit::Row(k) if !self.row_enabled(*k)));
+        if hot != self.hot {
+            self.hot = hot;
+            self.armed = None;
+        }
+        true
+    }
+
     fn start_anim(&mut self) {
+        self.quiet = false;
         if self.anim_on {
             return;
         }
@@ -4355,6 +4415,7 @@ impl MenuBar {
     }
 
     fn stop_anim(&mut self) {
+        self.quiet = false;
         if self.anim_on {
             self.anim_on = false;
             crate::pacer::rest(self.hwnd);
@@ -4386,6 +4447,14 @@ impl MenuBar {
         let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.0, 0.05);
         self.last_tick = now;
+        let moved = self.follow_pointer();
+        if self.quiet && !moved {
+            if self.ptr_at.elapsed() >= crate::pacer::TAIL {
+                self.stop_anim();
+            }
+            return;
+        }
+        self.quiet = false;
         // springs, like the notch: the speed is the same at any refresh rate and there is no sudden stop
         if self.hide_s.value != self.hide_t {
             self.hide_s.value = self.hide_t;
@@ -4532,7 +4601,14 @@ impl MenuBar {
             && !menus_moving()
             && self.drag.is_none()
         {
-            self.stop_anim();
+            // p617: while the pointer moves over the open panel the light goes with it, once a refresh: it was stopped and
+            // begun again at every step of the mouse, each time with an extra frame (hundreds a second with a fast mouse)
+            let lit = crate::glasscap::light_follow() && self.tracking && self.open.is_some();
+            if lit && self.ptr_at.elapsed() < crate::pacer::TAIL {
+                self.quiet = true;
+            } else {
+                self.stop_anim();
+            }
             self.set_region();
             if self.hide_to < 0.5 && !self.poll_on {
                 self.start_poll();
@@ -5586,7 +5662,13 @@ impl MenuBar {
                         self.redraw(gfx);
                     } else if crate::glasscap::light_follow() && self.in_panel(x, y) {
                         // (the highlights follow the pointer: one frame per screen refresh)
-                        self.start_anim();
+                        // (one already drawn for where the pointer is now is not drawn again)
+                        let mut pt = POINT::default();
+                        let new = unsafe { GetCursorPos(&mut pt) }.is_err() || (pt.x, pt.y) != self.ptr;
+                        if new || !self.anim_on {
+                            self.ptr_at = Instant::now();
+                            self.start_anim();
+                        }
                     }
                 }
                 Some(LRESULT(0))

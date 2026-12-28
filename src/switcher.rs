@@ -43,6 +43,11 @@ impl Win {
 
 /// The windows that would be in a taskbar, in the order they are stacked (the one in front first).
 pub fn list() -> Vec<Win> {
+    list_with(false)
+}
+
+/// p617: with this app's own windows (Settings, Siri) too, or without them.
+pub fn list_with(own: bool) -> Vec<Win> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
         let out = &mut *(lp.0 as *mut Vec<(isize, u32)>);
         if crate::dock::is_app_window(h) {
@@ -60,7 +65,7 @@ pub fn list() -> Vec<Win> {
     let mut exes: HashMap<u32, String> = HashMap::new();
     let mut out = Vec::new();
     for (h, pid) in found {
-        if pid == me {
+        if pid == me && !own {
             continue;
         }
         let exe = exes.entry(pid).or_insert_with(|| crate::dock::exe_of(pid)).clone();

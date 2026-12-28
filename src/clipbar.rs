@@ -304,6 +304,8 @@ enum Act {
     Fav,
     Delete,
     ClearAll,
+    /// p617: whether the history is kept over a restart
+    Keep,
 }
 
 /// A menu that is open: over a card, or the one of the button in the corner.
@@ -882,7 +884,10 @@ impl ClipBar {
     /// The menu of a card (or, with `id` None, of the button in the corner), with its corner at (`x`, `y`).
     fn open_menu(&mut self, id: Option<u64>, x: f32, y: f32) {
         let items: Vec<(String, Act)> = match id {
-            None => vec![("Clear Unpinned Items".to_string(), Act::ClearAll)],
+            None => {
+                let keep = if cliphist::kept() { "Forget When App Closes" } else { "Keep After Restart" };
+                vec![(keep.to_string(), Act::Keep), ("Clear Unpinned Items".to_string(), Act::ClearAll)]
+            }
             Some(id) => {
                 let r = self.rows.iter().find(|r| r.id == id);
                 let (pinned, fav) = r.map_or((false, false), |r| (r.pinned, r.fav));
@@ -938,6 +943,7 @@ impl ClipBar {
             (Act::Fav, Some(id)) => cliphist::toggle_fav(id),
             (Act::Delete, Some(id)) => self.delete(Some(id)),
             (Act::ClearAll, _) => self.delete(None),
+            (Act::Keep, _) => cliphist::set_kept(!cliphist::kept()),
             _ => {}
         }
         self.reload(false);
@@ -1382,8 +1388,8 @@ fn paint(p: &mut Painter, v: &View) {
         }
         p.fill_geometry_vgrad(&g, panel.y, panel.bottom(), &st);
     }
-    // p595: the Control Center's rim
-    crate::menubar::cc_rim(p, panel, PANEL_R);
+    // p617: one soft pixel (p595: the Control Center's double line)
+    crate::menubar::fine_rim(p, panel, PANEL_R, false);
     paint_head(p, v);
 
     // the cards, cut off at both ends of the panel
@@ -1435,7 +1441,7 @@ fn paint(p: &mut Painter, v: &View) {
     if v.ring.1 > 0.01 && !v.rows.is_empty() && v.sel < v.rows.len() {
         let rr = Rect::new(v.ring.0 - v.scroll, HEAD - 3.0, CARD_W, CARD_H).expand(4.0);
         p.alpha = v.e * v.ring.1;
-        p.stroke_rounded(rr, CARD_R + 4.0, 2.2, Color::white(0.96));
+        p.stroke_rounded(rr, CARD_R + 4.0, 1.5, Color::white(0.72));
         p.alpha = v.e;
     }
     fade_cut(p, &cards, Rect::new(0.0, HEAD, v.w, CARD_H));
@@ -1640,7 +1646,7 @@ fn kind_info(k: Kind) -> (&'static str, Color, Icon) {
 /// A small round dark button on a card.
 fn dark_pill(p: &mut Painter, b: Rect) {
     p.fill_rounded(b, 9.5, Color::black(0.78));
-    crate::menubar::cc_rim(p, b, 9.5);
+    crate::menubar::fine_rim(p, b, 9.5, false);
 }
 
 /// A badge that grows in when it is switched on and shrinks away when it is off.
@@ -1818,7 +1824,7 @@ fn paint_menu(p: &mut Painter, m: &Menu, still: bool) {
     p.alpha = keep * a;
     p.shadow(m.rect, 10.0, 0.6);
     p.fill_rounded(m.rect, 10.0, Color::hex(0x000000));
-    crate::menubar::cc_rim(p, m.rect, 10.0);
+    crate::menubar::fine_rim(p, m.rect, 10.0, false);
     for (i, (label, act)) in m.items.iter().enumerate() {
         let (y, glow) = (m.row_y(i), m.glow.get(i).copied().unwrap_or(0.0));
         if glow > 0.01 {

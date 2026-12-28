@@ -726,6 +726,25 @@ const CLEAR_DEPTH: f32 = 0.3;
 
 /// ...easing to nothing as (1 - depth)^this, so the middle shows what is behind exactly.
 const CLEAR_CURVE: f32 = 2.0;
+/// p617: on a Control Center button the bend round a curve looks at most this share of the curve's radius in. Looking past the
+/// curve's own middle, every point of a round button's edge shows the same bit of the page: a word behind the Lock button came
+/// out as a white ring all the way round it. (The straight edges keep the whole bend.)
+const CURVE_REACH: f32 = 0.42;
+
+/// p617: how far in the glass looks at its edge, where that edge faces (`nx`, `ny`): `full` along the straight parts, a share of
+/// the corner's radius `rr` round a curve, the one easing into the other over the whole turn of the corner. `hx`, `hy`: half
+/// the piece's size.
+fn curve_reach(full: f32, nx: f32, ny: f32, hx: f32, hy: f32, rr: f32) -> f32 {
+    let ease = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    // (an edge that has no straight part, as a capsule's end and all of a circle, is a curve all the way)
+    let long = |v: f32| ease(v / (rr * 0.5).max(1.0));
+    let straight = (ease(ny * ny) * long(hx - rr) + ease(nx * nx) * long(hy - rr)).min(1.0);
+    let least = full.min(CURVE_REACH * rr);
+    least + (full - least) * straight
+}
 
 /// A big piece's edge is as thick as a Control Center button's (this many times the widest band), so a menu's rim does
 /// not show the whole menu.
@@ -980,7 +999,8 @@ pub fn set_results_blur(v: f32) {
 /// How much a piece of glass of `hwnd` blurs, times the blur of all glass: its window's slider, or, for the results panel
 /// (the piece whose blur fades down), the results' own.
 fn piece_blur(hwnd: isize, style: u8) -> f32 {
-    if style & 0x30 != 0 {
+    // (p617: the blur behind the Control Center fades out too, but goes by its own window's slider)
+    if style & 0x30 != 0 && style & 15 != 10 {
         most_blur(f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)))
     } else {
         group_blur(hwnd) * more_blur(style)
@@ -2259,6 +2279,7 @@ fn on_frame() {
     let Ok(frame) = gpu.pool.TryGetNextFrame() else { return };
     // (which parts of the screen changed, for the next drawing)
     note_seen(&frame);
+    cut_wanted(gpu, &frame);
     let now = clock_ms();
     LAST_PIC.store(now, std::sync::atomic::Ordering::Relaxed);
     let full = quiet() && now.saturating_sub(LAST_FULL.load(std::sync::atomic::Ordering::Relaxed)) >= QUIET_FULL_MS;
@@ -2306,6 +2327,137 @@ fn on_frame() {
     gpu.fit_buffers();
 }
 
+/// p617: a piece of the screen that is wanted once, as it is (the window that is about to pour into the dock): a number of the
+/// asker's, where it is (screen pixels), since when (Windows' clock, as the pictures say it), and who is told.
+struct Want {
+    id: u32,
+    at: [i32; 4],
+    since: i64,
+    tell: isize,
+    msg: u32,
+}
+
+/// Such a piece: its rows (blue, green, red, one unused byte), its width and height.
+pub struct Cut {
+    pub id: u32,
+    pub px: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+static WANTS: Mutex<Vec<Want>> = Mutex::new(Vec::new());
+static CUTS: Mutex<Vec<Cut>> = Mutex::new(Vec::new());
+
+/// Windows' clock in the unit the pictures use (100 ns).
+fn picture_clock() -> i64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut n, mut f) = (0i64, 0i64);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut n);
+        let _ = QueryPerformanceFrequency(&mut f);
+    }
+    (i128::from(n) * 10_000_000 / i128::from(f.max(1))) as i64
+}
+
+/// Pictures of this screen (its corner in screen pixels) are taken now, so a piece of it can be had.
+pub fn cuts_from(corner: (i32, i32)) -> bool {
+    running() && !see_through_on() && ORIGIN.with(|o| o.get()) == corner
+}
+
+/// Asks for a piece of the next picture of the screen; `tell` gets the message `msg` when it is there (see `take_cut`).
+pub fn want_cut(id: u32, at: [i32; 4], tell: HWND, msg: u32) {
+    let since = picture_clock();
+    WANTS.lock().unwrap_or_else(|p| p.into_inner()).push(Want { id, at, since, tell: tell.0 as isize, msg });
+    // (they may come slower while nothing changes behind the glass)
+    pace_usual();
+}
+
+pub fn take_cut() -> Option<Cut> {
+    CUTS.lock().unwrap_or_else(|p| p.into_inner()).pop()
+}
+
+/// It is no longer wanted.
+pub fn drop_cut(id: u32) {
+    WANTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|w| w.id != id);
+    CUTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| c.id != id);
+}
+
+/// A new picture of the screen: what is wanted of it is copied out.
+fn cut_wanted(gpu: &Gpu, frame: &Direct3D11CaptureFrame) {
+    let mut wants = WANTS.lock().unwrap_or_else(|p| p.into_inner());
+    if wants.is_empty() {
+        return;
+    }
+    let Ok(when) = frame.SystemRelativeTime().map(|t| t.Duration) else { return };
+    let due: Vec<Want> = {
+        let (now, later): (Vec<Want>, Vec<Want>) = wants.drain(..).partition(|w| when > w.since);
+        *wants = later;
+        now
+    };
+    drop(wants);
+    for w in due {
+        match cut_out(gpu, frame, w.at) {
+            Ok((px, cw, ch)) => {
+                CUTS.lock().unwrap_or_else(|p| p.into_inner()).push(Cut { id: w.id, px, w: cw, h: ch });
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(w.tell as *mut _)),
+                        w.msg,
+                        windows::Win32::Foundation::WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            Err(e) => diag(format_args!("a piece of the screen could not be copied: {e}")),
+        }
+    }
+}
+
+fn cut_out(gpu: &Gpu, frame: &Direct3D11CaptureFrame, at: [i32; 4]) -> Result<(Vec<u8>, u32, u32)> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+    unsafe {
+        let pic: ID3D11Texture2D = access.GetInterface()?;
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        pic.GetDesc(&mut d);
+        let clip = |v: i32, o: i32, most: u32| (v - o).clamp(0, most as i32) as u32;
+        let (l, t) = (clip(at[0], gpu.origin.0, d.Width), clip(at[1], gpu.origin.1, d.Height));
+        let (r, b) = (clip(at[2], gpu.origin.0, d.Width), clip(at[3], gpu.origin.1, d.Height));
+        if r <= l || b <= t {
+            return Err(fail());
+        }
+        let (w, h) = (r - l, b - t);
+        let dev = pic.GetDevice()?;
+        let ctx = dev.GetImmediateContext()?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: d.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut cpu = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut cpu))?;
+        let cpu = cpu.ok_or_else(fail)?;
+        let part = D3D11_BOX { left: l, top: t, front: 0, right: r, bottom: b, back: 1 };
+        ctx.CopySubresourceRegion(&cpu, 0, 0, 0, 0, &pic, 0, Some(&part));
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&cpu, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        let row = w as usize * 4;
+        let mut px = Vec::with_capacity(row * h as usize);
+        for y in 0..h as usize {
+            px.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row));
+        }
+        ctx.Unmap(&cpu, 0);
+        Ok((px, w, h))
+    }
+}
+
 /// p613: a picture of the screen was used for the glass, or not: how often they come follows from that.
 fn paced(used: bool) {
     let saver = !crate::pacer::full_power();
@@ -2333,6 +2485,27 @@ const BTN_BLUR: i32 = 6;
 /// colours only a touch richer; no tint, no frost, no bend, so it never looks milky.
 const GAP_BLUR: f32 = 3.0;
 const GAP_SAT: f32 = 1.1;
+
+/// p617: the blur behind the whole Control Center (the same piece as the gaps' blur, with 0x20 in its style): how strong it is
+/// under the panel (screen pixels). It reaches past the panel on every side, thins to a light blur there and then to nothing,
+/// so it has no edge. How far it reaches (screen pixels) is set by the menu bar, for the screen's scale.
+const BACK_BLUR: f32 = 11.0;
+static BACK_REACH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets how far the Control Center's blur reaches past it (screen pixels).
+pub fn set_back_reach(px: f32) {
+    BACK_REACH.store(px.clamp(0.0, 999.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// p617: how much of that blur shows, and how much of it is the strong one (the rest is light), `t` of the way in from its
+/// outer edge (0) to the panel's edge (1).
+fn back_fade(t: f32) -> (f32, f32) {
+    let soft = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    (soft(t / 0.72), soft((t - 0.30) / 0.70))
+}
 
 /// The size a shape's maps are made for (small pixels, and the strength in 50ths), so a growing piece only makes
 /// new ones each time it grows by a whole small pixel.
@@ -2384,6 +2557,9 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
             (launcher_blur() * 100.0).round() as i32
         } else if style == 6 {
             BTN_BLUR
+        } else if style == 10 && fade != 0 {
+            // (p617: how far the Control Center's blur reaches past it)
+            BACK_REACH.load(std::sync::atomic::Ordering::Relaxed) as i32
         } else {
             0
         }) + 10_000 * (glass_band().round() as i32)
@@ -3341,7 +3517,10 @@ fn map_data(key: [i32; 6]) -> MapData {
     let k4 = key[4] % 16;
     // p552: the gaps' light blur
     let gap = k4 == 10;
-    let f_end = if fade >= 2 { 0.0 } else { 0.30 };
+    // p617: the blur behind the whole Control Center: how far in from its outer edge the panel begins (small pixels)
+    let back = (gap && fade > 0).then_some(((key[5] % 10_000) as f32 / DOWN).max(1.0));
+    // (p617: less of the strong blur at the results' foot, 0.30 before: the bent picture shows more)
+    let f_end = if fade >= 2 { 0.0 } else { 0.12 };
     // past the edge (Apple's way) or inside the glass
     let way = if k4 == 0 || k4 == 4 || k4 == 8 { -1.0 } else { 1.0 };
     // the launcher's own blur: the live picture covers the whole piece (its rim still bends as usual)
@@ -3376,7 +3555,8 @@ fn map_data(key: [i32; 6]) -> MapData {
         None => 0.5 * k * k + 0.5 * rim(k),
     };
     // (a piece that fades down is not the same top and bottom)
-    let mirror = false;
+    // (p617: the Control Center's blur is, and it is the largest piece there is)
+    let mirror = back.is_some();
     let (w, h) = (key[0].max(1) as f32, key[1].max(1) as f32);
     let rad = (key[2].max(0) as f32).min(w.min(h) * 0.5);
     let amt = key[3].max(0) as f32 / 50.0;
@@ -3429,7 +3609,9 @@ fn map_data(key: [i32; 6]) -> MapData {
     };
     // (Apple's Liquid Glass blur by place, in screen pixels: menus, bars and the dock 10, the Control Center 12, the orb
     // and the buttons 8, the launcher's own blur 8 to 15 along its slider)
-    let blur_px = if gap {
+    let blur_px = if back.is_some() {
+        BACK_BLUR
+    } else if gap {
         GAP_BLUR
     } else if light && !matches!(k4, 4 | 5 | 7) {
         2.0
@@ -3510,6 +3692,9 @@ fn map_data(key: [i32; 6]) -> MapData {
             } else {
                 (nx, ny)
             };
+            let full = deep * CLEAR_REACH;
+            let full =
+                if clear && cc { curve_reach(full, nx, ny, hx, hy, rad.max(band * 1.5).min(hx.min(hy))) } else { full };
             // 1 at the rim, 0 where the band ends
             let k = 1.0 - (-d / band).clamp(0.0, 1.0);
             // half a quarter circle (the rim's rounding, steep at the edge), half a gentle curve (so the bend
@@ -3525,12 +3710,14 @@ fn map_data(key: [i32; 6]) -> MapData {
                 if clear {
                     // (the clear look: how far in each pixel looks, the most at the rim; the pull is made 1.6 times
                     // stronger further on, hence / gain)
-                    deep * CLEAR_REACH * (1.0 - u).powf(CLEAR_CURVE) / gain
+                    full * (1.0 - u).powf(CLEAR_CURVE) / gain
                 } else {
                     band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
                 }
             };
-            let a = if gap {
+            let a = if let Some(b) = back {
+                back_fade((0.5 - d) / b).0
+            } else if gap {
                 // p553: the gaps' blur fades out softly toward its edge (no hard square edge)
                 let f = ((0.5 - d) / (32.0 / DOWN)).clamp(0.0, 1.0);
                 f * f * (3.0 - 2.0 * f)
@@ -3551,7 +3738,9 @@ fn map_data(key: [i32; 6]) -> MapData {
             };
             // fading down: with Notch-Land's own blur the strong blur thins toward the bottom (over a light one); with
             // Windows' blur the light live picture shows more and more toward the bottom
-            let (a, g8) = if fade > 0 {
+            let (a, g8) = if let Some(b) = back {
+                (a, (back_fade((0.5 - d) / b).1 * 255.0 + 0.5) as u8)
+            } else if fade > 0 {
                 let t = ((py + hy) / h).clamp(0.0, 1.0);
                 let s = ((t - 0.1) / 0.9).clamp(0.0, 1.0);
                 let strong = 1.0 - (1.0 - f_end) * s * s * (3.0 - 2.0 * s);
@@ -3650,6 +3839,8 @@ fn map_data(key: [i32; 6]) -> MapData {
             } else {
                 (vx, vy, a8)
             };
+            // (p617: the blur behind the Control Center bends nothing at all)
+            let (vx, vy) = if back.is_some() { (0.0, 0.0) } else { (vx, vy) };
             let copies = if mirror { 2 } else { 1 };
             for &(jj, fy) in [(j, 1.0), (ch - 1 - j, -1.0)].iter().take(copies) {
                 for &(ii, fx) in [(i, 1.0), (cw - 1 - i, -1.0)].iter().take(copies) {
@@ -4818,6 +5009,61 @@ mod tests {
                 assert_eq!(u32::from(q[2]), u32::from(m[3]) * 257);
             }
         }
+    }
+
+    /// p617: the blur behind the Control Center: all there under the panel, then less and less, and nothing at its outer edge (no
+    /// line anywhere), the same on all four sides, never bent.
+    /// p617: no point of a round button's edge looks past the button's middle (then all of them show the same bit of the page,
+    /// a ring), a capsule's ends neither, and the straight edges look as far in as they did.
+    #[test]
+    fn a_word_behind_a_round_button_is_not_a_ring() {
+        let full = 45.0 / DOWN;
+        let r = 35.0 / DOWN;
+        for deg in 0..360 {
+            let (s, c) = (deg as f32).to_radians().sin_cos();
+            let at = curve_reach(full, c, s, r, r, r);
+            assert!((at - CURVE_REACH * r).abs() < 0.01, "a circle at {deg}: {at}");
+        }
+        // (a capsule: its round ends, then its long sides; and nothing jumps on the way from one to the other)
+        let cap = |deg: f32| curve_reach(full, deg.to_radians().cos(), deg.to_radians().sin(), 79.0 / DOWN, r, r);
+        assert!((cap(0.0) - CURVE_REACH * r).abs() < 0.01 && (cap(90.0) - full).abs() < 0.01);
+        assert!((0..90).all(|d| (cap(d as f32 + 1.0) - cap(d as f32)).abs() < full * 0.03));
+        // (shallow glass bends as it did)
+        assert_eq!(curve_reach(3.0, 1.0, 0.0, r, r, r), 3.0);
+        // the map itself, with the clear look: it never folds over on the way in from the edge
+        let d = map_data(map_key(&[0.0, 0.0, 70.0, 70.0, 35.0, 0.9], 8));
+        let mid = d.ch / 2;
+        let m = (d.cw as f32 - 70.0 / DOWN) * 0.5;
+        let looks: Vec<f32> = (m.ceil() as u32..d.cw / 2)
+            .map(|x| x as f32 + (d.dispf[((mid * d.cw + x) * 4) as usize] - 0.5) * d.scale)
+            .collect();
+        assert!(looks.iter().all(|x| *x < d.cw as f32 * 0.5 + 0.6), "past the middle: {looks:?}");
+    }
+
+    #[test]
+    fn the_blur_behind_the_control_center_fades_out_without_an_edge() {
+        set_back_reach(150.0);
+        let sh = [0.0, 0.0, 544.0 + 300.0, 960.0 + 300.0, 200.0, 0.002];
+        let d = map_data(map_key(&sh, 10 | 0x20));
+        assert!(d.fades);
+        let at = |x: u32, y: u32| ((y * d.cw + x) * 4) as usize;
+        let m = (d.cw as f32 - sh[2] / DOWN) * 0.5;
+        let mid = d.ch / 2;
+        // (from the outer edge in, along the middle of the left side)
+        let row: Vec<(u8, u8)> = (0..d.cw / 2).map(|x| (d.mask[at(x, mid)], d.grad[at(x, mid)])).collect();
+        assert!(row.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1), "it only ever grows");
+        assert!(row.windows(2).all(|w| w[1].0 - w[0].0 <= 9 && w[1].1 - w[0].1 <= 9), "no step in it");
+        let edge = (m + 150.0 / DOWN) as usize;
+        assert_eq!(row[m as usize - 1], (0, 0));
+        assert_eq!(row[edge + 1], (255, 255), "all of it from the panel's edge in");
+        for (x, y) in [(3, 5), (60, 80), (90, 300), (200, 20)] {
+            let (x2, y2) = (d.cw - 1 - x, d.ch - 1 - y);
+            for (a, b) in [(x2, y), (x, y2), (x2, y2)] {
+                assert_eq!(d.mask[at(x, y) + 3], d.mask[at(a, b) + 3]);
+            }
+        }
+        let far = d.dispf.chunks_exact(4).map(|p| ((p[0] - 0.5).abs().max((p[1] - 0.5).abs())) * d.scale);
+        assert!(far.fold(0.0, f32::max) < 0.1, "it bends nothing");
     }
 
     #[test]

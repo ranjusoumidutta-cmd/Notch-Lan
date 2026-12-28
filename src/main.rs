@@ -26,6 +26,7 @@ mod host;
 mod hotkeys;
 mod ipc;
 mod launcher;
+mod live;
 mod lowkeys;
 mod menu_fit;
 mod menubar;
@@ -34,8 +35,10 @@ mod modules;
 mod motion;
 mod openwith;
 mod pacer;
+mod paper;
 mod pods3d;
 mod popmenu;
+mod pour;
 mod procs;
 mod quick;
 mod radial;
@@ -43,6 +46,7 @@ mod refract;
 mod remind;
 mod settings_win;
 mod snip;
+mod spaces;
 mod switcher;
 mod sys;
 mod taskbar;
@@ -111,6 +115,7 @@ fn main() {
     util::log_init();
     log!("Dynamic Notch {} starting", env!("CARGO_PKG_VERSION"));
     updater::tidy();
+    cliphist::load();
     std::panic::set_hook(Box::new(|info| {
         log!("PANIC: {info}");
         // p579: a Windows box hidden behind a macOS alert must not stay invisible if the app goes down

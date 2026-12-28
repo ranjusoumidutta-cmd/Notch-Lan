@@ -470,6 +470,11 @@ type GlassOut = (Option<crate::refract::BarRim>, Rect, i32, i32, (i32, i32));
 const WM_RAISE: u32 = WM_APP + 7;
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// p617: the dock's window (none: an empty one).
+pub(crate) fn window() -> HWND {
+    HWND(DOCK_HWND.load(Ordering::Relaxed) as *mut _)
+}
+
 unsafe extern "system" fn on_foreground(_h: HWINEVENTHOOK, _e: u32, _w: HWND, _o: i32, _c: i32, _t: u32, _ms: u32) {
     let h = DOCK_HWND.load(Ordering::Relaxed);
     if h != 0 {
@@ -644,6 +649,10 @@ pub struct Dock {
     /// Where the icons were before the row last changed (see `marks`), until `glide` has used it.
     before: Marks,
     last_tick: Instant,
+    /// p617: the clock runs on for a moment after the pointer stopped, with nothing drawn (`pacer::TAIL`), and when the
+    /// pointer last moved over the icons.
+    quiet: bool,
+    ptr_at: Instant,
     hook: Option<HWINEVENTHOOK>,
     /// The list of apps, while it is there, how much of it is (0 - 1), and its height (less on a low screen).
     list: Option<AppList>,
@@ -779,6 +788,8 @@ impl Dock {
             dots: HashMap::new(),
             before: Marks::default(),
             last_tick: Instant::now(),
+            quiet: false,
+            ptr_at: Instant::now(),
             hook: Some(hook),
             list: None,
             list_s: Spring::unit(0.0, look::COME, 1.0),
@@ -1063,6 +1074,12 @@ impl Dock {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
+    }
+
+    /// p617: its window, and where its bar begins (pixels from the top), while it is seen.
+    pub(crate) fn stands(&self) -> Option<(HWND, i32)> {
+        let seen = self.shown && !self.hidden() && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        seen.then(|| (self.hwnd, self.win_px.1 + (self.bar_rest().y * self.scale) as i32))
     }
 
     /// Back to the front of the always-on-top windows, without taking focus.
@@ -1746,6 +1763,7 @@ impl Dock {
                 }
                 if on && self.mx_to != x {
                     self.mx_to = x;
+                    self.ptr_at = Instant::now();
                     new = true;
                 }
                 if let (Some(i), None) = (self.pressed, self.drag) {
@@ -2888,7 +2906,47 @@ impl Dock {
         }
     }
 
+    /// p617: where the pointer is over the icons at this very frame (its messages come later, and later still while the app is
+    /// busy: the magnification lagged behind it). True when it has moved.
+    fn follow_pointer(&mut self) -> bool {
+        if !self.tracking || self.engage_to < 0.5 || self.drag.is_some() || self.menu_open() || self.list_open() {
+            return false;
+        }
+        let mut pt = POINT::default();
+        let ok = unsafe { GetCursorPos(&mut pt) }.is_ok();
+        let (x, y) = ((pt.x - self.win_px.0) as f32 / self.scale, (pt.y - self.win_px.1) as f32 / self.scale);
+        // (off the row: its own message says so, and the icons sink)
+        if !ok || !self.over(x, y) || (self.mx_to == x && self.my == y) {
+            return false;
+        }
+        let along = self.mx_to != x;
+        (self.mx_to, self.px, self.my) = (x, x, y);
+        if along {
+            self.ptr_at = Instant::now();
+        }
+        along
+    }
+
+    /// Nothing moves any more: no more frames.
+    fn settle(&mut self) {
+        self.quiet = false;
+        self.anim_on = false;
+        if let Some(p) = &self.pacer {
+            p.stop();
+        }
+        unsafe {
+            // the bar has its resting size: make the glass edge for it soon
+            if self.excl && self.glass.is_none() {
+                SetTimer(Some(self.hwnd), T_GLASS, 60, None);
+            }
+        }
+        if self.engage_to == 0.0 {
+            self.set_region(false);
+        }
+    }
+
     fn start_anim(&mut self) {
+        self.quiet = false;
         if !self.anim_on {
             self.anim_on = true;
             self.last_tick = Instant::now();
@@ -3006,6 +3064,14 @@ impl Dock {
         let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.066);
         self.last_tick = now;
+        let moved = self.follow_pointer();
+        if self.quiet && !moved {
+            if self.ptr_at.elapsed() >= crate::pacer::TAIL {
+                self.settle();
+            }
+            return;
+        }
+        self.quiet = false;
         // the icons grow and sink on a spring; once the pointer is on the row they follow it exactly
         // (p612: they ran after it, always a little behind)
         if self.engage_s.target != self.engage_to {
@@ -3153,18 +3219,10 @@ impl Dock {
             && self.list.as_ref().is_none_or(|l| l.scroll.rests() && at_rest(&l.glow) && at_rest(&l.press) && !l.more)
             && !starts
         {
-            self.anim_on = false;
-            if let Some(p) = &self.pacer {
-                p.stop();
-            }
-            unsafe {
-                // the bar has its resting size: make the glass edge for it soon
-                if self.excl && self.glass.is_none() {
-                    SetTimer(Some(self.hwnd), T_GLASS, 60, None);
-                }
-            }
-            if self.engage_to == 0.0 {
-                self.set_region(false);
+            if self.tracking && self.engage_to > 0.5 && self.ptr_at.elapsed() < crate::pacer::TAIL {
+                self.quiet = true;
+            } else {
+                self.settle();
             }
         }
     }

@@ -518,6 +518,12 @@ pub struct About {
     pub uptime: String,
 }
 
+/// p617: which Windows this is (its build: 22000 and up is Windows 11), 0 when it does not say.
+pub fn windows_build() -> u32 {
+    let nt = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    reg_str(HKEY_LOCAL_MACHINE, nt, w!("CurrentBuild")).and_then(|b| b.trim().parse().ok()).unwrap_or(0)
+}
+
 pub fn about() -> About {
     use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
     use windows::Win32::System::SystemInformation::{

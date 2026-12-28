@@ -48,6 +48,11 @@ struct Done {
     at: Instant,
 }
 
+/// As long ago as the clock goes back, by the hour (at most a day).
+fn long_ago() -> Option<Instant> {
+    (1..=24).rev().find_map(|h| Instant::now().checked_sub(Duration::from_secs(h * 3600)))
+}
+
 enum DlMsg {
     Snapshot(Vec<Active>),
     Completed { name: String, path: String },
@@ -74,10 +79,46 @@ impl Downloads {
         v
     }
 
+    fn file() -> PathBuf {
+        crate::util::app_dir().join("downloads.json")
+    }
+
+    /// p617: the finished downloads are still listed after a restart (name, where it is, when it was done).
+    fn keep(&self) {
+        let list: Vec<(&str, Option<&str>, u64)> = self
+            .recent
+            .iter()
+            .map(|d| {
+                (d.name.as_str(), d.path.as_deref(), crate::remind::now().saturating_sub(d.at.elapsed().as_secs()))
+            })
+            .collect();
+        let _ = serde_json::to_vec(&list).map(|b| std::fs::write(Self::file(), b));
+    }
+
+    fn take_back(&mut self) {
+        let list = std::fs::read(Self::file())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<(String, Option<String>, u64)>>(&b).ok())
+            .unwrap_or_default();
+        let now = crate::remind::now();
+        self.recent = list
+            .into_iter()
+            .take(6)
+            // (a file that has been moved or deleted meanwhile is not listed)
+            .filter(|d| d.1.as_ref().is_none_or(|p| std::path::Path::new(p).exists()))
+            .map(|(name, path, t)| {
+                // (Windows' clock starts with the PC: older than that, it counts from there)
+                let at = Instant::now().checked_sub(Duration::from_secs(now.saturating_sub(t)));
+                Done { name, path, at: at.or_else(|| long_ago()).unwrap_or_else(Instant::now) }
+            })
+            .collect();
+    }
+
     fn complete(&mut self, name: String, path: Option<String>, cx: &mut Cx) {
         self.recent.retain(|d| d.name != name);
         self.recent.insert(0, Done { name: name.clone(), path, at: Instant::now() });
         self.recent.truncate(6);
+        self.keep();
         if cx.cfg.downloads.peek_on_complete {
             cx.fx.peek(
                 Peek::new(Icon::Check, palette::GREEN, "Download complete", name)
@@ -114,6 +155,7 @@ impl Module for Downloads {
             return;
         }
         self.running = true;
+        self.take_back();
         let mut folders: Vec<PathBuf> = cx.cfg.downloads.folders.iter().map(PathBuf::from).collect();
         if let Some(d) = downloads_folder() {
             folders.insert(0, d);
@@ -283,6 +325,7 @@ impl Module for Downloads {
         }
         if let Some(i) = remove {
             self.recent.remove(i);
+            self.keep();
         }
     }
 }
@@ -404,6 +447,7 @@ impl Downloads {
         ui.p.pop_clip();
         if let Some(i) = remove {
             self.recent.remove(i);
+            self.keep();
         }
     }
 }

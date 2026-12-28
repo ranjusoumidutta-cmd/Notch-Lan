@@ -181,6 +181,7 @@ impl Snip {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), HOLD_TIMER);
         }
+        crate::pacer::rest(self.hwnd);
         self.shot = Vec::new();
         if let Some(old) = self.img.take() {
             self.res.forget(old.id);
@@ -462,12 +463,23 @@ impl Snip {
                 self.close();
                 Some(LRESULT(0))
             }
+            crate::window::WM_APP_FRAME => {
+                crate::pacer::rest(self.hwnd);
+                crate::pacer::turn(self.hwnd);
+                self.draw(gfx);
+                Some(LRESULT(0))
+            }
             _ => None,
         }
     }
 
     fn draw(&mut self, gfx: &Gfx) {
         if !self.open || self.win_px.2 == 0 {
+            return;
+        }
+        // p617: one picture a refresh, however fast the mouse
+        if crate::pacer::later(self.hwnd) {
+            crate::pacer::beat(self.hwnd);
             return;
         }
         let Some(img) = self.img.clone() else { return };

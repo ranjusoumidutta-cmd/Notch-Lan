@@ -1,5 +1,5 @@
 //! Recent clipboard items. Uses AddClipboardFormatListener (event driven).
-//! History lives in memory only and content flagged by password managers
+//! Content flagged by password managers
 //! ("ExcludeClipboardContentFromMonitorProcessing") is never read.
 
 use std::any::Any;
@@ -155,6 +155,21 @@ impl Module for Clipboard {
     fn start(&mut self, cx: &mut Cx) {
         self.hwnd = cx.hwnd;
         self.max = cx.cfg.clipboard.history;
+        // p617: what was copied before the app was closed is back here too
+        if self.items.is_empty() {
+            for (c, thumb, age) in crate::cliphist::newest(self.max) {
+                let kind = match c {
+                    crate::cliphist::Content::Text(t) => Kind::Text(t),
+                    crate::cliphist::Content::Files(f) if !f.is_empty() => Kind::Files(f),
+                    crate::cliphist::Content::Files(_) => continue,
+                    // (this list cannot put a picture back; the clipboard panel can)
+                    crate::cliphist::Content::Image { .. } => continue,
+                };
+                let at = Instant::now().checked_sub(Duration::from_secs(age)).unwrap_or_else(Instant::now);
+                self.items.push(Item { id: self.next_id, kind, thumb, at });
+                self.next_id += 1;
+            }
+        }
     }
 
     fn stop(&mut self) {

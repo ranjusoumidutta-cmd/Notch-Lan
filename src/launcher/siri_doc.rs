@@ -879,7 +879,7 @@ impl Menu {
         crate::gfx::set_grey_flip(false);
         let back = if light { Color::rgba(0.97, 0.97, 0.98, 1.0) } else { Color::rgba(0.17, 0.17, 0.18, 1.0) };
         p.fill_rounded(self.r, 13.0, back);
-        crate::menubar::cc_rim(p, self.r, 13.0);
+        crate::menubar::fine_rim(p, self.r, 13.0, light);
         crate::gfx::set_grey_flip(light);
         let blink = matches!(self.gone, Some((t, true)) if (0.03..0.075).contains(&t.elapsed().as_secs_f32()));
         for (n, m) in self.rows.iter().enumerate() {
