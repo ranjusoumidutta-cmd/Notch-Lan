@@ -7270,6 +7270,8 @@ pub(super) struct Spot {
     pk: f32,
     /// p566: whether the results panel is on its closing curve (see `panel_curve`).
     pclose: bool,
+    /// p618: how tall the results' glass is made (see `glass_h`).
+    glass_h: f32,
     /// p567: the two best hits on "Show Results", the two before them, and when they changed (for their swap).
     chip_now: Vec<Hit>,
     chip_was: Vec<Hit>,
@@ -7433,6 +7435,7 @@ impl Spot {
             tshow: 10.0,
             pk: 1.0,
             pclose: false,
+            glass_h: 0.0,
             chip_now: Vec::new(),
             chip_was: Vec::new(),
             chip_at: Instant::now(),
@@ -7897,6 +7900,28 @@ fn panel_words(m: f32) -> (f32, f32) {
         t * t * (3.0 - 2.0 * t)
     };
     (1.0 - ease(m / 0.30), ease((m - 0.22) / 0.60))
+}
+
+/// p618: how much smaller the results are drawn while their glass is on its way (`box_`, `pr` when it is there), and the height
+/// they are drawn about: they are as wide as the glass and hang from its upper edge, so nothing is ever cut off at its sides.
+fn panel_fit(box_: Rect, pr: Rect) -> Option<(f32, f32)> {
+    let s = box_.w / pr.w.max(1.0);
+    (s < 0.9995).then(|| (s, (box_.y - s * pr.y) / (1.0 - s)))
+}
+
+/// p618: how tall the results' glass is made (`was` until now, 0: there was none), while the panel is `sh` tall and on its way to
+/// `target`. Made again for every height on the way, it moved in steps: it is made once, for where the panel is going, as soon as
+/// it can be (`ready`); a panel that shrinks covers up the taller one until it has arrived.
+fn glass_h(was: f32, sh: f32, target: f32, ready: impl FnOnce(f32) -> bool) -> f32 {
+    if was <= 0.0 {
+        return target.max(sh);
+    }
+    let there = (sh - target).abs() < 0.01;
+    if target <= 8.0 || target == was || (target < was && !there) || !ready(target) {
+        was
+    } else {
+        target
+    }
 }
 
 /// p566: turned round mid-way: where the other way is at the same size (no jump).
@@ -9938,6 +9963,12 @@ fn lens_step(settled: bool) -> (f32, bool) {
     })
 }
 
+/// p618: a lens of clear glass at once (the results' glass has just gone back into it).
+fn lens_full() -> (f32, bool) {
+    LENS_K.with(|c| c.set((1.0, Some(crate::pacer::now()))));
+    (1.0, false)
+}
+
 /// How far the button at (cx, cy) is a lens of clear glass this frame (0 = the dark glass of before).
 fn lens_at(cx: f32, cy: f32) -> f32 {
     LENS.with(|l| l.borrow().iter().find(|e| (e.0 - cx).abs() < 2.0 && (e.1 - cy).abs() < 2.0).map_or(0.0, |e| e.3))
@@ -11348,6 +11379,8 @@ impl Launcher {
                 s.sh = if s.pk <= 0.0 { 0.0 } else { keep };
                 if s.pk <= 0.0 {
                     s.pk = 1.0;
+                    // (p618: "Show Results" is there already: it does not come in once more)
+                    s.ck = chip_goal;
                     s.ghost.clear();
                 }
             }
@@ -13916,6 +13949,10 @@ impl Launcher {
         let pan_m = if self.sp.pk < 1.0 { panel_way(self.sp.pk, self.sp.pclose) } else { 1.0 };
         let (pan_box, pan_box_r) = panel_box(chip0, 15.0, pr, pan_r, pan_m);
         let pv = if has_chip { 1.0 } else { (pan_m / 0.35).clamp(0.0, 1.0) };
+        // p618: on their way out of the button or back into it: the button's own clear glass is under theirs at that end, so one
+        // goes over into the other with nothing left over and nothing missing
+        let on_way = lh > 8.0 && has_chip && self.sp.pk < 1.0;
+        let as_chip = on_way && self.live && self.open && e >= 0.999;
         // the whole launcher scales about the middle of the pill while it opens and closes
         let (ox, oy) = (cx, top_y() + PH * 0.5);
         let sbar = self.cfg.blur_bar + (self.cfg.blur_card - self.cfg.blur_bar) * card_t;
@@ -13951,7 +13988,8 @@ impl Launcher {
             match self.sp.phase {
                 Phase::Find if self.sp.a_find >= 0.995 && orb_raw < 0.001 && self.sp.voice.is_none() => {
                     let chip = chip0;
-                    if self.sp.ck >= 0.995 && near(last.chip, chip.cx(), chip.cy()) {
+                    let rests = self.sp.ck >= 0.995 && near(last.chip, chip.cx(), chip.cy());
+                    if (on_way && pan_m < 0.25) || (!on_way && rests) {
                         lens.push((chip, 15.0, false));
                     }
                 }
@@ -13969,7 +14007,7 @@ impl Launcher {
                 _ => {}
             }
         }
-        let (lens_k, lens_moving) = lens_step(!lens.is_empty());
+        let (lens_k, lens_moving) = if as_chip { lens_full() } else { lens_step(!lens.is_empty()) };
         // p567: a new frame for the hover lights; frames come quickly while one eases
         L_HOV.with(|h| h.borrow_mut().frame());
         if lens_moving || btn_moving() || L_HOV.with(|h| h.borrow().moving()) {
@@ -13999,7 +14037,8 @@ impl Launcher {
             let no_glass = self.sp.a_work.clamp(0.0, 1.0) * if self.sp.phase == Phase::Siri { 0.0 } else { 1.0 };
             let mut glass = vec![(map(scale_about(shape, os, ox, oy)), shape_r * os * sc, e * (1.0 - no_glass))];
             if lh > 8.0 {
-                glass.push((map(scale_about(pan_box, os, ox, oy)), pan_box_r * os * sc, e * pv));
+                let seen = if as_chip { panel_words(pan_m * 2.0).0 } else { 0.0 };
+                glass.push((map(scale_about(pan_box, os, ox, oy)), pan_box_r * os * sc, e * pv * (1.0 - seen)));
             }
             // the Siri orb is a glass ball: it shows what is behind it upside down
             // and with "Launcher blur" set, the launcher's glass is blurred by Notch-Land (the rest of the system keeps
@@ -14061,6 +14100,23 @@ impl Launcher {
             glass[0].2 *= 1.0 - bare;
             if more {
                 self.kick();
+            }
+            // p618: the results' glass is made once, for the size they are going to, and only uncovered on the way. It is worked
+            // out before they are asked for, while "Show Results" waits.
+            let sized = |h: f32| map(Rect::new(pr.x, pr.y, pr.w, h));
+            let host = &self.host;
+            if lh > 8.0 {
+                let ready = |h: f32| host.glass_ready(sized(h), PANEL_R.min(h * 0.5) * sc, s1);
+                let h = glass_h(self.sp.glass_h, lh, self.sp_list_target(), ready);
+                self.sp.glass_h = h;
+                self.host.set_grown(Some((1, sized(h), PANEL_R.min(h * 0.5) * sc)));
+            } else {
+                self.sp.glass_h = 0.0;
+                if has_chip && panel == Panel::None {
+                    let h = self.hits_head() + self.hits_rows_h() + 10.0;
+                    let _ = host.glass_ready(sized(h), PANEL_R.min(h * 0.5) * sc, s1);
+                }
+                self.host.set_grown(None);
             }
             // (p554: no bright rim on the bar and the results, as in macOS 27)
             // p595: the thin line Windows draws under the glass, as the Control Center has it
@@ -14234,12 +14290,17 @@ impl Launcher {
                 // as the glass reaches it)
                 let (pr_all, box_, box_r) = (pr, pan_box, pan_box_r);
                 let pr = box_;
+                // p618: at its small end it is the button and nothing else: the button's dark goes as the panel's own look comes
+                // (both lay over each other there, darker than either, and the button came back with a blink)
+                let chip_k = if on_way { panel_words(pan_m).0 } else { 0.0 };
+                let base = base * (1.0 - chip_k);
+                if chip_k > 0.0 {
+                    let dark = if as_chip && calm { 0.30 } else { 0.85 };
+                    p.fill_rounded(pr, box_r, Color::rgba(0.10, 0.10, 0.11, dark * chip_k));
+                }
+                p.alpha = base;
                 soft_shadow(&mut p, pr, box_r, self.cfg.glass_shadow, light_bg, None);
                 pane(&mut p, g_img, g_whole, g_native, pr, box_r, 0.06);
-                if pan_m < 1.0 {
-                    // (the button's own dark, on its way out)
-                    p.fill_rounded(pr, box_r, Color::rgba(0.10, 0.10, 0.11, 0.55 * panel_words(pan_m).0));
-                }
                 // black under the pill, clearing toward the bottom: the panel comes out of the pill and blurs
                 // as it goes down
                 if let Some(g) = p.path(|b| rr(b, pr, box_r)) {
@@ -14284,7 +14345,9 @@ impl Launcher {
                 // p598: no rim on the results at all (nor anywhere on the launcher)
                 let opening = pan_m < 1.0 && p.push_round_clip(pr, box_r);
                 let pr = pr_all;
-                let base = base * panel_words(pan_m).1;
+                // (p618: the results grow and shrink with their glass; they stood still under it and were cut off at its left)
+                let fit = panel_fit(box_, pr).map(|(s, y)| p.push_scale(s, pr.cx(), y));
+                let base = base_outer * pv * panel_words(pan_m).1;
                 p.alpha = base;
                 p.push_clip(pr);
                 let head = match panel {
@@ -14579,6 +14642,9 @@ impl Launcher {
                 }
                 p.alpha = base * (lh / 40.0).clamp(0.0, 1.0);
                 p.pop_clip();
+                if let Some(f) = fit {
+                    p.pop_local(f);
+                }
                 // (a thin, sharp, very dim edge round the results)
                 // (p554: no edge round the results, as in macOS 27)
                 if opening {
@@ -14913,7 +14979,6 @@ impl Launcher {
                 // changed places slides there)
                 // (p587: never while Siri thinks: its outline could linger round the capsule)
                 // p617: while the results come out of it or go back into it, its words ride on their glass
-                let on_way = lh > 8.0 && panel != Panel::None && self.sp.pk < 1.0;
                 if has_chip && (on_way || (panel == Panel::None && self.sp.ck > 0.01)) {
                     let k = if on_way { panel_words(pan_m).0 } else { glide(self.sp.ck) };
                     let c = if on_way { chip0 } else { chip0.translate(0.0, -8.0 * (1.0 - k)) };
@@ -14975,7 +15040,8 @@ impl Launcher {
                     p.text("Show Results", tr, &TextStyle::new(12.5, Color::white(0.74)).center());
                     p.pop_local(press);
                     p.alpha = base * a_find;
-                    if k > 0.5 && !on_way {
+                    // (p618: on its way back it can be pressed again: the results turn round)
+                    if k > 0.5 && (!on_way || self.sp.pclose) {
                         hot.chip = c;
                     }
                 }
@@ -17365,6 +17431,33 @@ mod panel_tests {
             assert!(rad <= r.h * 0.5 + 1e-3 && rad <= 26.0);
             last = r;
         }
+    }
+
+    /// p618: the results lie exactly in their glass, from side to side, all the way.
+    #[test]
+    fn the_results_fit_their_glass() {
+        let (chip, panel) = (Rect::new(300.0, 80.0, 120.0, 32.0), Rect::new(0.0, 82.0, 720.0, 460.0));
+        for i in 0..60 {
+            let (b, _) = panel_box(chip, 16.0, panel, 26.0, i as f32 / 60.0);
+            let (s, y) = panel_fit(b, panel).unwrap();
+            let r = Rect::new(panel.cx() - panel.w * 0.5 * s, y + (panel.y - y) * s, panel.w * s, panel.h * s);
+            assert!((r.x - b.x).abs() < 0.01 && (r.right() - b.right()).abs() < 0.01, "{i}: {r:?} {b:?}");
+            assert!((r.y - b.y).abs() < 0.05, "{i}: {r:?} {b:?}");
+        }
+        assert!(panel_fit(panel, panel).is_none());
+    }
+
+    /// p618: the glass is made once for each height the panel goes to, never on the way.
+    #[test]
+    fn the_glass_is_made_once() {
+        let yes = |_: f32| true;
+        // opening; closing; growing (as soon as it is worked out); shrinking (only when it is there)
+        assert_eq!(glass_h(0.0, 300.0, 300.0, yes), 300.0);
+        assert_eq!(glass_h(300.0, 300.0, 0.0, yes), 300.0);
+        assert_eq!(glass_h(300.0, 310.0, 420.0, |_| false), 300.0);
+        assert_eq!(glass_h(300.0, 310.0, 420.0, yes), 420.0);
+        assert_eq!(glass_h(420.0, 300.0, 200.0, yes), 420.0);
+        assert_eq!(glass_h(420.0, 200.0, 200.0, yes), 200.0);
     }
 
     #[test]

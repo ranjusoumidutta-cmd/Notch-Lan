@@ -86,6 +86,7 @@ impl Shape {
     }
 
     /// The height at which the part `v` of the window (0 its top, 1 its bottom) lies.
+    #[cfg(test)]
     pub fn height(&self, v: f32) -> f32 {
         lerp(self.top, self.bottom, v)
     }
@@ -165,6 +166,32 @@ impl Pic {
         if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
             return None;
         }
+        Self::made(dev, w, h, |ctx, tex| unsafe {
+            ctx.UpdateSubresource(tex, 0, None, px.as_ptr() as *const _, w * 4, 0);
+            Some(())
+        })
+    }
+
+    /// p618: from a picture another device of this app has on the graphics card (its shared handle): nothing goes through the
+    /// processor.
+    pub fn open(dev: &ID3D11Device, share: windows::Win32::Foundation::HANDLE, w: u32, h: u32) -> Option<Self> {
+        let mut from: Option<ID3D11Texture2D> = None;
+        unsafe { dev.OpenSharedResource(share, &mut from) }
+            .map_err(|e| crate::log!("genie: the window's picture could not be handed over: {e}"))
+            .ok()?;
+        let from = from?;
+        Self::made(dev, w, h, |ctx, tex| unsafe {
+            ctx.CopySubresourceRegion(tex, 0, 0, 0, 0, &from, 0, None);
+            Some(())
+        })
+    }
+
+    fn made(
+        dev: &ID3D11Device,
+        w: u32,
+        h: u32,
+        fill: impl FnOnce(&ID3D11DeviceContext, &ID3D11Texture2D) -> Option<()>,
+    ) -> Option<Self> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -182,7 +209,7 @@ impl Pic {
             let mut tex = None;
             dev.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
             let tex = tex?;
-            ctx.UpdateSubresource(&tex, 0, None, px.as_ptr() as *const _, w * 4, 0);
+            fill(&ctx, &tex)?;
             let mut view = None;
             dev.CreateShaderResourceView(&tex, None, Some(&mut view)).ok()?;
             let view = view?;

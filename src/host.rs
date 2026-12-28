@@ -941,8 +941,16 @@ impl Host {
 
     /// p607: piece `idx` of the next `set_glass` is on its way to `full` (pixels): its glass is made once for there, and the
     /// piece uncovers it as it grows (making it again for every size on the way takes a tenth of a second each time).
-    pub fn set_grown(&self, piece: Option<(usize, Rect, f32)>) {
+    pub fn set_grown(&mut self, piece: Option<(usize, Rect, f32)>) {
         let key = self._root.as_raw() as usize;
+        // (p618: made for another place now: it is put there even if the piece itself stays as it is)
+        let was = GROWN.with(|g| g.get()).filter(|g| g.0 == key).map(|g| (g.1, g.2, g.3));
+        if let (Some(w), Some(n)) = (was, piece) {
+            let same = w.0 == n.0 && (w.1.w, w.1.h, w.2) == (n.1.w, n.1.h, n.2);
+            if let Some(g) = self.glass.get_mut(n.0).filter(|g| !same && g.rlast[0].is_finite()) {
+                g.rlast[6] = f32::NAN;
+            }
+        }
         GROWN.with(|g| match piece {
             Some((i, r, rad)) => g.set(Some((key, i, r, rad))),
             None if g.get().is_some_and(|v| v.0 == key) => g.set(None),
@@ -1013,20 +1021,7 @@ impl Host {
                 g.op = base_op;
                 let _ = g.sprite.SetOpacity(base_op);
             }
-            // the Siri orb is a glass ball whatever the edge-bend slider says
-            let amt = if style & 15 == 3 { amt.max(0.6) } else { amt };
-            // the Siri orb is a glass ball whatever the edge-bend slider says
-            // (a light-glass piece shows its own blur even with the edge bend off)
-            let amt = if style & 0x80 != 0 { amt.max(0.002) } else { amt };
-            let amt = match style & 15 {
-                3 | 11 => amt.max(0.6),
-                // the launcher's own blur shows even with the edge bend off (it then bends nothing)
-                4 | 7 | 8 => amt.max(0.002), // the launcher's buttons are lenses: they always bend a little
-                6 => amt.max(0.45),
-                // p552: the gaps' blur: blurred, never bent
-                10 => 0.002,
-                _ => amt,
-            };
+            let amt = bend_of(style, amt);
             bend_piece(&c, &self.skins, key, i, g, r, rad, op, amt, style);
         }
         // p562: waiting live glass that is drawn now shows this frame (not only at the timer's next tick)
@@ -1035,6 +1030,13 @@ impl Host {
         crate::glasscap::flush();
         // p561: and the glass's changes go to the screen in the same frame as the window's drawing
         self.commit_now();
+    }
+
+    /// p618: whether the glass for a piece this large (pixels, its corner radius) can be there at once; if not, it is worked out
+    /// now, away from the drawing.
+    pub fn glass_ready(&self, r: Rect, rad: f32, style: u8) -> bool {
+        let amt = bend_of(style, self.piece_amt.unwrap_or_else(bend_amount));
+        amt <= 0.001 || crate::glasscap::make_ready([r.x, r.y, r.w, r.h, rad, amt], style)
     }
 
     /// p616: this piece's live glass is on the screen now, drawn for where the piece is.
@@ -1902,6 +1904,23 @@ fn bend_piece(
         let _ = v.SetIsVisible(false);
         let _ = sv.SetIsVisible(false);
         cap_wait(key, idx, v, rim_on.then_some(sv));
+    }
+}
+
+/// How much a piece of glass of this style bends, `amt` being the edge-bend setting.
+fn bend_of(style: u8, amt: f32) -> f32 {
+    // (a light-glass piece shows its own blur even with the edge bend off)
+    let amt = if style & 0x80 != 0 { amt.max(0.002) } else { amt };
+    match style & 15 {
+        // the Siri orb is a glass ball whatever the edge-bend slider says
+        3 | 11 => amt.max(0.6),
+        // the launcher's own blur shows even with the edge bend off (it then bends nothing)
+        4 | 7 | 8 => amt.max(0.002),
+        // the launcher's buttons are lenses: they always bend a little
+        6 => amt.max(0.45),
+        // p552: the gaps' blur: blurred, never bent
+        10 => 0.002,
+        _ => amt,
     }
 }
 

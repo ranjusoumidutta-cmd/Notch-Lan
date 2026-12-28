@@ -57,9 +57,9 @@ const CLOSE_W: f32 = 17.0;
 /// The pace at which they follow the fingers (a breath of softness, so the steps of the touchpad are not seen).
 const HAND_W: f32 = 75.0;
 /// How far up the pad (share of its height) the fingers go from closed to open, and the speed (pad heights a second) from
-/// which it is a flick: then it goes all the way by itself.
+/// which it is a flick: then it goes all the way by itself. (p618: 0.55 before; a softer one often did not count.)
 const HAND: f32 = 0.42;
-const FLICK: f32 = 0.55;
+const FLICK: f32 = 0.40;
 /// The bar growing when the pointer comes to it.
 const BAR_W: f32 = 17.0;
 /// p612: a window finding its new place; what lights up or gives under a press, and what goes out again.
@@ -70,6 +70,9 @@ const OUT_W: f32 = 20.0;
 const T_WAIT: usize = 1;
 /// The desktop picture has not come in time: it opens without it.
 const T_PAPER: usize = 2;
+/// p618: nothing was heard from the touchpad for so long (ms) while the fingers held it half way: they are gone.
+const T_HAND: usize = 3;
+const HAND_GONE: u32 = 350;
 /// How long a window that was told to close is waited for (seconds), before its picture is as the others again.
 const CLOSING_SECS: f32 = 3.0;
 /// How long Windows takes to slide to another desktop (behind this one, unseen), and the longest it is waited for.
@@ -99,7 +102,7 @@ pub fn covers() -> bool {
 
 /// Pure helpers (no Windows in here).
 mod logic {
-    use crate::util::Rect;
+    use crate::util::{Color, Rect};
 
     pub use crate::anim::{lerp, smoothstep};
 
@@ -230,11 +233,23 @@ mod logic {
     }
 
     /// Whether it goes on to open (or closes) when the fingers are lifted at `at`, going `v` (pad heights a second, up > 0).
-    pub fn opens(at: f32, v: f32) -> bool {
+    /// `was`: it was open when they came. p618: where it would glide to by itself counts, and a third of the way is enough: a
+    /// flick that was a little slow, or slowed down before the fingers were lifted, went back to where it began.
+    pub fn opens(at: f32, v: f32, was: bool) -> bool {
         if v.abs() >= super::FLICK {
-            v > 0.0
+            return v > 0.0;
+        }
+        at + v * 0.22 / super::HAND >= if was { 0.68 } else { 0.32 }
+    }
+
+    /// p618: the desktops' bar: what is laid over the blurred picture behind it (light or dark: `lit`, as Windows is), and
+    /// whether the words on it are dark. `behind`: how light the picture is there. It is only as strong as the words need.
+    pub fn tint(lit: bool, behind: f32) -> (Color, bool) {
+        let l = behind.clamp(0.0, 1.0);
+        if lit {
+            (Color::white(((0.64 - l) / (1.0 - l).max(0.05)).clamp(0.16, 0.60)), true)
         } else {
-            at >= 0.5
+            (Color::rgba(0.07, 0.07, 0.09, ((l - 0.27) / (l - 0.07).max(0.05)).clamp(0.34, 0.80)), false)
         }
     }
 
@@ -331,8 +346,32 @@ mod logic {
             assert_eq!((hand(0.0, 0.0), hand(0.0, HAND), hand(0.0, 9.0)), (0.0, 1.0, 1.0));
             assert!((hand(0.0, HAND * 0.5) - 0.5).abs() < 1e-5 && (hand(1.0, -HAND * 0.25) - 0.75).abs() < 1e-5);
             // a small quick flick either way; slowly: by where it is
-            assert!(opens(0.05, FLICK * 2.0) && !opens(0.95, -FLICK * 2.0));
-            assert!(opens(0.6, 0.1) && !opens(0.4, 0.1) && opens(0.6, -0.1));
+            assert!(opens(0.05, FLICK * 2.0, false) && !opens(0.95, -FLICK * 2.0, true));
+            // (a third of the way there is enough, a third of the way back too)
+            assert!(
+                opens(0.4, 0.0, false) && !opens(0.2, 0.0, false) && !opens(0.6, 0.0, true) && opens(0.8, 0.0, true)
+            );
+            // (a slow flick)
+            assert!(opens(0.2, FLICK * 0.7, false) && !opens(0.8, -FLICK * 0.7, true));
+        }
+
+        /// p618: the words on the desktops' bar can be read on any picture, in light and in dark.
+        #[test]
+        fn the_bar_is_light_or_dark_as_windows_is() {
+            let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            for lit in [true, false] {
+                for i in 0..=20 {
+                    let l = i as f32 / 20.0;
+                    let (c, dark) = tint(lit, l);
+                    assert_eq!(dark, lit);
+                    let bar = l + (c.r - l) * c.a;
+                    let word = if dark { bar * 0.14 } else { bar + (1.0 - bar) * 0.86 };
+                    let (a, b) = (lin(bar).max(lin(word)), lin(bar).min(lin(word)));
+                    assert!((a + 0.05) / (b + 0.05) >= 4.5, "{lit} on {l}: {bar} {word}");
+                }
+            }
+            // (a light picture keeps the breath of white it had)
+            assert!((tint(true, 0.8).0.a - 0.16).abs() < 1e-6);
         }
     }
 }
@@ -363,6 +402,19 @@ struct Item {
     closing: Option<Instant>,
 }
 
+impl Item {
+    /// Its live picture begins (one that is minimised has none).
+    fn film(&mut self, onto: HWND) {
+        if !self.on {
+            return;
+        }
+        self.live = Live::new(onto, self.win.hwnd);
+        if let Some(l) = self.live.as_ref() {
+            self.src = l.part(self.whole, self.src);
+        }
+    }
+}
+
 /// p612: a place on its way to another one, with its speed kept when it is sent elsewhere half way.
 struct Fly([Glide; 4]);
 
@@ -390,8 +442,9 @@ impl Fly {
 enum Part {
     Tile(isize),
     Cross(isize),
-    /// One of the desktops, the plus, and the rest of the bar.
+    /// One of the desktops, the cross that closes it, the plus, and the rest of the bar.
     Space(usize),
+    SpaceCross(usize),
     Plus,
     Bar,
 }
@@ -410,6 +463,15 @@ enum Trip {
     Go { to: usize, since: Instant, there: Option<Instant> },
     /// Adding one: Windows goes to the new one, and back to where it was (`home`, of so many before).
     Add { home: usize, before: usize, since: Instant, back: bool },
+    /// p618: closing one (`id`): Windows goes there, closes it, and goes back to where it was (`home`, its place then).
+    Close { id: [u8; 16], home: usize, before: usize, since: Instant, step: Shut },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shut {
+    Going,
+    Closing,
+    Back,
 }
 
 /// The programs' icons and the windows of the other desktops, looked up on threads of their own.
@@ -454,6 +516,14 @@ pub struct Mission {
     now: usize,
     names: Vec<f32>,
     lit: Vec<Glide>,
+    /// p618: the desktop that is being closed, and how much of it still shows; how far each one was from its place when one
+    /// came or went (dips), and how much of that is left.
+    leaving: Option<usize>,
+    leave: Glide,
+    slid: Vec<f32>,
+    slide: Glide,
+    /// Windows itself is light (else dark): so is the desktops' bar.
+    bright: bool,
     plus: Glide,
     away: Vec<Away>,
     away_slot: AwaySlot,
@@ -521,6 +591,11 @@ impl Mission {
             now: 0,
             names: Vec::new(),
             lit: Vec::new(),
+            leaving: None,
+            leave: Glide::at(1.0),
+            slid: Vec::new(),
+            slide: Glide::at(0.0),
+            bright: true,
             plus: Glide::at(0.0),
             away: Vec::new(),
             away_slot: Arc::new(Mutex::new(None)),
@@ -584,8 +659,17 @@ impl Mission {
             return;
         }
         if self.hand.is_none() {
-            // (up with everything open, or a rest of a swipe: nothing to do)
-            if gone.is_some() || (self.open && up >= 0.0) || (!self.open && up <= 0.0) {
+            if let Some(v) = gone {
+                // p618: a flick so quick that nothing of it was seen on the way: it goes all the way by itself
+                if self.open && !opens(1.0, v, true) {
+                    self.hide();
+                } else if !self.open && up > 0.0 && opens(hand(0.0, up), v, false) {
+                    self.wanted(gfx, true);
+                }
+                return;
+            }
+            // (up with everything open: nothing to do)
+            if (self.open && up >= 0.0) || (!self.open && up <= 0.0) {
                 return;
             }
             // (from where it is: it can be caught half way)
@@ -596,27 +680,39 @@ impl Mission {
         }
         let at = hand(self.base, up);
         self.hand = Some(at);
-        if let Some(v) = gone {
-            self.hand = None;
-            let open = opens(at, v);
-            if let Some(w) = self.want.as_mut() {
-                // (lifted before the desktop picture was there)
-                if open {
-                    w.1 = true;
-                } else {
-                    self.want = None;
-                }
-                return;
-            }
-            self.anim.push((v / HAND).clamp(-6.0, 6.0));
-            if open {
-                self.settle();
-            } else {
-                self.open = true;
-                self.hide();
-            }
+        match gone {
+            Some(v) => self.let_go(at, v),
+            None => unsafe {
+                // (a touchpad reports for as long as something lies on it)
+                SetTimer(Some(self.hwnd), T_HAND, HAND_GONE, None);
+            },
         }
         self.kick();
+    }
+
+    /// The fingers were lifted: it goes on from `at` to one end or the other, never anywhere between.
+    fn let_go(&mut self, at: f32, v: f32) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_HAND);
+        }
+        self.hand = None;
+        let open = opens(at, v, self.base > 0.5);
+        if let Some(w) = self.want.as_mut() {
+            // (lifted before the desktop picture was there)
+            if open {
+                w.1 = true;
+            } else {
+                self.want = None;
+            }
+            return;
+        }
+        self.anim.push((v / HAND).clamp(-6.0, 6.0));
+        if open {
+            self.settle();
+        } else {
+            self.open = true;
+            self.hide();
+        }
     }
 
     /// It is to open: at once when the desktop picture is there, else as soon as it is. `whole`: all the way, not only as far
@@ -731,12 +827,8 @@ impl Mission {
         Rect::new(SIDE, top, sw - 2.0 * SIDE, (floor - top).max(80.0))
     }
 
-    /// It begins: the windows as they lie are lifted into this window's pictures, and part.
-    fn begin(&mut self, gfx: &Gfx) {
-        let Some((_, whole)) = self.want.take() else { return };
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_PAPER);
-        }
+    /// The windows of the desktop that is shown, on this screen (the one in front first), without their live pictures.
+    fn gather(&self) -> Vec<Item> {
         let (ox, oy) = (self.win_px.0, self.win_px.1);
         let scale = self.scale;
         let (sw, sh) = self.size;
@@ -785,12 +877,38 @@ impl Mission {
                 closing: None,
             });
         }
-        // (the live pictures: the window in front is made last, so it lies in front here too)
-        for it in items.iter_mut().rev().filter(|i| i.on) {
-            it.live = Live::new(self.glass, it.win.hwnd);
-            if let Some(l) = it.live.as_ref() {
-                it.src = l.part(it.whole, it.src);
+        items
+    }
+
+    /// p618: a desktop was closed and its windows are here now: they come to the others, which make room.
+    fn regather(&mut self) {
+        let mut items = self.gather();
+        let mut had = std::mem::take(&mut self.items);
+        for it in items.iter_mut().rev() {
+            if let Some(i) = had.iter().position(|o| o.win.hwnd == it.win.hwnd) {
+                let old = had.swap_remove(i);
+                let new = std::mem::replace(it, old);
+                (it.win, it.from) = (new.win, new.from);
+            } else {
+                it.show = Glide::at(0.0);
+                it.film(self.glass);
             }
+        }
+        self.items = items;
+        (self.hot, self.press) = (None, None);
+        self.arrange();
+    }
+
+    /// It begins: the windows as they lie are lifted into this window's pictures, and part.
+    fn begin(&mut self, gfx: &Gfx) {
+        let Some((_, whole)) = self.want.take() else { return };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_PAPER);
+        }
+        let mut items = self.gather();
+        // (the live pictures: the window in front is made last, so it lies in front here too)
+        for it in items.iter_mut().rev() {
+            it.film(self.glass);
         }
         self.items = items;
         self.typed.clear();
@@ -799,6 +917,10 @@ impl Mission {
         (self.spaces, self.now) = spaces::list();
         self.names.clear();
         self.lit = vec![Glide::at(0.0); self.spaces.len()];
+        self.leaving = None;
+        self.leave = Glide::at(1.0);
+        self.slide = Glide::at(0.0);
+        self.bright = crate::winset::system_light();
         self.plus = Glide::at(0.0);
         if self.icons.len() > 96 {
             self.icons.clear();
@@ -950,6 +1072,7 @@ impl Mission {
         COVERS.store(false, Ordering::Relaxed);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_WAIT);
+            let _ = KillTimer(Some(self.hwnd), T_HAND);
             crate::pacer::rest(self.hwnd);
             for h in [self.hwnd, self.glass, self.under] {
                 let _ = ShowWindow(h, SW_HIDE);
@@ -1014,11 +1137,14 @@ impl Mission {
         let held = self.press.filter(|p| part == Some(*p));
         let live = self.open && self.trip.is_none();
         for (i, g) in self.lit.iter_mut().enumerate() {
-            let on = live && part == Some(Part::Space(i));
+            let on = live && matches!(part, Some(Part::Space(p) | Part::SpaceCross(p)) if p == i);
             let moved = glide(g, unit(on), if on { LIT_W } else { OUT_W });
             self.stale |= moved;
             busy |= moved;
         }
+        let moved = glide(&mut self.leave, unit(self.leaving.is_none()), CLOSE_W) | glide(&mut self.slide, 0.0, MOVE_W);
+        self.stale |= moved;
+        busy |= moved;
         let on = live && part == Some(Part::Plus);
         let moved = glide(&mut self.plus, unit(on), if on { LIT_W } else { OUT_W });
         self.stale |= moved;
@@ -1185,7 +1311,9 @@ impl Mission {
         let (sw, sh) = self.size;
         let minis: Vec<Rect> = (0..self.spaces.len()).map(|i| self.mini_now(i, e)).collect();
         let glass = self.glass;
-        let put = |l: &mut Live, at: Rect, src: Px, m: Rect| {
+        let (leaving, leave) = (self.leaving, self.leave.x.clamp(0.0, 1.0));
+        let put = |l: &mut Live, at: Rect, src: Px, m: Rect, i: usize| {
+            let veil = if leaving == Some(i) { veil * leave } else { veil };
             let to = Rect::new(m.x + at.x * m.w, m.y + at.y * m.h, at.w * m.w, at.h * m.h);
             let px = |r: Rect| Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
             match live::cut(px(to), src, px(m)) {
@@ -1200,21 +1328,30 @@ impl Mission {
             }
             let at = Rect::new(it.from.x / sw, it.from.y / sh, it.from.w / sw, it.from.h / sh);
             if let (Some(l), Some(m)) = (it.small.as_mut(), here) {
-                put(l, at, it.src, m);
+                put(l, at, it.src, m, self.now);
             }
         }
         for a in self.away.iter_mut() {
             if let (Some(l), Some(m)) = (a.live.as_mut(), minis.get(a.space)) {
-                put(l, a.at, a.src, *m);
+                put(l, a.at, a.src, *m, a.space);
             }
         }
     }
 
     /// The small picture of a desktop where it is now: it slides down out of the edge as the bar grows, and up with it.
+    /// p618: one that is being closed shrinks a little as it goes; the others slide to their new places.
     fn mini_now(&self, i: usize, e: f32) -> Rect {
         let (_, high) = self.bars();
         let b = self.bar.x.clamp(0.0, 1.0);
-        self.mini(i).translate(0.0, -(1.0 - b) * high * 0.34 - (1.0 - e) * high * 1.1)
+        let aside = self.slid.get(i).copied().unwrap_or(0.0) * self.slide.x;
+        let r = self.mini(i).translate(aside, -(1.0 - b) * high * 0.34 - (1.0 - e) * high * 1.1);
+        let k = if self.leaving == Some(i) { lerp(0.88, 1.0, self.leave.x.clamp(0.0, 1.0)) } else { 1.0 };
+        Rect::centered(r.cx(), r.cy(), r.w * k, r.h * k)
+    }
+
+    /// p618: the cross at the corner of a desktop's small picture.
+    fn space_cross(m: Rect) -> Rect {
+        Rect::centered(m.x + 2.0, m.y + 2.0, 26.0, 26.0)
     }
 
     fn at(&self, x: f32, y: f32) -> Option<usize> {
@@ -1242,6 +1379,11 @@ impl Mission {
                 return Some(Part::Plus);
             }
             let on = |i: &usize| self.bar.x > 0.5 && self.mini(*i).expand(6.0).contains(x, y);
+            // p618: (the last one cannot be closed)
+            let n = if self.spaces.len() > 1 && self.bar.x > 0.5 { self.spaces.len() } else { 0 };
+            if let Some(i) = (0..n).find(|i| Self::space_cross(self.mini(*i)).contains(x, y)) {
+                return Some(Part::SpaceCross(i));
+            }
             return Some((0..self.spaces.len()).find(on).map_or(Part::Bar, Part::Space));
         }
         self.cross_at(x, y).map(|i| Part::Cross(id(i))).or_else(|| self.at(x, y).map(|i| Part::Tile(id(i))))
@@ -1295,10 +1437,100 @@ impl Mission {
         }
     }
 
+    /// p618: close a desktop. Its windows are not closed: Windows takes them to the one beside it.
+    fn close_space(&mut self, i: usize) {
+        let (list, now) = spaces::list();
+        // (only the very one that was pressed, and only if the desktops still are as they are seen here)
+        let Some(id) = self.spaces.get(i).map(|s| s.id).filter(|_| list == self.spaces && now == self.now) else {
+            return;
+        };
+        if self.trip.is_some() || list.len() < 2 {
+            return;
+        }
+        let step = if i == now { Shut::Closing } else { Shut::Going };
+        self.trip = Some(Trip::Close { id, home: now, before: list.len(), since: Instant::now(), step });
+        (self.leaving, self.press, self.hot) = (Some(i), None, None);
+        if i == now {
+            spaces::close();
+        } else {
+            spaces::go(i as i32 - now as i32);
+        }
+        unsafe {
+            SetTimer(Some(self.hwnd), T_WAIT, 60, None);
+        }
+        self.kick();
+    }
+
+    /// p618: Windows is done with adding or closing a desktop, and shows number `now` of `list`: so does the bar.
+    fn settled(&mut self, list: Vec<Space>, now: usize) {
+        let was: Vec<([u8; 16], f32)> =
+            self.spaces.iter().enumerate().map(|(i, s)| (s.id, self.mini_now(i, 1.0).cx())).collect();
+        let closed = self.leaving.take().filter(|_| list.len() < self.spaces.len());
+        self.trip = None;
+        self.spaces = list;
+        self.now = now;
+        self.names.clear();
+        self.lit = vec![Glide::at(0.0); self.spaces.len()];
+        self.leave = Glide::at(1.0);
+        // (each one slides from where it was)
+        self.slide = Glide::at(0.0);
+        self.slid = (0..self.spaces.len())
+            .map(|i| {
+                let old = was.iter().find(|w| w.0 == self.spaces[i].id);
+                old.map_or(0.0, |w| w.1 - self.mini(i).cx())
+            })
+            .collect();
+        self.slide = Glide::at(if self.still { 0.0 } else { 1.0 });
+        self.bar_up = true;
+        self.stale = true;
+        if let Some(i) = closed {
+            self.away.retain(|a| a.space != i);
+            self.away.iter_mut().filter(|a| a.space > i).for_each(|a| a.space -= 1);
+            let now = self.now;
+            self.away.retain(|a| a.space != now);
+            self.regather();
+        }
+        self.focus();
+        self.ask_away();
+    }
+
     /// Whether Windows has got where it was sent.
     fn watch_trip(&mut self) {
         let Some(trip) = self.trip.as_mut() else { return };
         match trip {
+            Trip::Close { id, home, before, since, step } => {
+                let (list, now) = spaces::list();
+                let gone = since.elapsed().as_secs_f32();
+                let late = gone > SLIDE_MOST * 1.5;
+                let at = list.iter().position(|s| s.id == *id);
+                match step {
+                    // (it has to be that very one: Windows closes whichever is shown)
+                    Shut::Going if at == Some(now) && gone > 0.12 => {
+                        (*step, *since) = (Shut::Closing, Instant::now());
+                        spaces::close();
+                    }
+                    Shut::Closing if list.len() < *before => {
+                        // (it was before the one that is to be shown again: that one has moved up)
+                        let left = self.leaving.is_some_and(|i| i < *home);
+                        let own = self.leaving == Some(*home);
+                        let to = if own { now } else { *home - usize::from(left) };
+                        (*step, *since, *home) = (Shut::Back, Instant::now(), to);
+                        spaces::go(to as i32 - now as i32);
+                    }
+                    Shut::Back if (now == *home && gone > SLIDE_SECS) || late => self.settled(list, now),
+                    _ if late => {
+                        // (Windows did not do it: everything is shown as it is)
+                        let to = *home as i32 - now as i32;
+                        if to != 0 && list.len() == *before {
+                            spaces::go(to);
+                        }
+                        let home = (*home).min(list.len() - 1);
+                        self.leaving = None;
+                        self.settled(list, home);
+                    }
+                    _ => {}
+                }
+            }
             Trip::Go { to, since, there } => {
                 if there.is_none() && (spaces::list().1 == *to || since.elapsed().as_secs_f32() > SLIDE_MOST) {
                     *there = Some(Instant::now());
@@ -1311,15 +1543,7 @@ impl Mission {
                     *back = true;
                     spaces::go(*home as i32 - now as i32);
                 } else if late || (*back && now == *home && since.elapsed().as_secs_f32() > SLIDE_SECS) {
-                    self.trip = None;
-                    self.spaces = list;
-                    self.now = now;
-                    self.names.clear();
-                    self.lit = vec![Glide::at(0.0); self.spaces.len()];
-                    self.bar_up = true;
-                    self.stale = true;
-                    self.focus();
-                    self.ask_away();
+                    self.settled(list, now);
                 }
             }
         }
@@ -1561,6 +1785,16 @@ impl Mission {
                 self.begin(gfx);
                 Some(LRESULT(0))
             }
+            WM_TIMER if wp.0 == T_HAND => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_HAND);
+                }
+                if let Some(at) = self.hand {
+                    self.let_go(at, 0.0);
+                    self.kick();
+                }
+                Some(LRESULT(0))
+            }
             WM_TIMER if wp.0 == T_WAIT => {
                 self.watch_closing();
                 Some(LRESULT(0))
@@ -1597,7 +1831,7 @@ impl Mission {
                 self.keyed = false;
                 let part = self.part_at(x, y);
                 // the pointer has come to the bar: it grows, and stays so
-                if matches!(part, Some(Part::Bar | Part::Plus | Part::Space(_))) && !self.bar_up {
+                if matches!(part, Some(Part::Bar | Part::Plus | Part::Space(_) | Part::SpaceCross(_))) && !self.bar_up {
                     self.bar_up = true;
                 }
                 self.hot = None;
@@ -1643,6 +1877,7 @@ impl Mission {
                         }
                     }
                     Some(Part::Space(i)) => self.go(i),
+                    Some(Part::SpaceCross(i)) => self.close_space(i),
                     Some(Part::Plus) => self.add_space(),
                     Some(Part::Bar) => {}
                     None => self.hide(),
@@ -1721,7 +1956,9 @@ impl Mission {
         let plus_lit = self.plus.x.clamp(0.0, 1.0);
         let scale = self.scale;
         let now = self.now;
-        let Self { res, items, icons, size, paper, spaces, names, away, .. } = &mut *self;
+        let (leaving, leave) = (self.leaving, self.leave.x.clamp(0.0, 1.0));
+        let left = |i: usize| if leaving == Some(i) { leave } else { 1.0 };
+        let Self { res, items, icons, size, paper, spaces, names, away, bright, .. } = &mut *self;
         let (sw, sh) = *size;
         let all = Rect::new(0.0, 0.0, sw, sh);
         let mut p = Painter::new(dc, gfx, res, scale, 0.0, 0.0);
@@ -1760,10 +1997,11 @@ impl Mission {
                 }
             }
         }
-        // the bar: the picture behind it blurred, a breath lighter, with a soft shadow under it
+        // the bar: the picture behind it blurred, with a soft shadow under it (p618: a breath of white over it and dark words when
+        // Windows is light, dark with light words when Windows is dark; it went by the picture alone)
         let h = lerp(low, high, b);
         let bar = Rect::new(0.0, -(1.0 - e) * (h + 12.0), sw, h);
-        let light = paper.as_ref().is_none_or(|w| w.light > 0.50);
+        let (over, light) = tint(*bright, paper.as_ref().map_or(if *bright { 0.9 } else { 0.1 }, |w| w.light));
         p.alpha = veil;
         if bar.bottom() > 0.0 {
             let under = Rect::new(0.0, bar.bottom(), sw, 9.0);
@@ -1778,9 +2016,10 @@ impl Mission {
             }
             match paper {
                 Some(w) => p.image_window(&w.soft, all, bar, 0.0, 1.0),
-                None => p.fill_rect(bar, Color::rgba(0.82, 0.86, 0.92, 1.0)),
+                None if light => p.fill_rect(bar, Color::rgba(0.82, 0.86, 0.92, 1.0)),
+                None => p.fill_rect(bar, Color::rgba(0.13, 0.14, 0.17, 1.0)),
             }
-            p.fill_rect(bar, Color::white(if light { 0.16 } else { 0.10 }));
+            p.fill_rect(bar, over);
             let ink = |a: f32| if light { Color::black(a) } else { Color::white(a) };
             // the names, side by side in the small bar; they go as it grows, and come back under the pictures
             let st = |c: Color| TextStyle::new(12.0, c).medium().center();
@@ -1801,14 +2040,14 @@ impl Mission {
                 if under > 0.0 {
                     let m = minis[i];
                     let r = Rect::centered(m.cx(), m.bottom() + 13.0, m.w + 14.0, 18.0);
-                    p.text(&s.name, r, &st(ink(0.86 * under)));
+                    p.text(&s.name, r, &st(ink(0.86 * under * left(i))));
                 }
                 x += w + 34.0;
             }
             // the small pictures of the desktops (the live windows in them lie in the window above this one)
             if b > 0.01 {
                 for (i, m) in minis.iter().enumerate() {
-                    p.alpha = veil * b;
+                    p.alpha = veil * b * left(i);
                     p.shadow_wide(*m, 0.26);
                     match paper {
                         Some(w) => p.image_window(&w.mini, *m, *m, 5.0, 1.0),
@@ -1853,6 +2092,27 @@ impl Mission {
         let still = self.still;
         // (the window that was picked flies over the others: their corners are not drawn over it)
         let over = self.front.and_then(|h| self.items.iter().position(|i| i.win.hwnd == h)).map(|i| (i, places[i]));
+        // p618: the cross of the desktop under the pointer (its small picture's windows lie under this window)
+        let b = self.bar.x.clamp(0.0, 1.0);
+        let on_cross = match self.part_at(self.mouse.0, self.mouse.1) {
+            Some(Part::SpaceCross(i)) => Some(i),
+            _ => None,
+        };
+        let crosses: Vec<(Rect, f32, f32)> = if self.spaces.len() > 1 && b > 0.5 && self.trip.is_none() {
+            let of = |i: usize| {
+                let shade = if self.press == Some(Part::SpaceCross(i)) {
+                    0.02
+                } else if on_cross == Some(i) {
+                    0.34
+                } else {
+                    0.10
+                };
+                (Self::space_cross(self.mini_now(i, e)), self.lit[i].x.clamp(0.0, 1.0) * b, shade)
+            };
+            (0..self.spaces.len().min(self.lit.len())).map(of).filter(|c| c.1 > 0.01).collect()
+        } else {
+            Vec::new()
+        };
         let Self { res, items, size, press, hot, typed, ask, paper, scale, .. } = &mut *self;
         let all = Rect::new(0.0, 0.0, size.0, size.1);
         let mut p = Painter::new(dc, gfx, res, *scale, 0.0, 0.0);
@@ -1924,10 +2184,12 @@ impl Mission {
                 } else {
                     0.10
                 };
-                p.fill_circle(c.cx(), c.cy(), 12.0, Color::white(0.55));
-                p.fill_circle(c.cx(), c.cy(), 11.0, Color::rgba(g, g, g + 0.02, 1.0));
-                p.icon(Icon::Close, Rect::centered(c.cx(), c.cy(), 12.0, 12.0), Color::white(0.95));
+                draw_cross(&mut p, c, 11.0, g);
             }
+        }
+        for (c, a, g) in crosses {
+            p.alpha = a * e * veil;
+            draw_cross(&mut p, c, 9.0, g);
         }
         // p612: what was typed
         let ask = ask.x.clamp(0.0, 1.0);
@@ -1954,6 +2216,13 @@ impl Mission {
             }
         }
     }
+}
+
+/// The cross that closes something: a dark button of the radius `r` in the middle of `c`, `g` its shade.
+fn draw_cross(p: &mut Painter, c: Rect, r: f32, g: f32) {
+    p.fill_circle(c.cx(), c.cy(), r + 1.0, Color::white(0.55));
+    p.fill_circle(c.cx(), c.cy(), r, Color::rgba(g, g, g + 0.02, 1.0));
+    p.icon(Icon::Close, Rect::centered(c.cx(), c.cy(), r + 1.0, r + 1.0), Color::white(0.95));
 }
 
 /// How dark the windows' shadows are.

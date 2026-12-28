@@ -45,6 +45,7 @@ mod radial;
 mod refract;
 mod remind;
 mod settings_win;
+mod showdesk;
 mod snip;
 mod spaces;
 mod switcher;

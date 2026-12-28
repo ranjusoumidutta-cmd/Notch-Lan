@@ -1309,6 +1309,8 @@ impl Launcher {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             SetTimer(Some(self.hwnd), T_TRIM, 20_000, None);
         }
+        // (p618: what was worked out beforehand for its glass is let go)
+        crate::glasscap::drop_ready();
     }
 
     // -- animation ---------------------------------------------------------------------------------------

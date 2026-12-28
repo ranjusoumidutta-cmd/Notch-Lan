@@ -700,6 +700,14 @@ struct Targets {
     sec: bool,
 }
 
+/// p618: a three-finger swipe: not known yet, Mission Control's, or it has done what it was for.
+#[derive(Clone, Copy, PartialEq)]
+enum Swipe {
+    Open,
+    Mission,
+    Done,
+}
+
 pub struct App {
     hwnd: HWND,
     cfg: Config,
@@ -861,6 +869,8 @@ pub struct App {
     /// The clipboard bar along the bottom of the screen (built the first time its hotkey is pressed).
     clipbar: Option<crate::clipbar::ClipBar>,
     mission: Option<crate::mission::Mission>,
+    /// p618: what the three-finger swipe that is under way is for.
+    swipe_for: Swipe,
     snip: Option<crate::snip::Snip>,
     desk: Option<crate::desk::Desk>,
     /// The radial menu's option hid the Windows taskbar.
@@ -1030,6 +1040,7 @@ impl App {
             appswitch: None,
             clipbar: None,
             mission: None,
+            swipe_for: Swipe::Open,
             snip: None,
             desk: None,
             radial_hid: false,
@@ -5441,9 +5452,29 @@ impl App {
     }
 
     /// p617: three fingers on the touchpad, so far up (or down); `gone`: lifted, going that fast.
+    /// p618: with Mission Control closed, down shows the desktop (and brings the windows back).
     fn mission_swipe(&mut self, up: f32, gone: Option<f32>) {
-        // (nothing is made for a swipe down with nothing open)
-        if self.mission.as_ref().is_none_or(|m| !m.busy()) && (up <= 0.0 || gone.is_some()) {
+        // (a swipe begins at 0: what this one is for is not known yet)
+        if up == 0.0 && gone.is_none() {
+            self.swipe_for = Swipe::Open;
+        }
+        let busy = self.mission.as_ref().is_some_and(|m| m.busy());
+        if busy {
+            self.swipe_for = Swipe::Mission;
+        }
+        if up <= 0.0 && !busy {
+            // (nothing is made for a swipe down with nothing open)
+            let down = match gone {
+                Some(v) => v < -0.30 || up < -0.05,
+                None => up < -0.10,
+            };
+            if self.swipe_for == Swipe::Open && down {
+                self.swipe_for = Swipe::Done;
+                crate::showdesk::toggle();
+            }
+            return;
+        }
+        if self.swipe_for == Swipe::Done {
             return;
         }
         if self.mission_ready().is_some() {

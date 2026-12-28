@@ -2,7 +2,7 @@
 //! what is open on the others.
 //!
 //! Only what Windows says openly is used: the list is read where Windows keeps it, a window's desktop is asked of the public
-//! interface, and going to another desktop or adding one is Windows' own shortcut (Windows+Ctrl+arrow, Windows+Ctrl+D).
+//! interface, and going to another desktop, adding one or closing one is Windows' own shortcut (Windows+Ctrl+arrow, D, F4).
 //! Nothing here runs while Mission Control is closed.
 
 use windows::core::{w, GUID, PCWSTR};
@@ -150,6 +150,12 @@ pub fn go(steps: i32) {
 /// Add a desktop after the last one (Windows goes to it).
 pub fn add() {
     press(&[VK_LWIN, VK_CONTROL, VK_D]);
+}
+
+/// p618: close the desktop that is shown (Windows goes to the one before it, or after the first one, and takes the windows of
+/// the closed one there: none of them is closed).
+pub fn close() {
+    press(&[VK_LWIN, VK_CONTROL, VK_F4]);
 }
 
 /// A window on another desktop: which desktop, the window, and where it lies on the screen (its visible frame).

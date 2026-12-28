@@ -206,6 +206,8 @@ struct Gpu {
     /// The frame's picture as Direct2D reads it, with the buffer it wraps: Windows keeps handing over the same
     /// buffer (the pool holds one), so it is made once instead of every frame.
     shot: RefCell<Option<(usize, ID2D1Bitmap1)>>,
+    /// p618: when that picture was taken, and the one before it (Windows' clock).
+    shot_at: Cell<(i64, i64)>,
     /// The piece the effects were last set up for (its maps), so one piece on screen is not set up every frame.
     last: Cell<usize>,
     /// p607: a panel is open: Windows has two pictures of the screen to paint into, and the newest one is kept back until
@@ -295,8 +297,10 @@ impl Gpu {
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let shot = unsafe { access.GetInterface::<IDXGISurface>() }?;
         let id = shot.as_raw() as usize;
+        let when = frame.SystemRelativeTime().map_or(i64::MAX, |t| t.Duration);
         let mut kept = self.shot.borrow_mut();
         if kept.as_ref().is_some_and(|k| k.0 == id) {
+            self.shot_at.set((when, self.shot_at.get().1));
             return Ok(());
         }
         let mut spare = self.spare.borrow_mut();
@@ -306,6 +310,7 @@ impl Gpu {
             *spare = Some((id, b));
         }
         std::mem::swap(&mut *kept, &mut *spare);
+        self.shot_at.set((when, self.shot_at.get().0));
         if !self.two.get() {
             *spare = None;
         }
@@ -1554,6 +1559,11 @@ fn placed_gen(pk: (usize, usize), shape: Option<[f32; 6]>, style: u8) -> u32 {
         if style & 15 == 6 {
             return false;
         }
+        // (p618: the results grow and shrink under their upper edge: the glass that is there stays until it is drawn anew)
+        if style & 0x40 != 0 && (o[0] - sh[0]).abs() + (o[1] - sh[1]).abs() + (o[2] - sh[2]).abs() < 3.0 && sh[3] > 60.0
+        {
+            return false;
+        }
         let moved = (o[0] + o[2] * 0.5 - sh[0] - sh[2] * 0.5).abs() + (o[1] + o[3] * 0.5 - sh[1] - sh[3] * 0.5).abs();
         let sized = |a: f32, b: f32| a > 1.0 && b > 1.0 && (a > b * 1.33 || b > a * 1.33);
         moved > (o[2].min(o[3]) * 0.5).max(48.0) || sized(o[2], sh[2]) || sized(o[3], sh[3])
@@ -2184,6 +2194,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
+                shot_at: Cell::new((i64::MAX, i64::MAX)),
                 last: Cell::new(0),
                 blur_img,
                 mixed_img: plain_blur,
@@ -2337,12 +2348,10 @@ struct Want {
     msg: u32,
 }
 
-/// Such a piece: its rows (blue, green, red, one unused byte), its width and height.
+/// Such a piece: its rows (blue, green, red, one unused byte).
 pub struct Cut {
     pub id: u32,
     pub px: Vec<u8>,
-    pub w: u32,
-    pub h: u32,
 }
 
 static WANTS: Mutex<Vec<Want>> = Mutex::new(Vec::new());
@@ -2359,9 +2368,80 @@ fn picture_clock() -> i64 {
     (i128::from(n) * 10_000_000 / i128::from(f.max(1))) as i64
 }
 
-/// Pictures of this screen (its corner in screen pixels) are taken now, so a piece of it can be had.
-pub fn cuts_from(corner: (i32, i32)) -> bool {
-    running() && !see_through_on() && ORIGIN.with(|o| o.get()) == corner
+/// p618: a piece of the screen as it was a moment ago, on the graphics card: for another device of this app (`handle`), and
+/// its rows for the processor (`rows`: blue, green, red, one unused byte; it waits until the graphics card is done).
+#[derive(Clone)]
+pub struct Early {
+    tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    cpu: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pub w: u32,
+    pub h: u32,
+}
+
+// (its device is made for use from more than one thread)
+unsafe impl Send for Early {}
+
+impl Early {
+    pub fn handle(&self) -> Option<windows::Win32::Foundation::HANDLE> {
+        let r: windows::Win32::Graphics::Dxgi::IDXGIResource = self.tex.cast().ok()?;
+        unsafe { r.GetSharedHandle() }.ok()
+    }
+
+    pub fn rows(&self) -> Option<Vec<u8>> {
+        rows_of(&self.cpu, self.w, self.h).ok()
+    }
+}
+
+/// p618: the newest picture of the screen that was there already, before a window goes that is being minimized: the part `at`
+/// of it (screen pixels). Nothing is waited for and nothing is kept for this between two minimizes: the glass has that
+/// picture anyway. `corner`: the screen's. May be called from any thread.
+pub fn cut_early(corner: (i32, i32), at: [i32; 4]) -> Option<Early> {
+    if see_through_on() {
+        return None;
+    }
+    let before = picture_clock();
+    let g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    let gpu = g.as_ref()?.gpu.as_ref()?;
+    if gpu.origin != corner {
+        return None;
+    }
+    let (new, old) = gpu.shot_at.get();
+    let (shot, spare) = (gpu.shot.borrow(), gpu.spare.borrow());
+    let from = if new <= before { shot.as_ref() } else { spare.as_ref().filter(|_| old <= before) };
+    let pic = unsafe { from?.1.GetSurface() }.ok()?.cast().ok()?;
+    early_of(gpu, &pic, at)
+        .map_err(|e| diag(format_args!("the last picture of the screen could not be copied: {e}")))
+        .ok()
+}
+
+fn early_of(gpu: &Gpu, pic: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, at: [i32; 4]) -> Result<Early> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    unsafe {
+        let (part, format) = part_of(gpu, pic, at)?;
+        let (w, h) = (part.right - part.left, part.bottom - part.top);
+        let dev = pic.GetDevice()?;
+        let ctx = dev.GetImmediateContext()?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let mut tex = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        let tex = tex.ok_or_else(fail)?;
+        ctx.CopySubresourceRegion(&tex, 0, 0, 0, 0, pic, 0, Some(&part));
+        let cpu = readable(&dev, w, h, format)?;
+        ctx.CopyResource(&cpu, &tex);
+        ctx.Flush();
+        Ok(Early { tex, cpu, w, h })
+    }
 }
 
 /// Asks for a piece of the next picture of the screen; `tell` gets the message `msg` when it is there (see `take_cut`).
@@ -2397,8 +2477,8 @@ fn cut_wanted(gpu: &Gpu, frame: &Direct3D11CaptureFrame) {
     drop(wants);
     for w in due {
         match cut_out(gpu, frame, w.at) {
-            Ok((px, cw, ch)) => {
-                CUTS.lock().unwrap_or_else(|p| p.into_inner()).push(Cut { id: w.id, px, w: cw, h: ch });
+            Ok(px) => {
+                CUTS.lock().unwrap_or_else(|p| p.into_inner()).push(Cut { id: w.id, px });
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(HWND(w.tell as *mut _)),
@@ -2413,48 +2493,75 @@ fn cut_wanted(gpu: &Gpu, frame: &Direct3D11CaptureFrame) {
     }
 }
 
-fn cut_out(gpu: &Gpu, frame: &Direct3D11CaptureFrame, at: [i32; 4]) -> Result<(Vec<u8>, u32, u32)> {
-    use windows::Win32::Graphics::Direct3D11::*;
+fn cut_out(gpu: &Gpu, frame: &Direct3D11CaptureFrame, at: [i32; 4]) -> Result<Vec<u8>> {
     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
     unsafe {
-        let pic: ID3D11Texture2D = access.GetInterface()?;
-        let mut d = D3D11_TEXTURE2D_DESC::default();
-        pic.GetDesc(&mut d);
-        let clip = |v: i32, o: i32, most: u32| (v - o).clamp(0, most as i32) as u32;
-        let (l, t) = (clip(at[0], gpu.origin.0, d.Width), clip(at[1], gpu.origin.1, d.Height));
-        let (r, b) = (clip(at[2], gpu.origin.0, d.Width), clip(at[3], gpu.origin.1, d.Height));
-        if r <= l || b <= t {
-            return Err(fail());
-        }
-        let (w, h) = (r - l, b - t);
+        let pic: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D = access.GetInterface()?;
+        let (part, format) = part_of(gpu, &pic, at)?;
+        let (w, h) = (part.right - part.left, part.bottom - part.top);
         let dev = pic.GetDevice()?;
-        let ctx = dev.GetImmediateContext()?;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: d.Format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut cpu = None;
-        dev.CreateTexture2D(&desc, None, Some(&mut cpu))?;
-        let cpu = cpu.ok_or_else(fail)?;
-        let part = D3D11_BOX { left: l, top: t, front: 0, right: r, bottom: b, back: 1 };
-        ctx.CopySubresourceRegion(&cpu, 0, 0, 0, 0, &pic, 0, Some(&part));
+        let cpu = readable(&dev, w, h, format)?;
+        dev.GetImmediateContext()?.CopySubresourceRegion(&cpu, 0, 0, 0, 0, &pic, 0, Some(&part));
+        rows_of(&cpu, w, h)
+    }
+}
+
+/// Where a part of the screen (screen pixels) lies in a picture of it, and how that picture's points are written.
+fn part_of(
+    gpu: &Gpu,
+    pic: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    at: [i32; 4],
+) -> Result<(windows::Win32::Graphics::Direct3D11::D3D11_BOX, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)> {
+    let mut d = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+    unsafe { pic.GetDesc(&mut d) };
+    let clip = |v: i32, o: i32, most: u32| (v - o).clamp(0, most as i32) as u32;
+    let (left, top) = (clip(at[0], gpu.origin.0, d.Width), clip(at[1], gpu.origin.1, d.Height));
+    let (right, bottom) = (clip(at[2], gpu.origin.0, d.Width), clip(at[3], gpu.origin.1, d.Height));
+    if right <= left || bottom <= top {
+        return Err(fail());
+    }
+    Ok((windows::Win32::Graphics::Direct3D11::D3D11_BOX { left, top, front: 0, right, bottom, back: 1 }, d.Format))
+}
+
+/// A picture the processor can read.
+fn readable(
+    dev: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    w: u32,
+    h: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut cpu = None;
+    unsafe { dev.CreateTexture2D(&desc, None, Some(&mut cpu)) }?;
+    cpu.ok_or_else(fail)
+}
+
+/// Its rows, one after the other.
+fn rows_of(cpu: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, w: u32, h: u32) -> Result<Vec<u8>> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    unsafe {
+        let ctx = cpu.GetDevice()?.GetImmediateContext()?;
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        ctx.Map(&cpu, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        ctx.Map(cpu, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
         let row = w as usize * 4;
         let mut px = Vec::with_capacity(row * h as usize);
         for y in 0..h as usize {
             px.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row));
         }
-        ctx.Unmap(&cpu, 0);
-        Ok((px, w, h))
+        ctx.Unmap(cpu, 0);
+        Ok(px)
     }
 }
 
@@ -3914,9 +4021,69 @@ impl MapData {
     }
 }
 
+/// p618: shapes worked out beforehand, off to the side (it takes up to a tenth of a second for a whole panel, and all the glass
+/// waited for it): the newest last. The results' panel is ready before it opens, and so it is there at once.
+static READY: Mutex<Vec<([i32; 6], std::sync::Arc<MapData>)>> = Mutex::new(Vec::new());
+/// The one wanted now, and whether a thread is at it.
+static READY_WANT: Mutex<(Option<[i32; 6]>, bool)> = Mutex::new((None, false));
+/// Goes up each time everything is let go (what is still being worked out then is not kept either).
+static READY_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// p618: whether the glass for this shape can be made at once. If not, it is worked out now, on a thread of its own.
+pub fn make_ready(shape: [f32; 6], style: u8) -> bool {
+    let key = map_key(&shape, style);
+    if !running() || ready_data(&key).is_some() {
+        return true;
+    }
+    let mut w = READY_WANT.lock().unwrap_or_else(|p| p.into_inner());
+    w.0 = Some(key);
+    if !w.1 {
+        w.1 = std::thread::Builder::new().name("glass-ready".into()).spawn(ready_loop).is_ok();
+    }
+    // (no thread to be had: it is made when it is needed, as it was)
+    !w.1
+}
+
+fn ready_loop() {
+    loop {
+        let key = {
+            let mut w = READY_WANT.lock().unwrap_or_else(|p| p.into_inner());
+            match w.0.take() {
+                Some(k) if ready_data(&k).is_none() => k,
+                _ => {
+                    w.1 = false;
+                    return;
+                }
+            }
+        };
+        let gen = READY_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let d = std::sync::Arc::new(map_data(key));
+        let mut r = READY.lock().unwrap_or_else(|p| p.into_inner());
+        if gen != READY_GEN.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        r.push((key, d));
+        if r.len() > 2 {
+            r.remove(0);
+        }
+    }
+}
+
+fn ready_data(key: &[i32; 6]) -> Option<std::sync::Arc<MapData>> {
+    READY.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|e| e.0 == *key).map(|e| e.1.clone())
+}
+
+/// p618: the launcher is closed: nothing is kept for it.
+pub fn drop_ready() {
+    READY_WANT.lock().unwrap_or_else(|p| p.into_inner()).0 = None;
+    let mut r = READY.lock().unwrap_or_else(|p| p.into_inner());
+    READY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *r = Vec::new();
+}
+
 /// A shape's maps as pictures on the graphics card; `one`: for the one-pass shader, else for Direct2D's own effects.
 fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool) -> Result<Maps> {
-    let d = map_data(key);
+    let d = ready_data(&key).unwrap_or_else(|| std::sync::Arc::new(map_data(key)));
     let (cw, ch) = (d.cw, d.ch);
     unsafe {
         let size = D2D_SIZE_U { width: cw, height: ch };

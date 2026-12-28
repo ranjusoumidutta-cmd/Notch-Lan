@@ -33,6 +33,7 @@ extern "system" {
     fn RegisterRawInputDevices(devs: *const RawDev, n: u32, size: u32) -> i32;
     fn GetRawInputData(h: isize, cmd: u32, data: *mut c_void, size: *mut u32, hdr: u32) -> u32;
     fn GetRawInputDeviceInfoW(dev: isize, cmd: u32, data: *mut c_void, size: *mut u32) -> u32;
+    fn GetMessageTime() -> i32;
 }
 
 #[link(name = "hid")]
@@ -76,6 +77,7 @@ const USAGE_X: u16 = 0x30;
 const USAGE_Y: u16 = 0x31;
 const USAGE_TIP: u16 = 0x42;
 const USAGE_COUNT: u16 = 0x54;
+const USAGE_SCAN: u16 = 0x56;
 /// Fingers that make the gesture.
 const FINGERS: u32 = 3;
 /// How far (share of the pad's width) the fingers must go for one step, and to decide the direction.
@@ -83,6 +85,10 @@ const STEP: f32 = 0.07;
 const DECIDE: f32 = 0.03;
 /// p617: how far back (seconds) the speed of the fingers is measured as they are lifted.
 const SPEED_OVER: f32 = 0.07;
+/// p618: fingers lifted before it was clear where they go (they went less than `DECIDE`): from this far and this fast (pad
+/// heights a second) it was a flick all the same.
+const TINY: f32 = 0.010;
+const TINY_SPEED: f32 = 0.30;
 
 /// What one raw input message turned out to be.
 pub struct Out {
@@ -104,6 +110,8 @@ struct Dev {
     /// Link collection of each finger slot.
     links: Vec<u16>,
     count_link: Option<u16>,
+    /// p618: where the pad says when the report was made (tenths of a millisecond).
+    scan_link: Option<u16>,
     x_span: f32,
     y_span: f32,
 }
@@ -116,23 +124,93 @@ struct Pad {
     mode: u8,
     sx: f32,
     sy: f32,
+    /// (the pad's height in its own units)
+    tall: f32,
     last_x: f32,
     moved: bool,
-    /// p617: where the fingers were lately (seconds, how far up).
+    /// p617: where the fingers were lately (seconds, how far up the pad). p618: from their first touch on.
     path: Vec<(f32, f32)>,
+    /// p618: so many moments in a row there were not three of them.
+    few: u8,
+    frame: Frame,
+    clock: Clock,
 }
 
-static PAD: Mutex<Pad> = Mutex::new(Pad {
-    dev: None,
-    buf: Vec::new(),
-    active: false,
-    mode: 0,
-    sx: 0.0,
-    sy: 0.0,
-    last_x: 0.0,
-    moved: false,
-    path: Vec::new(),
-});
+/// p618: the fingers of one moment. A pad whose reports hold fewer fingers than lie on it sends several for one moment.
+struct Frame {
+    want: u32,
+    slots: u32,
+    tips: u32,
+    x: f32,
+    y: f32,
+}
+
+impl Frame {
+    const NEW: Self = Self { want: 0, slots: 0, tips: 0, x: 0.0, y: 0.0 };
+
+    /// One more report: how many fingers it says there are (0: it goes on where the one before ended), how many it has room
+    /// for, and the ones that lie on the pad in it (`tips`, their places added up). Once all are there: how many lie on the
+    /// pad, and their middle. (Fingers that were just lifted are still counted, but do not lie on it any more. All three
+    /// lifted at once came as "three, none on the pad", which was passed over: Mission Control never heard of it.)
+    fn add(&mut self, count: u32, slots: u32, tips: u32, x: f32, y: f32) -> Option<(u32, f32, f32)> {
+        if count > 0 {
+            *self = Self { want: count, ..Self::NEW };
+        } else if self.want == 0 {
+            return (tips == 0).then_some((0, 0.0, 0.0));
+        }
+        self.slots += slots.max(1);
+        self.tips += tips;
+        self.x += x;
+        self.y += y;
+        if self.slots < self.want {
+            return None;
+        }
+        let (n, all) = (self.tips.max(1) as f32, std::mem::replace(self, Self::NEW));
+        Some((all.tips, all.x / n, all.y / n))
+    }
+}
+
+/// p618: when a report was made, as the pad says it. (It was the moment it was looked at: while the app is busy, as when Mission
+/// Control opens, several are looked at in one go, and the fingers seemed to stand still or to fly.)
+struct Clock {
+    at: f32,
+    scan: Option<u16>,
+    msg: i32,
+}
+
+impl Clock {
+    /// `scan`: the pad's own time, `msg`: Windows' for the message (milliseconds). Seconds, on a clock of its own.
+    fn tell(&mut self, scan: Option<u16>, msg: i32) -> f32 {
+        let gone = (msg.wrapping_sub(self.msg).max(0) as f32 / 1000.0).min(60.0);
+        self.at += match (scan, self.scan) {
+            // (its clock begins anew every 6.5 seconds)
+            (Some(a), Some(b)) if gone < 3.0 => a.wrapping_sub(b) as f32 / 10_000.0,
+            _ => gone,
+        };
+        (self.scan, self.msg) = (scan, msg);
+        self.at
+    }
+}
+
+impl Pad {
+    const NEW: Self = Self {
+        dev: None,
+        buf: Vec::new(),
+        active: false,
+        mode: 0,
+        sx: 0.0,
+        sy: 0.0,
+        tall: 1.0,
+        last_x: 0.0,
+        moved: false,
+        path: Vec::new(),
+        few: 0,
+        frame: Frame::NEW,
+        clock: Clock { at: 0.0, scan: None, msg: 0 },
+    };
+}
+
+static PAD: Mutex<Pad> = Mutex::new(Pad::NEW);
 
 /// Ask Windows for the touchpad reports, also while this window is not in front.
 pub fn register(hwnd: isize) -> bool {
@@ -182,7 +260,7 @@ fn open_dev(handle: isize) -> Option<Dev> {
         if HidP_GetValueCaps(INPUT, vc.as_mut_ptr() as *mut u8, &mut len, p) < 0 {
             return None;
         }
-        let (mut links, mut count_link) = (Vec::new(), None);
+        let (mut links, mut count_link, mut scan_link) = (Vec::new(), None, None);
         let (mut x_span, mut y_span) = (0.0f32, 0.0f32);
         for c in vc.iter().take(len as usize) {
             let (page, link, usage) = (u16_at(c, 0), u16_at(c, 6), u16_at(c, 56));
@@ -194,6 +272,8 @@ fn open_dev(handle: isize) -> Option<Dev> {
                 y_span = y_span.max(span);
             } else if page == PAGE_DIGITIZER && usage == USAGE_COUNT {
                 count_link = Some(link);
+            } else if page == PAGE_DIGITIZER && usage == USAGE_SCAN {
+                scan_link = Some(link);
             }
         }
         if links.is_empty() || x_span <= 0.0 {
@@ -202,12 +282,13 @@ fn open_dev(handle: isize) -> Option<Dev> {
         if y_span <= 0.0 {
             y_span = x_span;
         }
-        Some(Dev { handle, pre, links, count_link, x_span, y_span })
+        Some(Dev { handle, pre, links, count_link, scan_link, x_span, y_span })
     }
 }
 
-/// One report: the fingers down, their average place, and the number the pad says it has (0: a continuation).
-fn read_report(d: &Dev, rep: &[u8]) -> (u32, f32, f32, u32) {
+/// One report: the fingers on the pad, their places added up, the number the pad says there are (0: a continuation), and its
+/// time.
+fn read_report(d: &Dev, rep: &[u8]) -> (u32, f32, f32, u32, Option<u16>) {
     let p = d.pre.as_ptr() as isize;
     let (mut tips, mut sx, mut sy) = (0u32, 0.0f32, 0.0f32);
     for &l in &d.links {
@@ -231,21 +312,14 @@ fn read_report(d: &Dev, rep: &[u8]) -> (u32, f32, f32, u32) {
         sx += x as f32;
         sy += y as f32;
     }
-    let mut count = tips;
-    if let Some(l) = d.count_link {
-        let mut c = 0u32;
+    let one = |link: Option<u16>, usage: u16| {
+        let mut v = 0u32;
         let ok = unsafe {
-            HidP_GetUsageValue(INPUT, PAGE_DIGITIZER, l, USAGE_COUNT, &mut c, p, rep.as_ptr(), rep.len() as u32)
+            HidP_GetUsageValue(INPUT, PAGE_DIGITIZER, link?, usage, &mut v, p, rep.as_ptr(), rep.len() as u32)
         };
-        if ok >= 0 {
-            count = c;
-        }
-    }
-    if tips > 0 {
-        sx /= tips as f32;
-        sy /= tips as f32;
-    }
-    (tips, sx, sy, count)
+        (ok >= 0).then_some(v)
+    };
+    (tips, sx, sy, one(d.count_link, USAGE_COUNT).unwrap_or(tips), one(d.scan_link, USAGE_SCAN).map(|v| v as u16))
 }
 
 impl Pad {
@@ -253,32 +327,50 @@ impl Pad {
     #[allow(clippy::too_many_arguments)]
     fn update(&mut self, fingers: u32, x: f32, y: f32, xs: f32, ys: f32, now: f32, out: &mut Out) {
         if fingers != FINGERS {
-            if self.active {
+            // (one of them can lose touch for a moment: that alone is not the end)
+            self.few = self.few.saturating_add(1);
+            if self.active && (fingers == 0 || self.few > 1) {
                 self.active = false;
                 out.end |= self.moved;
                 if self.mode == 2 {
                     out.let_go = Some(self.speed(now));
+                } else if let (0, Some(&(_, y0)), Some(&(_, y1))) = (self.mode, self.path.first(), self.path.last()) {
+                    // p618: a flick so short that they were gone before it was clear
+                    let (up, v) = (y1 - y0, self.speed(now).1);
+                    if up.abs() >= TINY && v.abs() >= TINY_SPEED && up * v > 0.0 {
+                        out.climb = Some(0.0);
+                        out.let_go = Some((up, v));
+                    }
                 }
             }
             return;
         }
+        self.few = 0;
         if !self.active {
             self.active = true;
             self.mode = 0;
             self.sx = x;
             self.sy = y;
+            self.tall = ys;
             self.last_x = x;
             self.moved = false;
             self.path.clear();
+            self.path.push((now, -y / ys));
             return;
         }
+        // (the fingers climbing the pad: its Y grows downwards)
+        self.path.retain(|p| now - p.0 <= SPEED_OVER);
+        self.path.push((now, -y / ys));
         if self.mode == 2 {
-            // the fingers climbing the pad (its Y grows downwards)
-            let up = (self.sy - y) / ys;
-            self.path.retain(|p| now - p.0 <= SPEED_OVER);
-            self.path.push((now, up));
-            out.climb = Some(up);
+            out.climb = Some((self.sy - y) / ys);
             return;
+        }
+        // p618: it looked like sideways at first, but up or down it goes (a quick flick often begins at a slant)
+        if self.mode == 1 && !self.moved {
+            let (dx, dy) = ((x - self.sx) / xs, (y - self.sy) / ys);
+            if dy.abs() > DECIDE * 1.5 && dy.abs() > dx.abs() * 1.6 {
+                self.mode = 0;
+            }
         }
         if self.mode == 0 {
             let (dx, dy) = ((x - self.sx) / xs, (y - self.sy) / ys);
@@ -289,7 +381,6 @@ impl Pad {
             if self.mode == 2 {
                 // (it begins here: what they went until it was clear is not made up for in one jump)
                 self.sy = y;
-                self.path.push((now, 0.0));
                 out.climb = Some(0.0);
                 return;
             }
@@ -315,12 +406,13 @@ impl Pad {
     /// How far up the fingers have gone and how fast they were going at the end. (Held still before they were lifted: 0.)
     fn speed(&self, now: f32) -> (f32, f32) {
         let Some(&(t1, y1)) = self.path.last() else { return (0.0, 0.0) };
-        let from = self.path.iter().find(|p| t1 - p.0 <= SPEED_OVER);
-        let v = match from {
+        // (over all of that time, or the last half of it, whichever was faster: a flick often slows down in its last moment)
+        let over = |span: f32| match self.path.iter().find(|p| t1 - p.0 <= span) {
             Some(&(t0, y0)) if t1 - t0 > 0.004 && now - t1 < SPEED_OVER => (y1 - y0) / (t1 - t0),
             _ => 0.0,
         };
-        (y1, v)
+        let (a, b) = (over(SPEED_OVER), over(SPEED_OVER * 0.5));
+        (y1 + self.sy / self.tall.max(1.0), if a.abs() >= b.abs() { a } else { b })
     }
 }
 
@@ -368,18 +460,16 @@ pub fn feed(lp: isize) -> Out {
         }
         reports.push(read_report(dev, &raw[a..a + each]));
     }
-    static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let now = CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-    for (tips, x, y, c) in reports {
-        // a continuation (the pad has more fingers than one report holds) says nothing new
-        if c == 0 && tips > 0 {
-            continue;
+    let (msg, slots) = (unsafe { GetMessageTime() }, dev.links.len() as u32);
+    if !pad.active && pad.clock.at > 500.0 {
+        // (small numbers, so the thousandths stay exact)
+        pad.clock.at = 0.0;
+    }
+    for (tips, x, y, count, scan) in reports {
+        let now = pad.clock.tell(scan, msg);
+        if let Some((fingers, x, y)) = pad.frame.add(count, slots, tips, x, y) {
+            pad.update(fingers, x, y, xs, ys, now, &mut out);
         }
-        // only act when this report holds every finger
-        if tips != c && c != 0 {
-            continue;
-        }
-        pad.update(c, x, y, xs, ys, now, &mut out);
     }
     out
 }
@@ -390,17 +480,7 @@ mod tests {
 
     /// Three fingers along `path` (seconds, x and y as shares of the pad), then lifted at `lift`.
     fn swipe(path: &[(f32, f32, f32)], lift: f32) -> (Vec<f32>, Option<(f32, f32)>) {
-        let mut p = Pad {
-            dev: None,
-            buf: Vec::new(),
-            active: false,
-            mode: 0,
-            sx: 0.0,
-            sy: 0.0,
-            last_x: 0.0,
-            moved: false,
-            path: Vec::new(),
-        };
+        let mut p = Pad::NEW;
         let mut seen = Vec::new();
         for &(t, x, y) in path {
             let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
@@ -408,6 +488,8 @@ mod tests {
             seen.extend(o.climb);
         }
         let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
+        p.update(2, 0.0, 0.0, 1000.0, 600.0, lift - 0.001, &mut o);
+        assert!(o.let_go.is_none(), "one moment alone is not the end");
         p.update(2, 0.0, 0.0, 1000.0, 600.0, lift, &mut o);
         let end = o.let_go;
         // (said once, however many more fingers go)
@@ -439,5 +521,43 @@ mod tests {
         // sideways: not ours
         let side: Vec<_> = (0..=20).map(|i| (i as f32 * 0.01, 0.2 + i as f32 * 0.02, 0.5)).collect();
         assert!(swipe(&side, 0.3) == (vec![], None));
+        // p618: gone before it was clear where they go: a flick all the same; a touch that hardly moved is none
+        let tiny: Vec<_> = (0..=3).map(|i| (i as f32 * 0.007, 0.5, 0.6 - i as f32 * 0.008)).collect();
+        let (seen, end) = swipe(&tiny, 0.028);
+        assert!(seen.is_empty() && end.unwrap().0 > 0.02 && end.unwrap().1 > 1.0);
+        let touch: Vec<_> = (0..=9).map(|i| (i as f32 * 0.007, 0.5, 0.6 - i as f32 * 0.0006)).collect();
+        assert_eq!(swipe(&touch, 0.07).1, None);
+        // a flick that begins at a slant
+        let slant: Vec<_> = (0..=9)
+            .map(|i| (i as f32 * 0.008, 0.5 + (i as f32 * 0.02).min(0.04), 0.8 - i as f32 * i as f32 * 0.003))
+            .collect();
+        assert!(swipe(&slant, 0.08).1.unwrap().1 > 1.0);
+    }
+
+    /// p618: how the reports of a pad become moments: lifted fingers are still counted in the last report.
+    #[test]
+    fn all_fingers_lifted_at_once_are_noticed() {
+        let mut f = Frame::NEW;
+        assert_eq!(f.add(3, 5, 3, 30.0, 60.0), Some((3, 10.0, 20.0)));
+        assert_eq!(f.add(3, 5, 0, 0.0, 0.0), Some((0, 0.0, 0.0)));
+        assert_eq!(f.add(3, 5, 2, 20.0, 40.0), Some((2, 10.0, 20.0)));
+        assert_eq!(f.add(0, 5, 0, 0.0, 0.0), Some((0, 0.0, 0.0)));
+        // (two fingers in a report: three take two of them)
+        assert_eq!(f.add(3, 2, 2, 20.0, 40.0), None);
+        assert_eq!(f.add(0, 2, 1, 10.0, 20.0), Some((3, 10.0, 20.0)));
+        // (the end of a moment whose beginning was missed)
+        assert_eq!(f.add(0, 2, 1, 10.0, 20.0), None);
+    }
+
+    #[test]
+    fn the_pads_own_clock_counts() {
+        let mut c = Clock { at: 0.0, scan: None, msg: 0 };
+        let from = c.tell(Some(65_500), 1000);
+        // (three reports looked at in one go; the clock turns over)
+        assert!((c.tell(Some(44), 1100) - from - 0.008).abs() < 1e-5);
+        assert!((c.tell(Some(124), 1100) - from - 0.016).abs() < 1e-5);
+        // (a pad that says nothing about it: Windows' time)
+        let mut c = Clock { at: 0.0, scan: None, msg: 5000 };
+        assert!((c.tell(None, 5016) - 0.016).abs() < 1e-5);
     }
 }

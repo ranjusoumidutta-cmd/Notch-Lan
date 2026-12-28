@@ -3961,28 +3961,12 @@ impl MenuBar {
             && !lay.glass.is_empty()
             && lay.panel.w > 40.0
             && lay.panel.h > 40.0;
-        // p553: a little past the panel, so its soft fade lies across the edge
-        let gap_piece = |lay: &Lay| {
-            let pr = lay.panel.expand(8.0);
-            // (its corners as round as the button in the panel's top left corner)
-            let rad = lay
-                .glass
-                .iter()
-                .min_by(|a, b| {
-                    let da = (a.0.x - pr.x).abs() + (a.0.y - pr.y).abs();
-                    let db = (b.0.x - pr.x).abs() + (b.0.y - pr.y).abs();
-                    da.total_cmp(&db)
-                })
-                .map_or(20.0, |g| g.1)
-                + 8.0;
-            (pr, rad)
-        };
         // p617: behind the Control Center everything is blurred, under the panel and past it, less and less until it is gone
+        // (p618: behind the menu bar's widgets too)
         crate::glasscap::set_back_reach(BACK_REACH * sc);
         let back_piece = |r: Rect| (r.expand(BACK_REACH), MENU_R + BACK_REACH);
-        let backdrop = self.pan == Some(Panel::Control) || grown.is_some();
         if gap_first {
-            let (pr, rad) = if backdrop { back_piece(lay.panel) } else { gap_piece(&lay) };
+            let (pr, rad) = back_piece(lay.panel);
             lay.glass.insert(0, (pr, rad, 1.0));
         }
         // p607: a control's menu: the Control Center's pieces keep their places in the list while they fade, and the menu's
@@ -4090,12 +4074,8 @@ impl MenuBar {
             .enumerate()
             .map(|(i, (r, rad, _))| {
                 if (gap_first || grown.is_some()) && i == 0 {
-                    // p552: the gaps' light blur (p617: or the blur behind the whole Control Center)
-                    if backdrop {
-                        10 | 0x20
-                    } else {
-                        10
-                    }
+                    // p617: the blur behind the whole panel (p552: a light one in the gaps between its buttons)
+                    10 | 0x20
                 } else if lay.rims.iter().any(|(q, qr)| q == r && qr == rad) {
                     // (clearer than Windows' blur: the app's own light blur, with rich colour)
                     8

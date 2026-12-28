@@ -2537,9 +2537,9 @@ fn with_sides<T>(mode: u8, f: impl FnOnce() -> T) -> T {
 const SIDE_DARK: (f32, f32) = (0.55, 0.20);
 /// p616: the dark line's glow, as the light has one: darkest at the line (this much, on dark and on light glass), gone this far
 /// into the glass (dips). p617: 0.34 / 0.16 and 7 dips before; it could hardly be seen beside the line, least of all over a dark
-/// page.
-const SIDE_GLOW: (f32, f32) = (0.52, 0.20);
-const SIDE_GLOW_W: f32 = 11.0;
+/// page. p618: that (0.52 / 0.20 and 11 dips) was too much: a soft breath beside the line.
+const SIDE_GLOW: (f32, f32) = (0.34, 0.14);
+const SIDE_GLOW_W: f32 = 8.0;
 
 thread_local! {
     /// p583: rims drawn as 582 drew them (as Apple's icons are lit): on only while the Siri window's chat cards draw.
