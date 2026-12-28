@@ -30,6 +30,9 @@ const SHADER_ID: GUID = GUID::from_u128(0x2e9d7a10_83c4_4b6f_a51e_0f4c6b2d8e73);
 /// - Each look works out only the colour it is for (one sum, not a whole colour matrix), and the colours are kept multiplied by
 ///   their transparency (no division): M(c / a) held between 0 and 1, times a, is M(c) held between 0 and a.
 /// - The bend and the shape share one map of 8 bytes a pixel (it was 16 and 4), and no frost means no look at it.
+///
+/// p620: the range of the glass moves for the words on it, only where they could not be read (`to_g`'s and `to_b`'s last places:
+/// how much of it, for white words and for dark ones; see `shifted`).
 const HLSL: &str = r#"
 Texture2D InputTexture0 : register(t0);
 SamplerState InputSampler0 : register(s0);
@@ -62,6 +65,15 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
         float4 f = InputTexture2.SampleLevel(InputSampler2, uv2.xy, 0);
         o = f + o * (1.0 - f.a);
     }
+    [branch] if (to_g.w + to_b.w > 0.0)
+    {
+        float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722)) / max(o.a, 0.0001);
+        float over = max(y - 0.32, 0.0);
+        float low = y - to_g.w * (over - 0.14 * (1.0 - exp(-over / 0.14)));
+        float under = max(0.64 - low, 0.0);
+        float lift = to_b.w * (under - 0.14 * (1.0 - exp(-under / 0.14)));
+        o.rgb = lerp(o.rgb * (low / max(y, 0.0001)), o.aaa, lift / max(1.0 - low, 0.0001));
+    }
     return o * map.b;
 }
 "#;
@@ -81,7 +93,20 @@ fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 16] {
         }
     }
     c[7] = f32::from(u8::from(frost));
+    // (the matrix's last row adds nothing to the glass's colour: it carries the range, see `shift_look`)
+    (c[11], c[15]) = (m[16], m[17]);
     c
+}
+
+/// p620: puts into the glass's colour (its bytes, see `set_look_on`) how far its range moves for the words on it: `ink` 0 for white
+/// words, 1 for dark ones, between the two on the way from one to the other.
+pub fn shift_look(look: &mut [u8], ink: f32) {
+    let ink = ink.clamp(0.0, 1.0);
+    for (at, v) in [(64, 1.0 - ink), (68, ink)] {
+        if let Some(b) = look.get_mut(at..at + 4) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+    }
 }
 
 const XML: &str = "<?xml version='1.0'?>\
@@ -449,6 +474,60 @@ mod tests {
         }
         // (a hundredth of the smallest step a screen can show)
         assert!(worst < 0.01 / 255.0, "{worst}");
+    }
+
+    /// p620: how bright a spot of the glass is once its range has moved, as the shader works it out (`press`, `lift`: how much of it,
+    /// for white words and for dark ones).
+    fn shifted(y: f32, press: f32, lift: f32) -> f32 {
+        let over = (y - 0.32).max(0.0);
+        let low = y - press * (over - 0.14 * (1.0 - (-over / 0.14).exp()));
+        let under = (0.64 - low).max(0.0);
+        low + lift * (under - 0.14 * (1.0 - (-under / 0.14).exp()))
+    }
+
+    #[test]
+    fn words_can_be_read_on_any_part_of_the_glass() {
+        let lin = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let contrast = |a: f32, b: f32| (lin(a.max(b)) + 0.05) / (lin(a.min(b)) + 0.05);
+        let (mut white, mut dark) = (f32::MAX, f32::MAX);
+        let mut last = (0.0, 0.0);
+        for i in 0..=1000 {
+            let y = i as f32 / 1000.0;
+            let (w, d) = (shifted(y, 1.0, 0.0), shifted(y, 0.0, 1.0));
+            // (it keeps its order: what was brighter still is)
+            assert!(w >= last.0 && d >= last.1, "{y}");
+            last = (w, d);
+            white = white.min(contrast(1.0, w));
+            dark = dark.min(contrast(0.07, d));
+            // (where the words can be read as it is, the glass stays as it is)
+            assert!(y > 0.32 || w == y);
+            assert!(y < 0.64 || (d - y).abs() < 1e-6);
+            // (never past either end on the way from one to the other)
+            for k in 0..=10 {
+                let k = k as f32 / 10.0;
+                assert!((0.0..=1.0).contains(&shifted(y, 1.0 - k, k)));
+            }
+        }
+        assert!(white >= 4.5 && dark >= 4.5, "{white} {dark}");
+    }
+
+    #[test]
+    fn the_range_travels_in_the_colours_last_row() {
+        let mut look = crate::glasscap::look_bytes(1.4, 0.0, 0.0);
+        let read = |b: &[u8]| {
+            let mut m = [0f32; 20];
+            for (v, b) in m.iter_mut().zip(b.chunks_exact(4)) {
+                *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            m
+        };
+        let plain = constants([1.0, 2.0, 3.0, 2.0], &read(&look));
+        assert_eq!((plain[11], plain[15]), (0.0, 0.0));
+        shift_look(&mut look, 0.25);
+        let moved = constants([1.0, 2.0, 3.0, 2.0], &read(&look));
+        assert_eq!((moved[11], moved[15]), (0.75, 0.25));
+        // (nothing else of it changed)
+        assert!((0..16).filter(|i| ![11, 15].contains(i)).all(|i| plain[i] == moved[i]));
     }
 
     #[test]

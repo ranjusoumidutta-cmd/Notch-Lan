@@ -236,8 +236,8 @@ pub struct Hotkeys {
     pub launcher_switch: String,
     /// The app's own Alt+Tab switcher (off: Windows' own Alt+Tab).
     pub custom_switch: bool,
-    /// Three fingers up on a precision touchpad open Mission Control (p569: sideways they no longer open the
-    /// window switcher). Turn off Windows' own three-finger gestures first. Needs a restart.
+    /// Three fingers up on a precision touchpad open Mission Control, sideways they go through the app switcher (p620:
+    /// one swipe, one icon). Turn off Windows' own three-finger gestures first. Needs a restart.
     pub switch_swipe: bool,
     /// Maximise the window in front (press again to put it back). Caught by a low-level hook, so Win+F works
     /// even though Windows wants it.
@@ -1582,9 +1582,9 @@ launcher_run = "Win+R"
 # The window switcher in place of Alt+Tab: a row of your open windows, each with a picture. Tab or the arrow keys
 # choose, Enter (or letting go of Alt after Tab) opens it. Leave empty to keep the Windows Alt+Tab.
 launcher_switch = "Alt+Tab"
-# Three fingers up on a precision touchpad open Mission Control (sideways they do nothing in Notch-Land, so
-# Windows' own swipe can have them). Windows' own three-finger gestures must be off for the up swipe (Settings >
-# Bluetooth & devices > Touchpad > Three-finger gestures > Nothing). Needs a restart of Notch-Land.
+# Three fingers up on a precision touchpad open Mission Control, sideways they go through the app switcher (one
+# swipe, one icon). Windows' own three-finger gestures must be off (Settings > Bluetooth & devices > Touchpad >
+# Three-finger gestures > Nothing), or Windows swipes as well. Needs a restart of Notch-Land.
 switch_swipe = true
 # Maximise the window in front (press again to put it back). Leave empty to turn it off.
 window_max = "Win+F"

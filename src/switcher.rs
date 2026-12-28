@@ -41,6 +41,34 @@ impl Win {
     }
 }
 
+/// p620: the windows that were in front, the last one first.
+static USED: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+/// This window came to the front, and with it the one it belongs to (a question belongs to its app's window; the window of some
+/// apps belongs to one that never shows: so both are kept, and both given back).
+pub fn came_front(h: isize) -> [isize; 2] {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER};
+    let root = unsafe { GetAncestor(HWND(h as *mut c_void), GA_ROOTOWNER) };
+    let both = [if root.is_invalid() { h } else { root.0 as isize }, h];
+    let mut all = USED.lock().unwrap_or_else(|p| p.into_inner());
+    both.iter().filter(|h| **h != 0).for_each(|h| used(&mut all, *h));
+    both
+}
+
+fn used(all: &mut Vec<isize>, h: isize) {
+    all.retain(|x| *x != h);
+    all.insert(0, h);
+    all.truncate(48);
+}
+
+/// p620: the windows in the order they were last used, as a Mac's switcher has them. (How they are stacked is not that: one that
+/// always stays on top would be the first of them, and minimized ones the last.) The ones not used yet come after, as they are
+/// stacked.
+pub fn by_use(all: &mut [Win]) {
+    let used = USED.lock().unwrap_or_else(|p| p.into_inner());
+    all.sort_by_key(|w| used.iter().position(|u| *u == w.hwnd).unwrap_or(usize::MAX));
+}
+
 /// The windows that would be in a taskbar, in the order they are stacked (the one in front first).
 pub fn list() -> Vec<Win> {
     list_with(false)
@@ -167,4 +195,24 @@ fn shrink(src: &[u8], w: usize, h: usize, k: usize) -> Option<ImageData> {
         }
     }
     lit.then(|| ImageData::from_pbgra(ow as u32, oh as u32, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_used_last_comes_first() {
+        let win = |hwnd| Win { hwnd, title: String::new(), exe: String::new(), minimized: false };
+        // (as they are stacked: 9 always stays on top, 4 is minimized)
+        let mut all: Vec<Win> = [9, 1, 2, 3, 4].map(win).into();
+        let mut order = Vec::new();
+        for h in [2, 4, 1, 4, 1] {
+            used(&mut order, h);
+        }
+        assert_eq!(order, [1, 4, 2]);
+        *USED.lock().unwrap() = order;
+        by_use(&mut all);
+        assert_eq!(all.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [1, 4, 2, 9, 3]);
+    }
 }

@@ -7,6 +7,11 @@
 //! A key that starts a combo is swallowed: nothing else sees it, not even its release or the repeats of
 //! a held key. When Win or Alt was held, a do-nothing key tap is added so the Start menu or an app's
 //! menu bar does not open when the key is let go.
+//!
+//! p620: the switcher's keys (Alt+Tab) must never slip through to Windows' own switcher: the hook's thread goes before all others,
+//! so a busy computer does not make it late (Windows passes the key on after a moment, and after a few such moments takes the hook
+//! away without a word); the same keys are also registered with Windows as a spare (`hotkeys`), which answers when the hook did not
+//! see them; and then the hook is put in again.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
@@ -14,7 +19,9 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -27,6 +34,10 @@ pub const WIN: u32 = 8;
 /// The id of the message that says a key combination was recorded (see `take_captured`).
 pub const CAPTURE_ID: i32 = 0x4E60;
 
+/// p620: the id of the message that says a key that held the switcher open was let go (which: the message's other number).
+pub const LET_GO_ID: i32 = 0x4E61;
+
+const M_RENEW: u32 = WM_APP + 3;
 const M_INSTALL: u32 = WM_APP + 1;
 const M_REMOVE: u32 = WM_APP + 2;
 /// A key that does nothing at all, used to keep Start / menu bars from opening.
@@ -40,6 +51,12 @@ struct Combo {
     id: i32,
 }
 
+impl Combo {
+    fn switches(&self) -> bool {
+        crate::hotkeys::switches(self.id)
+    }
+}
+
 static TABLE: Mutex<Vec<Combo>> = Mutex::new(Vec::new());
 static CAPTURED: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 static APP: AtomicIsize = AtomicIsize::new(0);
@@ -50,6 +67,8 @@ static DEADLINE: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU32 = AtomicU32::new(0);
 /// A combo used Win or Alt: the do-nothing tap is sent again when that key is let go.
 static MASK: AtomicBool = AtomicBool::new(false);
+/// p620: the modifiers that hold the switcher open, until one of them is let go.
+static HOLDS: AtomicU32 = AtomicU32::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -64,6 +83,16 @@ pub fn set_combos(app: HWND, list: Vec<(u32, u32, i32)>) {
         *t = list.into_iter().map(|(mods, vk, id)| Combo { mods, vk, id }).collect();
     }
     sync();
+}
+
+/// p620: the hook is taken out and put in again (it missed a key, or the computer was asleep or locked).
+pub fn renew() {
+    let tid = TID.load(Relaxed);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, M_RENEW, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Listen for the next key combination (for 12 seconds). The answer comes as a `Hotkey(CAPTURE_ID)` event.
@@ -137,10 +166,17 @@ fn thread_main(tx: Sender<u32>) {
         // make the message queue exist before anyone posts to it
         let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
         let _ = tx.send(GetCurrentThreadId());
+        // (p620: it only compares a few numbers and must never be late)
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let mut hook: Option<HHOOK> = None;
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             match msg.message {
-                M_INSTALL => {
+                M_INSTALL | M_RENEW => {
+                    if msg.message == M_RENEW {
+                        // (only a hook that is wanted)
+                        let Some(old) = hook.take() else { continue };
+                        let _ = UnhookWindowsHookEx(old);
+                    }
                     if hook.is_none() {
                         HELD.store(0, Relaxed);
                         hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0).ok();
@@ -160,15 +196,19 @@ fn thread_main(tx: Sender<u32>) {
 unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == 0 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        // keys sent by programs (including our own do-nothing tap) pass untouched
-        if k.flags.0 & 0x10 == 0 {
-            let vk = k.vkCode;
+        // keys sent by programs (including our own do-nothing tap) pass untouched (p620: but for the switcher's: a mouse button or
+        // a remote desktop that sends Alt+Tab means the switcher too)
+        let sent = k.flags.0 & 0x10 != 0;
+        let vk = k.vkCode;
+        if !sent || is_switch(vk) {
+            // (Windows says whether Alt is down with the key itself)
+            let alt = k.flags.0 & 0x20 != 0;
             match wp.0 as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     if is_modifier(vk) {
                         // a new chord starts: a key left over from the last one must not count as a repeat
                         HELD.store(0, Relaxed);
-                    } else if on_down(vk) {
+                    } else if on_down(vk, alt, sent) {
                         return LRESULT(1);
                     }
                 }
@@ -176,6 +216,12 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     // Win or Alt let go after a combo: the tap goes in first, so no Start menu or menu bar opens
                     if matches!(vk, 0x5B | 0x5C | 0x12 | 0xA4 | 0xA5) && MASK.swap(false, Relaxed) {
                         tap();
+                    }
+                    // p620: the switcher hears at once that its keys were let go
+                    let bit = modifier_bit(vk);
+                    if HOLDS.load(Relaxed) & bit != 0 {
+                        HOLDS.store(0, Relaxed);
+                        post(LET_GO_ID, bit);
                     }
                     if vk != 0 && vk == HELD.load(Relaxed) {
                         HELD.store(0, Relaxed);
@@ -190,33 +236,38 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
 }
 
 /// A key (not a modifier) went down. True when it belongs to us and must not go any further.
-fn on_down(vk: u32) -> bool {
+fn on_down(vk: u32, alt: bool, sent: bool) -> bool {
     // the repeats of a key that started a combo
     if vk == HELD.load(Relaxed) {
         return true;
     }
-    let mods = held_mods();
-    if CAPTURING.load(Relaxed) {
+    let mods = held_mods() | if alt { ALT } else { 0 };
+    if CAPTURING.load(Relaxed) && !sent {
         if now_ms() > DEADLINE.load(Relaxed) {
             CAPTURING.store(false, Relaxed);
         } else if let Ok(mut c) = CAPTURED.try_lock() {
             *c = Some((mods, vk));
             CAPTURING.store(false, Relaxed);
             swallow(vk, mods);
-            post(CAPTURE_ID);
+            post(CAPTURE_ID, 0);
             return true;
         } else {
             return false;
         }
     }
-    let id = match TABLE.try_lock() {
-        Ok(t) => t.iter().find(|c| c.vk == vk && c.mods == mods).map(|c| c.id),
-        Err(_) => None,
+    // (p620: held for a moment by the notch while the combos change: waited for, or the key went on to Windows)
+    let id = {
+        let t = TABLE.lock().unwrap_or_else(|p| p.into_inner());
+        t.iter().find(|c| c.vk == vk && c.mods == mods && (!sent || c.switches())).map(|c| c.id)
     };
     match id {
         Some(id) => {
             swallow(vk, mods);
-            post(id);
+            // (sent by a program: nobody holds a key down)
+            if crate::hotkeys::switches(id) && !sent {
+                HOLDS.store(mods & !SHIFT, Relaxed);
+            }
+            post(id, 0);
             true
         }
         None => false,
@@ -232,8 +283,14 @@ fn swallow(vk: u32, mods: u32) {
     }
 }
 
-/// A key press that does nothing, so Windows sees that something else happened while Win (or Alt) was down.
-fn tap() {
+/// Whether this is the switcher's key (Tab), with whatever is held.
+fn is_switch(vk: u32) -> bool {
+    TABLE.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|c| c.vk == vk && c.switches())
+}
+
+/// A key press that does nothing, so Windows sees that something else happened while Win (or Alt) was down. (p620: also: a
+/// program that just sent a key may bring a window to the front.)
+pub fn tap() {
     let keys = [tap_input(false), tap_input(true)];
     unsafe {
         SendInput(&keys, std::mem::size_of::<INPUT>() as i32);
@@ -255,17 +312,33 @@ fn tap_input(up: bool) -> INPUT {
     }
 }
 
-fn post(id: i32) {
+fn post(id: i32, more: u32) {
     let app = APP.load(Relaxed);
     if app != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(app as *mut core::ffi::c_void)), WM_HOTKEY, WPARAM(id as usize), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(app as *mut core::ffi::c_void)),
+                WM_HOTKEY,
+                WPARAM(id as usize),
+                LPARAM(more as isize),
+            );
         }
     }
 }
 
 fn is_modifier(vk: u32) -> bool {
-    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+    modifier_bit(vk) != 0
+}
+
+/// Which modifier this key is (0: none).
+fn modifier_bit(vk: u32) -> u32 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => SHIFT,
+        0x11 | 0xA2 | 0xA3 => CTRL,
+        0x12 | 0xA4 | 0xA5 => ALT,
+        0x5B | 0x5C => WIN,
+        _ => 0,
+    }
 }
 
 fn held_mods() -> u32 {

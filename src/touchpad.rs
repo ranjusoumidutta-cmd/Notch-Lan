@@ -2,7 +2,8 @@
 //!
 //! Windows only sends these reports to a window that asked for them (usage page 0x0D, usage 0x05) and the
 //! reports have no gesture in them, just the fingers' places. So: the fingers are counted and averaged, and
-//! a sideways move of three of them is turned into steps of the window switcher, lifting them chooses.
+//! a sideways move of three of them is turned into steps of the app switcher (p620: a quick swipe is one step, however long it
+//! is; fingers that stay on the pad and move on take one after the other), lifting them chooses.
 //! Windows' own three-finger gestures must be off (Settings > Bluetooth & devices > Touchpad > Three-finger
 //! gestures > Nothing), or Windows swipes as well. Nothing is blocked or recorded.
 //!
@@ -82,6 +83,11 @@ const USAGE_SCAN: u16 = 0x56;
 const FINGERS: u32 = 3;
 /// How far (share of the pad's width) the fingers must go for one step, and to decide the direction.
 const STEP: f32 = 0.07;
+/// p620: how far the first step takes (a short flick counts too), how long after three fingers came down all of their movement is
+/// one swipe, and so one step (seconds), and until when a swipe of one step is a quick one, that another may follow.
+const FIRST: f32 = 0.045;
+const ONE_SWIPE: f32 = 0.28;
+const QUICK_SWIPE: f32 = 0.60;
 const DECIDE: f32 = 0.03;
 /// p617: how far back (seconds) the speed of the fingers is measured as they are lifted.
 const SPEED_OVER: f32 = 0.07;
@@ -96,12 +102,18 @@ pub struct Out {
     pub hid: bool,
     /// Steps of the switcher to take (negative: back).
     pub steps: i32,
-    /// The fingers were lifted after the switcher was moved: choose.
-    pub end: bool,
+    /// p620: three fingers came down on the pad.
+    pub touch: bool,
+    /// The three fingers were lifted, and not after going up or down: whether that was a quick swipe (or a mere touch).
+    pub end: Option<bool>,
     /// p617: three fingers go up (or down: less than 0) the pad: how far since it was clear that they do (share of its height).
     pub climb: Option<f32>,
     /// They were lifted: how far they had gone, and how fast they were going (pad heights a second, up is more than 0).
     pub let_go: Option<(f32, f32)>,
+}
+
+impl Out {
+    const NONE: Self = Self { hid: false, steps: 0, touch: false, end: None, climb: None, let_go: None };
 }
 
 struct Dev {
@@ -128,6 +140,9 @@ struct Pad {
     tall: f32,
     last_x: f32,
     moved: bool,
+    /// p620: when they came down (seconds, by the pad's clock), and how many steps they have taken since.
+    began: f32,
+    taken: i32,
     /// p617: where the fingers were lately (seconds, how far up the pad). p618: from their first touch on.
     path: Vec<(f32, f32)>,
     /// p618: so many moments in a row there were not three of them.
@@ -203,6 +218,8 @@ impl Pad {
         tall: 1.0,
         last_x: 0.0,
         moved: false,
+        began: 0.0,
+        taken: 0,
         path: Vec::new(),
         few: 0,
         frame: Frame::NEW,
@@ -331,7 +348,9 @@ impl Pad {
             self.few = self.few.saturating_add(1);
             if self.active && (fingers == 0 || self.few > 1) {
                 self.active = false;
-                out.end |= self.moved;
+                if self.mode != 2 {
+                    out.end = Some(!self.moved || (self.taken <= 1 && now - self.began < QUICK_SWIPE));
+                }
                 if self.mode == 2 {
                     out.let_go = Some(self.speed(now));
                 } else if let (0, Some(&(_, y0)), Some(&(_, y1))) = (self.mode, self.path.first(), self.path.last()) {
@@ -354,6 +373,8 @@ impl Pad {
             self.tall = ys;
             self.last_x = x;
             self.moved = false;
+            (self.began, self.taken) = (now, 0);
+            out.touch = true;
             self.path.clear();
             self.path.push((now, -y / ys));
             return;
@@ -385,19 +406,29 @@ impl Pad {
                 return;
             }
         }
+        // p620: what is left of the swipe that took the first step
+        if self.moved && now - self.began < ONE_SWIPE {
+            self.last_x = x;
+            return;
+        }
         let th = xs * STEP;
         let mut d = x - self.last_x;
-        while d >= th {
-            out.steps += 1;
-            self.last_x += th;
-            d -= th;
-            self.moved = true;
+        if !self.moved {
+            // (however far the first swipe goes between two looks at it)
+            if d.abs() >= xs * FIRST {
+                out.steps += if d > 0.0 { 1 } else { -1 };
+                self.last_x = x;
+                self.moved = true;
+                self.taken = 1;
+            }
+            return;
         }
-        while d <= -th {
-            out.steps -= 1;
-            self.last_x -= th;
-            d += th;
-            self.moved = true;
+        while d.abs() >= th {
+            let way = d.signum();
+            out.steps += way as i32;
+            self.last_x += way * th;
+            d -= way * th;
+            self.taken += 1;
         }
     }
 }
@@ -418,7 +449,7 @@ impl Pad {
 
 /// Look at a WM_INPUT message (`lp` is its LPARAM). Touchpad reports are used up here (`hid` is set).
 pub fn feed(lp: isize) -> Out {
-    let mut out = Out { hid: false, steps: 0, end: false, climb: None, let_go: None };
+    let mut out = Out::NONE;
     let mut hdr = RawHdr { kind: 0, size: 0, device: 0, wparam: 0 };
     let mut hs = size_of::<RawHdr>() as u32;
     let n = unsafe {
@@ -483,17 +514,17 @@ mod tests {
         let mut p = Pad::NEW;
         let mut seen = Vec::new();
         for &(t, x, y) in path {
-            let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
+            let mut o = Out::NONE;
             p.update(3, x * 1000.0, y * 600.0, 1000.0, 600.0, t, &mut o);
             seen.extend(o.climb);
         }
-        let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
+        let mut o = Out::NONE;
         p.update(2, 0.0, 0.0, 1000.0, 600.0, lift - 0.001, &mut o);
         assert!(o.let_go.is_none(), "one moment alone is not the end");
         p.update(2, 0.0, 0.0, 1000.0, 600.0, lift, &mut o);
         let end = o.let_go;
         // (said once, however many more fingers go)
-        let mut o = Out { hid: true, steps: 0, end: false, climb: None, let_go: None };
+        let mut o = Out::NONE;
         p.update(0, 0.0, 0.0, 1000.0, 600.0, lift + 0.01, &mut o);
         assert!(o.let_go.is_none());
         (seen, end)
@@ -532,6 +563,54 @@ mod tests {
             .map(|i| (i as f32 * 0.008, 0.5 + (i as f32 * 0.02).min(0.04), 0.8 - i as f32 * i as f32 * 0.003))
             .collect();
         assert!(swipe(&slant, 0.08).1.unwrap().1 > 1.0);
+    }
+
+    /// p620: three fingers sideways: the steps they take, and whether it was a quick swipe.
+    fn sideways(path: &[(f32, f32)]) -> (Vec<(f32, i32)>, Option<bool>) {
+        let mut p = Pad::NEW;
+        let (mut steps, mut end) = (Vec::new(), None);
+        for &(t, x) in path {
+            let mut o = Out::NONE;
+            p.update(3, x * 1000.0, 300.0, 1000.0, 600.0, t, &mut o);
+            assert!(o.climb.is_none() && o.let_go.is_none());
+            if o.steps != 0 {
+                steps.push((t, o.steps));
+            }
+        }
+        let t = path.last().unwrap().0;
+        for _ in 0..3 {
+            let mut o = Out::NONE;
+            p.update(0, 0.0, 0.0, 1000.0, 600.0, t + 0.008, &mut o);
+            assert!(end.is_none() || o.end.is_none(), "said once");
+            end = end.or(o.end);
+        }
+        (steps, end)
+    }
+
+    #[test]
+    fn a_swipe_is_one_step_and_a_slide_goes_on() {
+        // a quick swipe over half the pad, right and left: one step that way, however far it goes
+        let swipe = |to: f32| -> Vec<(f32, f32)> {
+            (0..=18).map(|i| (5.0 + i as f32 * 0.008, 0.5 + to * i as f32 / 18.0)).collect()
+        };
+        for to in [0.45, 0.06, -0.06, -0.45] {
+            let (steps, end) = sideways(&swipe(to));
+            assert_eq!(steps.iter().map(|s| s.1).collect::<Vec<_>>(), [if to > 0.0 { 1 } else { -1 }], "{to}");
+            assert_eq!(end, Some(true));
+        }
+        // fingers that slide on, to the right and back: step by step, and not a quick one
+        let slide: Vec<_> = (0..=100)
+            .map(|i| {
+                (2.0 + i as f32 * 0.01, 0.2 + 0.5 * if i < 60 { i as f32 / 60.0 } else { (120 - i) as f32 / 60.0 })
+            })
+            .collect();
+        let (steps, end) = sideways(&slide);
+        let there = steps.iter().filter(|s| s.1 == 1).count();
+        let back = steps.iter().filter(|s| s.1 == -1).count();
+        assert!((3..=6).contains(&there) && (3..=5).contains(&back), "{steps:?}");
+        assert!(steps.iter().all(|s| s.1.abs() == 1) && end == Some(false));
+        // a mere touch: no step
+        assert_eq!(sideways(&[(0.0, 0.5), (0.05, 0.505), (0.1, 0.502)]), (vec![], Some(true)));
     }
 
     /// p618: how the reports of a pad become moments: lifted fingers are still counted in the last report.

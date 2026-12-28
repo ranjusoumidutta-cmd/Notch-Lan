@@ -873,6 +873,8 @@ pub struct App {
     mission: Option<crate::mission::Mission>,
     /// p618: what the three-finger swipe that is under way is for.
     swipe_for: Swipe,
+    /// p620: when the switcher's keys were last pressed.
+    switched: Option<Instant>,
     snip: Option<crate::snip::Snip>,
     desk: Option<crate::desk::Desk>,
     /// The radial menu's option hid the Windows taskbar.
@@ -1043,6 +1045,7 @@ impl App {
             clipbar: None,
             mission: None,
             swipe_for: Swipe::Open,
+            switched: None,
             snip: None,
             desk: None,
             radial_hid: false,
@@ -1145,6 +1148,19 @@ impl App {
             if !fg.is_invalid() {
                 self.hooks.push(fg);
             }
+            // p620: Windows' own switcher opening (see WM_APP_FOREGROUND)
+            let sw = SetWinEventHook(
+                EVENT_SYSTEM_SWITCHSTART,
+                EVENT_SYSTEM_SWITCHSTART,
+                None,
+                Some(win_event_cb),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if !sw.is_invalid() {
+                self.hooks.push(sw);
+            }
             // Keyboard raw input in the background: lock-key toggles and the
             // release of the dictation hotkey. Nothing is blocked or recorded.
             let rid =
@@ -1152,7 +1168,7 @@ impl App {
             if let Err(e) = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32) {
                 log!("raw input unavailable: {e}");
             }
-            // the touchpad's reports, for three fingers up (Mission Control)
+            // the touchpad's reports, for three fingers up (Mission Control) and sideways (the app switcher)
             if self.cfg.hotkeys.switch_swipe && !crate::touchpad::register(self.hwnd.0 as isize) {
                 log!("touchpad swipe unavailable");
             }
@@ -1248,6 +1264,7 @@ impl App {
             // WM_WTSSESSION_CHANGE: wParam 8 = WTS_SESSION_UNLOCK
             0x02B1 => {
                 if wp.0 == 8 {
+                    crate::lowkeys::renew();
                     crate::modules::osd::resumed();
                     self.broadcast(SystemEvent::Command { verb: "unlocked".into(), args: vec![] });
                 }
@@ -1337,6 +1354,25 @@ impl App {
                     self.push_peek(p.duration_ms(3500).key("glass-shot"));
                     return Some(LRESULT(0));
                 }
+                // p620: a key that held the switcher open was let go
+                if id == crate::lowkeys::LET_GO_ID {
+                    if let Some(s) = self.appswitch.as_mut() {
+                        s.let_go(lp.0 as u32);
+                    }
+                    return Some(LRESULT(0));
+                }
+                // p620: the switcher's keys, from Windows (and not both that and the hook for one press of them)
+                if let Some(back) = hotkeys::from_spare(id) {
+                    if self.switched.is_none_or(|t| t.elapsed() > Duration::from_millis(120)) {
+                        self.switched = Some(Instant::now());
+                        let above = self.spare_keys();
+                        self.launcher_switch(back, above);
+                    }
+                    return Some(LRESULT(0));
+                }
+                if hotkeys::switches(id) {
+                    self.switched = Some(Instant::now());
+                }
                 if let Some(h) = self.hotkeys.iter().find(|h| h.id == id) {
                     let a = h.action;
                     self.on_hotkey(a);
@@ -1353,6 +1389,20 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_APP_FOREGROUND => {
+                match wp.0 as u32 {
+                    // p620: Windows' own switcher opened although this app has its keys: the hook did not get them
+                    EVENT_SYSTEM_SWITCHSTART => {
+                        if self.cfg.hotkeys.custom_switch {
+                            crate::lowkeys::renew();
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    // (the switcher has the apps in the order they were used)
+                    EVENT_SYSTEM_FOREGROUND => {
+                        crate::switcher::came_front(unsafe { GetForegroundWindow() }.0 as isize);
+                    }
+                    _ => {}
+                }
                 self.on_foreground_changed();
                 Some(LRESULT(0))
             }
@@ -1367,6 +1417,8 @@ impl App {
             WM_POWERBROADCAST => {
                 // (waking from sleep: WMI's brightness events have to be asked for again)
                 if matches!(wp.0, 0x6 | 0x7 | 0x12) {
+                    // (p620: and Windows may have dropped the keyboard hook meanwhile)
+                    crate::lowkeys::renew();
                     crate::modules::osd::resumed();
                     crate::glasscap::display_changed();
                 }
@@ -1479,17 +1531,24 @@ impl App {
 
     fn on_raw_input(&mut self, lp: LPARAM) {
         if self.cfg.hotkeys.switch_swipe {
-            // a touchpad report: three fingers up open Mission Control, down close it, and it follows them on the way
+            // a touchpad report: three fingers up open Mission Control, down close it, and it follows them on the way;
+            // sideways they go through the app switcher
             let o = crate::touchpad::feed(lp.0);
             if o.hid {
                 if let Some(up) = o.climb {
-                    self.mission_swipe(up, None);
+                    if let Some(s) = self.appswitch.as_mut().filter(|s| s.by_fingers()) {
+                        // p620: up or down with the app switcher open puts that away, and does nothing else
+                        s.put_away();
+                        self.swipe_for = Swipe::Done;
+                    } else {
+                        self.mission_swipe(up, None);
+                    }
                 }
                 if let Some((up, v)) = o.let_go {
                     self.mission_swipe(up, Some(v));
                 }
-                // p569: three fingers sideways no longer drive the app's window switcher (as asked)
-                let _ = (o.steps, o.end);
+                // p620: sideways they drive the app switcher (as asked; from p569 on they did not)
+                self.switch_fingers(&o);
                 return;
             }
         }
@@ -2610,8 +2669,8 @@ impl App {
             Action::LauncherAi => self.launcher_ai_toggle(),
             Action::LauncherVoice => self.launcher_voice_toggle(),
             Action::LauncherRun => self.launcher_run_toggle(),
-            Action::LauncherSwitch => self.launcher_switch(false),
-            Action::LauncherSwitchBack => self.launcher_switch(true),
+            Action::LauncherSwitch => self.launcher_switch(false, false),
+            Action::LauncherSwitchBack => self.launcher_switch(true, false),
             Action::Radial => self.radial_toggle(),
             Action::WindowMax => hotkeys::maximize_active(),
             Action::WindowClose => hotkeys::close_active(),
@@ -4683,8 +4742,7 @@ impl App {
                 // while the launcher is open the notch ends under the search bar: the results and the buttons float
                 let floating = self.mode == Mode::Expanded
                     && self.page == modules::alcove_launcher::ID
-                    && crate::ui::look_alcove()
-                    && modules::alcove_launcher::floating();
+                    && crate::ui::look_alcove();
                 let fill = if floating {
                     Rect::new(body.x, body.y, body.w, (crate::alcove::TOP + 46.0 + 6.0).min(body.h))
                 } else {
@@ -5153,10 +5211,7 @@ impl App {
     /// The Alcove look with `[launcher] alcove` on: a launcher hotkey opens the launcher inside the notch (the
     /// same hotkey again puts it away). False when Tuna's launcher should answer instead.
     fn alcove_launch(&mut self, what: &str) -> bool {
-        if !crate::ui::look_alcove()
-            || (self.cfg.launcher.mac27 && !what.starts_with("switch"))
-            || !(self.cfg.launcher.alcove || what.starts_with("switch"))
-        {
+        if !crate::ui::look_alcove() || self.cfg.launcher.mac27 || !self.cfg.launcher.alcove {
             return false;
         }
         let Some(i) = self.module_index(modules::alcove_launcher::ID) else {
@@ -5285,23 +5340,56 @@ impl App {
         }
     }
 
-    /// The switcher hotkey (Alt+Tab): the launcher as a row of the open windows; pressed again it steps on.
-    fn launcher_switch(&mut self, back: bool) {
-        if self.alcove_launch(if back { "switch-back" } else { "switch" }) {
-            return;
-        }
-        // (the macOS 26 switcher: its own row of app icons on liquid glass)
-        if self.cfg.launcher.switch26 {
-            if self.appswitch.is_none() {
-                match crate::appswitch::AppSwitch::new(&self.gfx, self.host.compositor.clone()) {
-                    Ok(s) => self.appswitch = Some(s),
-                    Err(e) => log!("app switcher failed to start: {e}"),
-                }
+    /// The app switcher of the macOS 26 look (made the first time it is needed).
+    fn switch_ready(&mut self) -> bool {
+        if self.appswitch.is_none() {
+            match crate::appswitch::AppSwitch::new(&self.gfx, self.host.compositor.clone()) {
+                Ok(s) => self.appswitch = Some(s),
+                Err(e) => log!("app switcher failed to start: {e}"),
             }
+        }
+        self.appswitch.is_some()
+    }
+
+    /// p620: the switcher's keys came from Windows and not from the hook, which did not see them. Is a window in front that runs as
+    /// administrator (then it never does)? Else the hook is put in again.
+    fn spare_keys(&mut self) -> bool {
+        let above = crate::sys::front_above_us();
+        if !above {
+            log!("switcher keys: the keyboard hook missed them; it is put in again");
+            crate::lowkeys::renew();
+        }
+        above
+    }
+
+    /// p620: three fingers sideways on the touchpad (see `touchpad`): the app switcher follows them.
+    fn switch_fingers(&mut self, o: &crate::touchpad::Out) {
+        if let Some(s) = self.appswitch.as_mut().filter(|s| s.by_fingers()) {
+            if o.touch {
+                s.wait_for_fingers();
+            }
+        }
+        let wanted = self.cfg.hotkeys.custom_switch && self.cfg.launcher.switch26;
+        let busy = self.mission.as_ref().is_some_and(|m| m.busy());
+        if o.steps != 0 && wanted && !busy && self.switch_ready() {
+            if let Some(s) = self.appswitch.as_mut() {
+                s.swipe(&self.gfx, self.cfg.appearance.scale, o.steps);
+            }
+        }
+        if let (Some(quick), Some(s)) = (o.end, self.appswitch.as_mut()) {
+            s.lifted(quick);
+        }
+    }
+
+    /// The switcher hotkey (Alt+Tab): a row of the open apps; pressed again it steps on. (p620: the same in every look: the notch's
+    /// own row of the Alcove look is gone, as asked.) `above`: see `spare_keys`.
+    fn launcher_switch(&mut self, back: bool, above: bool) {
+        // (the macOS 26 switcher: its own row of app icons on liquid glass)
+        if self.cfg.launcher.switch26 && self.switch_ready() {
             if let Some(s) = self.appswitch.as_mut() {
                 // (the keys that hold it open: letting go of them opens the chosen app)
                 let hold = crate::hotkeys::parse(&self.cfg.hotkeys.launcher_switch).map_or(0, |(m, _)| m.0 & 0xF);
-                s.step(&self.gfx, self.cfg.appearance.scale, back, hold);
+                s.step(&self.gfx, self.cfg.appearance.scale, back, hold, above);
                 return;
             }
         }

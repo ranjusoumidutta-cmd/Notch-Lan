@@ -176,10 +176,40 @@ const RADIAL_ID: i32 = COMBO_BASE + 84;
 const RUN_ID: i32 = COMBO_BASE + 85;
 const SWITCH_ID: i32 = COMBO_BASE + 86;
 const SWITCH_BACK_ID: i32 = COMBO_BASE + 87;
+/// p620: the switcher's two, registered with Windows as well, for when the hook does not see the keys (see `lowkeys`): while a
+/// window that runs as administrator is in front, or when Windows took the hook away.
+const SPARE_ID: i32 = 0x4EE0;
 const MISSION_ID: i32 = COMBO_BASE + 88;
 const SNIP_ID: i32 = COMBO_BASE + 89;
 const VISUAL_ID: i32 = COMBO_BASE + 91;
 const VOICE_ID: i32 = COMBO_BASE + 90;
+
+/// Whether this message id is the switcher's (either way round).
+pub fn switches(id: i32) -> bool {
+    id == SWITCH_ID || id == SWITCH_BACK_ID
+}
+
+/// p620: the switcher's keys came from Windows and not from the hook: whether they go back.
+pub fn from_spare(id: i32) -> Option<bool> {
+    match id - SPARE_ID {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// p620: registers the switcher's keys with Windows, as the spare of the hook. (Windows may say no: then there is the hook alone.)
+fn register_spare(hwnd: HWND, table: &[(u32, u32, i32)]) {
+    for (n, id) in [(0, SWITCH_ID), (1, SWITCH_BACK_ID)] {
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), SPARE_ID + n);
+            let Some(&(mods, vk, _)) = table.iter().find(|t| t.2 == id) else { continue };
+            if let Err(e) = RegisterHotKey(Some(hwnd), SPARE_ID + n, HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0), vk) {
+                crate::log!("switcher keys: no spare ({e}); the keyboard hook answers alone");
+            }
+        }
+    }
+}
 
 /// Is this a key combination a combo may use? It needs Ctrl, Alt, Shift or Win (or be an F key), so a
 /// combo can't take over a plain letter.
@@ -278,6 +308,7 @@ pub fn register_combos(hwnd: HWND, items: &[String], own: [&str; 7]) -> (Vec<Reg
         table.push((mods.0 & 0xF, vk, id));
         ok.push(Registered { id, action: Action::Combo(i) });
     }
+    register_spare(hwnd, &table);
     crate::lowkeys::set_combos(hwnd, table);
     (ok, errors)
 }
@@ -361,6 +392,18 @@ mod tests {
         assert_eq!(parse("Alt+F12").unwrap().1, VK_F12.0 as u32);
         assert!(parse("Ctrl+Nope").is_none());
         assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn the_spare_answers_for_the_same_keys() {
+        assert_eq!(from_spare(SPARE_ID), Some(false));
+        assert_eq!(from_spare(SPARE_ID + 1), Some(true));
+        // (no other message is taken for it)
+        assert!((BASE_ID..=VISUAL_ID).all(|i| from_spare(i).is_none()));
+        assert!([crate::lowkeys::CAPTURE_ID, crate::lowkeys::LET_GO_ID].iter().all(|i| from_spare(*i).is_none()));
+        // (nor is what the hook says itself one of the user's combos)
+        assert!(crate::lowkeys::LET_GO_ID >= COMBO_BASE + MAX_COMBOS as i32);
+        assert!(switches(SWITCH_ID) && switches(SWITCH_BACK_ID) && !switches(MISSION_ID));
     }
 
     #[test]

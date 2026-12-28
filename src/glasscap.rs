@@ -191,7 +191,7 @@ struct Gpu {
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 9], [u32; 6])>>,
+    told: Cell<Option<([f32; 10], [u32; 6])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -415,8 +415,8 @@ pub fn behind_luma() -> Option<f32> {
 /// words turn dark, over something dark the other way round.
 struct Ink {
     hwnd: isize,
-    /// p616: one button of the Control Center or one widget of the menu bar (which piece of glass), with a colour of its own for
-    /// its words; `None`: the window's.
+    /// One button of the Control Center or one widget of the menu bar (which piece of glass): how bright it is behind that one
+    /// (p620: all of them together choose the look, see `together`); `None`: the window, with the look of its words.
     piece: Option<usize>,
     /// Where that button is in its window (pixels: left, top, width, height).
     at: [f32; 4],
@@ -575,9 +575,7 @@ impl Ink {
         }
         // (new glass takes its look at once, and its window is told so)
         if self.luma < 0.0 || !self.shown {
-            // (p616: a button always: until now it went by the window, which may be the other way round)
-            let tell = was != light || self.piece.is_some();
-            (self.from, self.since) = (f32::from(u8::from(light)), tell.then(Instant::now));
+            (self.from, self.since) = (f32::from(u8::from(light)), (was != light).then(Instant::now));
         }
         self.luma = luma;
         self.stale = false;
@@ -593,26 +591,31 @@ pub fn ink(hwnd: isize) -> f32 {
     INKS.lock().map(|g| g.iter().find(|i| i.hwnd == hwnd && i.piece.is_none()).map_or(0.0, Ink::now)).unwrap_or(0.0)
 }
 
-/// p616: the same for the one button or widget of the Control Center's window with (`x`, `y`) in it (pixels in the window): each
-/// goes by what is behind itself, as Apple's do. With the Control Center half over a light page and half over something dark, all
-/// of it went by its biggest button, and the words on the others could not be read.
-pub fn ink_at(x: f32, y: f32) -> f32 {
-    let hwnd = WORDS_IN.load(std::sync::atomic::Ordering::Relaxed);
-    if !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
-        return 0.0;
-    }
-    let one = INKS.lock().ok().and_then(|g| Some(nearest_ink(&g, hwnd, x, y)?.now()));
-    one.unwrap_or_else(|| ink(hwnd))
+/// p620: one look for all the buttons of the Control Center together: how bright it is behind them all, a big one counting for more
+/// than a small one. (From p616 on each went by what was behind itself: with a light page behind one half and something dark behind
+/// the other, dark words stood next to white ones. Apple: small things turn from light to dark, big ones and groups do not turn in
+/// parts; where that leaves a spot too bright or too dark for the words, the glass's range moves there, see `glassfx::shift_look`.)
+fn together(all: &[Ink], hwnd: isize) -> Option<f32> {
+    let mine = all.iter().filter(|i| i.hwnd == hwnd && i.piece.is_some() && i.shown && i.luma >= 0.0);
+    let (sum, area) = mine.fold((0.0, 0.0), |(s, a), i| {
+        let k = (i.at[2] * i.at[3]).max(1.0);
+        (s + i.luma * k, a + k)
+    });
+    (area > 0.0).then(|| sum / area)
 }
 
-/// The button that (`x`, `y`) is in (two lie over each other only while a menu grows out of one: then the one whose middle is
-/// nearest).
-fn nearest_ink(all: &[Ink], hwnd: isize, x: f32, y: f32) -> Option<&Ink> {
-    let off = |i: &Ink| (i.at[0] + i.at[2] * 0.5 - x).abs() + (i.at[1] + i.at[3] * 0.5 - y).abs();
-    all.iter()
-        .filter(|i| i.hwnd == hwnd && i.piece.is_some() && i.shown)
-        .filter(|i| x >= i.at[0] && x <= i.at[0] + i.at[2] && y >= i.at[1] && y <= i.at[1] + i.at[3])
-        .min_by(|a, b| off(a).total_cmp(&off(b)))
+/// How dark the words of the Control Center's window are now (see `ink`).
+pub fn words_ink() -> f32 {
+    ink(WORDS_IN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How dark the words on this piece are when its range moves for them; below 0: it stays as it is.
+fn words_range(p: &Piece, pk: (usize, usize)) -> f32 {
+    if has_words_of_its_own(p, pk) {
+        ink(p.hwnd)
+    } else {
+        -1.0
+    }
 }
 
 /// The windows whose words are on their way from one look to the other draw again with the glass, until they are there.
@@ -1879,6 +1882,29 @@ fn read_words(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>, due: &[(usize,
     g.1.sort_by_key(|w| !w.stale);
 }
 
+/// So bright is it behind each of those (p620: a window with buttons goes by all of them together, also when only one of them
+/// was looked at).
+fn inks_seen(all: &mut [Ink], looked: &[InkOf], lumas: &[f32]) {
+    for ((hwnd, piece, ..), l) in looked.iter().zip(lumas).filter(|(o, _)| o.1.is_some()) {
+        if let Some(i) = all.iter_mut().find(|i| (i.hwnd, i.piece) == (*hwnd, *piece)) {
+            (i.luma, i.stale, i.shown) = (*l, false, true);
+        }
+    }
+    let mut told: Vec<isize> = Vec::new();
+    for ((hwnd, ..), l) in looked.iter().zip(lumas) {
+        if told.contains(hwnd) {
+            continue;
+        }
+        told.push(*hwnd);
+        // (the window itself is always the first of its own in `looked`)
+        let l = together(all, *hwnd).unwrap_or(*l);
+        if let Some(i) = all.iter_mut().find(|i| i.hwnd == *hwnd && i.piece.is_none()) {
+            i.see(l);
+            i.shown = true;
+        }
+    }
+}
+
 /// Reads how bright it is behind each of those windows.
 fn read_inks(strip: &ID2D1Bitmap1, looked: &[InkOf]) {
     let Some(cpu) = INK_PIC.with(|p| p.borrow().as_ref().map(|x| x.2.clone())) else { return };
@@ -1902,12 +1928,7 @@ fn read_inks(strip: &ID2D1Bitmap1, looked: &[InkOf]) {
         let _ = cpu.Unmap();
     }
     if let Ok(mut g) = INKS.lock() {
-        for ((hwnd, piece, ..), l) in looked.iter().zip(lumas) {
-            if let Some(i) = g.iter_mut().find(|i| (i.hwnd, i.piece) == (*hwnd, *piece)) {
-                i.see(l);
-                i.shown = true;
-            }
-        }
+        inks_seen(&mut g, looked, &lumas);
     }
 }
 
@@ -2760,7 +2781,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 9], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 10], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -2885,7 +2906,7 @@ struct Geo {
     d: f32,
     crop: usize,
     /// (the last one: how much more its middle blurs, for text behind it)
-    nums: [f32; 9],
+    nums: [f32; 10],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -3082,6 +3103,7 @@ fn draw_in(
                     t_k,
                     m.rainbow,
                     words_blur(p, *pk),
+                    words_range(p, *pk),
                 ],
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
@@ -3277,7 +3299,7 @@ fn draw_in(
             let single = geo.len() == 1;
             let job = |g: &Geo| {
                 let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more] = g.nums;
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink] = g.nums;
                 let want = m_frost > 0.5;
                 // p615: text behind it: its middle blurs a little more
                 let mid = if m_more > 1.001 { m.middle(dc) } else { None };
@@ -3292,7 +3314,7 @@ fn draw_in(
                     let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
                     // (the blur a fading piece ends with at its foot)
                     let _ = set_f32(&gpu.blur_light, 0, foot_blur(m_blur * blur_k(), g.strong));
-                    let look = look_bytes(m_sat, m_hue, m_k);
+                    let mut look = look_bytes(m_sat, m_hue, m_k);
                     if mid.is_some() {
                         let _ = set_f32(&gpu.mid.blur, 0, m_blur * m_more * blur_k());
                         let _ = gpu.mid.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
@@ -3300,6 +3322,10 @@ fn draw_in(
                     let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
                     if let Some((fx, _)) = one {
                         // p560: the one-pass shader works out the colour itself; the same three bends, or the one
+                        // (p620: and moves its range where the words on it could not be read)
+                        if m_ink >= 0.0 {
+                            crate::glassfx::shift_look(&mut look, m_ink);
+                        }
                         crate::glassfx::set_look_on(fx, &look);
                         let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
                         crate::glassfx::set_scales_on(fx, reach, lite, want || mid.is_some());
@@ -5207,32 +5233,38 @@ mod tests {
         }
     }
 
-    /// p616: each button of the Control Center has its own words' colour: the one the point is in, never another window's.
+    /// p620: the buttons of the Control Center choose one look together, and it holds still near the line between the two.
     #[test]
-    fn a_button_goes_by_what_is_behind_itself() {
-        let ink = |hwnd, piece, at, light| Ink {
+    fn a_group_of_buttons_has_one_look() {
+        let ink = |hwnd, piece, w: f32| Ink {
             hwnd,
             piece,
-            at,
-            luma: 0.5,
-            light,
+            at: [0.0, 0.0, w, 50.0],
+            luma: -1.0,
+            light: false,
             from: 0.0,
             since: None,
-            stale: false,
-            shown: true,
+            stale: true,
+            shown: false,
         };
-        let all = [
-            ink(7, None, [0.0; 4], false),
-            ink(7, Some(1), [0.0, 0.0, 100.0, 50.0], false),
-            ink(7, Some(2), [0.0, 60.0, 100.0, 50.0], true),
-            ink(9, Some(1), [0.0, 0.0, 300.0, 300.0], true),
-        ];
-        let at = |x, y| nearest_ink(&all, 7, x, y).map(Ink::now);
-        assert_eq!(at(50.0, 25.0), Some(0.0));
-        assert_eq!(at(50.0, 85.0), Some(1.0));
-        // (between two buttons: none of them, so the window's)
-        assert_eq!(at(50.0, 55.0), None);
-        assert_eq!(at(-1.0, -1.0), None);
+        let of = |hwnd, piece| (hwnd, piece, (0, 0), [0.0; 4]);
+        let mut all = [ink(7, None, 0.0), ink(7, Some(0), 300.0), ink(7, Some(1), 100.0), ink(9, None, 0.0)];
+        let look = |all: &[Ink], hwnd| all.iter().find(|i| i.hwnd == hwnd && i.piece.is_none()).unwrap().light;
+        // a wide button over something dark and a small one over white: white words on both (the window's own reading, of its
+        // biggest piece, is not what counts)
+        inks_seen(&mut all, &[of(7, None), of(9, None), of(7, Some(0)), of(7, Some(1))], &[0.9, 1.0, 0.1, 1.0]);
+        assert!((together(&all, 7).unwrap() - 0.325).abs() < 1e-5);
+        assert!(!look(&all, 7) && look(&all, 9));
+        // the wide one alone is looked at again: light now, so both turn
+        inks_seen(&mut all, &[of(7, Some(0))], &[0.8]);
+        assert!(look(&all, 7) && (all[0].now()) < 0.1, "on its way there, no jump");
+        // a little darker again: it stays as it is
+        inks_seen(&mut all, &[of(7, Some(0))], &[0.28]);
+        assert!(look(&all, 7));
+        inks_seen(&mut all, &[of(7, Some(0))], &[0.1]);
+        assert!(!look(&all, 7));
+        // no buttons: the window goes by itself
+        assert!(together(&all, 9).is_none());
     }
 
     /// The maps of those shapes in files, for measuring the shader (only when asked for: GLASS_DUMP is the folder).

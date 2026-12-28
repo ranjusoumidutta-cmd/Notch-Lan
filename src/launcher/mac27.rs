@@ -10219,7 +10219,7 @@ thread_local! {
     static TILES: std::cell::RefCell<Vec<((u32, u32), ImageData)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// p593: the tile every icon in the launcher sits on, made from the user's reference icon (measured from it): a dark
+/// p593: the tile an app's plain icon sits on in the launcher (p620: apps only, and in the app switcher too), made from the user's reference icon (measured from it): a dark
 /// squircle with Apple's smooth corners (60% smoothing, the radius a little over a quarter of its width), falling
 /// evenly from #1F1F1F at the top to #0F0F0F at the bottom, and its rim: a bright line of light along the top edge
 /// (about +83 at the very edge), a crisp softer band along the bottom (about +47), each easing round the corners, and
@@ -10276,9 +10276,9 @@ fn icon_tile(w: u32, h: u32) -> ImageData {
     img
 }
 
-/// p593: the dark tile behind an icon in the launcher, on whole device pixels so its rim stays crisp; the box the
+/// p593: the dark tile behind an app's icon, on whole device pixels so its rim stays crisp; the box the
 /// icon itself goes in (smaller, in the middle, as on the user's reference: about two thirds of the tile).
-fn tile_under(p: &mut Painter, r: Rect) -> Rect {
+pub(crate) fn tile_under(p: &mut Painter, r: Rect) -> Rect {
     let tr = p.snap_px(r);
     let (w, h) = p.px_size(tr);
     if w >= 4 && h >= 4 {
@@ -10289,7 +10289,8 @@ fn tile_under(p: &mut Painter, r: Rect) -> Rect {
 }
 
 /// The icon in front of a result: the program's own icon (p593: on the user's dark tile, smaller, as on their reference
-/// icon; p594: an app's own picture whole, without it), or a plain symbol on the same tile.
+/// icon; p594: an app's own picture whole, without it). p620: that tile is for apps only: a folder, a file, a link, a setting or
+/// an action shows its own icon or symbol as it is.
 fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
     // (a picture's preview stays a picture: it is not an icon)
     if let (Some(i), true) = (img, h.kind == Kind::File && is_image(&h.path)) {
@@ -10298,36 +10299,35 @@ fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
     }
     // p594: an app with a picture of its own (one in the dock-icons folder, or Siri's) brings its own background: it is
     // drawn whole, as before 593, with no dark tile behind it; only Windows' plain icons sit on the tile
+    let ink = Color::white(0.88);
     if h.kind == Kind::App {
-        if let Some(i) = img.filter(|i| !crate::dock::is_plain_icon(i.id)) {
-            p.image(i, r, 0.0, 1.0);
-            return;
+        match img {
+            Some(i) => app_glyph(p, r, i, 1.0),
+            None => {
+                let t = h.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                let inner = tile_under(p, r);
+                p.text(&t, r, &TextStyle::new(inner.w * 0.58, ink).semibold().center());
+            }
         }
+        return;
     }
-    let inner = tile_under(p, r);
     if h.kind == Kind::Folder {
         if let Some(f) = crate::gfx::image::folder_icon() {
             let k = f.height as f32 / f.width.max(1) as f32;
-            p.image(f, Rect::centered(inner.cx(), inner.cy(), inner.w, inner.w * k), 0.0, 1.0);
+            p.image(f, Rect::centered(r.cx(), r.cy(), r.w, r.w * k), 0.0, 1.0);
             return;
         }
     }
     if let Some(i) = img {
-        // (p569: an app with only Windows' icon shows that icon; clear glass only with the dock's clear icons on)
-        if h.kind == Kind::App && crate::dock::clear_look() && crate::dock::is_plain_icon(i.id) {
-            p.image(&crate::dock::clear_icon(i), inner, 0.0, 0.95);
-            return;
-        }
-        let round = if matches!(h.kind, Kind::Folder | Kind::App) { 0.0 } else { inner.w * 0.22 };
-        p.image(i, inner, round, 1.0);
+        p.image(i, r.inset(r.w * 0.03), 0.0, 1.0);
         return;
     }
-    let r = Rect::centered(inner.cx(), inner.cy(), inner.w * 1.15, inner.h * 1.15);
-    let ink = Color::white(0.88);
     // p566: the Actions list's app actions have their own pictures (New Event: today's date, as Apple's Calendar icon)
     if h.path == "act:event" {
         let day = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wDay;
-        p.text(&day.to_string(), r, &TextStyle::new(r.w * 0.46, ink).semibold().center());
+        let page = r.inset(r.w * 0.09);
+        p.stroke_rounded(page, page.w * 0.24, (r.w * 0.055).max(1.0), ink);
+        p.text(&day.to_string(), r, &TextStyle::new(r.w * 0.44, ink).semibold().center());
         return;
     }
     let icon = match h.kind {
@@ -10344,16 +10344,31 @@ fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
         Kind::Process => Icon::Cpu,
         Kind::Run => Icon::Keyboard,
         Kind::Calc | Kind::Emoji | Kind::App => {
-            let t: String = match h.kind {
-                Kind::Calc => "=".to_string(),
-                Kind::Emoji => h.path.clone(),
-                _ => h.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
-            };
-            p.text(&t, r, &TextStyle::new(r.w * 0.5, ink).semibold().center());
+            let t = if h.kind == Kind::Calc { "=" } else { h.path.as_str() };
+            p.text(t, r, &TextStyle::new(r.w * 0.68, ink).semibold().center());
             return;
         }
     };
-    p.icon(icon, r.inset(r.w * 0.22), ink);
+    p.icon(icon, r.inset(r.w * 0.17), ink);
+}
+
+/// p620: an app's icon, `k` (0 - 1) of it: a picture of its own whole, Windows' plain one on the dark tile (the launcher and the
+/// app switcher).
+pub(crate) fn app_glyph(p: &mut Painter, r: Rect, img: &ImageData, k: f32) {
+    let was = p.alpha;
+    p.alpha = was * k;
+    if crate::dock::is_plain_icon(img.id) {
+        let inner = tile_under(p, r);
+        // (p569: an app with only Windows' icon shows that icon; clear glass only with the dock's clear icons on)
+        if crate::dock::clear_look() {
+            p.image(&crate::dock::clear_icon(img), inner, 0.0, 0.95);
+        } else {
+            p.image(img, inner, 0.0, 1.0);
+        }
+    } else {
+        p.image(img, r, 0.0, 1.0);
+    }
+    p.alpha = was;
 }
 
 thread_local! {

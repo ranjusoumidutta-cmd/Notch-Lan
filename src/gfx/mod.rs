@@ -2560,12 +2560,6 @@ const GLOW_RINGS_FULL: [(f32, f32); 4] = [(1.2, 0.055), (2.4, 0.034), (3.6, 0.01
 const GLOW_ENDS: [(f32, f32); 6] = [(0.0, 1.0), (0.22, 0.3), (0.38, 0.0), (0.62, 0.0), (0.78, 0.25), (1.0, 0.75)];
 
 impl<'a> Painter<'a> {
-    /// p616: where a point of the drawing is in the window (pixels).
-    pub fn in_window(&self, x: f32, y: f32) -> (f32, f32) {
-        let m = self.local * self.base;
-        (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
-    }
-
     /// The dock's rim glow (Settings -> "Glass: rim glow"), as its rim: along the top and the foot (p616: its sides are dark).
     pub fn glass_glow(&self, r: Rect, radius: f32) {
         light_off_corners(r, radius, || {

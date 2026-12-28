@@ -3979,6 +3979,9 @@ pub(crate) fn clear_icon(img: &ImageData) -> ImageData {
             px.extend_from_slice(&[v, v, v, v]);
         }
         let out = ImageData::from_pbgra(img.width, img.height, px);
+        if is_marked(&NO_APP, img.id) {
+            mark(&NO_APP, out.id);
+        }
         if c.len() > 64 {
             c.clear();
         }
@@ -3994,8 +3997,11 @@ thread_local! {
 
 /// A dock icon as a tile of thick glass (Settings → "Dock: glass icons"): a dark glass body, the picture bent at the rim like
 /// through a lens (stretched into it, a little smeared, with a colour fringe), and flares of light at the top right and the
-/// bottom left. Made once per picture.
+/// bottom left. Made once per picture. p620: apps only: a folder or a file keeps its own icon, with no tile behind it.
 pub(crate) fn glass_icon(img: &ImageData, tinted: bool) -> ImageData {
+    if is_marked(&NO_APP, img.id) {
+        return img.clone();
+    }
     GLASSY.with(|c| {
         let mut c = c.borrow_mut();
         // (each picture, plain or tinted)
@@ -4139,7 +4145,11 @@ fn make_glass_icon(img: &ImageData, tinted: bool) -> ImageData {
 
 /// A .png from the dock-icons folder if there is one, else the icon the shell shows for the file.
 fn load_icon(it: &Item, dir: &Path) -> Option<ImageData> {
-    load_icon_named(it, dir, &[])
+    let img = load_icon_named(it, dir, &[]);
+    if let Some(i) = img.as_ref().filter(|_| !opens_app(&it.path)) {
+        mark(&NO_APP, i.id);
+    }
+    img
 }
 
 /// The same, also looking for a .png named after each of `extra`.
@@ -4173,7 +4183,7 @@ fn load_icon_named(it: &Item, dir: &Path, extra: &[String]) -> Option<ImageData>
     // (no picture of its own: the shell's icon, remembered as plain, so the launcher can show it as clear glass)
     let img = dragdrop::thumbnail(&it.path, 128);
     if let Some(i) = &img {
-        mark_plain(i.id);
+        mark(&PLAIN, i.id);
     }
     img
 }
@@ -4247,16 +4257,48 @@ pub fn has_own_icon(path: &str, name: &str) -> bool {
     })
 }
 
+type PicMarks = std::sync::Mutex<Option<std::collections::HashSet<u64>>>;
 /// The pictures that are only the shell's icon (no picture of the app's own in the dock-icons folder), by id.
-static PLAIN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static PLAIN: PicMarks = std::sync::Mutex::new(None);
+/// p620: the dock's pictures of what is no app (a folder, a file, a web page): they get no dark tile.
+static NO_APP: PicMarks = std::sync::Mutex::new(None);
+
+/// p620: whether `path` opens an app: a program, a shortcut to one, a Store app, or an address that belongs to one.
+fn opens_app(path: &str) -> bool {
+    let program = |p: &str| {
+        let ext = Path::new(p).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        matches!(ext.as_str(), "exe" | "com" | "bat" | "cmd" | "msc" | "cpl" | "appref-ms" | "url")
+    };
+    let low = path.trim().to_ascii_lowercase();
+    if let Some(at) = low.strip_prefix("shell:") {
+        return at.starts_with("appsfolder");
+    }
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("www.") {
+        return false;
+    }
+    let at = Path::new(path.trim());
+    if at.is_dir() {
+        return false;
+    }
+    if low.ends_with(".lnk") {
+        // (a shortcut with no file behind it is a Store app's, or an installer's)
+        return lnk_target(path).filter(|t| !t.is_empty()).is_none_or(|t| program(&t) && !Path::new(&t).is_dir());
+    }
+    // (a name alone, or an address as "ms-settings:": Windows finds the app)
+    program(&low) || !at.is_absolute()
+}
 
 /// The picture `id` is only Windows' icon for the app (the launcher shows those as clear glass).
 pub fn is_plain_icon(id: u64) -> bool {
-    PLAIN.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(&id))).unwrap_or(false)
+    is_marked(&PLAIN, id)
 }
 
-fn mark_plain(id: u64) {
-    if let Ok(mut g) = PLAIN.lock() {
+fn is_marked(all: &PicMarks, id: u64) -> bool {
+    all.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(&id))).unwrap_or(false)
+}
+
+fn mark(all: &PicMarks, id: u64) {
+    if let Ok(mut g) = all.lock() {
         let s = g.get_or_insert_with(std::collections::HashSet::new);
         if s.len() > 4000 {
             s.clear();
@@ -4792,6 +4834,38 @@ extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// p620: only an app gets the dark tile.
+    #[test]
+    fn folders_and_files_are_no_apps() {
+        let here = std::env::temp_dir().join(format!("notch-apps-{}", std::process::id()));
+        std::fs::create_dir_all(&here).unwrap();
+        let file = here.join("Notes.docx");
+        std::fs::write(&file, b"x").unwrap();
+        let (dir, file) = (here.to_string_lossy().to_string(), file.to_string_lossy().to_string());
+        for app in [
+            r"C:\Program Files\Browser\browser.exe",
+            r"shell:AppsFolder\Some.App_x!App",
+            "siri:",
+            "ms-settings:display",
+            "notepad",
+            r"C:\Games\Game.url",
+        ] {
+            assert!(opens_app(app), "{app}");
+        }
+        for other in [&dir, &file, "shell:RecycleBinFolder", "shell:Downloads", "https://example.com/a.exe"] {
+            assert!(!opens_app(other), "{other}");
+        }
+        // (and what the tile is made for: an app's picture changes, a folder's stays the very same)
+        let pic = || ImageData::from_pbgra(16, 16, vec![200; 16 * 16 * 4]);
+        let (app, folder) = (pic(), pic());
+        mark(&NO_APP, folder.id);
+        assert_ne!(glass_icon(&app, false).id, app.id);
+        assert_eq!(glass_icon(&folder, false).id, folder.id);
+        let clear = clear_icon(&folder);
+        assert_eq!(glass_icon(&clear, false).id, clear.id);
+        std::fs::remove_dir_all(&here).unwrap();
+    }
 
     #[test]
     fn the_bar_is_as_wide_as_its_row() {

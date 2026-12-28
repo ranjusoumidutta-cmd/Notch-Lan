@@ -6832,7 +6832,7 @@ fn draw_blurs(p: &mut Painter, blurs: &[(Rect, RimPic)], cards: &[(Rect, f32)], 
 
 fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
     for (r, rad) in &lay.rims {
-        own_ink(p, *r);
+        panel_ink();
         if a > 0.002 {
             let same = |k: &Rect| (k.x - r.x).abs() < 0.6 && (k.y - r.y).abs() < 0.6 && (k.w - r.w).abs() < 0.6;
             if let Some((_, pic)) = rims.iter().find(|(k, _)| same(k)) {
@@ -6912,15 +6912,10 @@ fn glass(lay: &mut Lay, r: Rect, rad: f32) {
     lay.glass.push((r, rad, 1.0));
 }
 
-/// p616: what is drawn next is on the button (or the widget) `r`: its words go by what is behind that button.
-fn own_ink(p: &Painter, r: Rect) {
-    let (x, y) = p.in_window(r.cx(), r.cy());
-    crate::gfx::set_ink(crate::glasscap::ink_at(x, y));
-}
-
-/// p616: what is drawn next is on no button: its words go by the whole panel again.
+/// What is drawn next goes by the look of this window's glass (p620: one look for all its buttons; from p616 on each had its own,
+/// and dark words stood next to white ones).
 fn panel_ink() {
-    crate::gfx::set_ink(crate::glasscap::ink_at(-1.0, -1.0));
+    crate::gfx::set_ink(crate::glasscap::words_ink());
 }
 
 /// The blur behind one button or card (strong, so the words on it read on any wallpaper).
@@ -7498,7 +7493,7 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
 /// A glass tile of the control center.
 fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
     bglass(lay, r, rad);
-    own_ink(p, r);
+    panel_ink();
     lay.rims.push((r, rad));
     // (p607: the control that is growing into its menu: the menu's own panel is drawn over it already)
     if GROWING.with(|g| g.get()).is_some_and(|g| g.from == r) {
@@ -7609,7 +7604,7 @@ fn edit_chrome(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, remove: Hit) {
 fn pill(p: &mut Painter, lay: &mut Lay, r: Rect, label: &str, lit: bool, h: Hit) {
     let rad = r.h * 0.5;
     bglass(lay, r, rad);
-    own_ink(p, r);
+    panel_ink();
     lay.rims.push((r, rad));
     milk_clear(p, r, rad);
     if lit {
@@ -8937,7 +8932,7 @@ fn draw_wid(
     let orange = MONO;
     let green = MONO;
     bglass(lay, r, WD_R);
-    own_ink(p, r);
+    panel_ink();
     lay.rims.push((r, WD_R));
     // (the same glass as every other piece: grey or not as set)
     if clear_glass() {
@@ -9725,19 +9720,7 @@ fn front_app() -> Option<(String, String, u8, isize, String)> {
         let exe = exe_cached(pid);
         let stem = std::path::Path::new(&exe).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let low = stem.to_ascii_lowercase();
-        let name = if desktop {
-            "Finder".to_string()
-        } else {
-            match low.as_str() {
-                "" => String::new(),
-                "explorer" => "Finder".to_string(),
-                "chrome" => "Google Chrome".to_string(),
-                "msedge" => "Microsoft Edge".to_string(),
-                "code" => "Visual Studio Code".to_string(),
-                "applicationframehost" | "textinputhost" | "systemsettings" => title_of(h),
-                _ => pretty(&stem),
-            }
-        };
+        let name = if desktop { "Finder".to_string() } else { app_label(&stem) };
         let name = if name.is_empty() { title_of(h) } else { name };
         if name.is_empty() {
             return None;
@@ -9770,6 +9753,18 @@ fn title_of(h: HWND) -> String {
 }
 
 /// "snipping-tool" -> "Snipping Tool"
+/// An app's name, by its program's file (empty: its window's title says it). The menu bar and the app switcher use the same.
+pub(crate) fn app_label(stem: &str) -> String {
+    match stem.to_ascii_lowercase().as_str() {
+        "" | "applicationframehost" | "textinputhost" | "systemsettings" => String::new(),
+        "explorer" => "Finder".to_string(),
+        "chrome" => "Google Chrome".to_string(),
+        "msedge" => "Microsoft Edge".to_string(),
+        "code" => "Visual Studio Code".to_string(),
+        _ => pretty(stem),
+    }
+}
+
 fn pretty(stem: &str) -> String {
     stem.split(['-', '_', ' '])
         .filter(|w| !w.is_empty())

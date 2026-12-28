@@ -88,15 +88,19 @@ pub fn close_front(target: isize) {
 
 /// The web app a browser's window belongs to (empty: it is the browser's own, or no browser's at all).
 fn web_app(h: HWND) -> String {
+    app_id(h).filter(|s| s.contains("_crx_")).unwrap_or_default()
+}
+
+/// The name Windows knows a window's app by (a Store app's: "Package!App"), when it has one.
+pub fn app_id(h: HWND) -> Option<String> {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     // (PKEY_AppUserModel_ID)
     const ID: PROPERTYKEY =
         PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
-    let id = unsafe {
-        SHGetPropertyStoreForWindow::<IPropertyStore>(h).and_then(|s| s.GetValue(&ID)).map(|v| v.to_string())
-    };
-    id.ok().filter(|s| s.contains("_crx_")).unwrap_or_default()
+    unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(h).and_then(|s| s.GetValue(&ID)).map(|v| v.to_string()) }
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 /// Quit in the app menu: all windows of the program the front window `target` belongs to are asked to close (a web app's

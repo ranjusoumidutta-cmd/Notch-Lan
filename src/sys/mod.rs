@@ -147,6 +147,81 @@ pub fn activate_window(hwnd: isize) {
     }
 }
 
+/// p620: the app switcher's: this window comes to the front, whatever it takes: put back if it is minimized, the question it asks
+/// before the window itself, and asked for again when Windows says no. (Windows lets a program bring a window up when it had the
+/// last key: so a key that does nothing is sent before it is asked again. Not by joining the two programs' input, as many do:
+/// a program that hangs would then hang this one.)
+pub fn switch_to(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetLastActivePopup, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, ShowWindowAsync, SwitchToThisWindow, SW_RESTORE,
+    };
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return;
+        }
+        let hung = IsHungAppWindow(h).as_bool();
+        if IsIconic(h).as_bool() {
+            // (a program that does not answer is not waited for)
+            let _ = if hung { ShowWindowAsync(h, SW_RESTORE) } else { ShowWindow(h, SW_RESTORE) };
+        }
+        let asks = GetLastActivePopup(h);
+        let to = if !asks.is_invalid() && IsWindowVisible(asks).as_bool() { asks } else { h };
+        let before = GetForegroundWindow();
+        if before == to {
+            return;
+        }
+        for go in 0..3 {
+            if go > 0 {
+                crate::lowkeys::tap();
+            }
+            let _ = SetForegroundWindow(to);
+            // (none in front for a moment: it is on its way)
+            if GetForegroundWindow() != before {
+                return;
+            }
+        }
+        crate::log!("switcher: Windows kept the window before in front; asked the other way");
+        SwitchToThisWindow(to, true);
+    }
+}
+
+/// p620: the window in front belongs to a program that runs as administrator (and this one does not): Windows then tells this one
+/// nothing about the keys.
+pub fn front_above_us() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    if crate::winnative::is_admin() {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
+        let mut token = HANDLE::default();
+        // (it may not even be asked: above this one)
+        let mut above = true;
+        if OpenProcessToken(p, TOKEN_QUERY, &mut token).is_ok() {
+            let mut e = TOKEN_ELEVATION::default();
+            let mut n = 0u32;
+            let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+            if GetTokenInformation(token, TokenElevation, Some(&mut e as *mut _ as *mut _), size, &mut n).is_ok() {
+                above = e.TokenIsElevated != 0;
+            }
+            let _ = CloseHandle(token);
+        }
+        let _ = CloseHandle(p);
+        above
+    }
+}
+
 /// Play a short system sound asynchronously.
 pub fn play_sound(alias: &str) {
     let a = wide(alias);

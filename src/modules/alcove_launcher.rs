@@ -1,14 +1,14 @@
 //! The Alcove launcher: the quick launcher, drawn inside the notch.
 //!
 //! It is a hidden page of the notch. It has no tab and cannot be scrolled to: only the launcher hotkeys
-//! open it (the launcher, clipboard, Ask AI, Run and window-switcher hotkeys), and only while the Alcove look
+//! open it (the launcher, clipboard, Ask AI and Run hotkeys), and only while the Alcove look
 //! is on and `[launcher] alcove` is true. Otherwise the hotkeys open Tuna's launcher as before.
 //!
 //! It uses the helpers of `launcher.rs` (the calculator, conversions, link and fuzzy matching, the Run box
 //! history, quitting programs) through the `bridge_*` functions there, so both launchers find the same things
 //! the same way. Modes (Tab cycles them; ">" starts Run, "?" Ask AI, ":" Emoji): Search (apps, files, sums, conversions, links, the
-//! web, computer commands), Clipboard, Ask AI (hands the question to the Gemini page), Quit apps, Run, and the
-//! window switcher.
+//! web, computer commands), Clipboard, Ask AI (hands the question to the Gemini page), Quit apps and Run.
+//! (p620: its window switcher is gone: Alt+Tab is `appswitch` in every look.)
 //!
 //! Cost: nothing is built until the first hotkey press. The app and file lists are looked for in the
 //! background then, and handed back 30 seconds after the launcher closes. Frames only come while something
@@ -18,7 +18,6 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use super::widgets::TextField;
@@ -48,21 +47,7 @@ const FOOT_H: f32 = 34.0;
 /// The space between the search bar and the floating results window.
 const FLOAT_GAP: f32 = 14.0;
 
-static FLOATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// True while the normal launcher (not the window switcher) is on show: the notch shape then only wraps the bar.
-pub fn floating() -> bool {
-    FLOATING.load(std::sync::atomic::Ordering::Relaxed)
-}
 const CARD_PAD: f32 = 10.0;
-/// A window card of the switcher.
-const CARD_W: f32 = 150.0;
-const CARD_H: f32 = 104.0;
-const CARD_GAP: f32 = 10.0;
-/// The switcher's icon row: an icon, the space between, and the height of the page.
-const SW_ICON: f32 = 64.0;
-const SW_GAP: f32 = 18.0;
-const SW_H: f32 = 92.0;
 /// Matches kept for a search.
 const KEEP: usize = 30;
 /// Commands the Run box remembers.
@@ -78,10 +63,9 @@ enum Mode {
     Kill,
     Emoji,
     Run,
-    Windows,
 }
 
-const MODES: [Mode; 6] = [Mode::Search, Mode::Ai, Mode::Kill, Mode::Emoji, Mode::Run, Mode::Windows];
+const MODES: [Mode; 5] = [Mode::Search, Mode::Ai, Mode::Kill, Mode::Emoji, Mode::Run];
 
 impl Mode {
     fn label(self) -> &'static str {
@@ -92,7 +76,6 @@ impl Mode {
             Mode::Kill => "Quit apps",
             Mode::Emoji => "Emoji",
             Mode::Run => "Run",
-            Mode::Windows => "Windows",
         }
     }
 
@@ -104,7 +87,6 @@ impl Mode {
             Mode::Kill => Icon::Cpu,
             Mode::Emoji => Icon::Chat,
             Mode::Run => Icon::Keyboard,
-            Mode::Windows => Icon::Image,
         }
     }
 
@@ -116,7 +98,6 @@ impl Mode {
             Mode::Kill => "Pick an app to quit",
             Mode::Emoji => "Search emoji",
             Mode::Run => "Type a command to run",
-            Mode::Windows => "Switch to a window",
         }
     }
 
@@ -270,9 +251,8 @@ pub struct AlcoveLauncher {
     /// What was opened before (this run): the apps used most come first.
     usage: HashMap<String, u32>,
     icons: Icons,
-    /// The open windows (the switcher and the quit list).
+    /// The open windows (the quit list).
     wins: Vec<crate::switcher::Win>,
-    wsel: usize,
     run_hist: Vec<String>,
     /// A system command that waits for its second Enter (its place in the table).
     armed: Option<usize>,
@@ -288,10 +268,6 @@ pub struct AlcoveLauncher {
     /// The window that had the focus before the hotkey, and whether it gets it back on closing.
     prev_fg: isize,
     restore_focus: bool,
-    /// The switcher was opened with Alt held: letting go of Alt chooses.
-    alt_open: bool,
-    /// Wheel / swipe travel not yet turned into a step of the switcher.
-    wacc: f32,
     hwnd: SendHwnd,
     search_url: String,
     files_on: bool,
@@ -337,7 +313,6 @@ impl AlcoveLauncher {
                 starved: false,
             },
             wins: Vec::new(),
-            wsel: 0,
             run_hist: Vec::new(),
             armed: None,
             notice: None,
@@ -351,8 +326,6 @@ impl AlcoveLauncher {
             closed_at: None,
             prev_fg: 0,
             restore_focus: true,
-            alt_open: false,
-            wacc: 0.0,
             hwnd: SendHwnd(0),
             search_url: "https://www.google.com/search?q=".to_string(),
             files_on: true,
@@ -409,31 +382,15 @@ impl AlcoveLauncher {
 
     /// A launcher hotkey was pressed. `what` is which one; `showing` is whether this page is on screen already.
     fn launch(&mut self, what: &str, showing: bool, cx: &mut Cx) {
-        if what == "switch-end" {
-            // the fingers came off the touchpad: open the window the switcher stopped on
-            if showing && self.open && self.mode == Mode::Windows {
-                self.commit_window(cx.fx);
-                cx.fx.redraw = true;
-            }
-            return;
-        }
-        let (mode, back) = match what {
-            "clip" => (Mode::Clip, false),
-            "ai" => (Mode::Ai, false),
-            "run" => (Mode::Run, false),
-            "switch" => (Mode::Windows, false),
-            "switch-back" => (Mode::Windows, true),
-            _ => (Mode::Search, false),
+        let mode = match what {
+            "clip" => Mode::Clip,
+            "ai" => Mode::Ai,
+            "run" => Mode::Run,
+            _ => Mode::Search,
         };
         if showing && self.open && self.mode == mode {
-            if mode == Mode::Windows {
-                // the switcher key again: on to the next window
-                self.step(if back { -1 } else { 1 });
-                cx.fx.redraw = true;
-            } else {
-                // the same hotkey again puts it away
-                cx.fx.collapse = true;
-            }
+            // the same hotkey again puts it away
+            cx.fx.collapse = true;
             return;
         }
         if !showing || !self.open {
@@ -448,11 +405,6 @@ impl AlcoveLauncher {
         self.t_open = Instant::now();
         self.res_on = false;
         self.set_mode(mode, cx.bus);
-        self.alt_open = mode == Mode::Windows && alt_down();
-        if mode == Mode::Windows && back {
-            self.step(-1);
-            self.step(-1);
-        }
         cx.fx.open_page = Some(ID);
         cx.fx.keyboard_focus = Some(true);
         cx.fx.redraw = true;
@@ -466,7 +418,6 @@ impl AlcoveLauncher {
             return;
         }
         self.open = false;
-        self.alt_open = false;
         // the focus goes back to what had it, unless something else was started or chosen meanwhile
         if self.restore_focus && self.prev_fg != 0 {
             let now = unsafe { GetForegroundWindow() };
@@ -499,25 +450,12 @@ impl AlcoveLauncher {
         self.pending = None;
         self.armed_path = None;
         match mode {
-            Mode::Windows => {
-                self.wins = crate::switcher::list();
-                // the one in front is first; the choice starts on the one before it
-                self.wsel = if self.wins.len() > 1 { 1 } else { 0 };
-                self.wacc = 0.0;
-            }
             Mode::Kill => self.wins = crate::switcher::list(),
             Mode::Run => self.run_hist = crate::launcher::bridge_run_history(),
             Mode::Search => self.ensure_index(bus),
             Mode::Clip | Mode::Ai | Mode::Emoji => {}
         }
         self.refresh();
-    }
-
-    fn step(&mut self, d: i32) {
-        let n = self.wins.len() as i32;
-        if n > 0 {
-            self.wsel = (self.wsel as i32 + d).rem_euclid(n) as usize;
-        }
     }
 
     fn notify(&mut self, text: &str, bad: bool) {
@@ -535,7 +473,7 @@ impl AlcoveLauncher {
             Mode::Kill => self.list_kill(&q),
             Mode::Run => self.list_run(&q),
             Mode::Emoji => self.list_emoji(&q),
-            Mode::Ai | Mode::Windows => {}
+            Mode::Ai => {}
         }
         self.sel = self.sel.min(self.hits.len().saturating_sub(1));
         self.fix_top();
@@ -706,19 +644,9 @@ impl AlcoveLauncher {
         self.fix_top();
     }
 
-    fn commit_window(&mut self, fx: &mut Effects) {
-        let Some(h) = self.wins.get(self.wsel).map(|w| w.hwnd) else {
-            return;
-        };
-        self.restore_focus = false;
-        sys::activate_window(h);
-        fx.collapse = true;
-    }
-
     /// Enter on the choice (`shift`: the other thing to do: copy instead of paste, force quit, show in folder).
     fn run(&mut self, shift: bool, fx: &mut Effects, bus: &Bus) {
         match self.mode {
-            Mode::Windows => return self.commit_window(fx),
             Mode::Ai => return self.ask(fx, bus),
             Mode::Run => return self.run_command(fx),
             _ => {}
@@ -875,18 +803,13 @@ impl AlcoveLauncher {
     }
 
     fn can_menu(&self) -> bool {
-        !self.idle()
-            && self.pending.is_none()
-            && !matches!(self.mode, Mode::Windows | Mode::Ai)
-            && !self.hits.is_empty()
+        !self.idle() && self.pending.is_none() && self.mode != Mode::Ai && !self.hits.is_empty()
     }
 
     /// Height of what is above the bar (0 = nothing).
     fn list_h(&self) -> f32 {
         match self.mode {
             Mode::Ai => 0.0,
-            Mode::Windows if !self.wins.is_empty() => CARD_H + 6.0,
-            Mode::Windows => 90.0,
             _ if self.idle() => 0.0,
             _ if self.hits.is_empty() => 90.0,
             _ => self.hits.len().min(VIS) as f32 * ROW + 4.0,
@@ -1016,7 +939,6 @@ impl AlcoveLauncher {
             Mode::Run => (Icon::Keyboard, "Type a command and press Enter"),
             Mode::Ai if self.input.is_empty() => (Icon::Sparkle, "Ask a question and press Enter"),
             Mode::Ai => (Icon::Sparkle, "Press Enter to ask Gemini"),
-            Mode::Windows => (Icon::Image, "No open windows"),
         };
         let a0 = ui.p.alpha;
         ui.p.alpha = a0 * ease_out((since / 0.28).clamp(0.0, 1.0));
@@ -1338,159 +1260,6 @@ impl AlcoveLauncher {
         }
         t < 0.99
     }
-
-    fn draw_windows(&mut self, ui: &mut Ui, list: Rect, since: f32) -> bool {
-        let n = self.wins.len();
-        let a0 = ui.p.alpha;
-        let mut busy = false;
-        let pitch = CARD_W + CARD_GAP;
-        let total = n as f32 * pitch - CARD_GAP;
-        let target = if total <= list.w {
-            -(list.w - total) * 0.5
-        } else {
-            (self.wsel as f32 * pitch - (list.w - CARD_W) * 0.5).clamp(0.0, total - list.w)
-        };
-        let off = ui.glide(gkey("alcl-woff", 0), target);
-        let sel_x = ui.glide(gkey("alcl-wsel", 0), self.wsel as f32);
-        ui.p.push_row_clip(list, off, total - list.w - off);
-        let ring = Rect::new(list.x - off + sel_x * pitch, list.y, CARD_W, CARD_H);
-        ui.p.fill_rounded(ring, 18.0, Color::white(0.15));
-        ui.p.stroke_rounded(ring.inset(0.5), 17.5, 1.0, Color::white(0.38));
-        let mut clicked = None;
-        for i in 0..n {
-            let x = list.x - off + i as f32 * pitch;
-            if x + CARD_W < list.x - 4.0 || x > list.right() + 4.0 {
-                continue;
-            }
-            let rk = ease_out(((since - i.min(8) as f32 * 0.03) / 0.26).clamp(0.0, 1.0));
-            if rk < 1.0 {
-                busy = true;
-            }
-            let card = Rect::new(x, list.y + (1.0 - rk) * 12.0, CARD_W, CARD_H);
-            ui.p.alpha = a0 * rk;
-            let w = &self.wins[i];
-            if ui.hovered(card) {
-                ui.hot = true;
-                if i != self.wsel {
-                    ui.p.fill_rounded(card, 18.0, Color::white(0.06));
-                }
-            }
-            let ib = Rect::new(card.x + 14.0, card.y + 14.0, 36.0, 36.0);
-            let app = w.app();
-            match self.icons.get(&w.exe, &app) {
-                Some(img) => ui.p.image(&img, ib, 8.0, 1.0),
-                None => {
-                    ui.p.fill_rounded(ib, 10.0, Color::white(0.10));
-                    ui.p.icon(Icon::Image, ib.inset(8.0), Color::white(0.9));
-                }
-            }
-            if w.minimized {
-                ui.p.text(
-                    "Minimized",
-                    Rect::new(card.x + 56.0, card.y + 14.0, CARD_W - 68.0, 14.0),
-                    &TextStyle::new(10.5, palette::TEXT_FAINT).right(),
-                );
-            }
-            let title = if w.title.trim().is_empty() { app.clone() } else { w.title.clone() };
-            ui.p.text(
-                &title,
-                Rect::new(card.x + 14.0, card.y + 58.0, CARD_W - 26.0, 20.0),
-                &TextStyle::new(12.5, palette::TEXT).medium(),
-            );
-            ui.p.text(
-                &app,
-                Rect::new(card.x + 14.0, card.y + 78.0, CARD_W - 26.0, 16.0),
-                &TextStyle::new(11.0, palette::TEXT_FAINT),
-            );
-            if ui.clicked(card) {
-                clicked = Some(i);
-            }
-        }
-        ui.p.alpha = a0;
-        ui.p.pop_clip();
-        if let Some(i) = clicked {
-            self.wsel = i;
-            self.commit_window(ui.fx);
-        }
-        busy
-    }
-
-    /// The switcher: just a row of the open windows' icons (the dock's own pictures where one was chosen). The
-    /// choice is a lit square that glides along. Tab, the arrows, the wheel or a sideways swipe move it, a click
-    /// or Enter opens.
-    fn draw_switcher(&mut self, ui: &mut Ui, r: Rect) {
-        let n = self.wins.len();
-        let a0 = ui.p.alpha;
-        let since = ui.now.saturating_duration_since(self.t_list).as_secs_f32();
-        let mut busy = since < 0.5;
-        // the wheel and sideways swipes (up and left: before)
-        if ui.hovered(r) {
-            self.wacc += ui.input.hwheel - ui.wheel(r);
-            while self.wacc >= 1.0 {
-                self.step(1);
-                self.wacc -= 1.0;
-            }
-            while self.wacc <= -1.0 {
-                self.step(-1);
-                self.wacc += 1.0;
-            }
-        }
-        let pitch = SW_ICON + SW_GAP;
-        let total = n as f32 * pitch - SW_GAP;
-        let target = if total <= r.w {
-            -(r.w - total) * 0.5
-        } else {
-            (self.wsel as f32 * pitch - (r.w - SW_ICON) * 0.5).clamp(0.0, total - r.w)
-        };
-        let off = ui.glide(gkey("alcl-woff", 0), target);
-        let sel_x = ui.glide(gkey("alcl-wsel", 0), self.wsel as f32);
-        let top = r.y + 14.0;
-        ui.p.push_row_clip(r, off, total - r.w - off);
-        let lit = Rect::new(r.x - off + sel_x * pitch - 7.0, top - 7.0, SW_ICON + 14.0, SW_ICON + 14.0);
-        ui.p.fill_rounded(lit, 20.0, Color::white(0.15));
-        ui.p.stroke_rounded(lit.inset(0.5), 19.5, 1.0, Color::white(0.36));
-        let mut clicked = None;
-        for i in 0..n {
-            let x = r.x - off + i as f32 * pitch;
-            if x + SW_ICON < r.x - 8.0 || x > r.right() + 8.0 {
-                continue;
-            }
-            let rk = ease_out(((since - i.min(8) as f32 * 0.03) / 0.26).clamp(0.0, 1.0));
-            if rk < 1.0 {
-                busy = true;
-            }
-            let slot = Rect::new(x, top, SW_ICON, SW_ICON);
-            if ui.hovered(slot) {
-                ui.hot = true;
-                if i != self.wsel {
-                    ui.p.fill_rounded(slot.inset(-6.0), 18.0, Color::white(0.07));
-                }
-            }
-            ui.p.alpha = a0 * rk;
-            let ib = slot.center_square(SW_ICON * (0.8 + 0.2 * rk));
-            let w = &self.wins[i];
-            let app = w.app();
-            match self.icons.get(&w.exe, &app) {
-                Some(img) => ui.p.image(&img, ib, 14.0, if w.minimized { 0.55 } else { 1.0 }),
-                None => {
-                    ui.p.fill_rounded(ib, 14.0, Color::white(0.10));
-                    ui.p.icon(Icon::Image, ib.inset(16.0), Color::white(0.9));
-                }
-            }
-            ui.p.alpha = a0;
-            if ui.clicked(slot) {
-                clicked = Some(i);
-            }
-        }
-        ui.p.pop_clip();
-        if let Some(i) = clicked {
-            self.wsel = i;
-            self.commit_window(ui.fx);
-        }
-        if busy || self.icons.starved {
-            ui.animate();
-        }
-    }
 }
 
 impl Module for AlcoveLauncher {
@@ -1549,20 +1318,13 @@ impl Module for AlcoveLauncher {
 
     fn next_tick(&self) -> Option<Instant> {
         if self.open {
-            // the switcher opened with Alt held: watch for Alt being let go
-            return (self.alt_open && self.mode == Mode::Windows).then(|| Instant::now() + Duration::from_millis(40));
+            return None;
         }
         self.closed_at.filter(|_| self.holds_memory()).map(|t| t + FREE_AFTER)
     }
 
-    fn on_tick(&mut self, cx: &mut Cx) {
-        if self.open {
-            if self.alt_open && self.mode == Mode::Windows && !alt_down() {
-                self.alt_open = false;
-                self.commit_window(cx.fx);
-                cx.fx.redraw = true;
-            }
-        } else if self.closed_at.is_some_and(|t| t.elapsed() >= FREE_AFTER) {
+    fn on_tick(&mut self, _cx: &mut Cx) {
+        if !self.open && self.closed_at.is_some_and(|t| t.elapsed() >= FREE_AFTER) {
             self.free();
         }
     }
@@ -1576,12 +1338,8 @@ impl Module for AlcoveLauncher {
     }
 
     fn page_height(&self, _width: f32) -> f32 {
-        if self.mode == Mode::Windows && !self.wins.is_empty() && self.pending.is_none() {
-            return SW_H;
-        }
         let lh = self.list_h();
-        let buttons =
-            if !self.hits.is_empty() && !matches!(self.mode, Mode::Ai | Mode::Windows) { GAP + FOOT_H } else { 0.0 };
+        let buttons = if !self.hits.is_empty() && self.mode != Mode::Ai { GAP + FOOT_H } else { 0.0 };
         let mut h = if lh > 0.0 { HEAD + FLOAT_GAP + lh + CARD_PAD + buttons } else { HEAD };
         if self.menu {
             h = h.max(HEAD + FLOAT_GAP + self.menu_h() + 8.0 + GAP + FOOT_H);
@@ -1638,22 +1396,11 @@ impl Module for AlcoveLauncher {
                 _ => self.menu = false,
             }
         }
-        if self.mode == Mode::Windows {
-            match key {
-                Key::Tab | Key::Right | Key::Down => self.step(1),
-                Key::Left | Key::Up => self.step(-1),
-                Key::Home => self.wsel = 0,
-                Key::End => self.wsel = self.wins.len().saturating_sub(1),
-                Key::Enter { .. } => self.commit_window(cx.fx),
-                _ => {}
-            }
-            return;
-        }
         match key {
             // the best match is at the top: Down goes on to the next one, Up comes back
             Key::Up => self.move_sel(-1),
             Key::Down => self.move_sel(1),
-            // the other bars (run, window switcher) are only reached by their own shortcuts
+            // the other bars (run) are only reached by their own shortcuts
             Key::Tab => self.move_sel(1),
             // nothing typed: nothing is listed, so Enter has nothing to open
             Key::Enter { .. } if self.idle() => {}
@@ -1676,14 +1423,9 @@ impl Module for AlcoveLauncher {
     }
 
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {
-        let switcher = self.mode == Mode::Windows && !self.wins.is_empty() && self.pending.is_none();
-        FLOATING.store(!switcher, std::sync::atomic::Ordering::Relaxed);
         self.icons.budget = 3;
         self.icons.tbudget = 1;
         self.icons.starved = false;
-        if self.mode == Mode::Windows && !self.wins.is_empty() && self.pending.is_none() {
-            return self.draw_switcher(ui, r);
-        }
         // the launcher uses nearly the whole open notch: the margins shrink to a few pixels
         let ex = (crate::alcove::LEFT - 10.0).max(0.0);
         let ex_r = (crate::alcove::RIGHT - 10.0).max(0.0);
@@ -1816,8 +1558,7 @@ impl Module for AlcoveLauncher {
             ui.p.push_clip(vis);
             let list = Rect::new(card.x + 8.0, card.y + CARD_PAD * 0.5, card.w - 16.0, lh);
             let shown = match self.mode {
-                Mode::Windows if !self.wins.is_empty() => self.draw_windows(ui, list, rs),
-                Mode::Ai | Mode::Windows => {
+                Mode::Ai => {
                     self.draw_empty(ui, list, rs);
                     false
                 }
@@ -1829,7 +1570,7 @@ impl Module for AlcoveLauncher {
             };
             busy |= shown;
             ui.p.pop_clip();
-            if !self.hits.is_empty() && !matches!(self.mode, Mode::Ai | Mode::Windows) {
+            if !self.hits.is_empty() && self.mode != Mode::Ai {
                 ui.p.alpha = a0 * fk.clamp(0.0, 1.0);
                 self.draw_footer(ui, foot_r);
             }
@@ -1846,11 +1587,6 @@ impl Module for AlcoveLauncher {
             ui.animate();
         }
     }
-}
-
-fn alt_down() -> bool {
-    let state = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) };
-    state as u16 & 0x8000 != 0
 }
 
 /// What the Ctrl+K menu can do with a row (the same things as Tuna's launcher).
