@@ -410,6 +410,8 @@ impl AppSwitch {
         } else {
             (open, SW_MINIMIZE)
         };
+        // (p619: their pictures first, for the way into the dock: nothing has moved then)
+        list.iter().filter(|_| how == SW_MINIMIZE).for_each(|h| crate::genie::look(*h));
         for h in &list {
             unsafe {
                 let _ = ShowWindowAsync(HWND(*h as *mut _), how);

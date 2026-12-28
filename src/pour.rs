@@ -86,7 +86,6 @@ impl Shape {
     }
 
     /// The height at which the part `v` of the window (0 its top, 1 its bottom) lies.
-    #[cfg(test)]
     pub fn height(&self, v: f32) -> f32 {
         lerp(self.top, self.bottom, v)
     }
@@ -136,7 +135,7 @@ fn code() -> Option<&'static (Vec<u8>, Vec<u8>)> {
                 Some(&mut errs),
             );
             if let Err(e) = r {
-                crate::log!("genie: its shader could not be compiled ({e}): slices are used");
+                crate::log!("genie: its shader could not be compiled ({e}): Windows' live pictures are used");
                 return None;
             }
             let b = out?;

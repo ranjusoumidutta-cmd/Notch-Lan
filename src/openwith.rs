@@ -371,7 +371,7 @@ fn opened_from(ow: HWND) -> From {
     From::Other
 }
 
-fn cloaked(h: HWND) -> bool {
+pub fn cloaked(h: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     let mut c = 0u32;
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut u32 as _, 4) }.is_ok() && c != 0

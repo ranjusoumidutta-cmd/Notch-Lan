@@ -700,11 +700,13 @@ struct Targets {
     sec: bool,
 }
 
-/// p618: a three-finger swipe: not known yet, Mission Control's, or it has done what it was for.
+/// p618: a three-finger swipe: not known yet, Mission Control's, for the windows that went away for the desktop (p619), or it
+/// has done what it was for.
 #[derive(Clone, Copy, PartialEq)]
 enum Swipe {
     Open,
     Mission,
+    Back,
     Done,
 }
 
@@ -5452,7 +5454,7 @@ impl App {
     }
 
     /// p617: three fingers on the touchpad, so far up (or down); `gone`: lifted, going that fast.
-    /// p618: with Mission Control closed, down shows the desktop (and brings the windows back).
+    /// p618: with Mission Control closed, down shows the desktop. p619: up brings its windows back.
     fn mission_swipe(&mut self, up: f32, gone: Option<f32>) {
         // (a swipe begins at 0: what this one is for is not known yet)
         if up == 0.0 && gone.is_none() {
@@ -5470,11 +5472,19 @@ impl App {
             };
             if self.swipe_for == Swipe::Open && down {
                 self.swipe_for = Swipe::Done;
-                crate::showdesk::toggle();
+                crate::showdesk::show();
             }
             return;
         }
-        if self.swipe_for == Swipe::Done {
+        // (looked at once a swipe: after that Mission Control is busy)
+        if self.swipe_for == Swipe::Open && !busy && crate::showdesk::waiting() {
+            self.swipe_for = Swipe::Back;
+        }
+        if self.swipe_for == Swipe::Back && gone.map_or(up > 0.10, |v| v > 0.30 || up > 0.05) {
+            self.swipe_for = Swipe::Done;
+            crate::showdesk::come_back();
+        }
+        if matches!(self.swipe_for, Swipe::Back | Swipe::Done) {
             return;
         }
         if self.mission_ready().is_some() {

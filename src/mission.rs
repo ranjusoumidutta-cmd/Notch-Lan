@@ -116,48 +116,106 @@ mod logic {
         typed.to_lowercase().split_whitespace().all(|w| title.contains(w) || app.contains(w))
     }
 
-    /// Places for `sizes` (each window's own width and height) in a `w` x `h` box: a grid whose columns
-    /// are picked so the windows come out as large as they can, the last row centred. Every window is
-    /// shrunk to fit its cell, keeps its shape and is never made larger than it really is.
-    pub fn grid(sizes: &[(f32, f32)], w: f32, h: f32, gap: f32) -> Vec<Rect> {
-        let n = sizes.len();
-        if n == 0 || w <= 0.0 || h <= 0.0 {
-            return Vec::new();
+    /// p619: a steady number between 0 and 1 for the `i`th of something, that follows no pattern the eye finds.
+    fn own(i: usize) -> f32 {
+        ((i + 1) as f32 * 0.618_034).fract()
+    }
+
+    /// p619: places for windows that lie on each other (most are maximized on Windows, so none has a place of its own): loose
+    /// rows, as on a Mac. All are made smaller by the same amount, so a small window stays a small one; the rows are as wide as
+    /// what is in them, each window stands at a height of its own in its row, and who is further up or left stays so. (It was a
+    /// grid with each window in the middle of a cell of the same size: that looked like a table.)
+    fn loose(from: &[Rect], area: Rect, gap: f32, most: f32) -> Vec<Rect> {
+        let n = from.len();
+        // (of windows of the same size one is a breath smaller than another)
+        let near = |a: f32, b: f32| (a - b).abs() < a * 0.04;
+        let size: Vec<(f32, f32)> = (0..n)
+            .map(|i| {
+                let r = from[i];
+                let same = from[..i].iter().filter(|q| near(r.w, q.w) && near(r.h, q.h)).count();
+                let k = 1.0 - [0.0, 0.07, 0.03, 0.10, 0.05][same % 5];
+                (r.w.max(1.0) * k, r.h.max(1.0) * k)
+            })
+            .collect();
+        // (a few points up or down do not count: then the one in front comes first)
+        let by = |v: fn(&Rect) -> f32| {
+            let key: Vec<i32> = from.iter().map(|r| (v(r) / 40.0).round() as i32).collect();
+            move |i: &usize| (key[*i], *i)
+        };
+        let (up, left) = (by(Rect::cy), by(Rect::cx));
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(up);
+        let wide: f32 = size.iter().map(|s| s.0).sum();
+        // cut into so many rows of about the same width; how large the windows come out then
+        let cut = |rows: usize| {
+            let mut v: Vec<Vec<usize>> = vec![Vec::new()];
+            let mut sum = 0.0;
+            for (at, &i) in order.iter().enumerate() {
+                let full = sum + size[i].0 * 0.5 > wide / rows as f32 * v.len() as f32;
+                if v.len() < rows && !v[v.len() - 1].is_empty() && (full || n - at <= rows - v.len()) {
+                    v.push(Vec::new());
+                }
+                let last = v.len() - 1;
+                v[last].push(i);
+                sum += size[i].0;
+            }
+            let k = v.iter().fold(most, |k, r| {
+                let w: f32 = r.iter().map(|&i| size[i].0).sum();
+                k.min((area.w - gap * (r.len() - 1) as f32) / w)
+            });
+            let high: f32 = v.iter().map(|r| r.iter().fold(0.0f32, |h, &i| h.max(size[i].1))).sum();
+            (k.min((area.h - gap * (v.len() - 1) as f32) / high).max(0.001), v)
+        };
+        let mut best = cut(1);
+        for rows in 2..=n.min(12) {
+            let c = cut(rows);
+            if c.0 > best.0 * 1.04 {
+                best = c;
+            }
         }
-        // (the rows and the cells' size for so many columns, and how much picture that gives)
-        let fit = |cols: usize| {
-            let rows = n.div_ceil(cols);
-            let cw = ((w - gap * (cols as f32 - 1.0)) / cols as f32).max(1.0);
-            let ch = ((h - gap * (rows as f32 - 1.0)) / rows as f32).max(1.0);
-            let seen = sizes.iter().map(|s| (cw / s.0.max(1.0)).min(ch / s.1.max(1.0)).min(1.0).powi(2) * s.0 * s.1);
-            (seen.sum::<f32>(), rows, cw, ch)
-        };
-        let cols = (1..=n).fold(1, |best, c| if fit(c).0 > fit(best).0 { c } else { best });
-        let (_, rows, cw, ch) = fit(cols);
-        let one = |(i, &(ww, wh)): (usize, &(f32, f32))| {
-            let (r, c) = (i / cols, i % cols);
-            let in_row = if r == rows - 1 { n - r * cols } else { cols };
-            let shift = (cols - in_row) as f32 * (cw + gap) * 0.5;
-            let k = (cw / ww.max(1.0)).min(ch / wh.max(1.0)).min(1.0);
-            let cx = shift + c as f32 * (cw + gap) + cw * 0.5;
-            let cy = r as f32 * (ch + gap) + ch * 0.5;
-            Rect::centered(cx, cy, ww * k, wh * k)
-        };
-        sizes.iter().enumerate().map(one).collect()
+        let (k, mut rows) = best;
+        // (a little air, so that nobody has to stand in line)
+        let k = if n > 1 { k * 0.90 } else { k };
+        let high: Vec<f32> = rows.iter().map(|r| r.iter().fold(0.0f32, |h, &i| h.max(size[i].1 * k))).collect();
+        let count = rows.len();
+        let spare = (area.h - high.iter().sum::<f32>() - gap * (count - 1) as f32).max(0.0);
+        let air = (spare / count as f32).min(high.iter().copied().fold(f32::MAX, f32::min) * 0.34);
+        let mut top = area.y + (spare - air * count as f32) * 0.5;
+        let mut out = vec![area; n];
+        for (at, row) in rows.iter_mut().enumerate() {
+            row.sort_by_key(&left);
+            let gaps = row.len() - 1;
+            let w: f32 = row.iter().map(|&i| size[i].0 * k).sum::<f32>() + gap * gaps as f32;
+            // (the gaps are not all the same either)
+            let more = ((area.w - w).max(0.0) * 0.5).min(gap * 1.6 * gaps as f32);
+            let shares: Vec<f32> = (0..gaps).map(|j| 0.6 + own(at * 3 + j)).collect();
+            let all = shares.iter().sum::<f32>().max(0.01);
+            let room = (area.w - w - more).max(0.0);
+            let mean = row.iter().map(|&i| from[i].cx()).sum::<f32>() / row.len() as f32;
+            let lean = if n > 1 { (own(at * 2 + row.len()) - 0.5) * 0.5 * room } else { 0.0 };
+            let mid = area.cx() + (mean - area.cx()) * 0.5 + lean;
+            let mut x = (mid - (w + more) * 0.5).min(area.x + room).max(area.x);
+            for (j, &i) in row.iter().enumerate() {
+                let (ww, hh) = (size[i].0 * k, size[i].1 * k);
+                out[i] = Rect::new(x, top + (high[at] + air - hh) * own(at * 5 + j), ww, hh);
+                x += ww + gap + shares.get(j).map_or(0.0, |s| more * s / all);
+            }
+            top += high[at] + air + gap;
+        }
+        out
     }
 
     /// p617: the windows moved apart until none covers another, all in one size to each other, as near to where they are as
     /// that allows, and made just so small that all are in `area`. None when they cannot be parted so.
     fn part(from: &[Rect], area: Rect, gap: f32, most: f32, lean: f32, wide: f32) -> Option<(f32, Vec<Rect>)> {
-        let sizes: Vec<(f32, f32)> = from.iter().map(|r| (r.w, r.h)).collect();
-        // (windows right over each other know no way out: each leans a little toward its place in a grid)
-        let hint = grid(&sizes, area.w, area.h, gap);
+        // (windows right over each other know no way out: each leans a little toward its place in the loose rows)
+        let hint = loose(from, area, gap, most);
         let mut c: Vec<(f32, f32)> = from
             .iter()
             .zip(&hint)
-            .map(|(r, g)| (r.cx() + (g.cx() - area.w * 0.5) * lean, r.cy() + (g.cy() - area.h * 0.5) * lean))
+            .map(|(r, g)| (r.cx() + (g.cx() - area.cx()) * lean, r.cy() + (g.cy() - area.cy()) * lean))
             .collect();
-        let room = gap * 2.0;
+        let room = gap * 2.6;
         let mut clear = false;
         for _ in 0..300 {
             clear = true;
@@ -193,36 +251,43 @@ mod logic {
         let all = |v: &[Rect]| v.iter().skip(1).fold(v[0], |a, r| a.union(r));
         let (now, was) = (all(&moved), all(from));
         let k = (area.w / now.w).min(area.h / now.h).min(most);
-        // (all of them together stay where they were, as far as they are inside)
+        // (a little air to the edges of the screen and to the dock)
+        let (k, stay) = if from.len() > 1 { (k * 0.93, 0.25) } else { (k, 1.0) };
+        // (one alone stays where it was, as far as it is inside; several stand about the middle)
         let (hw, hh) = (now.w * k * 0.5, now.h * k * 0.5);
-        let cx = was.cx().min(area.right() - hw).max(area.x + hw);
-        let cy = was.cy().min(area.bottom() - hh).max(area.y + hh);
+        let cx = lerp(area.cx(), was.cx(), stay).min(area.right() - hw).max(area.x + hw);
+        let cy = lerp(area.cy(), was.cy(), stay).min(area.bottom() - hh).max(area.y + hh);
         let one =
             |r: &Rect| Rect::centered(cx + (r.cx() - now.cx()) * k, cy + (r.cy() - now.cy()) * k, r.w * k, r.h * k);
         Some((k, moved.iter().map(one).collect()))
     }
 
     /// p617: a place in `area` for each window that is now at `from`, as Mission Control does it: they part, but keep their
-    /// places to each other; many that would come out too small so go into a grid.
+    /// places to each other. p619: windows that lie right on each other, and many that would come out too small so, go into
+    /// loose rows.
     pub fn spread(from: &[Rect], area: Rect, gap: f32, most: f32) -> Vec<Rect> {
         if from.is_empty() || area.w < 1.0 || area.h < 1.0 {
             return from.iter().map(|_| area).collect();
+        }
+        let rows = loose(from, area, gap, most);
+        let on =
+            |a: &Rect, b: &Rect| (a.cx() - b.cx()).abs() < area.w * 0.04 && (a.cy() - b.cy()).abs() < area.h * 0.04;
+        if from.iter().enumerate().any(|(i, a)| from[..i].iter().any(|b| on(a, b))) {
+            return rows;
         }
         let mut best: Option<(f32, Vec<Rect>)> = None;
         for lean in [0.0, 0.1, 0.3, 0.7] {
             for wide in [0.5, 1.0, 2.0] {
                 let Some(p) = part(from, area, gap, most, lean, wide) else { continue };
-                // (another way only when it shows clearly more)
-                if best.as_ref().is_none_or(|b| p.0 > b.0 * 1.06) {
+                // (another way only when it shows much more: the first ones keep the windows nearest to where they are)
+                if best.as_ref().is_none_or(|b| p.0 > b.0 * 1.15) {
                     best = Some(p);
                 }
             }
         }
-        let sizes: Vec<(f32, f32)> = from.iter().map(|r| (r.w * most, r.h * most)).collect();
-        let rows: Vec<Rect> = grid(&sizes, area.w, area.h, gap).iter().map(|r| r.translate(area.x, area.y)).collect();
         let seen = |v: &[Rect]| v.iter().map(|r| r.w * r.h).sum::<f32>();
         match best {
-            Some((_, v)) if seen(&v) >= seen(&rows) * 0.7 => v,
+            Some((_, v)) if seen(&v) >= seen(&rows) * 0.75 => v,
             _ => rows,
         }
     }
@@ -258,18 +323,6 @@ mod logic {
         use super::*;
 
         #[test]
-        fn grid_fits_and_keeps_shape() {
-            let sizes = [(1200.0, 800.0), (800.0, 600.0), (400.0, 300.0), (1600.0, 900.0), (900.0, 900.0)];
-            let g = grid(&sizes, 1800.0, 900.0, 26.0);
-            assert_eq!(g.len(), 5);
-            for (r, s) in g.iter().zip(sizes) {
-                assert!(r.x >= -0.5 && r.right() <= 1800.5 && r.y >= -0.5 && r.bottom() <= 900.5);
-                assert!((r.w / r.h - s.0 / s.1).abs() < 0.02);
-                assert!(r.w <= s.0 + 0.01);
-            }
-        }
-
-        #[test]
         fn finds_by_name_or_program() {
             assert!(found("", "", ""));
             assert!(found("inb", "Inbox - Mail", "chrome"));
@@ -278,15 +331,36 @@ mod logic {
         }
 
         #[test]
-        fn one_window_is_centred() {
-            let g = grid(&[(500.0, 300.0)], 1000.0, 600.0, 20.0);
-            assert!((g[0].cx() - 500.0).abs() < 0.5);
+        fn nothing_in_nothing_out() {
+            assert!(spread(&[], Rect::new(0.0, 0.0, 9.0, 9.0), 1.0, 1.0).is_empty());
         }
 
+        /// p619: maximized windows do not stand like the cells of a table, and a small window stays a small one.
         #[test]
-        fn nothing_in_nothing_out() {
-            assert!(grid(&[], 100.0, 100.0, 1.0).is_empty());
-            assert!(spread(&[], Rect::new(0.0, 0.0, 9.0, 9.0), 1.0, 1.0).is_empty());
+        fn windows_on_each_other_stand_loosely() {
+            let area = Rect::new(14.0, 92.0, 1892.0, 896.0);
+            let full = Rect::new(0.0, 32.0, 1920.0, 950.0);
+            for n in 2..=9 {
+                let v = spread(&vec![full; n], area, 16.0, 0.86);
+                // (beside each other: not at the same height; under each other: not at the same edge)
+                let (mut high, mut wide) = (0.0f32, 0.0f32);
+                for (i, a) in v.iter().enumerate() {
+                    for b in &v[..i] {
+                        assert!((a.y - b.y).abs() > 1.0 || (a.bottom() - b.bottom()).abs() > 1.0, "{n}: {a:?} {b:?}");
+                        assert!((a.x - b.x).abs() > 1.0 || (a.right() - b.right()).abs() > 1.0, "{n}: {a:?} {b:?}");
+                        if a.y < b.bottom() && b.y < a.bottom() {
+                            high = high.max((a.cy() - b.cy()).abs() / a.h);
+                        } else {
+                            wide = wide.max((a.x - b.x).abs() / a.w);
+                        }
+                    }
+                }
+                assert!(high > 0.04 && (n < 3 || wide > 0.05), "{n}: {high} {wide}");
+                let (lo, hi) = v.iter().fold((f32::MAX, 0.0f32), |m, r| (m.0.min(r.w), m.1.max(r.w)));
+                assert!(lo / hi > 0.85);
+            }
+            let v = spread(&[full, full, Rect::new(500.0, 300.0, 640.0, 480.0)], area, 16.0, 0.86);
+            assert!((v[2].w / v[0].w - 640.0 / 1920.0).abs() < 0.01);
         }
 
         #[test]

@@ -2,13 +2,15 @@
 //! a funnel; clicking the icon pours it back out (the window is put back when it has arrived, so the real window takes over
 //! from the picture without a jump).
 //!
-//! p618: how. The glass has the newest picture of the screen anyway. The moment a window starts to be minimized its part of that
-//! picture is copied, so it shows the window as it was a moment before it went, and that picture is bent by a small program on
-//! the graphics card (see `pour`). (p617 put Windows' live picture of the window in one of the app's own windows and took a new
-//! picture of the screen. But the glass keeps all of the app's windows out of those pictures, so what poured was the wallpaper.)
-//! When it has gone, the picture is kept in memory as a JPEG (a few hundred kilobytes) for the way back, for the last few
-//! minimized windows. Where there is no such picture (a second screen, the glass switched off, a window that lay under another)
-//! Windows' live picture of the window glides into the icon in one piece. Nothing runs between minimizes.
+//! How. The glass has the newest picture of the screen anyway: the window's part of it is copied, and that picture is bent by a
+//! small program on the graphics card (see `pour`). p619: it is copied before the window goes: when a mouse button goes down
+//! near the buttons of its title bar, or when this app is about to minimize it (the swipe, the dock, the menu bar, Siri). Until
+//! p618 it was copied when Windows said that the window was being minimized; by then the window had mostly left the screen
+//! already, and it only shrank into its icon. When it has gone, the picture is kept in memory as a JPEG (a few hundred
+//! kilobytes) for the way back, for the last few minimized windows. Where there is no such picture (a second screen, the glass
+//! switched off, a window minimized with the keyboard or from under another) Windows' own live picture of the window pours in
+//! the same shape, in a few dozen strips. Nothing runs between minimizes, and what else changes on the screen as a window
+//! goes (the dock, the menu bar, the widgets) is drawn when it has arrived (`after`).
 //!
 //! While it is on, Windows' own minimize animation is switched off for this session (only for as long as Notch-Land
 //! runs: it is put back when Notch-Land quits or the effect is turned off, and Windows forgets the change at sign
@@ -28,19 +30,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_LOWEST,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassExW, SetWindowPos, ShowWindow,
-    ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MSG, PM_NOREMOVE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_APP, WM_QUIT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindow, GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, PeekMessageW, PostMessageW,
+    PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST, MSG, PM_NOREMOVE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WM_APP, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::gfx::Gfx;
@@ -56,19 +59,32 @@ const DUR_OUT: f32 = 0.48;
 const TURN: f32 = 30.0;
 /// p612: so many windows pour at the same time; more minimized at once than that just go.
 const RUNS_MOST: usize = 4;
+/// p619: as long as this many pour, no other joins them with Windows' live picture (each of those is moved in dozens of strips).
+const LIVE_MOST: usize = 2;
 /// p617: so long a window waits for its picture (seconds) before it goes without one, and so many pictures are kept.
 const WAIT_MOST: f32 = 0.20;
 const KEEP_MOST: usize = 8;
-/// p618: once it is minimized for so long (seconds) the screen is looked at once more: is the window's picture not only what
-/// lay behind it? So many rows of it are compared.
-const LOOK_AGAIN: f32 = 0.05;
-const ROWS: i32 = 24;
+/// p619: a picture taken before its window goes is kept for so long (ms). A window that has just come to the front is given a
+/// moment to be seen first (ms).
+const SHOT_MS: u32 = 2500;
+const FRONT_MS: u32 = 70;
+/// How far from the upper right corner of a window its buttons may be (dips: to the left and down).
+const BUTTONS: (f32, f32) = (230.0, 56.0);
+/// p619: a window without such a picture pours in so many strips (one for so many pixels of its height, within these limits).
+const STRIP: f32 = 14.0;
+const STRIPS: (f32, f32) = (20.0, 72.0);
 /// A picture has come.
 const WM_PIC: u32 = WM_APP + 9;
 /// p618: a window is being minimized (its handle); one that was put back has done what that asks of it (which run).
 const WM_GOES: u32 = WM_APP + 10;
 const WM_IS_BACK: u32 = WM_APP + 11;
+/// p619: pictures were taken of windows that may go (1: those there are, are of no use any more).
+const WM_SHOTS: u32 = WM_APP + 12;
+/// They are not needed any more.
+const T_SHOTS: usize = 1;
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_CAPTURESTART: u32 = 0x0008;
+const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -133,8 +149,8 @@ enum Look {
     Wait(Instant),
     /// The picture.
     Pic(Pic),
-    /// p618: Windows' live picture, in one piece. (It was up to 240 slices: far too much for Windows to move in every frame.)
-    Glide(Live),
+    /// p619: Windows' live picture, in strips. (Until p617 it was up to 240: far too much for Windows to move in every frame.)
+    Strips(Vec<Live>),
 }
 
 /// A window on its way into the dock or out of it.
@@ -145,34 +161,17 @@ struct Run {
     flow: Flow,
     began: Instant,
     last: Instant,
-    /// Where it was and where it goes (screen pixels), its screen, and the part of Windows' live picture that is seen of it.
+    /// Where it was (screen pixels) and where it goes, and whether `seen.part` has been fitted to Windows' picture of the window.
     way: Way,
-    mon: RECT,
-    src: Px,
-    /// The window's size with its invisible border, until `src` has been fitted to Windows' picture (see `Live::part`).
-    whole: Option<(i32, i32)>,
-    /// How round its corners are (pixels).
-    round: f32,
-    /// The picture as it came, to be kept for the way back.
-    raw: Option<(Vec<u8>, u32, u32)>,
-    /// p618: whether the picture is still to be looked at (is it the window, or only what lay behind it?), and some rows of the
-    /// screen where the window was, once it had gone.
-    check: Check,
+    seen: Seen,
+    fitted: bool,
+    /// The picture taken before it went, for the way back.
+    early: Option<Early>,
     /// It has been seen minimized (one put back by something else meanwhile stops pouring), and since when.
     iconic: Option<Instant>,
     /// Poured back out: the window is being put back, and when it was.
     out: bool,
     back: Option<Instant>,
-}
-
-/// p618: see `Run::check`.
-enum Check {
-    /// Nothing to look at (any more).
-    Done,
-    /// To be asked for once the window has gone, asked for, and the rows that came.
-    Ask,
-    Asked,
-    Came(Vec<u8>),
 }
 
 /// What the picture is drawn with: a window over the screen it pours on, and the program.
@@ -190,6 +189,7 @@ struct Gear {
 struct Kept {
     hwnd: isize,
     jpg: Arc<Vec<u8>>,
+    seen: Seen,
 }
 
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
@@ -197,10 +197,15 @@ static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 type Unpacked = (u32, Vec<u8>, u32, u32);
 static BACK: Mutex<Vec<Unpacked>> = Mutex::new(Vec::new());
 
-/// p618: the pictures of windows that are being minimized, from the thread that sees them go (`watch`): the window, and its
-/// picture on the graphics card; and the same a moment later as rows (window, rows, width, height).
-static GOING: Mutex<Vec<(isize, Early)>> = Mutex::new(Vec::new());
-static ROWS_OF: Mutex<Vec<(isize, Vec<u8>, u32, u32)>> = Mutex::new(Vec::new());
+/// p619: a window that may be minimized in a moment, and its picture.
+struct Shot {
+    win: isize,
+    seen: Seen,
+    pic: Early,
+}
+
+/// Such pictures, on their way to the app's own thread.
+static SHOTS: Mutex<Vec<Shot>> = Mutex::new(Vec::new());
 /// Windows this app minimizes itself, and since when (what is to pour of them does so already).
 static PLAIN: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
 /// The window that is told about them (`overlay`), and the thread that sees windows go.
@@ -213,6 +218,10 @@ thread_local! {
     static GEAR: RefCell<Option<Gear>> = const { RefCell::new(None) };
     static NOTCH: Cell<isize> = const { Cell::new(0) };
     static COUNT: Cell<u32> = const { Cell::new(0) };
+    /// p619: the pictures there are of windows that may go, ready to be drawn.
+    static READY: RefCell<Vec<(Shot, Pic)>> = const { RefCell::new(Vec::new()) };
+    /// What waits until nothing pours any more: the window, its message and the message's number (see `after`).
+    static LATER: RefCell<Vec<(isize, u32, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// p617: what the pictures are drawn with (made once, when the effect is on), and the notch, which stays in front.
@@ -234,6 +243,7 @@ pub fn equip(gfx: &Gfx, compositor: &windows::UI::Composition::Compositor, notch
 /// The graphics card was lost and found again.
 pub fn recover(gfx: &Gfx) {
     finish();
+    READY.with(|r| r.borrow_mut().clear());
     GEAR.with(|g| {
         if let Some(g) = g.borrow_mut().as_mut() {
             let _ = g.host.set_rendering_device(gfx);
@@ -260,6 +270,30 @@ pub fn configure(on: bool) {
             }
         }
         KEPT.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        READY.with(|r| r.borrow_mut().clear());
+    }
+}
+
+/// p619: something pours just now.
+pub fn pouring() -> bool {
+    RUNS.with(|r| r.try_borrow().is_ok_and(|r| !r.is_empty()))
+}
+
+/// p619: posts the message to a window of this thread: at once, or when nothing pours any more. (A window that goes brings
+/// another to the front: the dock, the menu bar and the widgets all had their work with that while it poured.)
+pub fn after(hwnd: HWND, msg: u32, wp: usize) {
+    if pouring() {
+        LATER.with(|l| {
+            let mut l = l.borrow_mut();
+            let it = (hwnd.0 as isize, msg, wp);
+            if !l.contains(&it) {
+                l.push(it);
+            }
+        });
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(0));
     }
 }
 
@@ -290,20 +324,34 @@ fn set_windows_anim(restore: bool) {
     }
 }
 
-/// p618: a thread of its own is told when a window starts to be minimized: the app's own may be busy drawing just then, and by
-/// the time it looks the window is gone from the picture of the screen. (It sleeps between two minimizes.)
+/// p618: a thread of its own is told when a window starts to be minimized: the app's own may be busy drawing just then. p619: and
+/// when a mouse button goes down in a window, to take the picture before that. (It sleeps between two of these.)
 fn watch() {
     let (say, hear) = std::sync::mpsc::channel();
     let made = std::thread::Builder::new().name("genie-watch".into()).stack_size(256 * 1024).spawn(move || unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        FRONT.with(|f| f.set(GetForegroundWindow().0 as isize));
+        FRONT.with(|f| f.set((GetForegroundWindow().0 as isize, Instant::now())));
         let of = |e: u32| SetWinEventHook(e, e, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT);
-        let hooks = [of(EVENT_SYSTEM_FOREGROUND), of(EVENT_SYSTEM_MINIMIZESTART)];
+        let hooks = [
+            of(EVENT_SYSTEM_FOREGROUND),
+            of(EVENT_SYSTEM_CAPTURESTART),
+            of(EVENT_SYSTEM_MOVESIZESTART),
+            of(EVENT_SYSTEM_MINIMIZESTART),
+        ];
         let mut m = MSG::default();
         // (so that it has a queue before anybody tells it to stop)
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
         let _ = say.send(GetCurrentThreadId());
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if m.message == WM_TIMER && m.hwnd.is_invalid() {
+                // (a window that had just come to the front when the button went down: now it is seen whole)
+                let _ = KillTimer(None, m.wParam.0);
+                let win = SOON.with(|s| s.replace(0));
+                if win != 0 && GetForegroundWindow().0 as isize == win {
+                    look(win);
+                }
+                continue;
+            }
             DispatchMessageW(&m);
         }
         for h in hooks {
@@ -316,13 +364,24 @@ fn watch() {
 }
 
 thread_local! {
-    /// (the watching thread's) the window in front, before what is told now
-    static FRONT: Cell<isize> = const { Cell::new(0) };
+    /// (the watching thread's) the window in front and since when, and the one whose picture is to be taken in a moment
+    static FRONT: Cell<(isize, Instant)> = Cell::new((0, Instant::now()));
+    static SOON: Cell<isize> = const { Cell::new(0) };
 }
 
 unsafe extern "system" fn on_event(_h: HWINEVENTHOOK, e: u32, hwnd: HWND, obj: i32, _c: i32, _t: u32, _ms: u32) {
     if e == EVENT_SYSTEM_FOREGROUND {
-        FRONT.with(|f| f.set(hwnd.0 as isize));
+        FRONT.with(|f| f.set((hwnd.0 as isize, Instant::now())));
+        return;
+    }
+    if e == EVENT_SYSTEM_CAPTURESTART {
+        pressed(hwnd);
+        return;
+    }
+    if e == EVENT_SYSTEM_MOVESIZESTART {
+        // (it is somewhere else, or another size, when it goes)
+        SOON.with(|s| s.set(0));
+        let _ = PostMessageW(Some(HWND(TELL.load(Relaxed) as *mut c_void)), WM_SHOTS, WPARAM(1), LPARAM(0));
         return;
     }
     // only whole windows (OBJID_WINDOW), never Notch-Land's own, never tool windows
@@ -344,52 +403,151 @@ unsafe extern "system" fn on_event(_h: HWINEVENTHOOK, e: u32, hwnd: HWND, obj: i
             }
         }
     }
-    // (one that was not in front may have lain under another: that one would be in its picture)
-    let pic = if FRONT.with(|f| f.get()) == win { early(hwnd) } else { None };
-    let tell = TELL.load(Relaxed);
-    if let Some(pic) = &pic {
-        GOING.lock().unwrap_or_else(|p| p.into_inner()).push((win, pic.clone()));
+    let tell = HWND(TELL.load(Relaxed) as *mut c_void);
+    let _ = PostMessageW(Some(tell), WM_GOES, WPARAM(win as usize), LPARAM(pid as isize));
+}
+
+/// p619: a window took hold of the mouse: a button went down in it. Near the buttons of its title bar it may be minimized as soon
+/// as that button is let go: its picture is taken now, a tenth of a second before.
+fn pressed(hwnd: HWND) {
+    if hwnd.0.is_null() || !ON.load(Relaxed) || crate::anim::still() {
+        return;
     }
-    let _ = PostMessageW(Some(HWND(tell as *mut c_void)), WM_GOES, WPARAM(win as usize), LPARAM(pid as isize));
-    // (its picture is under way: now its rows, which take a moment)
-    if let Some(pic) = pic {
-        rows_for(win, pic, tell);
+    unsafe {
+        let top = GetAncestor(hwnd, GA_ROOT);
+        let mut p = windows::Win32::Foundation::POINT::default();
+        if top.is_invalid() || GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(top, Some(&mut pid));
+        if pid == std::process::id() || !window_seen(top).is_some_and(|s| by_buttons(&s, (p.x, p.y))) {
+            return;
+        }
+        let (front, since) = FRONT.with(|f| f.get());
+        if front == top.0 as isize && since.elapsed().as_millis() >= u128::from(FRONT_MS) {
+            look(front);
+        } else {
+            // (this very click brought it to the front)
+            SOON.with(|s| s.set(top.0 as isize));
+            SetTimer(None, 0, FRONT_MS, None);
+        }
+    }
+}
+
+/// Whether the point is where a window has its buttons.
+fn by_buttons(s: &Seen, p: (i32, i32)) -> bool {
+    let (left, down) = ((s.at.right - p.0) as f32 / s.scale, (p.1 - s.at.top) as f32 / s.scale);
+    (0.0..=BUTTONS.0).contains(&left) && (0.0..=BUTTONS.1).contains(&down)
+}
+
+/// p619: this window is about to be minimized (or may be, in a moment): its picture is taken. Nothing is waited for; from any
+/// thread.
+pub fn look(win: isize) {
+    if !ON.load(Relaxed) || crate::anim::still() {
+        return;
+    }
+    if let Some(shot) = early(win) {
+        SHOTS.lock().unwrap_or_else(|p| p.into_inner()).push(shot);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(TELL.load(Relaxed) as *mut c_void)), WM_SHOTS, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
 /// The window's part of the newest picture of the screen, if that is a picture of it.
-fn early(hwnd: HWND) -> Option<Early> {
+fn early(win: isize) -> Option<Shot> {
+    let hwnd = HWND(win as *mut c_void);
     // (a window that is kept out of pictures of the screen would only be a hole in this one)
     let mut hidden = 0u32;
     let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut hidden) };
-    if hidden != 0 {
+    if hidden != 0 || unsafe { IsIconic(hwnd).as_bool() } {
         return None;
     }
     let seen = window_seen(hwnd)?;
+    if covered(hwnd, &seen.at) {
+        return None;
+    }
     let r = seen.at;
-    crate::glasscap::cut_early((seen.mon.left, seen.mon.top), [r.left, r.top, r.right, r.bottom])
+    let pic = crate::glasscap::cut_early((seen.mon.left, seen.mon.top), [r.left, r.top, r.right, r.bottom])?;
+    Some(Shot { win, seen, pic })
 }
 
-/// The rows of the picture just taken of `win`, for the way back (`keep`) and for the second look at it (`Check`).
-fn rows_for(win: isize, pic: Early, tell: isize) {
-    let Some(px) = pic.rows() else { return };
-    ROWS_OF.lock().unwrap_or_else(|p| p.into_inner()).push((win, px, pic.w, pic.h));
-    unsafe {
-        let _ = PostMessageW(Some(HWND(tell as *mut c_void)), WM_PIC, WPARAM(0), LPARAM(0));
+/// Whether another program's window lies over a part of it. (This app's own are not in the pictures of the screen.)
+fn covered(hwnd: HWND, at: &RECT) -> bool {
+    let meets =
+        |b: &RECT| at.left < b.right - 2 && b.left < at.right - 2 && at.top < b.bottom - 2 && b.top < at.bottom - 2;
+    let mut h = hwnd;
+    for _ in 0..400 {
+        let Ok(over) = (unsafe { GetWindow(h, GW_HWNDPREV) }) else { return false };
+        h = over;
+        let mut pid = 0u32;
+        unsafe {
+            // (what only shows something over the others, as tips and overlays do, does not count)
+            let light = (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0;
+            if !IsWindowVisible(h).as_bool() || GetWindowLongW(h, GWL_EXSTYLE) as u32 & light != 0 {
+                continue;
+            }
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        // (as it is seen: the invisible borders of two windows side by side do lie over each other)
+        let lies = || crate::spaces::frame_of(h).is_some_and(|r| meets(&r));
+        if pid != std::process::id() && lies() && !crate::openwith::cloaked(h) {
+            return true;
+        }
     }
+    false
+}
+
+/// p619: pictures have come of windows that may be minimized in a moment: they are made ready to be drawn. `none`: the ones
+/// there are, are of no use any more.
+fn shots(none: bool) {
+    let new = std::mem::take(&mut *SHOTS.lock().unwrap_or_else(|p| p.into_inner()));
+    READY.with(|r| {
+        let mut r = r.borrow_mut();
+        if none {
+            r.clear();
+            return;
+        }
+        for shot in new {
+            r.retain(|o| o.0.win != shot.win);
+            if let Some(pic) = ready(&shot) {
+                r.push((shot, pic));
+            }
+        }
+        let over = r.len().saturating_sub(RUNS_MOST);
+        r.drain(..over);
+    });
+    if let Some(ov) = overlay() {
+        unsafe { SetTimer(Some(ov), T_SHOTS, SHOT_MS, None) };
+    }
+}
+
+/// The picture as it is drawn, and what it is drawn with.
+fn ready(shot: &Shot) -> Option<Pic> {
+    GEAR.with(|g| {
+        let mut g = g.borrow_mut();
+        let g = g.as_mut()?;
+        if g.pourer.is_none() {
+            g.pourer = Pourer::new(&g.dev);
+        }
+        if !g.seen {
+            // (the window it is shown on gave its memory back after the last time)
+            let m = shot.seen.mon;
+            let _ = g.host.resize(m.right - m.left, m.bottom - m.top);
+            let _ = g.host.buffer();
+        }
+        Pic::open(&g.dev, shot.pic.handle()?, shot.pic.w, shot.pic.h)
+    })
 }
 
 /// p618: a window is being minimized (`on_event` told so).
 fn goes(win: isize, pid: u32) {
-    let pic = {
-        let mut g = GOING.lock().unwrap_or_else(|p| p.into_inner());
-        let pic = g.iter().position(|g| g.0 == win).map(|i| g.remove(i).1);
-        if g.len() > 8 {
-            g.clear();
-        }
-        pic
-    };
-    start(HWND(win as *mut c_void), pid, false, pic);
+    let shot = READY.with(|r| {
+        let mut r = r.borrow_mut();
+        r.iter().position(|r| r.0.win == win).map(|i| r.remove(i))
+    });
+    start(HWND(win as *mut c_void), pid, false, shot);
 }
 
 /// p618: minimizes these windows (three fingers down the touchpad): the ones in `clear` (nothing lies over them) pour into the
@@ -403,26 +561,13 @@ pub fn send_down(all: &[isize], clear: &[isize]) {
             plain.retain(|p| p.1.elapsed().as_secs_f32() < 2.0);
             plain.extend(all.iter().map(|h| (*h, now)));
         }
-        let mut rows = Vec::new();
-        for &h in clear.iter().take(RUNS_MOST) {
+        // (all the pictures first: nothing has moved then)
+        let shots: Vec<_> = clear.iter().take(RUNS_MOST).map(|&h| (h, early(h))).collect();
+        for (h, shot) in shots {
             let mut pid = 0u32;
             unsafe { GetWindowThreadProcessId(win(h), Some(&mut pid)) };
-            let pic = early(win(h));
-            rows.extend(pic.clone().map(|p| (h, p)));
-            start(win(h), pid, false, pic);
-        }
-        RUNS.with(|r| {
-            // (these were taken in time for sure)
-            r.borrow_mut()
-                .iter_mut()
-                .filter(|r| all.contains(&(r.hwnd.0 as isize)))
-                .for_each(|r| r.check = Check::Done);
-        });
-        let tell = TELL.load(Relaxed);
-        if !rows.is_empty() {
-            let _ = std::thread::Builder::new().name("genie-rows".into()).spawn(move || {
-                rows.into_iter().for_each(|(h, p)| rows_for(h, p, tell));
-            });
+            let shot = shot.and_then(|s| ready(&s).map(|p| (s, p)));
+            start(win(h), pid, false, shot);
         }
     }
     // (the lowest first, and the one in front last: else each one that goes would bring the next to the front)
@@ -512,6 +657,13 @@ extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         goes(wp.0 as isize, lp.0 as u32);
         return LRESULT(0);
     }
+    if msg == WM_SHOTS || (msg == WM_TIMER && wp.0 == T_SHOTS) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), T_SHOTS);
+        }
+        shots(msg == WM_TIMER || wp.0 == 1);
+        return LRESULT(0);
+    }
     if msg == WM_IS_BACK {
         RUNS.with(|r| {
             if let Some(run) = r.borrow_mut().iter_mut().find(|r| r.hwnd.0 as isize == wp.0 as isize && r.out) {
@@ -529,17 +681,19 @@ fn info(mon: HMONITOR) -> Option<MONITORINFO> {
 }
 
 /// p617: a window as it is seen on its screen.
+#[derive(Clone, Copy)]
 struct Seen {
-    /// Where (screen pixels), and its screen.
+    /// Where (screen pixels), and its screen (and how many pixels a dip is there).
     at: RECT,
     mon: RECT,
+    scale: f32,
     /// The whole window with its invisible border (its size), and what is seen of it in there.
     whole: (i32, i32),
     part: Px,
     round: f32,
 }
 
-/// Where the window was before it was minimized.
+/// Where the window is, or was before it was minimized.
 fn window_seen(hwnd: HWND) -> Option<Seen> {
     unsafe {
         let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -550,13 +704,21 @@ fn window_seen(hwnd: HWND) -> Option<Seen> {
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut _y);
         // (a window that can be sized has an invisible border to take hold of, left, right and below)
         let edge = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-        // a maximized window filled the work area; a normal one is where its placement says (those numbers are
-        // counted from the work area's corner)
-        let full = wp.flags.0 & 0x2 != 0 || wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+        // a maximized window fills the work area; p619: any other that is still there is where Windows sees it (one put at
+        // half the screen too: its placement says where it was before); one that has gone was where its placement says (those
+        // numbers are counted from the work area's corner)
+        let iconic = IsIconic(hwnd).as_bool();
+        let full = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || (iconic && wp.flags.0 & 0x2 != 0);
+        let here = if full || iconic { None } else { crate::spaces::frame_of(hwnd) };
         let (frame, whole, part) = if full {
             let r = mi.rcWork;
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             (r, (w + 2 * edge, h + 2 * edge), Px { l: edge, t: edge, r: edge + w, b: edge + h })
+        } else if let Some(r) = here {
+            let mut o = r;
+            let _ = GetWindowRect(hwnd, &mut o);
+            let part = Px { l: r.left - o.left, t: r.top - o.top, r: r.right - o.left, b: r.bottom - o.top };
+            (r, (o.right - o.left, o.bottom - o.top), part)
         } else {
             let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
             let r = wp.rcNormalPosition;
@@ -580,8 +742,11 @@ fn window_seen(hwnd: HWND) -> Option<Seen> {
             r: part.r + at.right - frame.right,
             b: part.b + at.bottom - frame.bottom,
         };
-        let round = if full || at != frame || !round_corners() { 0.0 } else { 8.0 * dpi as f32 / 96.0 };
-        (at.right - at.left > 40 && at.bottom - at.top > 40).then_some(Seen { at, mon: m, whole, part, round })
+        // (Windows does not round one that fills the screen from top to bottom)
+        let tall = at.top <= mi.rcWork.top && at.bottom >= mi.rcWork.bottom;
+        let scale = dpi as f32 / 96.0;
+        let round = if full || tall || at != frame || !round_corners() { 0.0 } else { 8.0 * scale };
+        (at.right - at.left > 40 && at.bottom - at.top > 40).then_some(Seen { at, mon: m, scale, whole, part, round })
     }
 }
 
@@ -592,9 +757,9 @@ fn round_corners() -> bool {
 }
 
 /// Starts the effect for the window (`reverse`: out of the dock instead of into it). False when it cannot run.
-/// `pic`: its picture from just before it went.
+/// `shot`: its picture from just before it went.
 /// p612: one that is on its way already is turned round where it is; others on their way go on beside it.
-fn start(hwnd: HWND, pid: u32, reverse: bool, pic: Option<Early>) -> bool {
+fn start(hwnd: HWND, pid: u32, reverse: bool, shot: Option<(Shot, Pic)>) -> bool {
     let known = RUNS.with(|r| {
         let mut r = r.borrow_mut();
         let run = r.iter_mut().find(|r| r.hwnd == hwnd && !r.out)?;
@@ -606,11 +771,17 @@ fn start(hwnd: HWND, pid: u32, reverse: bool, pic: Option<Early>) -> bool {
     }
     // (its picture may still lie over the window that was just put back)
     drop_run(hwnd);
-    if RUNS.with(|r| r.borrow().len()) >= RUNS_MOST {
+    let win = hwnd.0 as isize;
+    let was = KEPT.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|k| reverse && k.hwnd == win).map(|k| k.seen);
+    let was = was.or_else(|| shot.as_ref().map(|s| s.0.seen));
+    if RUNS.with(|r| r.borrow().len()) >= if was.is_some() { RUNS_MOST } else { LIVE_MOST } {
         return false;
     }
     let Some(ov) = overlay() else { return false };
-    let Some(seen) = window_seen(hwnd) else { return false };
+    // (where it was when its picture was taken, now or before it went)
+    let Some(now) = window_seen(hwnd) else { return false };
+    // (its screen may be another one by now)
+    let seen = was.filter(|w| w.mon == now.mon).unwrap_or(now);
     // where it goes: its icon in the dock, or the bottom middle of its screen
     let m = seen.mon;
     let to = crate::dock::spot_for(&crate::dock::exe_of(pid)).unwrap_or((
@@ -625,30 +796,31 @@ fn start(hwnd: HWND, pid: u32, reverse: bool, pic: Option<Early>) -> bool {
         c.set(c.get().wrapping_add(1));
         c.get()
     });
-    let gone = pic.and_then(|p| {
-        let share = p.handle()?;
-        GEAR.with(|g| Pic::open(&g.borrow().as_ref()?.dev, share, p.w, p.h))
-    });
+    let (early, look) = match shot {
+        Some((shot, pic)) => (Some(shot.pic), Look::Pic(pic)),
+        None => (None, Look::Wait(Instant::now())),
+    };
     let mut run = Run {
         id,
         hwnd,
-        check: if gone.is_some() { Check::Ask } else { Check::Done },
-        look: gone.map_or(Look::Wait(Instant::now()), Look::Pic),
+        look,
         flow: Flow::new(reverse),
         began: Instant::now(),
         last: Instant::now(),
         way,
-        mon: m,
-        src: seen.part,
-        whole: Some(seen.whole),
-        round: seen.round,
-        raw: None,
+        seen,
+        fitted: false,
+        early,
         iconic: None,
         out: false,
         back: None,
     };
-    if reverse && !(GEAR.with(|g| g.borrow().is_some()) && unpack(hwnd, id, ov)) && !run.glide() {
+    if reverse && !(GEAR.with(|g| g.borrow().is_some()) && unpack(hwnd, id, ov)) && !run.strips() {
         return false;
+    }
+    // (it has gone already: Windows' picture of it takes its place at once)
+    if !reverse && run.early.is_none() && unsafe { IsIconic(hwnd).as_bool() } {
+        run.strips();
     }
     let shows = matches!(run.look, Look::Pic(_));
     RUNS.with(|r| r.borrow_mut().push(run));
@@ -725,18 +897,24 @@ fn com() {
     }
 }
 
-/// The picture of a window that is minimized now is kept for the way back (packed on a thread).
-fn keep(hwnd: HWND, raw: (Vec<u8>, u32, u32)) {
+/// The picture of a window that is minimized now is kept for the way back. (Read back from the graphics card and packed on a
+/// thread that lets everything else go first. p619: only now: both were done while it poured.)
+fn keep(hwnd: HWND, early: Early, seen: Seen) {
     let hwnd = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("genie-keep".into()).spawn(move || {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
         com();
-        let Some(jpg) = crate::pour::pack(&raw.0, raw.1, raw.2) else { return };
+        let (w, h) = (early.w, early.h);
+        let Some(jpg) = early.rows().and_then(|px| crate::pour::pack(&px, w, h)) else { return };
+        drop(early);
         let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
         kept.retain(|k| {
             let h = HWND(k.hwnd as *mut c_void);
             k.hwnd != hwnd && unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }
         });
-        kept.push(Kept { hwnd, jpg: Arc::new(jpg) });
+        kept.push(Kept { hwnd, jpg: Arc::new(jpg), seen });
         let over = kept.len().saturating_sub(KEEP_MOST);
         kept.drain(..over);
     });
@@ -754,47 +932,13 @@ fn arrived() {
             if let Look::Wait(_) = run.look {
                 run.look = Look::Pic(pic);
                 run.last = crate::pacer::now();
-                run.raw = Some((px, w, h));
                 new = true;
             }
         });
     }
-    // p618: the rows of a window that pours into the dock, and the screen where it was
-    let rows = std::mem::take(&mut *ROWS_OF.lock().unwrap_or_else(|p| p.into_inner()));
-    RUNS.with(|r| {
-        let mut r = r.borrow_mut();
-        for (win, px, w, h) in rows {
-            if let Some(run) = r.iter_mut().find(|r| r.hwnd.0 as isize == win && r.flow.to > 0.5) {
-                run.raw = Some((px, w, h));
-            }
-        }
-        while let Some(c) = crate::glasscap::take_cut() {
-            if let Some(run) = r.iter_mut().find(|r| r.id == c.id) {
-                run.check = Check::Came(c.px);
-            }
-        }
-        r.iter_mut().for_each(Run::judge);
-    });
     if new {
         paint();
     }
-}
-
-/// p618: whether a picture shows nothing but what is there without the window: `rows` of the screen from its middle, taken when
-/// the window had gone (both blue, green, red and one unused byte; `w` points wide).
-fn only_behind(pic: &[u8], w: u32, h: u32, rows: &[u8]) -> bool {
-    let row = w as usize * 4;
-    let from = (h as usize / 2) * row;
-    let Some(own) = pic.get(from..from + rows.len()) else { return false };
-    if rows.is_empty() || rows.len() % row != 0 {
-        return false;
-    }
-    let (mut all, mut other) = (0usize, 0usize);
-    for (a, b) in own.chunks_exact(4).zip(rows.chunks_exact(4)).step_by(3) {
-        all += 1;
-        other += usize::from((0..3).any(|i| a[i].abs_diff(b[i]) > 10));
-    }
-    other * 50 < all
 }
 
 /// Draws the pictures, and shows or hides the window they are on.
@@ -805,11 +949,12 @@ fn paint() {
         let mut all: Option<RECT> = None;
         for run in r.iter() {
             let Look::Pic(pic) = &run.look else { continue };
-            jobs.push(crate::pour::Job { pic, shape: run.way.at(run.flow.t), round: run.round });
+            jobs.push(crate::pour::Job { pic, shape: run.way.at(run.flow.t), round: run.seen.round });
             // (its screen, and the one its icon is on)
             let to = windows::Win32::Foundation::POINT { x: run.way.to.0 as i32, y: run.way.to.1 as i32 };
-            let icon = info(unsafe { MonitorFromPoint(to, MONITOR_DEFAULTTONEAREST) }).map_or(run.mon, |m| m.rcMonitor);
-            for m in [run.mon, icon] {
+            let icon =
+                info(unsafe { MonitorFromPoint(to, MONITOR_DEFAULTTONEAREST) }).map_or(run.seen.mon, |m| m.rcMonitor);
+            for m in [run.seen.mon, icon] {
                 let a = all.unwrap_or(m);
                 all = Some(RECT {
                     left: a.left.min(m.left),
@@ -901,7 +1046,7 @@ impl Run {
             if !into && since.elapsed().as_secs_f32() < WAIT_MOST {
                 return Next::Go;
             }
-            if !self.glide() {
+            if !self.strips() {
                 return self.arrive(now);
             }
             self.last = now;
@@ -911,7 +1056,6 @@ impl Run {
             self.last = now;
             return Next::Go;
         }
-        self.look_again();
         // (a frame that came late does not make it jump)
         let dt = now.duration_since(self.last).as_secs_f32().min(0.05);
         self.last = now.max(self.last);
@@ -934,75 +1078,48 @@ impl Run {
         Next::PutBack
     }
 
-    /// p618: once the window has gone, some rows of the screen where it was are asked for (see `judge`).
-    fn look_again(&mut self) {
-        let gone = self.iconic.is_some_and(|t| t.elapsed().as_secs_f32() >= LOOK_AGAIN);
-        if !gone || !matches!(self.check, Check::Ask) {
-            return;
+    /// p619: from now on it is shown with Windows' live picture of it, in strips.
+    fn strips(&mut self) -> bool {
+        let n = (self.way.from.3 / STRIP).clamp(STRIPS.0, STRIPS.1) as usize;
+        let win = self.hwnd.0 as isize;
+        let Some(ov) = overlay() else { return false };
+        let Some(live) = (0..n).map(|_| Live::new(ov, win)).collect::<Option<Vec<_>>>() else { return false };
+        if !self.fitted {
+            self.fitted = true;
+            self.seen.part = live[0].part(self.seen.whole, self.seen.part);
         }
-        self.check = Check::Done;
-        // (the picture itself must not be in there: the glass keeps the app's windows out of what it sees)
-        let own = GEAR.with(|g| g.borrow().as_ref().map(|g| g.hwnd));
-        let mut out = 0u32;
-        let out = own.is_some_and(|h| unsafe { GetWindowDisplayAffinity(h, &mut out) }.is_ok() && out != 0);
-        if let (true, Some(ov)) = (out, overlay()) {
-            let (x, y, w, h) = self.way.from;
-            let (l, t) = (x as i32, y as i32 + h as i32 / 2);
-            self.check = Check::Asked;
-            crate::glasscap::want_cut(self.id, [l, t, l + w as i32, t + ROWS], ov, WM_PIC);
-        }
-    }
-
-    /// p618: were the window's picture and the screen without the window the same, the picture came too late: it is let go, and
-    /// Windows' live picture of the window takes over.
-    fn judge(&mut self) {
-        let (Check::Came(rows), Some((px, w, h))) = (&self.check, &self.raw) else { return };
-        let late = only_behind(px, *w, *h, rows);
-        self.check = Check::Done;
-        if late {
-            crate::log!("genie: the picture came too late, the window had gone: Windows' live picture is used");
-            self.raw = None;
-            self.glide();
-        }
-    }
-
-    /// p618: from now on it is shown with Windows' live picture of it, in one piece.
-    fn glide(&mut self) -> bool {
-        let Some(live) = overlay().and_then(|ov| Live::new(ov, self.hwnd.0 as isize)) else { return false };
-        if let Some(whole) = self.whole.take() {
-            self.src = live.part(whole, self.src);
-        }
-        if self.src.r <= self.src.l || self.src.b <= self.src.t {
+        let src = self.seen.part;
+        if src.r <= src.l || src.b <= src.t {
             return false;
         }
-        self.look = Look::Glide(live);
+        self.look = Look::Strips(live);
         self.place();
         true
     }
 
     /// The live picture for this moment.
     fn place(&mut self) {
+        let Look::Strips(live) = &mut self.look else { return };
         let (vx, vy, ..) = screens();
-        let ((x, y, w, h), fade) = gliding(&self.way, self.flow.t);
-        let Look::Glide(live) = &mut self.look else { return };
-        let mut to = crate::live::px(crate::util::Rect::new(x, y, w, h));
-        (to.l, to.r, to.t, to.b) = (to.l - vx, to.r - vx, to.t - vy, to.b - vy);
-        live.show(to, self.src, fade);
+        let shape = self.way.at(self.flow.t);
+        let n = live.len();
+        for (i, l) in live.iter_mut().enumerate() {
+            let (mut to, part) = strip(&shape, self.seen.part, i, n);
+            (to.l, to.r, to.t, to.b) = (to.l - vx, to.r - vx, to.t - vy, to.b - vy);
+            l.show(to, part, shape.fade);
+        }
     }
 }
 
-/// p618: where a window in one piece is, `t` of the way into its icon (its left, top, width and height), and how solid.
-fn gliding(way: &Way, t: f32) -> ((f32, f32, f32, f32), f32) {
-    let ease = |t: f32| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    let (x, y, w, h) = way.from;
-    let (tx, ty, s) = way.to;
-    let e = ease(t);
-    let k = crate::anim::lerp(1.0, 0.8 * s / w.max(h).max(1.0), e);
-    let (cx, cy) = (crate::anim::lerp(x + w * 0.5, tx, e), crate::anim::lerp(y + h * 0.5, ty, e));
-    ((cx - w * k * 0.5, cy - h * k * 0.5, w * k, h * k), 1.0 - ease((t - 0.72) / 0.28))
+/// p619: where the `i`th of `n` strips of a window lies (nothing of it is seen where it is squeezed to less than a pixel), and
+/// which part of the window's picture `src` it shows. Each begins just where the one above it ends.
+fn strip(shape: &crate::pour::Shape, src: Px, i: usize, n: usize) -> (Px, Px) {
+    let share = |i: usize| i as f32 / n as f32;
+    let (t, b) = (shape.height(share(i)).round(), shape.height(share(i + 1)).round());
+    let (l, r) = shape.sides((t + b) * 0.5);
+    let row = |i: usize| src.t + ((src.b - src.t) as f32 * share(i)).round() as i32;
+    let part = Px { l: src.l, t: row(i), r: src.r, b: row(i + 1).max(row(i) + 1) };
+    (Px { l: l.round() as i32, t: t as i32, r: (r.round() as i32).max(l.round() as i32 + 1), b: b as i32 }, part)
 }
 
 fn tick() {
@@ -1048,11 +1165,10 @@ fn drop_run(hwnd: HWND) {
         r.iter().position(|r| r.hwnd == hwnd).map(|i| r.remove(i))
     });
     let Some(run) = run else { return };
-    crate::glasscap::drop_cut(run.id);
     // (it is in the dock now: its picture is kept for the way back; one that is back needs none)
     if run.flow.to > 0.5 && run.flow.t >= 1.0 {
-        if let Some(raw) = run.raw {
-            keep(hwnd, raw);
+        if let Some(early) = run.early {
+            keep(hwnd, early, run.seen);
         }
     } else {
         KEPT.lock().unwrap_or_else(|p| p.into_inner()).retain(|k| k.hwnd != hwnd.0 as isize);
@@ -1081,6 +1197,12 @@ fn hide() {
             let _ = ShowWindow(HWND(ov as *mut c_void), SW_HIDE);
         }
     }
+    // (now there is time for what waited)
+    for (h, msg, wp) in LATER.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(wp), LPARAM(0));
+        }
+    }
 }
 
 /// Ends the effect at once: the pictures go away and the overlay hides.
@@ -1092,7 +1214,6 @@ fn finish() {
         if run.flow.to < 0.5 && !run.out {
             bring_back(run.hwnd);
         }
-        crate::glasscap::drop_cut(run.id);
     }
 }
 
@@ -1113,43 +1234,43 @@ mod tests {
         }
     }
 
-    /// p618: a picture that shows only what lay behind the window is told from one of the window.
+    /// p619: the strips lie under each other without a gap or an overlap all the way, show the whole window, and end in the icon.
     #[test]
-    fn a_picture_that_came_too_late_is_noticed() {
-        let (w, h) = (300u32, 200u32);
-        let desk = |x: u32, y: u32| [(x / 2) as u8, y as u8, 90, 0];
-        let page = |x: u32, y: u32| if (x / 9 + y / 5) % 7 == 0 { [20, 20, 20, 0] } else { [250, 250, 250, 0] };
-        let of = |f: &dyn Fn(u32, u32) -> [u8; 4], from: u32, n: u32| -> Vec<u8> {
-            let mut v = Vec::new();
-            for y in from..from + n {
-                for x in 0..w {
-                    v.extend(f(x, y));
-                }
+    fn strips_make_one_window() {
+        let way = Way { from: (100.0, 80.0, 1200.0, 700.0), to: (960.0, 1050.0, 48.0) };
+        let src = Px { l: 8, t: 0, r: 1208, b: 700 };
+        for t in 0..=40 {
+            let shape = way.at(t as f32 / 40.0);
+            let v: Vec<_> = (0..50).map(|i| strip(&shape, src, i, 50)).collect();
+            for (a, b) in v.iter().zip(&v[1..]) {
+                assert!(a.0.b == b.0.t && a.1.b == b.1.t && a.0.b >= a.0.t && a.1.b > a.1.t, "{a:?} {b:?}");
             }
-            v
-        };
-        let gone = of(&desk, h / 2, ROWS as u32);
-        assert!(only_behind(&of(&desk, 0, h), w, h, &gone));
-        assert!(!only_behind(&of(&page, 0, h), w, h, &gone));
-        // (nothing to compare: the picture is believed)
-        assert!(!only_behind(&of(&desk, 0, h), w, h, &[]));
-        assert!(!only_behind(&of(&desk, 0, 100), w, 100, &of(&desk, 50, 80)));
+            assert_eq!((v[0].1.t, v[49].1.b), (0, 700));
+            if t == 0 {
+                assert!(v.iter().all(|s| (s.0.l, s.0.r) == (100, 1300)) && (v[0].0.t, v[49].0.b) == (80, 780));
+            }
+            if t == 40 {
+                assert!(v.iter().all(|s| s.0.l >= 930 && s.0.r <= 990 && s.0.t >= 1020 && s.0.b <= 1080));
+            }
+        }
     }
 
-    /// p618: in one piece it goes straight and evenly from its place into the icon, and never grows.
+    /// p619: a press on a window's buttons is one, on a maximized window and on a screen with large dots too; one in the window
+    /// or on the left of its title is not.
     #[test]
-    fn a_window_in_one_piece_glides_into_its_icon() {
-        let way = Way { from: (100.0, 80.0, 1200.0, 700.0), to: (960.0, 1050.0, 48.0) };
-        assert_eq!(gliding(&way, 0.0), ((100.0, 80.0, 1200.0, 700.0), 1.0));
-        let ((x, y, w, h), fade) = gliding(&way, 1.0);
-        assert!(((x + w * 0.5) - 960.0).abs() < 0.01 && ((y + h * 0.5) - 1050.0).abs() < 0.01 && fade == 0.0);
-        assert!((w - 38.4).abs() < 0.01 && (w / h - 1200.0 / 700.0).abs() < 0.01);
-        let mut last = 1200.0;
-        for i in 1..=60 {
-            let ((_, _, w, _), _) = gliding(&way, i as f32 / 60.0);
-            assert!(w <= last && last - w < 40.0);
-            last = w;
-        }
+    fn only_a_press_near_the_buttons_takes_a_picture() {
+        let mut s = Seen {
+            at: RECT { left: 100, top: 50, right: 1100, bottom: 700 },
+            mon: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            scale: 1.0,
+            whole: (1016, 658),
+            part: Px::default(),
+            round: 8.0,
+        };
+        assert!(by_buttons(&s, (980, 60)) && by_buttons(&s, (1099, 50)) && by_buttons(&s, (900, 80)));
+        assert!(!by_buttons(&s, (980, 200)) && !by_buttons(&s, (300, 60)) && !by_buttons(&s, (1140, 60)));
+        s.scale = 2.0;
+        assert!(by_buttons(&s, (700, 150)));
     }
 
     #[test]

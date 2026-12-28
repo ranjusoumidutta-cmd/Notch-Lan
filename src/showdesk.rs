@@ -1,5 +1,5 @@
 //! p618: three fingers down the touchpad with Mission Control closed: every open window goes into the dock, so the desktop is
-//! seen; once more, and they are back where they were.
+//! seen. p619: three fingers up, and they are back where they were (it was down once more).
 
 use std::cell::RefCell;
 
@@ -20,15 +20,25 @@ fn clear(at: &[RECT]) -> Vec<bool> {
     at.iter().enumerate().map(|(i, r)| !at[..i].iter().any(|o| meets(o, r))).collect()
 }
 
-/// Every window of this desktop that is not minimized goes; with none left, the ones that went last time come back.
-pub fn toggle() {
-    let open: Vec<(isize, RECT)> = crate::switcher::list_with(true)
+/// The windows of this desktop that are not minimized, the one in front first, and where they are.
+fn open() -> Vec<(isize, RECT)> {
+    crate::switcher::list_with(true)
         .into_iter()
         .filter(|w| !w.minimized)
         .filter_map(|w| Some((w.hwnd, crate::spaces::frame_of(HWND(w.hwnd as *mut _))?)))
-        .collect();
+        .collect()
+}
+
+/// p619: whether the desktop is seen because its windows went away here: then three fingers up are for them, and not for
+/// Mission Control, which would have nothing to show.
+pub fn waiting() -> bool {
+    GONE.with(|g| g.borrow().iter().any(|b| away(b.0))) && open().is_empty()
+}
+
+/// Every window of this desktop that is not minimized goes.
+pub fn show() {
+    let open = open();
     if open.is_empty() {
-        come_back();
         return;
     }
     let seen = clear(&open.iter().map(|o| o.1).collect::<Vec<_>>());
@@ -48,7 +58,8 @@ fn away(h: isize) -> bool {
     unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }
 }
 
-fn come_back() {
+/// The ones that went last time come back.
+pub fn come_back() {
     let back: Vec<(isize, bool)> = GONE.with(|g| g.borrow_mut().drain(..).filter(|b| away(b.0)).collect());
     let put = |h: isize| unsafe {
         let _ = ShowWindowAsync(HWND(h as *mut _), SW_RESTORE);

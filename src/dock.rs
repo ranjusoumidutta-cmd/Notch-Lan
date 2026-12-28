@@ -429,6 +429,8 @@ fn menu_command(hwnd: HWND, cmd: u8, target: Option<MenuTarget>, hide_list: Stri
             }
         }
         (8, Some(_)) => {
+            // (p619: their pictures first: nothing has moved then)
+            wins.iter().for_each(|h| crate::genie::look(*h));
             for h in &wins {
                 unsafe {
                     let _ = ShowWindow(HWND(*h as *mut _), SW_MINIMIZE);
@@ -478,7 +480,7 @@ pub(crate) fn window() -> HWND {
 unsafe extern "system" fn on_foreground(_h: HWINEVENTHOOK, _e: u32, _w: HWND, _o: i32, _c: i32, _t: u32, _ms: u32) {
     let h = DOCK_HWND.load(Ordering::Relaxed);
     if h != 0 {
-        let _ = PostMessageW(Some(HWND(h as *mut _)), WM_RAISE, WPARAM(0), LPARAM(0));
+        crate::genie::after(HWND(h as *mut _), WM_RAISE, 0);
     }
 }
 /// Windows that are not apps in the dock's sense.
@@ -1096,7 +1098,7 @@ impl Dock {
     /// Clicks only land on the bar while the pointer is away, and on the whole window (room for the
     /// grown icons and the label) while it is over the dock.
     fn set_region(&mut self, full: bool) {
-        // (and while icons are still grown, raised or are dragged out of the bar: they would be cut off)
+        // (and while icons are still grown, hop or are dragged out of the bar: they would be cut off)
         let full = full || self.engage > 0.0 || starting_any() || self.roomy;
         let mode = if self.list.is_some() || self.dmenu.is_some() {
             1u8
@@ -1456,7 +1458,7 @@ impl Dock {
                     // (as see-through as it was in the hand, and solid again as it lands)
                     seen *= 1.0 - IN_HAND * self.lift.value.clamp(0.0, 1.0);
                 }
-                r.y -= start_lift(&it.key) * base * START_UP;
+                r.y -= start_lift(&it.key) * base * HOP_UP;
                 SPOTS.with(|m| {
                     let mut m = m.borrow_mut();
                     let at = (r.cx() * sc, r.cy() * sc, r.w * sc);
@@ -1942,6 +1944,13 @@ impl Dock {
             }
             // (nothing changes places while an icon is being dragged)
             WM_TIMER if wp.0 == T_SCAN && self.drag.is_some() => Some(LRESULT(0)),
+            // p619: (a window pours into the dock just now: that goes first)
+            WM_TIMER if wp.0 == T_SCAN && crate::genie::pouring() => {
+                unsafe {
+                    SetTimer(Some(self.hwnd), T_SCAN, SCAN_SOON, None);
+                }
+                Some(LRESULT(0))
+            }
             WM_TIMER if wp.0 == T_SCAN => {
                 // p569: a picture was chosen in the launcher: the dock shows it too
                 let files = ICON_FILES.load(Ordering::Relaxed);
@@ -3302,7 +3311,7 @@ impl Dock {
             }
         } else {
             sys::shell_open(&it.path);
-            // the icon rises and stays up until the app's window is there (p612: it hopped, as on a Mac)
+            // the icon hops until the app's window is there (as on a Mac)
             if motion_on() {
                 start_begin(&it.key, it.exe.is_empty());
             }
@@ -3586,14 +3595,26 @@ fn draw_shade(p: &mut Painter, cfg: &DockCfg, img: Option<&ImageData>, r: Rect, 
 
 // -- layout --------------------------------------------------------------------------------------------
 
-/// An icon that is raised while its app starts (p612: it hopped; now it rises once, softly, and stays up until the app is
-/// there): its key, when it began, how high it is, and whether nothing tells which window is its app's (a shortcut, a Store
-/// app, a folder: it then comes down as soon as some window comes to the front).
+/// An icon that hops while its app starts, as on a Mac, until the app is there (p619: back, as asked; from p612 on it rose
+/// once and stayed up): its key, for how long it has been hopping (seconds), after which hop it stops (known once the app is
+/// there: the hop in the air still lands), and whether nothing tells which window is its app's (a shortcut, a Store app, a
+/// folder: it then stops as soon as some window comes to the front).
 struct Start {
     key: String,
-    since: Instant,
-    up: Spring,
+    t: f32,
+    stop: Option<u32>,
     blind: bool,
+}
+
+impl Start {
+    /// The app is there: this hop is the last one.
+    fn land(&mut self) {
+        self.stop = self.stop.or(Some((self.t / HOP) as u32 + 1));
+    }
+
+    fn done(&self) -> bool {
+        self.stop.is_some_and(|n| self.t >= n as f32 * HOP)
+    }
 }
 
 thread_local! {
@@ -3631,20 +3652,20 @@ pub(crate) fn spot_for(exe: &str) -> Option<(f32, f32, f32)> {
     Some((wr.left as f32 + x, wr.top as f32 + y, s))
 }
 
-/// How long an icon stays up at most, for an app that never shows a window (seconds), and how high (of its size).
+/// One hop (seconds), how high it goes (of the icon's size), and for how long an icon hops at most for an app that never shows
+/// a window.
+const HOP: f32 = 0.62;
+const HOP_UP: f32 = 0.55;
 const START_MOST: f32 = 8.0;
-const START_UP: f32 = 0.18;
 
 fn start_begin(key: &str, blind: bool) {
     STARTS.with(|b| {
         let mut b = b.borrow_mut();
-        let i = b.iter().position(|h| h.key == key).unwrap_or_else(|| {
-            let up = Spring::unit(0.0, motion::SMOOTH.0, motion::SMOOTH.1);
-            b.push(Start { key: key.to_string(), since: Instant::now(), up, blind });
-            b.len() - 1
-        });
-        (b[i].since, b[i].blind) = (Instant::now(), blind);
-        b[i].up.set_target(1.0);
+        match b.iter_mut().find(|h| h.key == key) {
+            // (clicked once more while it hops: it goes on)
+            Some(h) => (h.stop, h.blind) = (None, blind),
+            None => b.push(Start { key: key.to_string(), t: 0.0, stop: None, blind }),
+        }
     });
 }
 
@@ -3653,42 +3674,47 @@ fn starting(key: &str) -> bool {
     STARTS.with(|b| b.borrow().iter().any(|h| h.key == key))
 }
 
-/// Some icon is raised, or on its way.
+/// Some icon hops.
 fn starting_any() -> bool {
     STARTS.with(|b| !b.borrow().is_empty())
 }
 
-/// p612: a window came to the front: the icons that wait for one they cannot know come down. True when there are any.
+/// p612: a window came to the front: the icons that wait for one they cannot know land. True when there are any.
 fn start_seen() -> bool {
     STARTS.with(|b| {
         let mut any = false;
         for h in b.borrow_mut().iter_mut().filter(|h| h.blind) {
-            h.up.set_target(0.0);
+            h.land();
             any = true;
         }
         any
     })
 }
 
-/// One tick of `dt` seconds for the raised icons (`has`: the app with this key has a window now). True while one moves.
+/// One tick of `dt` seconds for the hopping icons (`has`: the app with this key has a window now). True while one hops.
 fn start_step(dt: f32, has: impl Fn(&str) -> bool) -> bool {
     STARTS.with(|b| {
         let mut b = b.borrow_mut();
-        let mut moves = false;
         for h in b.iter_mut() {
-            if h.up.target > 0.0 && (h.since.elapsed().as_secs_f32() > START_MOST || has(&h.key)) {
-                h.up.set_target(0.0);
+            if h.t > START_MOST || has(&h.key) {
+                h.land();
             }
-            moves |= h.up.step(dt);
+            h.t += dt;
         }
-        b.retain(|h| h.up.target > 0.0 || h.up.value > 0.0);
-        moves
+        b.retain(|h| !h.done());
+        !b.is_empty()
     })
 }
 
-/// How high the icon with `key` is raised now (0 - 1).
+/// How high the icon with `key` is now (0 - 1 of a hop): up quickly, slower and slower to the top, and down the same way, as
+/// something thrown does.
 fn start_lift(key: &str) -> f32 {
-    STARTS.with(|b| b.borrow().iter().find(|h| h.key == key).map_or(0.0, |h| h.up.value))
+    STARTS.with(|b| {
+        b.borrow().iter().find(|h| h.key == key).map_or(0.0, |h| {
+            let p = (h.t / HOP).fract();
+            4.0 * p * (1.0 - p)
+        })
+    })
 }
 
 /// How wide a row of `cells` cells is, `icons` of them icons of size `base` and the others dividers, `gap` between them.
@@ -4777,27 +4803,42 @@ mod tests {
         }
     }
 
+    /// p619: it hops again and again, never under its place, and the last hop is not cut short.
     #[test]
-    fn a_starting_icon_rises_once_and_comes_down() {
+    fn a_starting_icon_hops_until_its_app_is_there() {
+        const DT: f32 = 1.0 / 60.0;
         start_begin("a|", false);
-        let mut last = 0.0f32;
-        while start_step(1.0 / 60.0, |_| false) {
+        let (mut tops, mut last, mut rising) = (0, 0.0f32, true);
+        for _ in 0..180 {
+            assert!(start_step(DT, |_| false));
             let up = start_lift("a|");
-            assert!(up >= last && up <= 1.0, "it goes up and no further: {up}");
-            last = up;
+            assert!((0.0..=1.0).contains(&up) && (up - last).abs() < 0.12, "{last} {up}");
+            if rising && up < last {
+                assert!(last > 0.98);
+                tops += 1;
+            }
+            (rising, last) = (up >= last, up);
         }
-        assert!(last == 1.0 && starting_any(), "it stays up, with nothing moving");
-        while start_step(1.0 / 60.0, |k| k == "a|") {
-            let up = start_lift("a|");
-            assert!(up <= last && up >= 0.0);
-            last = up;
+        assert!((4..=5).contains(&tops), "{tops}");
+        while start_step(DT, |k| k == "a|") {
+            last = start_lift("a|");
         }
-        assert!(!starting_any() && !starting("a|"));
-        // (one whose app cannot be known comes down with the next window)
+        assert!(last < 0.12 && start_lift("a|") == 0.0 && !starting_any() && !starting("a|"));
+        // (an app that never comes: it gives up in time)
+        start_begin("c|", false);
+        let mut n = 0;
+        while start_step(DT, |_| false) {
+            n += 1;
+        }
+        assert!((n as f32 * DT) < START_MOST + 2.0 * HOP);
+        // (one whose app cannot be known lands with the next window)
         start_begin("b|", true);
         assert!(start_seen());
-        while start_step(1.0 / 60.0, |_| false) {}
-        assert!(!starting_any());
+        n = 0;
+        while start_step(DT, |_| false) {
+            n += 1;
+        }
+        assert!(!starting_any() && n as f32 * DT <= HOP);
     }
 
     #[test]

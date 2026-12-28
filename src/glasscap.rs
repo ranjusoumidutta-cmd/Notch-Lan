@@ -2290,7 +2290,6 @@ fn on_frame() {
     let Ok(frame) = gpu.pool.TryGetNextFrame() else { return };
     // (which parts of the screen changed, for the next drawing)
     note_seen(&frame);
-    cut_wanted(gpu, &frame);
     let now = clock_ms();
     LAST_PIC.store(now, std::sync::atomic::Ordering::Relaxed);
     let full = quiet() && now.saturating_sub(LAST_FULL.load(std::sync::atomic::Ordering::Relaxed)) >= QUIET_FULL_MS;
@@ -2338,25 +2337,6 @@ fn on_frame() {
     gpu.fit_buffers();
 }
 
-/// p617: a piece of the screen that is wanted once, as it is (the window that is about to pour into the dock): a number of the
-/// asker's, where it is (screen pixels), since when (Windows' clock, as the pictures say it), and who is told.
-struct Want {
-    id: u32,
-    at: [i32; 4],
-    since: i64,
-    tell: isize,
-    msg: u32,
-}
-
-/// Such a piece: its rows (blue, green, red, one unused byte).
-pub struct Cut {
-    pub id: u32,
-    pub px: Vec<u8>,
-}
-
-static WANTS: Mutex<Vec<Want>> = Mutex::new(Vec::new());
-static CUTS: Mutex<Vec<Cut>> = Mutex::new(Vec::new());
-
 /// Windows' clock in the unit the pictures use (100 ns).
 fn picture_clock() -> i64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -2373,7 +2353,6 @@ fn picture_clock() -> i64 {
 #[derive(Clone)]
 pub struct Early {
     tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
-    cpu: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     pub w: u32,
     pub h: u32,
 }
@@ -2388,7 +2367,17 @@ impl Early {
     }
 
     pub fn rows(&self) -> Option<Vec<u8>> {
-        rows_of(&self.cpu, self.w, self.h).ok()
+        let made = || -> Result<Vec<u8>> {
+            unsafe {
+                let mut d = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+                self.tex.GetDesc(&mut d);
+                let dev = self.tex.GetDevice()?;
+                let cpu = readable(&dev, self.w, self.h, d.Format)?;
+                dev.GetImmediateContext()?.CopyResource(&cpu, &self.tex);
+                rows_of(&cpu, self.w, self.h)
+            }
+        };
+        made().ok()
     }
 }
 
@@ -2437,72 +2426,8 @@ fn early_of(gpu: &Gpu, pic: &windows::Win32::Graphics::Direct3D11::ID3D11Texture
         dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
         let tex = tex.ok_or_else(fail)?;
         ctx.CopySubresourceRegion(&tex, 0, 0, 0, 0, pic, 0, Some(&part));
-        let cpu = readable(&dev, w, h, format)?;
-        ctx.CopyResource(&cpu, &tex);
         ctx.Flush();
-        Ok(Early { tex, cpu, w, h })
-    }
-}
-
-/// Asks for a piece of the next picture of the screen; `tell` gets the message `msg` when it is there (see `take_cut`).
-pub fn want_cut(id: u32, at: [i32; 4], tell: HWND, msg: u32) {
-    let since = picture_clock();
-    WANTS.lock().unwrap_or_else(|p| p.into_inner()).push(Want { id, at, since, tell: tell.0 as isize, msg });
-    // (they may come slower while nothing changes behind the glass)
-    pace_usual();
-}
-
-pub fn take_cut() -> Option<Cut> {
-    CUTS.lock().unwrap_or_else(|p| p.into_inner()).pop()
-}
-
-/// It is no longer wanted.
-pub fn drop_cut(id: u32) {
-    WANTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|w| w.id != id);
-    CUTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| c.id != id);
-}
-
-/// A new picture of the screen: what is wanted of it is copied out.
-fn cut_wanted(gpu: &Gpu, frame: &Direct3D11CaptureFrame) {
-    let mut wants = WANTS.lock().unwrap_or_else(|p| p.into_inner());
-    if wants.is_empty() {
-        return;
-    }
-    let Ok(when) = frame.SystemRelativeTime().map(|t| t.Duration) else { return };
-    let due: Vec<Want> = {
-        let (now, later): (Vec<Want>, Vec<Want>) = wants.drain(..).partition(|w| when > w.since);
-        *wants = later;
-        now
-    };
-    drop(wants);
-    for w in due {
-        match cut_out(gpu, frame, w.at) {
-            Ok(px) => {
-                CUTS.lock().unwrap_or_else(|p| p.into_inner()).push(Cut { id: w.id, px });
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(HWND(w.tell as *mut _)),
-                        w.msg,
-                        windows::Win32::Foundation::WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-            Err(e) => diag(format_args!("a piece of the screen could not be copied: {e}")),
-        }
-    }
-}
-
-fn cut_out(gpu: &Gpu, frame: &Direct3D11CaptureFrame, at: [i32; 4]) -> Result<Vec<u8>> {
-    let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-    unsafe {
-        let pic: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D = access.GetInterface()?;
-        let (part, format) = part_of(gpu, &pic, at)?;
-        let (w, h) = (part.right - part.left, part.bottom - part.top);
-        let dev = pic.GetDevice()?;
-        let cpu = readable(&dev, w, h, format)?;
-        dev.GetImmediateContext()?.CopySubresourceRegion(&cpu, 0, 0, 0, 0, &pic, 0, Some(&part));
-        rows_of(&cpu, w, h)
+        Ok(Early { tex, w, h })
     }
 }
 

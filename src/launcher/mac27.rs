@@ -5292,6 +5292,7 @@ fn more_tools(name: &str, arg: &dyn Fn(&str) -> String) -> serde_json::Value {
                         let _ = ShowWindow(h, SW_MAXIMIZE);
                     }
                     "minimize" | "min" | "hide" => {
+                        crate::genie::look(h.0 as isize);
                         let _ = ShowWindow(h, SW_MINIMIZE);
                     }
                     "restore" | "normal" | "front" | "focus" | "show" => {

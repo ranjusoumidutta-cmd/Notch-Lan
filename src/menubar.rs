@@ -1680,7 +1680,7 @@ static MEDIA: Mutex<(String, String, bool)> = Mutex::new((String::new(), String:
 unsafe extern "system" fn on_foreground(_h: HWINEVENTHOOK, _e: u32, _w: HWND, _o: i32, _c: i32, _t: u32, _ms: u32) {
     let h = BAR_HWND.load(Ordering::Relaxed);
     if h != 0 {
-        let _ = PostMessageW(Some(HWND(h as *mut _)), WM_FRONT, WPARAM(0), LPARAM(0));
+        crate::genie::after(HWND(h as *mut _), WM_FRONT, 0);
     }
 }
 
@@ -5062,6 +5062,7 @@ impl MenuBar {
             Act::Keys { ctrl, shift, alt, vk } => send_keys(*ctrl, *shift, *alt, false, *vk),
             Act::WinKey(vk) => send_keys(false, false, false, true, *vk),
             Act::Minimize => unsafe {
+                crate::genie::look(target.0 as isize);
                 let _ = PostMessageW(Some(target), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
             },
             Act::Zoom => unsafe {

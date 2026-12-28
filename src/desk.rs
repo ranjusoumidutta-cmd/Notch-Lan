@@ -1806,7 +1806,7 @@ unsafe extern "system" fn cover_event(
 ) {
     WAITING.with(|w| {
         for h in w.try_borrow().iter().flat_map(|w| w.iter()) {
-            let _ = PostMessageW(Some(HWND(*h as *mut _)), WM_LOOK, WPARAM(0), LPARAM(0));
+            crate::genie::after(HWND(*h as *mut _), WM_LOOK, 0);
         }
     });
 }
