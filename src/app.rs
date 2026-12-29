@@ -1107,6 +1107,7 @@ impl App {
         );
         crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
         crate::glasscap::set_tinted(self.cfg.launcher.glass_tinted);
+        crate::menubar::set_grey_tint(self.cfg.menubar.grey_tint);
         crate::glasscap::set_group_blur(
             self.cfg.launcher.lg_blur_dock,
             self.cfg.launcher.lg_blur_bar,
@@ -2831,6 +2832,7 @@ impl App {
                 );
                 crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
                 crate::glasscap::set_tinted(self.cfg.launcher.glass_tinted);
+                crate::menubar::set_grey_tint(self.cfg.menubar.grey_tint);
                 crate::glasscap::set_group_blur(
                     self.cfg.launcher.lg_blur_dock,
                     self.cfg.launcher.lg_blur_bar,

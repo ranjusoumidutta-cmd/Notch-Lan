@@ -439,6 +439,8 @@ impl Host {
         // light on its glass comes from above)
         crate::gfx::set_pointer(None);
         crate::gfx::set_ink(0.0);
+        // (p624: the grey tint is asked for by the windows that have it)
+        crate::menubar::grey_off();
         LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
         self.unpark()?;
         unsafe {
@@ -1796,10 +1798,10 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
 const HAIRLINE: [(f32, u8); 8] =
     [(0.0, 98), (0.35, 80), (0.7, 45), (1.0, 26), (-1.0, 26), (-0.7, 38), (-0.35, 64), (-0.001, 78)];
 
-/// The hairline's light ends just before the corners turn into the sides, where the drawn rim's does (1.33 corner radii from
-/// the edge, at most a fifth of the height), however tall the glass is.
+/// The hairline's light ends as the corners begin, where the drawn rim's does (p624: 1.33 corner radii down before, all the way round
+/// them), however tall the glass is.
 fn light_ends(shape: &CompositionSpriteShape, h: f32, rad: f32) -> Result<()> {
-    let e = (1.33 * rad / h.max(1.0)).clamp(0.01, 0.2);
+    let e = ((0.05 * rad).max(3.0) / h.max(1.0)).clamp(0.002, 0.2);
     let stops = shape.StrokeBrush()?.cast::<CompositionLinearGradientBrush>()?.ColorStops()?;
     for (i, (k, _)) in HAIRLINE.iter().enumerate() {
         stops.GetAt(i as u32)?.SetOffset(if *k < 0.0 { 1.0 + e * k } else { e * k })?;
@@ -1935,10 +1937,12 @@ fn bend_piece(
     let _ = sv.SetOpacity(seen);
     match GROWN.with(|g| g.get()).filter(|g| g.0 == key && g.1 == idx) {
         Some((_, _, f, frad)) => {
-            crate::glasscap::place(key, idx, Some([f.x, f.y, f.w, f.h, frad, amt]), style, 1.0);
+            // (p624: in front of the blur behind the Control Center, only as far as it has grown)
+            let cut = if fade.is_some() { [r.x, r.y, r.w, r.h, rad] } else { [0.0; 5] };
+            crate::glasscap::place_mixed(key, idx, Some([f.x, f.y, f.w, f.h, frad, amt]), style, 1.0, mix, cut);
         }
         None if fade.is_some() => {
-            crate::glasscap::place_mixed(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, 1.0, mix);
+            crate::glasscap::place_mixed(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, 1.0, mix, [0.0; 5]);
         }
         None => crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op),
     }
@@ -2036,6 +2040,20 @@ unsafe extern "system" fn cap_tick(_h: HWND, _m: u32, _id: usize, _t: u32) {
     cap_check();
 }
 
+/// p624: glass this late (thousandths of a second) finds its window on the screen already.
+const LATE_MS: u128 = 250;
+
+/// p624: this layer's opacity, up from nothing to what it is now, in a sixth of a second.
+fn come_softly(v: &SpriteVisual) -> Result<()> {
+    let (c, to) = (v.Compositor()?, v.Opacity()?);
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    let ease = c.CreateCubicBezierEasingFunction(v2(0.33, 0.0), v2(0.3, 1.0))?;
+    a.InsertKeyFrame(0.0, 0.0)?;
+    a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
+    a.SetDuration(windows::Foundation::TimeSpan { Duration: 1_600_000 })?;
+    v.StartAnimation(&HSTRING::from("Opacity"), &a)
+}
+
 /// p562: looked at every frame as well as by the timer (Windows holds timers back while the app is busy with an
 /// animation): the live layers that were waiting and are drawn now show at once.
 unsafe fn cap_check() {
@@ -2046,6 +2064,10 @@ unsafe fn cap_check() {
             let ready = crate::glasscap::shown(*key, *idx) || t0.elapsed().as_millis() > 1200;
             if ready {
                 let _ = v.SetIsVisible(true);
+                // (p624: glass that kept its window waiting comes in softly, never all at once)
+                if t0.elapsed().as_millis() > LATE_MS {
+                    let _ = come_softly(v);
+                }
                 if let Some(s) = sv {
                     let _ = s.SetIsVisible(true);
                 }

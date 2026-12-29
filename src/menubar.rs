@@ -274,9 +274,12 @@ static PRESS_AT: Mutex<Option<(f32, f32, std::time::Instant)>> = Mutex::new(None
 /// p607: a control that grew into its menu (its page is open in front of the Control Center): how many pieces of glass that had (the
 /// page's comes after them, so none of them changes places), and whether the page is closing for good (it does not go back to the
 /// Control Center then).
-/// p623: the page fades in where it is, as the Control Center does, and that fades out under it; it grew out of its button before.
+/// p624: it grows out of its button again, as asked, and goes back into it (p623 only faded it in, in front of the Control Center).
 #[derive(Clone, Copy)]
 struct Grown {
+    /// The button it grows out of, and how round that is (none: opened with no button under a press, or with "Animation effects"
+    /// off; the page then fades in where it is).
+    from: Option<(Rect, f32)>,
     idx: usize,
     closing: bool,
     /// p608: how much of the page was there (0 - 1) when it began to close for good: it fades from exactly there.
@@ -290,8 +293,20 @@ impl Grown {
     }
 }
 
+/// p607: this frame of it: the menu's panel now and its corners, and how much of its words shows.
+#[derive(Clone, Copy)]
+struct Growing {
+    from: Rect,
+    now: Rect,
+    rad: f32,
+    words: f32,
+    /// p608: how far it has grown (0 - 1).
+    e: f32,
+}
+
 thread_local! {
     static GROWN: std::cell::Cell<Option<Grown>> = const { std::cell::Cell::new(None) };
+    static GROWING: std::cell::Cell<Option<Growing>> = const { std::cell::Cell::new(None) };
     /// The panel changed without a break in between (the glass of both is on the screen already).
     static GROWN_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -300,6 +315,33 @@ thread_local! {
 fn cc_full(win_w: f32) -> Rect {
     let h = f32::from_bits(CC_H.load(Ordering::Relaxed)).clamp(460.0, 760.0).min(menu_room(CC_TOP));
     Rect::new(win_w - 380.0, CC_TOP, 362.5, h)
+}
+
+/// p607: how much a tile still shows as the growing panel comes near it (it is gone before the panel lies over it).
+fn grown_near(r: Rect) -> f32 {
+    let Some(g) = GROWING.with(|g| g.get()) else { return 1.0 };
+    if r == g.from {
+        // p608: the control itself: its symbol and words are back just before the panel is all the way in it
+        return 1.0 - ease_in(0.0, 0.40, g.e);
+    }
+    let dx = (r.x - g.now.right()).max(g.now.x - r.right()).max(0.0);
+    let dy = (r.y - g.now.bottom()).max(g.now.y - r.bottom()).max(0.0);
+    // (p608: it fades as the panel comes over it and is back as the panel leaves it: all there while the gap between two
+    // controls is still open, gone once the panel is a little way over it. It was gone the moment the panel touched it)
+    let gap = if dx > 0.0 || dy > 0.0 {
+        (dx * dx + dy * dy).sqrt()
+    } else {
+        let over = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
+        -over(r.x, r.right(), g.now.x, g.now.right()).min(over(r.y, r.bottom(), g.now.y, g.now.bottom()))
+    };
+    let t = ((gap + 30.0) / 36.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// p607: 0 to 1 between `a` and `b`, eased.
+fn ease_in(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// The pace of a held tile's swelling (p612).
@@ -626,23 +668,60 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
     crate::gfx::dark_sides(|| skin(p, r, rad, false));
 }
 
-/// Settings -> "Glass: grey tint": the clear glass drawn toward a soft grey, as Apple's Control Center (off: clear and
-/// lightly dark, as the widgets under the clock), on every piece.
+/// Settings -> "Glass: grey tint". p624: exactly the grey of the user's dark app icons, measured from their picture (53 of 255 at the
+/// top falling evenly to 17 at the foot), on the Control Center, the menu bar's lists, widgets and pop-ups, and on the dock, over dark
+/// and over light alike. Off: the glass has no colour of its own.
 static GREY_TINT: AtomicBool = AtomicBool::new(false);
+const GREY: (f32, f32) = (53.0, 17.0);
+/// How solid that grey is: over black it comes out exactly as measured, and over white still dark enough for white words (about 6 to 1).
+const GREY_A: f32 = 0.78;
 
-/// The clear glass's own colour, the same on every piece of glass: Apple's grey tint (it follows how light the screen
-/// behind is: a light grey over a dark screen, a dark one over a light screen; 42 of 255 over near-black, as Apple's),
-/// or with it off the look of the widgets under the clock: a light dark and a soft light toward the top.
+thread_local! {
+    /// The window that is drawn now has it.
+    static GREY_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn set_grey_tint(on: bool) {
+    GREY_TINT.store(on, Ordering::Relaxed);
+}
+
+/// p624: what is drawn next belongs to the Control Center, the menu bar or the dock (`hwnd`): its glass has the grey tint, if it is on.
+pub(crate) fn grey_here(hwnd: isize) {
+    let on = GREY_TINT.load(Ordering::Relaxed);
+    GREY_HERE.with(|g| g.set(on));
+    crate::glasscap::set_greyed(hwnd, on);
+}
+
+fn grey_on() -> bool {
+    GREY_HERE.with(|g| g.get())
+}
+
+pub(crate) fn grey_off() {
+    GREY_HERE.with(|g| g.set(false));
+}
+
+/// The clear glass's own colour: the grey tint where it is on, else nothing at all (p610: it takes the colours of what is behind it;
+/// p624: but a little grey over something black, see `glasscap::DARK_GREY`).
 fn glass_fill(p: &Painter, r: Rect, rad: f32) {
-    if GREY_TINT.load(Ordering::Relaxed) {
-        let k = glass_light();
-        let kk = k * k * k;
-        let g = TINT_DARK + (0.15 - TINT_DARK) * kk;
-        let a = (0.27 + (0.24 - 0.27) * kk) * (1.0 - crate::gfx::ink());
-        p.fill_rounded(r, rad, crate::gfx::keep(Color::rgba(g, g, g, a)));
+    // (a page growing out of its button: its grey lies under the button's symbol, drawn before it)
+    if GROWING.with(|g| g.get()).is_some_and(|g| g.now == r) {
+        return;
     }
-    // p610: else nothing at all: the glass has no colour of its own, over dark or over light (Apple: it takes the colours of
-    // what is behind it). 608 and 609 still laid a breath of black on it over a bright screen, and a breath of white
+    grey_tile(p, r, rad, GREY_A);
+}
+
+/// p624: the grey tint in `r`, `a` solid (true: it is on for what is drawn now).
+pub(crate) fn grey_tile(p: &Painter, r: Rect, rad: f32, a: f32) -> bool {
+    if !grey_on() {
+        return false;
+    }
+    // (on whole pixels, as the rim round it and the glass under it are)
+    let r = crate::modules::widgets::px_snap(r, p.scale);
+    if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+        let at = |v: f32| Color::rgba(v / 255.0 / a, v / 255.0 / a, v / 255.0 / a, a);
+        crate::gfx::raw(|| p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, at(GREY.0)), (1.0, at(GREY.1))]));
+    }
+    true
 }
 
 /// p609: a card on the glass for rows that belong together: a breath of white, more of it on light glass (never grey there).
@@ -650,27 +729,6 @@ pub(crate) fn group_fill(p: &Painter, r: Rect, rad: f32, a: f32) {
     p.fill_rounded(r, rad, crate::gfx::either(Color::white(a), Color::white(0.38)));
 }
 
-/// The grey the clear glass is drawn toward over a dark screen (Apple's, as measured: near-black comes out at 42 of 255).
-const TINT_DARK: f32 = 0.47;
-
-thread_local! {
-    /// How light the screen is behind the glass being drawn now, when a window knows its own (a desktop widget).
-    static LIGHT_HERE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
-}
-
-/// How light the screen is behind the glass being drawn (0 dark - 1 light): the window's own, else the Control
-/// Center's.
-fn glass_light() -> f32 {
-    LIGHT_HERE.with(|c| c.get()).unwrap_or_else(cc_light)
-}
-
-/// Draws with this window's own lightness behind it (None: the Control Center's).
-pub(crate) fn with_light<T>(k: Option<f32>, f: impl FnOnce() -> T) -> T {
-    let old = LIGHT_HERE.with(|c| c.replace(k));
-    let out = f();
-    LIGHT_HERE.with(|c| c.set(old));
-    out
-}
 fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
     // (the glass's own colour: the same on every piece, grey or not as set)
     glass_fill(p, r, rad);
@@ -933,9 +991,16 @@ const P_MEDIA: u8 = 64;
 fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, seek: Option<f32>) {
     let (x0, w) = (win_w - 380.0, 362.5);
     let h = cc_full(win_w).h;
-    let panel = crate::modules::widgets::px_snap(Rect::new(x0, CC_TOP, w, h), p.scale);
-    tile(p, lay, panel, MENU_R, false);
-    let r = Rect::new(panel.x, panel.y, w, h);
+    // p607: (still growing out of its control: the panel as it is now, what is on it uncovered as it grows)
+    let grow = GROWING.with(|g| g.get());
+    let whole = crate::modules::widgets::px_snap(Rect::new(x0, CC_TOP, w, h), p.scale);
+    let (panel, rad) = grow.map_or((whole, MENU_R), |g| (g.now, g.rad));
+    tile(p, lay, panel, rad, false);
+    let (ox, oy) = page_origin(panel, whole);
+    let r = Rect::new(ox, oy, w, h);
+    let whole_a = p.alpha;
+    let cut = grow.is_some() && p.push_round_clip(panel, rad);
+    p.alpha *= grow.map_or(1.0, |g| g.words);
     let (mt, ma, playing) = MEDIA.lock().map(|m| m.clone()).unwrap_or_default();
     let (pos0, dur, at) = MEDIA_TL.lock().map(|g| *g).unwrap_or((0.0, 0.0, None));
     let pos = if playing { pos0 + at.map_or(0.0, |a| a.elapsed().as_secs_f32()) } else { pos0 };
@@ -1015,6 +1080,10 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
         p.icon(icon, Rect::centered(bx, by, size, size), white);
         lay.hits.push((b, hh));
     }
+    if cut {
+        p.pop_round_clip();
+    }
+    p.alpha = whole_a;
     lay.panel = r;
 }
 
@@ -3063,6 +3132,13 @@ enum Bar {
 const PAN_IN: f32 = 0.19;
 const PAN_OUT: f32 = 0.22;
 const PAN_QUICK: f32 = 0.12;
+/// p612: a control's page growing out of its button, and going back into it (quicker).
+const GROW_IN: f32 = 0.38;
+const GROW_OUT: f32 = 0.30;
+
+/// p624: how long a panel waits for its glass at most (thousandths of a second). It hardly ever takes a third of the old 150 now, but
+/// where it does a panel opens a moment later, whole: it opened without its blur, and that jumped in on the open panel.
+const OPEN_WAIT: u128 = 450;
 
 // p559: a panel that opens shows once its glass is drawn: (the panel, since when, its glass showed last frame)
 thread_local! {
@@ -3076,7 +3152,7 @@ thread_local! {
 }
 
 /// p559: how much of a panel that is opening shows (0 while its glass is still being drawn for the first time, at most
-/// 0.15 s; then 1, the frame after its glass shows, once Windows has put the glass on the screen).
+/// `OPEN_WAIT`; then 1, the frame after its glass shows, once Windows has put the glass on the screen).
 fn open_hold(pan: Option<Panel>, waiting: bool) -> f32 {
     OPEN_HOLD.with(|h| {
         let (was, since, seen) = h.get();
@@ -3085,7 +3161,7 @@ fn open_hold(pan: Option<Panel>, waiting: bool) -> f32 {
             return if pan.is_some() { 0.0 } else { 1.0 };
         }
         let Some(t) = since else { return 1.0 };
-        if t.elapsed().as_millis() > 150 {
+        if t.elapsed().as_millis() > OPEN_WAIT {
             h.set((pan, None, false));
             return 1.0;
         }
@@ -4004,6 +4080,21 @@ impl MenuBar {
         let leaving = grown.filter(|g| g.closing).map(|g| (e / g.held.max(0.02)).min(1.0));
         let page = grown.map(|g| if g.closing { g.held } else { e });
         let full = cc_full(win_w);
+        // p624: how far the page has grown out of its button
+        let grow_e = ((page.unwrap_or(1.0) - 0.004) / 0.996).clamp(0.0, 1.0);
+        let from = grown.and_then(|g| g.from);
+        GROWING.with(|g| {
+            g.set(from.filter(|_| grow_e < 0.999).map(|(from, rad)| {
+                let mix = |a: f32, b: f32| a + (b - a) * grow_e;
+                Growing {
+                    from,
+                    now: Rect::new(mix(from.x, full.x), mix(from.y, full.y), mix(from.w, full.w), mix(from.h, full.h)),
+                    rad: mix(rad, MENU_R),
+                    words: ease_in(0.35, 0.92, grow_e),
+                    e: grow_e,
+                }
+            }))
+        });
         PX.store(sc.to_bits(), Ordering::Relaxed);
         // p559: a panel that opens shows once its glass is drawn
         let swapped = GROWN_SWAP.with(|g| g.replace(false));
@@ -4014,8 +4105,13 @@ impl MenuBar {
         let hold = open_hold(self.pan, self.host.glass_waiting());
         // how much of the panel shows; of a control's page, and of the Control Center it comes in front of
         let all = if grown.is_some() { leaving.unwrap_or(1.0) } else { e * hold };
-        let page_a = page.map(|v| v * hold);
-        let under_a = page_a.map_or(0.0, |v| 1.0 - v);
+        // (p624: a page that grows out of its button is all there from the start: it lies exactly where the button is, and is drawn in its
+        // stead; the Control Center makes way as it grows over it, each control back as soon as the page has left it)
+        let page_a = page.map(|v| if from.is_some() { 1.0 } else { v * hold });
+        let under_a = match from {
+            Some(_) => 1.0 - ease_in(0.40, 0.96, grow_e),
+            None => page_a.map_or(0.0, |v| 1.0 - v),
+        };
         let fa = all * page_a.unwrap_or(1.0);
         // p561: panels open and close in one piece: while it waits its glass is drawn unseen, and its opening waits too
         let gate = hold < 0.5 && self.pan.is_some();
@@ -4043,7 +4139,7 @@ impl MenuBar {
         crate::glasscap::set_glass_all(self.cfg.liquid_glass);
         crate::glasscap::set_thick_glass(self.cfg.thick_glass);
         TAHOE_GLASS.store(self.cfg.tahoe_glass, Ordering::Relaxed);
-        GREY_TINT.store(self.cfg.grey_tint, Ordering::Relaxed);
+        set_grey_tint(self.cfg.grey_tint);
         crate::glasscap::set_tahoe(self.cfg.tahoe_glass);
         crate::glasscap::set_one_pass(self.cfg.glass_shader);
         crate::glasscap::set_see_through(self.cfg.see_through);
@@ -4314,6 +4410,7 @@ impl MenuBar {
             }
 
             // p609: from here on the words are dark where the glass is over something light (the bar has its own ink)
+            grey_here(self.hwnd.0 as isize);
             crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
             // -- the open panel
             if let Some(pn) = pan {
@@ -4330,6 +4427,12 @@ impl MenuBar {
                     Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_) => cc_shade(),
                     _ => crate::gfx::TEXT_SHADE,
                 };
+                // p624: (it covered the symbol of the button it grows out of from its first frame on)
+                if let Some(g) = GROWING.with(|g| g.get()).filter(|_| clear_glass()) {
+                    p.set_local(1.0, 0.0, 0.0, 0.0, dy);
+                    p.alpha = fa;
+                    grey_tile(&p, g.now, g.rad, GREY_A);
+                }
                 if under_a > 0.002 {
                     p.set_local(1.0, 0.0, 0.0, 0.0, dy);
                     p.alpha = under_a * all;
@@ -4471,12 +4574,14 @@ impl MenuBar {
             let (pr, rad) = back_piece(full);
             lay.glass.push((pr, rad, 1.0));
             if let Some(u) = under_cc.take() {
-                lay.glass.extend(u.glass.iter().map(|(r, rad, op)| (*r, *rad, op * under_a)));
+                lay.glass.extend(u.glass.iter().map(|(r, rad, op)| (*r, *rad, op * under_a * grown_near(*r))));
                 lay.rims.extend(u.rims);
             }
             lay.glass.resize(g.idx, (Rect::default(), 0.0, 0.0));
             // (at least a trace of it, so its glass is drawn before it shows)
-            lay.glass.extend(own.map(|(r, rad, op)| (r, rad, op * page_a.unwrap_or(1.0).max(0.004))));
+            // (p624: and until it is, the button's own glass is still under it)
+            let own_a = if from.is_some() { hold } else { page_a.unwrap_or(1.0) };
+            lay.glass.extend(own.map(|(r, rad, op)| (r, rad, op * own_a.max(0.004))));
             lay.panel = full;
         }
         if let Err(err) = self.host.end_draw() {
@@ -4579,6 +4684,11 @@ impl MenuBar {
         if was_pan.is_some() && self.pan.is_some() && was_pan != self.pan && !swapped {
             self.host.glass_new();
         }
+        // (p607: a growing page's glass is made once, for where it is going)
+        self.host.set_grown(grown.filter(|g| g.from.is_some()).map(|g| {
+            let f = crate::modules::widgets::px_snap(full, sc);
+            (g.idx, Rect::new(f.x * sc, (f.y + dy) * sc, f.w * sc, f.h * sc), MENU_R * sc)
+        }));
         self.host.set_glass(&shapes);
         crate::toasts::set_bar(self.hwnd);
         self.set_region();
@@ -4671,7 +4781,13 @@ impl MenuBar {
         if prev != Some(Panel::Control) || self.lay.glass.is_empty() {
             return false;
         }
-        GROWN.with(|g| g.set(Some(Grown { idx: self.lay.glass.len(), closing: false, held: 1.0 })));
+        // p624: out of the button under the press (the first piece is the blur behind them all)
+        let press = PRESS_AT.lock().ok().and_then(|g| *g).filter(|p| p.2.elapsed().as_secs_f32() < 3.0);
+        let from = press
+            .filter(|_| !STILL.load(Ordering::Relaxed))
+            .and_then(|(x, y, _)| self.lay.glass.iter().skip(1).find(|(r, _, _)| r.contains(x, y)))
+            .map(|&(r, rad, _)| (r, rad));
+        GROWN.with(|g| g.set(Some(Grown { from, idx: self.lay.glass.len(), closing: false, held: 1.0 })));
         true
     }
 
@@ -4903,7 +5019,12 @@ impl MenuBar {
         // p623: every panel, menu and page of the menu bar fades at the Control Center's pace (p622: Apple's, as measured frame by frame:
         // 6, 37, 69, 84, 95 % a thirtieth of a second apart). Only a panel making room for another goes quicker
         let quick = self.pan_next.is_some() && QUICK_SWAP.load(Ordering::Relaxed);
+        // (p624: a page grows out of its button and goes back into it at its old pace, one calm glide; closed for good, it fades as
+        // every panel does)
+        let grows = GROWN.with(|g| g.get()).is_some_and(|g| g.from.is_some() && !g.closing);
         let pace = match self.pan_to > 0.5 {
+            true if grows => GROW_IN,
+            false if grows => GROW_OUT,
             _ if quick => PAN_QUICK,
             true if self.hop => PAN_QUICK,
             true => PAN_IN,
@@ -4920,7 +5041,7 @@ impl MenuBar {
         }
         self.pan_s.value = self.pan_s.value.max(0.0);
         self.pan_t = self.pan_s.value.min(1.0);
-        // p561: a panel whose glass is still being drawn waits to open (at most 0.15 s); then its glass and its contents
+        // p561: a panel whose glass is still being drawn waits to open (at most `OPEN_WAIT`); then its glass and its contents
         // fade in together, from nothing
         if OPEN_GATE.with(|g| g.get()) && self.pan_to > 0.5 && self.pan_next.is_none() {
             self.pan_s.value = 0.0;
@@ -7444,7 +7565,8 @@ const LIT: [(f32, Color); 6] = [
 
 /// A glass edge's light: along the top and the foot, in the middle of each (p623: it leaned to the pointer, or sat on two corners).
 fn lit_edge(p: &Painter, r: Rect, rad: f32, w: f32, stops: &[(f32, Color)]) {
-    p.stroke_rounded_lit_from(r, rad, w, stops, r.cx(), r.y - 100_000.0);
+    // (p624: and never over a corner)
+    crate::gfx::light_off_corners(r, rad, || p.stroke_rounded_lit_from(r, rad, w, stops, r.cx(), r.y - 100_000.0));
 }
 
 /// The color of the words and icons: dark over something light, white over something dark.
@@ -8051,6 +8173,10 @@ fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
     bglass(lay, r, rad);
     own_ink(p, r);
     lay.rims.push((r, rad));
+    // (p607: the control that is growing into its menu: the menu's own panel is drawn over it already)
+    if GROWING.with(|g| g.get()).is_some_and(|g| g.from == r) {
+        return;
+    }
     milk_clear(p, r, rad);
     if lit {
         p.fill_rounded(r, rad, Color::white(0.07));
@@ -8169,6 +8295,8 @@ fn pill(p: &mut Painter, lay: &mut Lay, r: Rect, label: &str, lit: bool, h: Hit)
 fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: bool, h: Hit, edit: bool) {
     let v = v.clamp(0.0, 1.0);
     if v > 0.001 {
+        // (p624: exactly over the grey tint under it)
+        let r = if grey_on() { crate::modules::widgets::px_snap(r, p.scale) } else { r };
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
             let f = 1.0 - v;
             // (p609: on light glass the level is blue: white would not show on it)
@@ -8180,6 +8308,11 @@ fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: 
                 r.bottom(),
                 &[(0.0, clear), (f, clear), ((f + 0.002).min(1.0), white), (1.0, white)],
             );
+            // (p624: with the grey tint the level is white over something light too: a fine grey line shows where it ends there)
+            if grey_on() {
+                let px = 1.0 / p.scale.max(0.5);
+                p.stroke_rounded(r.inset(px * 0.5), (rad - px * 0.5).max(0.0), px, Color::black(0.20));
+            }
         }
     }
     let ic = Rect::centered(r.cx(), r.bottom() - 30.0, 26.0, 26.0);
@@ -8350,6 +8483,8 @@ fn draw_ctl(
             1.13
         },
     );
+    // (p607: a control beside one that is growing into its menu makes way for it)
+    p.alpha *= grown_near(r);
     let jprev = if (jk - 1.0).abs() > 0.0005 {
         if let Ok(mut g) = CC_BULGE.lock() {
             g.push((r, jk));
@@ -8671,7 +8806,7 @@ fn draw_control(
     } else {
         let r = Rect::new(x0 + 123.0, bottom + 20.0, 116.5, 29.0);
         // (p622: it fades out as the edit mode's marks come, and back in as they go)
-        let left = if old_look { 1.0 } else { 1.0 - show };
+        let left = if old_look { 1.0 } else { 1.0 - show } * grown_near(r);
         if left > 0.004 {
             p.alpha = a_all * left;
             let n = lay.hits.len();
@@ -9001,6 +9136,12 @@ fn main_act(label: &str) -> Option<u8> {
     }
 }
 
+/// p608: what is on a growing panel lies where it will be on the whole one, about the panel's middle: it is uncovered, and
+/// does not slide along with a corner.
+fn page_origin(now: Rect, full: Rect) -> (f32, f32) {
+    (now.cx() - full.w * 0.5, now.cy() - full.h * 0.5)
+}
+
 /// The symbol on a button of a control's menu.
 fn act_icon(label: &str) -> Icon {
     match label.trim_end_matches('\u{2026}') {
@@ -9264,8 +9405,13 @@ fn draw_page(
     lay: &mut Lay,
 ) {
     let full = crate::modules::widgets::px_snap(full, p.scale);
-    tile(p, lay, full, MENU_R, false);
-    let (ox, oy) = (full.x, full.y);
+    let grow = GROWING.with(|g| g.get());
+    let (panel, rad) = grow.map_or((full, MENU_R), |g| (g.now, g.rad));
+    tile(p, lay, panel, rad, false);
+    let whole_a = p.alpha;
+    let cut = grow.is_some() && p.push_round_clip(panel, rad);
+    p.alpha *= grow.map_or(1.0, |g| g.words);
+    let (ox, oy) = page_origin(panel, full);
     let (_, name, _, on) = ctl_info(c, battery);
     let slider = matches!(c, Ctl::Sound | Ctl::Audio | Ctl::Display);
     let clock = matches!(c, Ctl::Timer | Ctl::Stopwatch);
@@ -9414,6 +9560,10 @@ fn draw_page(
     if soft {
         p.pop_round_clip();
     }
+    if cut {
+        p.pop_round_clip();
+    }
+    p.alpha = whole_a;
     lay.hits.extend(hits);
     lay.panel = full;
     PAGE.with(|g| *g.borrow_mut() = page);
@@ -9421,9 +9571,16 @@ fn draw_page(
 
 fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     // p607: one panel, exactly as big as the Control Center, every Focus a row on it (they were glass pills of their own);
+    // it grows out of the Focus control
     let full = crate::modules::widgets::px_snap(cc_full(win_w), p.scale);
-    tile(p, lay, full, MENU_R, false);
-    let (ox, oy) = (full.x, full.y);
+    let grow = GROWING.with(|g| g.get());
+    let (panel, rad) = grow.map_or((full, MENU_R), |g| (g.now, g.rad));
+    tile(p, lay, panel, rad, false);
+    let whole_a = p.alpha;
+    let cut = grow.is_some() && p.push_round_clip(panel, rad);
+    p.alpha *= grow.map_or(1.0, |g| g.words);
+    // p608: laid out for the whole page and uncovered as the panel grows, about its middle
+    let (ox, oy) = page_origin(panel, full);
     // p610: the same sheet as every control's: a row for each Focus, and the settings at the foot
     let back = page_head(p, (ox, oy), full.w, hot == Some(Hit::CcBack), "Focus", "");
     lay.hits.push((back.expand(4.0), Hit::CcBack));
@@ -9444,6 +9601,10 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     let lit = hot == Some(Hit::FocusSettings);
     list_row(p, r, Icon::Settings, "Focus Settings", "", lit, false, false, End::More);
     lay.hits.push((r, Hit::FocusSettings));
+    if cut {
+        p.pop_round_clip();
+    }
+    p.alpha = whole_a;
     lay.panel = full;
 }
 

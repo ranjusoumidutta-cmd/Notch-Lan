@@ -87,6 +87,9 @@ struct Piece {
     op: f32,
     /// p623: how much of it is mixed into the glass's one picture (1: all of it; see `place_mixed`).
     mix: f32,
+    /// p624: only this much of it is in the picture (x, y, w, h, corner radius; pixels in the window): a page growing out of its
+    /// button (all of it: a width of 0).
+    cut: [f32; 5],
     /// p558: which time it was put where it is (a new number each time it comes again or jumps to another place)
     gen: u32,
 }
@@ -193,7 +196,7 @@ struct Gpu {
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 13], [u32; 6])>>,
+    told: Cell<Option<([f32; 19], [u32; 6])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -469,6 +472,8 @@ struct Words {
     stale: bool,
     /// It was looked at (a new piece takes its look at once, with no fade).
     known: bool,
+    /// p624: looked at for the first time just now, and there is text.
+    new: bool,
 }
 static WORDS: Mutex<(Option<Instant>, Vec<Words>)> = Mutex::new((None, Vec::new()));
 /// The window whose pieces do this, and how many of its pieces, from the first.
@@ -492,6 +497,7 @@ impl Words {
     /// It was looked at: this share of it is text.
     fn see(&mut self, share: f32) {
         let over = share >= if self.over { WORDS_OFF } else { WORDS_ON };
+        self.new = !self.known && over;
         if over != self.over {
             // (a new piece: there at once, and drawn again with it)
             self.from = if self.known { self.now() } else { f32::from(u8::from(over)) };
@@ -517,7 +523,7 @@ fn words_blur(p: &Piece, pk: (usize, usize)) -> f32 {
     match g.1.iter().find(|w| w.pk == pk) {
         Some(w) => 1.0 + (WORDS_BLUR - 1.0) * w.now(),
         None => {
-            g.1.push(Words { pk, over: false, from: 0.0, since: None, stale: true, known: false });
+            g.1.push(Words { pk, over: false, from: 0.0, since: None, stale: true, known: false, new: false });
             1.0
         }
     }
@@ -537,6 +543,12 @@ fn words_due(here: impl Fn((usize, usize)) -> Option<bool>) -> Vec<(usize, usize
     });
     let due = at.map_or(true, |a| a.elapsed().as_millis() >= WORDS_AGAIN);
     all.iter().filter(|w| w.stale && (due || !w.known)).map(|w| w.pk).collect()
+}
+
+/// p624: text was found just now behind glass that has just come (told once).
+fn words_new() -> bool {
+    let mut g = WORDS.lock().unwrap_or_else(|p| p.into_inner());
+    g.1.iter_mut().fold(false, |any, w| std::mem::take(&mut w.new) | any)
 }
 
 /// Goes on for as long as a piece is on its way from one blur to the other, or has to be looked at again.
@@ -589,7 +601,8 @@ impl Ink {
 /// p609: how dark the words on this window's glass are now (0 white, 1 dark). Without the live clear glass always white: nothing
 /// is known of the screen then.
 pub fn ink(hwnd: isize) -> f32 {
-    if !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+    // (p624: always white on the grey tint)
+    if greyed(hwnd) || !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
         return 0.0;
     }
     INKS.lock().map(|g| g.iter().find(|i| i.hwnd == hwnd && i.piece.is_none()).map_or(0.0, Ink::now)).unwrap_or(0.0)
@@ -615,7 +628,7 @@ pub fn words_ink() -> f32 {
 /// window): white where it is dark behind that button, dark where it is light, whatever its neighbours have, as Apple's do.
 pub fn ink_at(x: f32, y: f32) -> f32 {
     let hwnd = WORDS_IN.load(std::sync::atomic::Ordering::Relaxed);
-    if !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+    if greyed(hwnd) || !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
         return 0.0;
     }
     let one = INKS.lock().ok().and_then(|g| Some(nearest_ink(&g, hwnd, x, y)?.now()));
@@ -635,7 +648,7 @@ fn nearest_ink(all: &[Ink], hwnd: isize, x: f32, y: f32) -> Option<&Ink> {
 /// How dark the words on this piece are when its range moves for them (p622: its own words, so whatever is behind a button, the
 /// words on it can be read); below 0: it stays as it is.
 fn words_range(p: &Piece, pk: (usize, usize)) -> f32 {
-    if !has_words_of_its_own(p, pk) {
+    if !has_words_of_its_own(p, pk) || greyed(p.hwnd) {
         return -1.0;
     }
     let one = INKS.lock().ok().and_then(|g| {
@@ -1049,6 +1062,44 @@ fn piece_veil(p: &Piece, pk: (usize, usize)) -> (f32, f32) {
         }
     };
     (s, 0.09 + (0.975 - 0.09) * ink)
+}
+
+/// p624: how light glass is over something black (Apple's comes out at 42 of 255 there, as measured). It had no colour of its own at
+/// all since p610, so over a black window or wallpaper nothing showed where it ended.
+const DARK_GREY: f32 = 0.155;
+
+/// The windows whose glass is drawn with the grey tint (the Control Center's and the dock's, see `menubar::grey_here`).
+static GREYED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// p624: this window's glass has the grey tint now, or has not: its words are white then whatever is behind it, and the glass under it
+/// is left as it is (the tint makes it dark enough for them).
+pub fn set_greyed(hwnd: isize, on: bool) {
+    let mut g = GREYED.lock().unwrap_or_else(|p| p.into_inner());
+    let at = g.iter().position(|h| *h == hwnd);
+    match (on, at) {
+        (true, None) => g.push(hwnd),
+        (false, Some(i)) => {
+            g.swap_remove(i);
+        }
+        _ => return,
+    }
+    drop(g);
+    redraw_all();
+    redo();
+}
+
+fn greyed(hwnd: isize) -> bool {
+    GREYED.lock().unwrap_or_else(|p| p.into_inner()).contains(&hwnd)
+}
+
+/// The grey this piece keeps over something dark (none: the launcher and Siri, black at the top on every screen, the blur between the
+/// Control Center's buttons, and glass with the grey tint, which has its own).
+fn dark_grey(p: &Piece) -> f32 {
+    if words_on(p.style) && !greyed(p.hwnd) {
+        DARK_GREY
+    } else {
+        0.0
+    }
 }
 
 fn blur_k() -> f32 {
@@ -1555,12 +1606,14 @@ pub fn moved() {
 }
 
 pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f32) {
-    place_mixed(root, idx, shape, style, op, 1.0);
+    place_mixed(root, idx, shape, style, op, 1.0, [0.0; 5]);
 }
 
 /// p623: `place` for a piece that lies in front of another one of the same panel and fades by itself there: all the glass is one
 /// picture, so a piece behind it shows it too, whole, however faint its own layer is. It is mixed into the picture instead, `mix` strong.
-pub fn place_mixed(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f32, mix: f32) {
+/// p624: only the part of it in `cut` (see `Piece::cut`): the blur behind the Control Center shows the picture too, and had all of a
+/// page's glass in it from the first moment, while the page was still growing.
+pub fn place_mixed(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f32, mix: f32, cut: [f32; 5]) {
     DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(hwnd) = ROOTS.with(|r| r.borrow().get(&root).copied()) else {
         return;
@@ -1574,24 +1627,32 @@ pub fn place_mixed(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, 
     // (only noted: the drawing thread may hold the lock for a while, and the windows must never wait for it)
     let mut q = PENDING.lock().unwrap_or_else(|p| p.into_inner());
     match q.iter_mut().find(|e| e.0 == root && e.1 == idx) {
-        Some(e) => *e = (root, idx, hwnd, shape, style, (op, mix), gen),
-        None => q.push((root, idx, hwnd, shape, style, (op, mix), gen)),
+        Some(e) => *e = (root, idx, hwnd, shape, style, (op, mix, cut), gen),
+        None => q.push((root, idx, hwnd, shape, style, (op, mix, cut), gen)),
     }
 }
 
 /// Pieces moved, made or taken away since the drawing thread last looked: (root, piece, window, shape, style). The app's
 /// windows only note their changes here, so they never wait while the glass is being drawn.
-type Pend = (usize, usize, isize, Option<[f32; 6]>, u8, (f32, f32), u32);
+type Pend = (usize, usize, isize, Option<[f32; 6]>, u8, (f32, f32, [f32; 5]), u32);
 static PENDING: Mutex<Vec<Pend>> = Mutex::new(Vec::new());
 
 /// Takes the noted changes into the pieces (with the drawing lock held).
 fn apply_pending(s: &mut Shared) {
     let list = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|p| p.into_inner()));
-    for (root, idx, hwnd, shape, style, (op, mix), gen) in list {
+    for (root, idx, hwnd, shape, style, (op, mix, cut), gen) in list {
         match shape {
             Some(sh) => {
-                let p =
-                    s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None, op, mix, gen });
+                let p = s.pieces.entry((root, idx)).or_insert(Piece {
+                    hwnd,
+                    shape: sh,
+                    style,
+                    maps: None,
+                    op,
+                    mix,
+                    cut,
+                    gen,
+                });
                 // p558: it jumped: the shape made for where it was is not kept for it
                 if p.gen != gen {
                     p.gen = gen;
@@ -1601,7 +1662,7 @@ fn apply_pending(s: &mut Shared) {
                         }
                     }
                 }
-                (p.op, p.mix) = (op, mix);
+                (p.op, p.mix, p.cut) = (op, mix, cut);
                 p.hwnd = hwnd;
                 p.style = style;
                 p.shape = sh;
@@ -2899,7 +2960,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 13], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 19], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -3023,8 +3084,9 @@ struct Geo {
     /// p604: how many times smaller than the screen it is drawn
     d: f32,
     crop: usize,
-    /// (what it is drawn with, in the order it is taken apart where it is drawn; the last one: p623, how much of it is mixed in)
-    nums: [f32; 13],
+    /// (what it is drawn with, in the order it is taken apart where it is drawn; then: p623, how much of it is mixed in; p624, the grey
+    /// it keeps over something dark, and the part of it that is in the picture: small pixels, a width of 0 for all of it)
+    nums: [f32; 19],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -3041,7 +3103,12 @@ struct Geo {
 
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
     PAINTED.store(false, std::sync::atomic::Ordering::Relaxed);
-    let r = draw_in(gpu, pieces, frame);
+    let mut r = draw_in(gpu, pieces, frame);
+    // p624: glass that has just come and has text behind it blurs a little more, and what is behind it is only known once it was drawn:
+    // it is drawn again right away, before it is shown (it came up a moment later, on a panel that was already opening)
+    if r.is_ok() && words_new() {
+        r = draw_in(gpu, pieces, None);
+    }
     // p552: which pieces are on the screen now
     if r.is_ok() {
         let now: Vec<((usize, usize), u32)> = DRAWN
@@ -3102,6 +3169,21 @@ fn draw_in(
             f32::from_bits(TINT_K.load(std::sync::atomic::Ordering::Relaxed)),
         );
         let one_on = ONE_PASS.load(std::sync::atomic::Ordering::Relaxed) && gpu.one.is_some();
+        // p624: the shapes of the pieces that have just come, all at once (not of those whose window is hidden: they are left out below,
+        // and would be worked out again for every picture)
+        let mut newly: Vec<[i32; 6]> = Vec::new();
+        for p in pieces.values().filter(|p| p.maps.is_none()) {
+            let known = wins.iter().find(|w| w.0 == p.hwnd).map(|w| w.1);
+            let at = known.unwrap_or_else(|| {
+                let a = win_pos(p.hwnd);
+                wins.push((p.hwnd, a));
+                a
+            });
+            if at.is_some() {
+                newly.push(map_key(&p.shape, p.style));
+            }
+        }
+        let fresh = shapes_of(newly.into_iter());
         // first where every piece is (and its shape, made when it changed)
         for (pk, p) in pieces.iter_mut() {
             let at = match wins.iter().find(|w| w.0 == p.hwnd) {
@@ -3133,7 +3215,7 @@ fn draw_in(
             if !recent && p.maps.as_ref().map_or(true, |m| m.key != key || m.map.is_some() != one_on) {
                 p.maps = None;
                 diag(format_args!("a shape was made for {} (style {})", win_kind(p.hwnd), key[4] % 16));
-                p.maps = Some(build_maps(dc, key, one_on)?);
+                p.maps = Some(build_maps(dc, key, one_on, &fresh)?);
             }
             let Some(m) = p.maps.as_ref() else { continue };
             // (p622: a button of the Control Center that changes its size: what it has is stretched to it for that moment, so its
@@ -3235,6 +3317,12 @@ fn draw_in(
                     veil,
                     tone,
                     p.mix,
+                    dark_grey(p),
+                    (wl as f32 + p.cut[0] - gpu.origin.0 as f32) / DOWN,
+                    (wt as f32 + p.cut[1] - gpu.origin.1 as f32) / DOWN,
+                    p.cut[2] / DOWN,
+                    p.cut[3] / DOWN,
+                    p.cut[4] / DOWN,
                 ],
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
@@ -3430,7 +3518,7 @@ fn draw_in(
             let single = geo.len() == 1;
             let job = |g: &Geo| {
                 let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone, m_mix] =
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone, m_mix, m_grey, cut @ ..] =
                     g.nums;
                 let want = m_frost > 0.5;
                 // p615: text behind it: its middle blurs a little more
@@ -3452,6 +3540,8 @@ fn draw_in(
                     if one.is_none() {
                         // (without the one-pass shader the tint is part of the colour)
                         crate::glassfx::veil_plain(&mut look, VEIL * m_veil, m_tone);
+                        // (p624: and the grey over something dark a breath of white, which leaves anything light as it is)
+                        crate::glassfx::veil_plain(&mut look, m_grey * 0.6, 1.0);
                     }
                     if mid.is_some() {
                         let _ = set_f32(&gpu.mid.blur, 0, blur * m_more);
@@ -3465,6 +3555,7 @@ fn draw_in(
                             crate::glassfx::shift_look(&mut look, m_ink);
                         }
                         crate::glassfx::veil_look(&mut look, VEIL * m_veil, m_tone);
+                        crate::glassfx::grey_look(&mut look, m_grey);
                         crate::glassfx::set_look_on(fx, &look);
                         let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
                         crate::glassfx::set_scales_on(fx, reach, lite, want || mid.is_some());
@@ -3537,19 +3628,32 @@ fn draw_in(
                 let part = D2D_RECT_F { left: g.inner[0], top: g.inner[1], right: g.inner[2], bottom: g.inner[3] };
                 let (lin, over) = (D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
                 // p623: a piece coming or going in front of another (see `place_mixed`)
-                let faint = m_mix < 0.996;
+                // (p624: or growing over the others: only what it covers now)
+                let part_of = (cut[2] > 0.0).then_some(cut);
+                let faint = m_mix < 0.996 || part_of.is_some();
                 if faint {
                     let far = 1.0e6;
+                    let mask = part_of.and_then(|[x, y, w, h, r]| {
+                        let rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+                        let f = dc.GetFactory().ok()?;
+                        let g = f
+                            .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r })
+                            .ok()?;
+                        g.cast::<ID2D1Geometry>().ok()
+                    });
                     let all = D2D1_LAYER_PARAMETERS1 {
                         contentBounds: D2D_RECT_F { left: -far, top: -far, right: far, bottom: far },
-                        geometricMask: ManuallyDrop::new(None),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                        geometricMask: ManuallyDrop::new(mask.clone()),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                         maskTransform: windows_numerics::Matrix3x2::identity(),
                         opacity: m_mix.clamp(0.0, 1.0),
                         opacityBrush: ManuallyDrop::new(None),
                         layerOptions: D2D1_LAYER_OPTIONS1_NONE,
                     };
                     dc.PushLayer(&all, None::<&ID2D1Layer>);
+                    // (its reference to the shape is let go again)
+                    let D2D1_LAYER_PARAMETERS1 { geometricMask, .. } = all;
+                    drop(ManuallyDrop::into_inner(geometricMask));
                 }
                 if g.z == (1.0, 1.0) {
                     let at = Vector2 { X: g.at[0], Y: g.at[1] };
@@ -4194,9 +4298,50 @@ pub fn drop_ready() {
     *r = Vec::new();
 }
 
+type Shape = ([i32; 6], std::sync::Arc<MapData>);
+
+/// p624: these shapes, worked out at the same time on as many threads as this PC has to spare, each different one once (the Control
+/// Center has six buttons exactly alike). A panel's shapes were made one after the other, all of them again each time it opened: 60 to
+/// 80 thousandths of a second on a fast PC, more than its opening waits for on a slow one, and then its blur came in late, all at once.
+/// Nothing of it is kept.
+fn shapes_of(keys: impl Iterator<Item = [i32; 6]>) -> Vec<Shape> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let mut want: Vec<[i32; 6]> = Vec::new();
+    for k in keys {
+        if !want.contains(&k) && ready_data(&k).is_none() {
+            want.push(k);
+        }
+    }
+    // (one alone is made where it is needed)
+    if want.len() < 2 {
+        return Vec::new();
+    }
+    // (the largest first, so none is left waiting for it at the end)
+    want.sort_by_key(|k| std::cmp::Reverse(i64::from(k[0]) * i64::from(k[1])));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut mine: Vec<Shape> = Vec::new();
+        while let Some(k) = want.get(next.fetch_add(1, Relaxed)) {
+            mine.push((*k, std::sync::Arc::new(map_data(*k))));
+        }
+        mine
+    };
+    let more = std::thread::available_parallelism().map_or(1, |n| n.get()).min(want.len()).min(6) - 1;
+    std::thread::scope(|s| {
+        let others: Vec<_> = (0..more).filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok()).collect();
+        let mut all = work();
+        for t in others {
+            all.extend(t.join().unwrap_or_default());
+        }
+        all
+    })
+}
+
 /// A shape's maps as pictures on the graphics card; `one`: for the one-pass shader, else for Direct2D's own effects.
-fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool) -> Result<Maps> {
-    let d = ready_data(&key).unwrap_or_else(|| std::sync::Arc::new(map_data(key)));
+/// (`fresh`: worked out just now, see `shapes_of`.)
+fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool, fresh: &[Shape]) -> Result<Maps> {
+    let made = fresh.iter().find(|f| f.0 == key).map(|f| f.1.clone());
+    let d = made.or_else(|| ready_data(&key)).unwrap_or_else(|| std::sync::Arc::new(map_data(key)));
     let (cw, ch) = (d.cw, d.ch);
     unsafe {
         let size = D2D_SIZE_U { width: cw, height: ch };
@@ -5198,6 +5343,38 @@ fn st_compose_now(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>) {
 
 #[cfg(test)]
 mod tests {
+    /// p624: shapes made at the same time are the shapes made one by one, each different one once.
+    #[test]
+    fn shapes_made_together_are_the_same_shapes() {
+        let key = |w: f32, h: f32, r: f32| map_key(&[0.0, 0.0, w, h, r, 1.0], 8);
+        let keys = [key(78.0, 78.0, 39.0), key(170.0, 78.0, 39.0), key(78.0, 78.0, 39.0), key(170.0, 170.0, 40.0)];
+        let got = shapes_of(keys.iter().copied());
+        assert_eq!(got.len(), 3);
+        for k in keys {
+            let (a, b) = (&got.iter().find(|g| g.0 == k).unwrap().1, map_data(k));
+            assert!((a.cw, a.ch, a.inner()) == (b.cw, b.ch, b.inner()) && a.packed() == b.packed());
+        }
+        // (one alone is made where it is needed)
+        assert!(shapes_of(keys[..1].iter().copied()).is_empty() && shapes_of([].into_iter()).is_empty());
+    }
+
+    /// p624: the windows with the grey tint: white words there whatever is behind them, and none of the glass's own grey.
+    #[test]
+    fn the_grey_tint_keeps_its_words_white() {
+        let piece =
+            |hwnd| Piece { hwnd, shape: [0.0; 6], style: 8, maps: None, op: 1.0, mix: 1.0, cut: [0.0; 5], gen: 0 };
+        set_greyed(-624, true);
+        assert!(
+            greyed(-624)
+                && ink(-624) == 0.0
+                && dark_grey(&piece(-624)) == 0.0
+                && words_range(&piece(-624), (624, 1)) < 0.0
+        );
+        assert!(!greyed(-625) && dark_grey(&piece(-625)) == DARK_GREY);
+        set_greyed(-624, false);
+        assert!(!greyed(-624));
+    }
+
     use super::*;
 
     /// The shapes of the app's glass as they are asked for: a Control Center button, a wide tile, the dock, the menu bar, the
@@ -5214,7 +5391,7 @@ mod tests {
 
     #[test]
     fn only_glass_over_words_blurs_more_and_it_never_flickers() {
-        let new = || Words { pk: (1, 0), over: false, from: 0.0, since: None, stale: true, known: false };
+        let new = || Words { pk: (1, 0), over: false, from: 0.0, since: None, stale: true, known: false, new: false };
         // (a new piece over text blurs more at once, and is drawn again for it)
         let mut w = new();
         w.see(0.2);

@@ -1507,8 +1507,6 @@ impl Wd {
         let lift = if self.still { 0.0 } else { self.lift.value.clamp(0.0, 1.0) };
         let grown = (0.92 + 0.08 * shown) * (1.0 - 0.03 * lift);
         let card = Rect::new(0.0, 0.0, self.size[0].value, self.size[1].value);
-        // (no screen copies: they make Windows redraw the screen without the glass)
-        let light: Option<f32> = None;
         {
             let sc = self.scale;
             if clear && !bare {
@@ -1579,9 +1577,7 @@ impl Wd {
                 // p617: and the soft dark line down its sides, as the dock and the Control Center have (as asked)
                 let pale = crate::glasscap::ink(hwnd);
                 if clear {
-                    crate::menubar::with_light(light, || {
-                        crate::gfx::dark_sides_on(pale, || crate::menubar::glass_skin(&p, r.inset(1.0), corner))
-                    });
+                    crate::gfx::dark_sides_on(pale, || crate::menubar::glass_skin(&p, r.inset(1.0), corner));
                 } else {
                     match blur.as_ref() {
                         // the wallpaper, blurred, under a light dark tint (the words stay readable on any picture)
@@ -1611,7 +1607,11 @@ impl Wd {
                     if crate::menubar::thick_glass() {
                         crate::gfx::dark_sides_on(0.0, || crate::menubar::cc_rim(&p, r.inset(1.0), corner));
                     } else {
-                        p.stroke_rounded_lit(r.inset(0.75), corner - 0.75, 1.6, &LIT);
+                        // (p624: from straight above, its light off the corners, as every rim)
+                        let (e, er) = (r.inset(0.75), corner - 0.75);
+                        crate::gfx::light_off_corners(e, er, || {
+                            p.stroke_rounded_lit_from(e, er, 1.6, &LIT, e.cx(), e.y - 100_000.0)
+                        });
                     }
                 }
             }

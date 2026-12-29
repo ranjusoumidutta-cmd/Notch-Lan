@@ -2466,12 +2466,17 @@ const RIM_TOP: f32 = 0.28;
 const RIM_FOOT: f32 = 0.20;
 const RIM_SHADE: (f32, f32) = (0.42, 0.44);
 
-/// p623: how much of the light is there where the edge faces `u` toward straight up or down (1: right at it, 0: sideways): 83 % at 15
-/// degrees round, 64 at 30, 48 at 45, 28 at 60, 10 at 75, as measured.
-fn rim_lit(u: f32) -> f32 {
-    let u = u.clamp(0.0, 1.0);
-    let t = ((u - 0.94) / 0.06).clamp(0.0, 1.0);
-    0.05 + 0.95 * (0.8 * u.powf(1.5) + 0.2 * t * t * (3.0 - 2.0 * t))
+/// p624: where the light of every rim is gone, by how squarely the edge still faces up or down there (the cosine of how far it has
+/// turned): 18 degrees into a corner, and on a full circle, which has no straight edge to light, 40.
+const LIGHT_GONE: (f32, f32) = (0.951, 0.766);
+
+/// p624: as asked, more than once: the light never spills over a corner. How much of it is there where the edge faces `u` toward straight
+/// up or down (1: right at it): all of it along the straight top and foot, thinning out as the corner begins, none past `LIGHT_GONE`.
+/// (p623 had it run on round the corner as Apple's does, half of it still there at 45 degrees.)
+fn rim_lit(u: f32, circle: bool) -> f32 {
+    let gone = if circle { LIGHT_GONE.1 } else { LIGHT_GONE.0 };
+    let t = ((u - gone) / (1.0 - gone)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// p623: how much of the dark line is there where the edge faces `v` sideways: all of it at the side, 78 % at 15 degrees round, 37 at 30,
@@ -2518,7 +2523,8 @@ pub fn set_rim_squeeze(s: f32) {
 
 /// p616: how deep down a corner the light along the top (and up from the foot) goes, in corner radii: it fades as the corner
 /// turns and is gone about 42 degrees round it, where the dark side begins. It never runs on round the corner.
-const CORNER_LIGHT: f32 = 0.26;
+/// p624: gone where every rim's own light is (`LIGHT_GONE`): 0.26 before.
+const CORNER_LIGHT: f32 = 1.0 - LIGHT_GONE.0;
 
 /// p616: `draw` with the lit outlines' light kept to the top and the foot of `r`, out of its corners (see `CORNER_LIGHT`). It
 /// went by the glass's height: on a tall button a fifth of it is more than the whole corner.
@@ -2531,7 +2537,7 @@ pub fn light_off_corners(r: Rect, radius: f32, draw: impl FnOnce()) {
 
 fn corner_squeeze(r: Rect, radius: f32) -> f32 {
     // (small corners: never so short that the line itself is dimmed)
-    let gone = (CORNER_LIGHT * radius.min(r.w * 0.5).min(r.h * 0.5)).max(4.0);
+    let gone = (CORNER_LIGHT * radius.min(r.w * 0.5).min(r.h * 0.5)).max(2.5);
     // (a lit outline is dark from a fifth of its height on)
     (gone / (0.2 * r.h).max(0.01)).min(1.0)
 }
@@ -4791,14 +4797,8 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
 }
 
 impl<'a> Painter<'a> {
-    /// A rounded outline of `width` lit along the diagonal from the top left to the bottom right corner of `r`:
-    /// `stops` are (position 0..1 along that diagonal, color). The outline is built once per size and cached.
-    pub fn stroke_rounded_lit(&self, r: Rect, radius: f32, width: f32, stops: &[(f32, Color)]) {
-        self.stroke_rounded_lit_dir(r, radius, width, stops, false, None);
-    }
-
-    /// The same light, coming from the point (`lx`, `ly`) (Apple's Liquid Glass: the highlight moves with the light):
-    /// `stops` 0 is the side facing it, 1 the far side.
+    /// A rounded outline of `width` lit from the point (`lx`, `ly`) (Apple's Liquid Glass: the highlight moves with the light):
+    /// `stops` are (position 0..1, color), 0 the side facing it, 1 the far side. The outline is built once per size and cached.
     pub fn stroke_rounded_lit_from(&self, r: Rect, radius: f32, width: f32, stops: &[(f32, Color)], lx: f32, ly: f32) {
         self.stroke_rounded_lit_dir(r, radius, width, stops, true, Some((lx, ly)));
     }
@@ -4835,7 +4835,7 @@ impl<'a> Painter<'a> {
         self.stroke_lit_raw(r, radius, width, stops, corners, from);
     }
 
-    /// The lit outline itself (see `stroke_rounded_lit`).
+    /// The lit outline itself (see `stroke_rounded_lit_from`).
     fn stroke_lit_raw(
         &self,
         r: Rect,
@@ -5012,7 +5012,7 @@ pub(crate) fn bevel_pixels(
     px1: f32,
     lx: f32,
     ly: f32,
-    _round: bool,
+    round: bool,
     fx: f32,
     fy: f32,
 ) -> (usize, usize, usize, Vec<u32>) {
@@ -5199,7 +5199,7 @@ pub(crate) fn bevel_pixels(
                 // light glass: a thin grey line all the way round, darker at the sides, and just inside it white light along the
                 // top and the foot
                 // (measured: 14 of 255 brighter right at the line, 9 for the next three dips, then slowly nothing)
-                let white = 0.55 * (-t / 1.0).exp() * u.powi(8) + 0.56 * (-t / 6.0).exp() * u * u;
+                let white = (0.55 * (-t / 1.0).exp() + 0.56 * (-t / 6.0).exp()) * rim_lit(u, round);
                 (if sides == 2 { 0.0 } else { white * (1.0 - outer) * left }, outer * pale_line(v))
             } else {
                 let k = match (cc, f > 0.0) {
@@ -5209,7 +5209,7 @@ pub(crate) fn bevel_pixels(
                 };
                 let dark = if cc { RIM_SHADE.0 } else { RIM_SHADE.1 };
                 (
-                    if sides == 2 { 0.0 } else { k * rim_lit(u) * (line + left * rim_soft(t, u)) },
+                    if sides == 2 { 0.0 } else { k * rim_lit(u, round) * (line + left * rim_soft(t, u)) },
                     if sides > 0 { outer * dark * rim_shade(v) } else { 0.0 },
                 )
             };
@@ -5573,24 +5573,47 @@ mod tests {
             .collect()
     }
 
-    /// p623: Apple's rim: the light is brightest straight up, thins out as the edge turns and never ends in a gap: at 45 degrees round
-    /// about half of it is left, at 70 hardly any. The dark line is only at the side: whole there, a third of it 30 degrees up, nothing
-    /// of it half way round the corner.
+    /// p624: as asked, more than once: the light of a rim never spills over a corner. Buttons, pills and panels, small and large, over
+    /// dark and over light, at 100 % and at 200 %: whole straight up, none left past the corner's first quarter; on a full circle, which is
+    /// all corner, none past half way. And it thins out, it does not stop.
     #[test]
-    fn the_rims_light_thins_out_as_apples_does() {
+    fn the_light_never_spills_over_a_corner() {
+        for pale in [false, true] {
+            for (rad, px1, cc) in [
+                (40.0f32, 1.0f32, true),
+                (24.0, 1.0, false),
+                (52.0, 1.5, true),
+                (40.0, 2.0, true),
+                (80.0, 2.0, false),
+                (14.0, 1.0, true),
+            ] {
+                let v = round_the_rim(rad, px1, cc, pale);
+                let top = v[0].0;
+                assert!(top > 60.0, "{pale} {rad}: {top}");
+                let most = v[25..].iter().map(|p| p.0).fold(0.0, f32::max);
+                assert!(most < 2.0, "{pale} {rad}: {most} of {top} past 25 degrees");
+                let mid = v[8..=12].iter().map(|p| p.0).fold(0.0, f32::max) / top;
+                assert!((0.05..0.95).contains(&mid), "{pale} {rad}: {mid}");
+            }
+        }
+        for (u, circle) in [(45.0f32, false), (19.0, false), (41.0, true), (90.0, true)] {
+            assert_eq!(rim_lit(u.to_radians().cos(), circle), 0.0);
+        }
+        assert!(rim_lit(1.0, false) == 1.0 && rim_lit(20f32.to_radians().cos(), true) > 0.5);
+        // (and the outlines that are drawn, not worked out pixel by pixel)
+        for (w, h, rad) in
+            [(158.0, 160.0, 28.0), (158.0, 71.0, 35.5), (320.0, 760.0, 26.0), (900.0, 66.0, 18.0), (60.0, 30.0, 8.0)]
+        {
+            let gone = corner_squeeze(Rect::new(0.0, 0.0, w, h), rad) * 0.2 * h;
+            assert!(gone <= (0.05 * rad).max(2.51) && gone > 1.7, "{w} x {h}: {gone}");
+        }
+    }
+
+    /// p623: the dark line is only at the side: whole there, a third of it 30 degrees up, nothing of it half way round the corner.
+    #[test]
+    fn the_dark_line_stays_at_the_sides() {
         for (rad, px1, cc) in [(40.0f32, 1.0f32, true), (24.0, 1.0, false), (52.0, 1.5, true), (40.0, 2.0, true)] {
             let v = round_the_rim(rad, px1, cc, false);
-            let top = v[0].0;
-            let share = |d: usize| (d - 2..=d + 2).map(|i| v[i].0).fold(0.0, f32::max) / top;
-            assert!(
-                (0.70..=0.95).contains(&share(15)) && (0.36..=0.62).contains(&share(45)),
-                "{} {}",
-                share(15),
-                share(45)
-            );
-            assert!((0.06..=0.30).contains(&share(70)), "{}", share(70));
-            // (no bare place anywhere: there is some light or some dark at every degree)
-            assert!(v.iter().all(|(l, d)| *l > top * 0.12 || *d > 12.0), "{v:?}");
             let dark = |d: usize| (d - 2..=(d + 2).min(90)).map(|i| v[i].1).fold(0.0, f32::max);
             assert!(dark(88) > 80.0 && dark(60) < dark(88) * 0.75 && dark(45) < dark(88) * 0.35, "{v:?}");
             assert!(dark(10) < 6.0, "none along the top: {}", dark(10));
@@ -5630,8 +5653,8 @@ mod tests {
             assert!(top[1].0 < top[0].0 * 0.35 && top[1].0 > top[0].0 * 0.12, "{top:?}");
             assert!(top.windows(2).all(|w| w[1].0 <= w[0].0) && top[11].0 < 2.0, "{top:?}");
             assert!(side[0].1 > 90.0 && side[1..].iter().all(|s| s.1 < 2.0), "{side:?}");
-            // (and a breath of light just inside it, as Apple's)
-            assert!(side[1].0 > 1.0 && side[1].0 < 12.0, "{side:?}");
+            // (p624: and no light at all at the sides)
+            assert!(side.iter().all(|s| s.0 < 1.0), "{side:?}");
         }
         assert!(run(true, false)[0].0 > run(false, false)[0].0 * 1.7);
     }

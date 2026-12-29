@@ -2688,7 +2688,7 @@ impl Settings {
         toggle_row(
             ui,
             dock_row(body, 67, page),
-            "Glass: grey tint (the glass drawn toward a soft grey, as Apple's; off: clear and lightly dark) everywhere",
+            "Glass: grey tint (the dark grey of the app icons) on the Control Center, the menu bar's panels and the dock",
             self.cfg.menubar.grey_tint,
             "menubar",
             "grey_tint",
