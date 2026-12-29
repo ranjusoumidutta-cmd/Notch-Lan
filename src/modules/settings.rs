@@ -23,6 +23,8 @@ mod sys_pages;
 const ID: ModuleId = "settings";
 const ROW_H: f32 = 36.0;
 const ROW_GAP: f32 = 4.0;
+/// p622: the room the Liquid Glass slider takes above the rest of its page (a row and a gap, so it is a group of its own).
+const LIQUID_ROWS: f32 = 1.4;
 const TAB_H: f32 = 32.0;
 const FOOT_H: f32 = 22.0;
 /// Small helping words: grey, and still readable (at least 4.8:1 on this window's boxes, dark and light).
@@ -658,7 +660,7 @@ fn tab_rows(tab: usize) -> f32 {
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
-        9 => 52.5,
+        9 => 52.5 + LIQUID_ROWS,
         10 => 14.0,
         11 => 22.0,
         12 => 28.0,
@@ -865,6 +867,38 @@ fn slider_row(
     let accent = ui.accent;
     if let Some(f) = slider(ui, sl, frac, accent) {
         put(ui, section, key, format!("{:.2}", lo + f * (hi - lo)));
+    }
+}
+
+/// p622: Apple's Liquid Glass slider: from clear to tinted, a clear and a filled piece of glass at its ends, a dot under both ends and
+/// the middle. The glass follows the knob while it is dragged; the setting is written once it is let go.
+fn liquid_row(ui: &mut Ui, row: Rect, val: f32) {
+    label_in(ui, row, "Liquid Glass (clear to tinted: the tint and the blur grow together, as Apple's)", row.w - 270.0);
+    let sl = Rect::new(row.right() - 238.0, row.cy() - 14.0, 202.0, 24.0);
+    for (x, full) in [(sl.x - 8.0, false), (sl.right() + 8.0, true)] {
+        // (two pieces of glass, the front one over the back one)
+        let (back, front) =
+            (Rect::new(x - 7.0, sl.cy() - 6.0, 11.0, 8.0), Rect::new(x - 4.0, sl.cy() - 3.0, 11.0, 8.0));
+        if full {
+            ui.p.fill_rounded(back, 2.5, Color::white(0.34));
+            ui.p.fill_rounded(front, 2.5, Color::white(0.62));
+        } else {
+            ui.p.stroke_rounded(back, 2.5, 1.0, Color::white(0.40));
+            ui.p.stroke_rounded(front, 2.5, 1.0, Color::white(0.62));
+        }
+    }
+    for v in [0.0, 0.5, 1.0] {
+        ui.p.fill_circle(super::widgets::slider_x(sl, v), sl.cy() + 8.0, 1.0, Color::white(0.42));
+    }
+    let v = val.clamp(0.0, 1.0);
+    let now = slider_shown(ui, sl, v);
+    if super::widgets::slider_held(ui, sl) {
+        crate::glasscap::set_tinted(now);
+    }
+    let accent = ui.accent;
+    if let Some(f) = slider(ui, sl, v, accent) {
+        crate::glasscap::set_tinted(f);
+        put(ui, "launcher", "glass_tinted", format!("{f:.2}"));
     }
 }
 
@@ -1406,8 +1440,11 @@ impl Settings {
             7 => self.tabs(ui, body),
             8 => self.dock(ui, body, 0),
             9 => {
-                self.glass(ui, body);
-                self.dock(ui, body, 3);
+                // (p622: first of all Apple's own slider, a group of its own)
+                liquid_row(ui, row_rect(body, 0), self.cfg.launcher.glass_tinted);
+                let below = Rect::new(body.x, body.y + LIQUID_ROWS * (ROW_H + ROW_GAP), body.w, body.h);
+                self.glass(ui, below);
+                self.dock(ui, below, 3);
             }
             13 => self.dock(ui, body, 1),
             14 => self.dock(ui, body, 2),

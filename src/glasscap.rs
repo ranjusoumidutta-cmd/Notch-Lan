@@ -191,7 +191,7 @@ struct Gpu {
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 10], [u32; 6])>>,
+    told: Cell<Option<([f32; 12], [u32; 6])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -261,15 +261,13 @@ fn mid_mask(key: &[i32; 6], cw: u32, ch: u32, band: f32) -> Vec<u8> {
     let (cp, cn) = crate::gfx::smooth_corner_shape(rad, hx.min(hy), crate::gfx::SMOOTHING);
     // (the room round the piece, the same on all sides, in whole pixels: as `map_data` lays it out)
     let (mx, my) = (((cw as f32 - w) * 0.5).round(), ((ch as f32 - h) * 0.5).round());
-    // (p621: measured as the bend is, from inside the strip that does not bend)
-    let lip = band * CLEAR_LIP / CLEAR_DEPTH;
     let mut v = Vec::with_capacity((cw * ch * 4) as usize);
     for j in 0..ch {
         let py = j as f32 + 0.5 - my - hy;
         for i in 0..cw {
             let px = i as f32 + 0.5 - mx - hx;
             let d = -crate::gfx::smooth_rr_dist(px, py, hx, hy, cp, cn).0;
-            let t = (((d - lip) / (band - lip).max(0.5) - WORDS_FROM) / (WORDS_FULL - WORDS_FROM)).clamp(0.0, 1.0);
+            let t = ((d / band.max(1.0) - WORDS_FROM) / (WORDS_FULL - WORDS_FROM)).clamp(0.0, 1.0);
             v.extend_from_slice(&[(t * t * (3.0 - 2.0 * t) * 255.0 + 0.5) as u8; 4]);
         }
     }
@@ -417,8 +415,8 @@ pub fn behind_luma() -> Option<f32> {
 /// words turn dark, over something dark the other way round.
 struct Ink {
     hwnd: isize,
-    /// One button of the Control Center or one widget of the menu bar (which piece of glass): how bright it is behind that one
-    /// (p620: all of them together choose the look, see `together`); `None`: the window, with the look of its words.
+    /// One button of the Control Center or one widget of the menu bar (which piece of glass), with a colour of its own for its
+    /// words (p622: again); `None`: the window, with the look of the words that are on no button.
     piece: Option<usize>,
     /// Where that button is in its window (pixels: left, top, width, height).
     at: [f32; 4],
@@ -575,9 +573,11 @@ impl Ink {
             self.light = light;
             self.since = Some(Instant::now());
         }
-        // (new glass takes its look at once, and its window is told so)
+        // (new glass takes its look at once, and its window is told so; a button always: until now it went by the window, which
+        // may be the other way round)
         if self.luma < 0.0 || !self.shown {
-            (self.from, self.since) = (f32::from(u8::from(light)), (was != light).then(Instant::now));
+            let tell = was != light || self.piece.is_some();
+            (self.from, self.since) = (f32::from(u8::from(light)), tell.then(Instant::now));
         }
         self.luma = luma;
         self.stale = false;
@@ -594,9 +594,7 @@ pub fn ink(hwnd: isize) -> f32 {
 }
 
 /// p620: one look for all the buttons of the Control Center together: how bright it is behind them all, a big one counting for more
-/// than a small one. (From p616 on each went by what was behind itself: with a light page behind one half and something dark behind
-/// the other, dark words stood next to white ones. Apple: small things turn from light to dark, big ones and groups do not turn in
-/// parts; where that leaves a spot too bright or too dark for the words, the glass's range moves there, see `glassfx::shift_look`.)
+/// than a small one. (p622: only for the words that lie on none of the buttons; each button goes by itself again, see `ink_at`.)
 fn together(all: &[Ink], hwnd: isize) -> Option<f32> {
     let mine = all.iter().filter(|i| i.hwnd == hwnd && i.piece.is_some() && i.shown && i.luma >= 0.0);
     let (sum, area) = mine.fold((0.0, 0.0), |(s, a), i| {
@@ -606,18 +604,43 @@ fn together(all: &[Ink], hwnd: isize) -> Option<f32> {
     (area > 0.0).then(|| sum / area)
 }
 
-/// How dark the words of the Control Center's window are now (see `ink`).
+/// How dark the words of the Control Center's window that lie on no button are now (see `ink`).
 pub fn words_ink() -> f32 {
     ink(WORDS_IN.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// How dark the words on this piece are when its range moves for them; below 0: it stays as it is.
-fn words_range(p: &Piece, pk: (usize, usize)) -> f32 {
-    if has_words_of_its_own(p, pk) {
-        ink(p.hwnd)
-    } else {
-        -1.0
+/// p622: how dark the words are on the one button or widget of the Control Center's window with (`x`, `y`) in it (pixels in the
+/// window): white where it is dark behind that button, dark where it is light, whatever its neighbours have, as Apple's do.
+pub fn ink_at(x: f32, y: f32) -> f32 {
+    let hwnd = WORDS_IN.load(std::sync::atomic::Ordering::Relaxed);
+    if !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0.0;
     }
+    let one = INKS.lock().ok().and_then(|g| Some(nearest_ink(&g, hwnd, x, y)?.now()));
+    one.unwrap_or_else(|| ink(hwnd))
+}
+
+/// The button that (`x`, `y`) is in (two lie over each other only while one grows, moves or a menu opens out of it: then the one
+/// whose middle is nearest).
+fn nearest_ink(all: &[Ink], hwnd: isize, x: f32, y: f32) -> Option<&Ink> {
+    let off = |i: &Ink| (i.at[0] + i.at[2] * 0.5 - x).abs() + (i.at[1] + i.at[3] * 0.5 - y).abs();
+    all.iter()
+        .filter(|i| i.hwnd == hwnd && i.piece.is_some() && i.shown)
+        .filter(|i| x >= i.at[0] && x <= i.at[0] + i.at[2] && y >= i.at[1] && y <= i.at[1] + i.at[3])
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+}
+
+/// How dark the words on this piece are when its range moves for them (p622: its own words, so whatever is behind a button, the
+/// words on it can be read); below 0: it stays as it is.
+fn words_range(p: &Piece, pk: (usize, usize)) -> f32 {
+    if !has_words_of_its_own(p, pk) {
+        return -1.0;
+    }
+    let one = INKS.lock().ok().and_then(|g| {
+        let mine = g.iter().find(|i| i.hwnd == p.hwnd && i.piece == Some(pk.1) && i.shown);
+        mine.map(Ink::now)
+    });
+    one.unwrap_or_else(|| ink(p.hwnd))
 }
 
 /// The windows whose words are on their way from one look to the other draw again with the glass, until they are there.
@@ -734,18 +757,10 @@ const CLEAR_REACH: f32 = 0.8;
 /// ...over a band this share of the shorter side...
 const CLEAR_DEPTH: f32 = 0.3;
 
-/// p621: Apple's glass does not bend right up to its edge: a thin strip there (this share of the glass's depth, and more on the
-/// launcher, see `CLEAR_LIP_BAR`) shows what is under it as it is, and the bend starts inside it. What is bent in ends in a round
-/// little shape before the edge, instead of being cut off by it.
-const CLEAR_LIP: f32 = 0.045;
-const CLEAR_LIP_BAR: f32 = 0.065;
-
-/// p621: how far in the glass looks at depth `s` (0 at its edge), as a share of the most: nothing in the strip along the edge, all of
-/// it just inside, then easing to nothing where the band ends.
-fn clear_pull(s: f32, band: f32, lip: f32) -> f32 {
-    let u = ((s - lip).max(0.0) / (band - lip).max(0.5)).min(1.0);
-    let t = ((s - lip * 0.45) / (lip * 1.1).max(0.01)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t) * (1.0 - u).powf(CLEAR_CURVE)
+/// How far in the glass looks at depth `s` (0 at its edge), as a share of the most: all of it right at the edge, easing to nothing
+/// where the band ends. (p622: up to the very edge again, as asked: 621 left a thin strip along it that did not bend.)
+fn clear_pull(s: f32, band: f32) -> f32 {
+    (1.0 - (s / band.max(0.5)).clamp(0.0, 1.0)).powf(CLEAR_CURVE)
 }
 
 /// ...easing to nothing as (1 - depth)^this, so the middle shows what is behind exactly.
@@ -980,6 +995,62 @@ pub fn light_follow() -> bool {
     LIGHT_FOLLOW.load(std::sync::atomic::Ordering::Relaxed) && !still()
 }
 
+/// p622: Apple's Liquid Glass slider: 0 clear glass (as it always was) - 1 tinted.
+static TINTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Settings -> the Liquid Glass slider. The glass is drawn again when it changed.
+pub fn set_tinted(v: f32) {
+    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    if TINTED.swap(v.to_bits(), std::sync::atomic::Ordering::Relaxed) != v.to_bits() {
+        moved();
+    }
+}
+
+fn tinted() -> f32 {
+    f32::from_bits(TINTED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// p622: how much of the glass the tint covers with the slider at `s`, measured from Apple's settings: a straight line from none to
+/// a good half (what is behind keeps 48 % of its contrast).
+const VEIL: f32 = 0.52;
+
+/// p622: the blur with the slider at the tinted end (screen pixels). Apple's edges are spread over 23 points there.
+const TINTED_BLUR: f32 = 14.0;
+
+/// p622: how much of that blur there is with the slider at `s`, from the same recording (how wide a sharp edge behind the glass
+/// becomes, 40 places of the knob, both ways): it starts with the tint, right from the clear end, and comes on faster in the last
+/// fifth.
+fn tinted_blur(s: f32) -> f32 {
+    let s = s.clamp(0.0, 1.0);
+    0.65 * s + 0.35 * s.powi(7)
+}
+
+/// p622: the blur (small pixels) of a piece that blurs `own` by itself: never less than its own.
+fn with_tint(own: f32, s: f32) -> f32 {
+    own + (TINTED_BLUR / DOWN - own).max(0.0) * tinted_blur(s)
+}
+
+/// p622: how much tint this piece has and how light that is (0 black - 1 white). White under dark words, almost black under white
+/// ones, so the words stay as easy to read. The orbs, the lenses on the buttons and the blur behind the Control Center have none.
+fn piece_veil(p: &Piece, pk: (usize, usize)) -> (f32, f32) {
+    let s = tinted();
+    if s <= 0.0 || matches!(p.style & 15, 3 | 6 | 10 | 11) {
+        return (0.0, 0.0);
+    }
+    // (the launcher, Siri and the desktop widgets always have white words)
+    let ink = if !words_on(p.style) || is_widget(p.hwnd) {
+        0.0
+    } else {
+        let own = words_range(p, pk);
+        if own >= 0.0 {
+            own
+        } else {
+            ink(p.hwnd)
+        }
+    };
+    (s, 0.09 + (0.975 - 0.09) * ink)
+}
+
 fn blur_k() -> f32 {
     f32::from_bits(BLUR_K.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1024,11 +1095,28 @@ pub fn set_results_blur(v: f32) {
 /// (the piece whose blur fades down), the results' own.
 fn piece_blur(hwnd: isize, style: u8) -> f32 {
     // (p617: the blur behind the Control Center fades out too, but goes by its own window's slider)
-    if style & 0x30 != 0 && style & 15 != 10 {
+    // (p622: and so does the launcher's bar, 0x30)
+    if matches!(style & 0x30, 0x10 | 0x20) && style & 15 != 10 {
         most_blur(f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)))
+    } else if siri_card(style) {
+        most_blur(card_blur(group_blur(hwnd)))
     } else {
         group_blur(hwnd) * more_blur(style)
     }
+}
+
+/// p622: how much Siri's card blurs what is behind it (screen pixels, with its slider at 100 %; with the launcher's own blur at
+/// nothing and at its most). 14 to 24 before, and thinning out to next to nothing at its foot.
+const SIRI_BLUR: (f32, f32) = (22.0, 36.0);
+
+/// p622: Siri's card: the launcher's glass with a stretched foot that does not fade (the results' does, the bar's too).
+fn siri_card(style: u8) -> bool {
+    style & 15 == 7 && style & 0x40 != 0 && style & 0x30 == 0
+}
+
+/// p622: how much of that blur the slider at `v` gives: a low setting still blurs heavily (24 %: half), none is none.
+fn card_blur(v: f32) -> f32 {
+    v.max(0.0).sqrt().min(1.2)
 }
 
 /// Never past three times the usual blur in all.
@@ -1067,12 +1155,11 @@ fn more_blur(style: u8) -> f32 {
 
 /// The four sliders in one number, so a change to any of them draws all the glass again.
 fn group_sig() -> u32 {
-    GROUP_BLUR
-        .iter()
-        .enumerate()
-        .fold(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed).rotate_left(29), |s, (i, g)| {
-            s ^ g.load(std::sync::atomic::Ordering::Relaxed).rotate_left(i as u32 * 7 + 1)
-        })
+    GROUP_BLUR.iter().enumerate().fold(
+        RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed).rotate_left(29)
+            ^ TINTED.load(std::sync::atomic::Ordering::Relaxed).rotate_left(3),
+        |s, (i, g)| s ^ g.load(std::sync::atomic::Ordering::Relaxed).rotate_left(i as u32 * 7 + 1),
+    )
 }
 
 /// How much the glass of `hwnd` blurs, times the blur of all glass: its slider (the dock, the menu bar, the desktop
@@ -1902,12 +1989,13 @@ fn read_words(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>, due: &[(usize,
     g.1.sort_by_key(|w| !w.stale);
 }
 
-/// So bright is it behind each of those (p620: a window with buttons goes by all of them together, also when only one of them
-/// was looked at).
+/// So bright is it behind each of those (p622: each button takes its own look; the window with buttons, for the words on none of
+/// them, goes by all of them together, also when only one of them was looked at).
 fn inks_seen(all: &mut [Ink], looked: &[InkOf], lumas: &[f32]) {
     for ((hwnd, piece, ..), l) in looked.iter().zip(lumas).filter(|(o, _)| o.1.is_some()) {
         if let Some(i) = all.iter_mut().find(|i| (i.hwnd, i.piece) == (*hwnd, *piece)) {
-            (i.luma, i.stale, i.shown) = (*l, false, true);
+            i.see(*l);
+            i.shown = true;
         }
     }
     let mut told: Vec<isize> = Vec::new();
@@ -2804,7 +2892,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 10], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 12], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -2929,7 +3017,7 @@ struct Geo {
     d: f32,
     crop: usize,
     /// (the last one: how much more its middle blurs, for text behind it)
-    nums: [f32; 10],
+    nums: [f32; 12],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -3041,7 +3129,16 @@ fn draw_in(
                 p.maps = Some(build_maps(dc, key, one_on)?);
             }
             let Some(m) = p.maps.as_ref() else { continue };
-            let z = zoom.unwrap_or((1.0, 1.0));
+            // (p622: a button of the Control Center that changes its size: what it has is stretched to it for that moment, so its
+            // glass always reaches to its edge)
+            let z = zoom.unwrap_or_else(|| {
+                let of = |i: usize| (key[i].max(1) as f32 / m.key[i].max(1) as f32).clamp(0.4, 2.5);
+                if recent && p.style & 15 == 8 {
+                    (of(0), of(1))
+                } else {
+                    (1.0, 1.0)
+                }
+            });
             m.zoom.set(z);
             let (mw, mh) = (m.size.0 * z.0, m.size.1 * z.1);
             // the maps' corner in the small picture, centred on the piece
@@ -3078,6 +3175,7 @@ fn draw_in(
                 bottom: (s1.3 - s0.1) / (d * z.1),
             };
             let frost = f32::from(u8::from(frost_on(p.style)));
+            let (veil, tone) = piece_veil(p, *pk);
             // (p610: every window with glass that carries words is looked at)
             if words_on(p.style) && p.op > 0.02 {
                 let area = p.shape[2] * p.shape[3];
@@ -3127,6 +3225,8 @@ fn draw_in(
                     m.rainbow,
                     words_blur(p, *pk),
                     words_range(p, *pk),
+                    veil,
+                    tone,
                 ],
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
@@ -3322,7 +3422,8 @@ fn draw_in(
             let single = geo.len() == 1;
             let job = |g: &Geo| {
                 let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink] = g.nums;
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone] =
+                    g.nums;
                 let want = m_frost > 0.5;
                 // p615: text behind it: its middle blurs a little more
                 let mid = if m_more > 1.001 { m.middle(dc) } else { None };
@@ -3334,12 +3435,18 @@ fn draw_in(
                 let tell = Some((g.nums, ways));
                 if gpu.told.get() != tell {
                     gpu.told.set(tell);
-                    let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
+                    // (p622: more of it with the Liquid Glass slider toward tinted)
+                    let blur = with_tint(m_blur * blur_k(), m_veil);
+                    let _ = set_f32(&gpu.blur, 0, blur);
                     // (the blur a fading piece ends with at its foot)
-                    let _ = set_f32(&gpu.blur_light, 0, foot_blur(m_blur * blur_k(), g.strong));
+                    let _ = set_f32(&gpu.blur_light, 0, foot_blur(blur, g.strong));
                     let mut look = look_bytes(m_sat, m_hue, m_k);
+                    if one.is_none() {
+                        // (without the one-pass shader the tint is part of the colour)
+                        crate::glassfx::veil_plain(&mut look, VEIL * m_veil, m_tone);
+                    }
                     if mid.is_some() {
-                        let _ = set_f32(&gpu.mid.blur, 0, m_blur * m_more * blur_k());
+                        let _ = set_f32(&gpu.mid.blur, 0, blur * m_more);
                         let _ = gpu.mid.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
                     }
                     let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
@@ -3349,6 +3456,7 @@ fn draw_in(
                         if m_ink >= 0.0 {
                             crate::glassfx::shift_look(&mut look, m_ink);
                         }
+                        crate::glassfx::veil_look(&mut look, VEIL * m_veil, m_tone);
                         crate::glassfx::set_look_on(fx, &look);
                         let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
                         crate::glassfx::set_scales_on(fx, reach, lite, want || mid.is_some());
@@ -3662,7 +3770,6 @@ fn map_data(key: [i32; 6]) -> MapData {
     let q = if bottom || cc { 1.0 + (q - 1.0) * 1.1 } else { q };
     // (the clear look: squeezed hard toward the edge, so lines curve until they run along it)
     let q = if clear { q.max(4.0).min(4.0) } else { q };
-    let lip = deep * if bottom { CLEAR_LIP_BAR } else { CLEAR_LIP };
     let reach = if ball {
         (w.min(h) * 0.5 * BALL_REACH).max(0.5)
     } else if orb {
@@ -3711,7 +3818,12 @@ fn map_data(key: [i32; 6]) -> MapData {
         let lb = ((key[5] % 10_000) as f32 / 100.0).clamp(0.0, 1.0);
         // p554: the launcher's light glass blurs half as much (not a bare 2 px), so the glass blur slider shows on it
         let half = if light { 0.5 } else { 1.0 };
-        half * if bottom { 14.0 + 10.0 * lb } else { 8.0 + 7.0 * lb }
+        // (4: the same card with the glass edge setting off, see `map_key`)
+        if bottom && fade == 0 && matches!(k4, 4 | 7) {
+            SIRI_BLUR.0 + (SIRI_BLUR.1 - SIRI_BLUR.0) * lb
+        } else {
+            half * if bottom { 14.0 + 10.0 * lb } else { 8.0 + 7.0 * lb }
+        }
     } else if twist {
         12.0
     } else {
@@ -3792,8 +3904,7 @@ fn map_data(key: [i32; 6]) -> MapData {
                 if clear {
                     // (the clear look: how far in each pixel looks, the most at the rim; the pull is made 1.6 times
                     // stronger further on, hence / gain)
-                    // (p621: and nothing in the thin strip along the edge)
-                    full * clear_pull(-d, band, lip) / gain
+                    full * clear_pull(-d, band) / gain
                 } else {
                     band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
                 }
@@ -5244,6 +5355,18 @@ mod tests {
         }
     }
 
+    /// p622: the Liquid Glass slider: nothing changes at the clear end; from there on the blur grows without a step, a third of it by
+    /// the middle, and a piece that blurs more by itself keeps its own.
+    #[test]
+    fn the_liquid_glass_slider_blurs_from_the_start() {
+        assert_eq!(with_tint(1.7, 0.0), 1.7);
+        assert!((with_tint(1.7, 1.0) - TINTED_BLUR / DOWN).abs() < 1e-5);
+        assert_eq!(with_tint(15.0, 1.0), 15.0);
+        assert!((0.30..0.40).contains(&tinted_blur(0.5)) && tinted_blur(0.1) > 0.05);
+        let all: Vec<f32> = (0..=100).map(|i| tinted_blur(i as f32 / 100.0)).collect();
+        assert!(all.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 0.035));
+    }
+
     /// p616: the results panel's blur is its own slider's alone, and with both at the same number no part of it blurs less than
     /// the launcher's bar.
     #[test]
@@ -5260,7 +5383,76 @@ mod tests {
         }
     }
 
-    /// p620: the buttons of the Control Center choose one look together, and it holds still near the line between the two.
+    /// p622: Siri's card blurs what is behind it heavily whatever its slider says (but nothing), and down to its foot; the bar goes
+    /// by the launcher's slider, not by the results'.
+    #[test]
+    fn siris_card_blurs_heavily() {
+        assert!(siri_card(7 | 0x40) && !siri_card(7 | 0x40 | 0x10) && !siri_card(4 | 0x40 | 0x30) && !siri_card(8));
+        let px = |v: f32, lb: f32| card_blur(v) * (SIRI_BLUR.0 + (SIRI_BLUR.1 - SIRI_BLUR.0) * lb);
+        assert!(px(0.24, 0.6) > 2.5 * 0.24 * 20.0 && px(1.0, 0.6) > 1.4 * 20.0 && px(0.0, 0.6) == 0.0);
+        let key = map_key(&[0.0, 0.0, 640.0, 300.0, 56.0, 0.6], 7 | 0x40);
+        let m = map_data(key);
+        assert!((m.blur * DOWN) > 21.9, "{}", m.blur);
+        // (with the glass edge setting off, as most have it, and on)
+        for way in [4, 7] {
+            let mut key = key;
+            key[4] = key[4] / 16 * 16 + way;
+            assert!((map_data(key).blur * DOWN) > 21.9, "{way}");
+        }
+        let was = RESULTS_BLUR.swap(0.24f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let bar = piece_blur(0, 4 | 0x40 | 0x30);
+        RESULTS_BLUR.store(was, std::sync::atomic::Ordering::Relaxed);
+        assert!((bar - 0.24).abs() > 0.01, "{bar}");
+    }
+
+    /// p622: the glass bends right up to its edge, the most there, and never turns back.
+    #[test]
+    fn the_bend_goes_up_to_the_edge() {
+        assert_eq!(clear_pull(0.0, 12.0), 1.0);
+        assert_eq!(clear_pull(-3.0, 12.0), 1.0);
+        assert_eq!(clear_pull(12.0, 12.0), 0.0);
+        let all: Vec<f32> = (0..=48).map(|i| clear_pull(i as f32 * 0.25, 12.0)).collect();
+        assert!(all.windows(2).all(|w| w[1] < w[0]), "{all:?}");
+    }
+
+    /// p622: each button of the Control Center has its own words' colour: the one the point is in, never another window's.
+    #[test]
+    fn a_button_goes_by_what_is_behind_itself() {
+        let ink = |hwnd, piece, at| Ink {
+            hwnd,
+            piece,
+            at,
+            luma: -1.0,
+            light: false,
+            from: 0.0,
+            since: None,
+            stale: true,
+            shown: false,
+        };
+        let of = |hwnd, piece| (hwnd, piece, (0, 0), [0.0; 4]);
+        let mut all = [
+            ink(7, None, [0.0; 4]),
+            ink(7, Some(1), [0.0, 0.0, 100.0, 50.0]),
+            ink(7, Some(2), [0.0, 60.0, 100.0, 50.0]),
+            ink(9, Some(1), [0.0, 0.0, 300.0, 300.0]),
+        ];
+        let looked = [of(7, None), of(7, Some(1)), of(7, Some(2)), of(9, Some(1))];
+        inks_seen(&mut all, &looked, &[0.5, 0.1, 0.9, 1.0]);
+        let at = |all: &[Ink], x, y| nearest_ink(all, 7, x, y).map(Ink::now);
+        // white words on the dark one, dark words on the light one, at once
+        assert_eq!(at(&all, 50.0, 25.0), Some(0.0));
+        assert_eq!(at(&all, 50.0, 85.0), Some(1.0));
+        // (its window is told, also of the one that stays white)
+        assert!(all[1].since.is_some() && all[2].since.is_some());
+        // (between two buttons: none of them, so the window's)
+        assert_eq!(at(&all, 50.0, 55.0), None);
+        assert_eq!(at(&all, -1.0, -1.0), None);
+        // something light comes behind the first alone: it turns, with no jump, and the other stays
+        inks_seen(&mut all, &[of(7, Some(1))], &[0.8]);
+        assert!(all[1].light && all[1].now() < 0.1 && all[2].light);
+    }
+
+    /// p620: the words on none of the Control Center's buttons go by all of them, and hold still near the line between the two.
     #[test]
     fn a_group_of_buttons_has_one_look() {
         let ink = |hwnd, piece, w: f32| Ink {

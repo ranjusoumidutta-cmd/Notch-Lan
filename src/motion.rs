@@ -84,6 +84,12 @@ impl Scroll {
         }
     }
 
+    /// p622: the same, with the time it follows in said by the list (a long one of large pictures shows every change of speed).
+    pub fn turn_in(&mut self, d: f32, response: f32, most: f32) {
+        self.turn(d, true, most);
+        self.at.set_params(response, 1.0);
+    }
+
     /// Scroll to `to` (a row that must be seen).
     pub fn go(&mut self, to: f32, most: f32) {
         self.most = most.max(0.0);

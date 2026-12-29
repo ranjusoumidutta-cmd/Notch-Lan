@@ -823,7 +823,7 @@ pub fn slider_x(r: Rect, v: f32) -> f32 {
 }
 
 /// Is the slider across `r` held by the pointer now?
-fn slider_held(ui: &Ui, r: Rect) -> bool {
+pub fn slider_held(ui: &Ui, r: Rect) -> bool {
     let key = rect_key(r, "slider-hold");
     let Some((dx, dy)) = ui.input.down else { return false };
     if !r.contains(dx, dy) {

@@ -1515,6 +1515,8 @@ impl Launcher {
             let scale = dx as f32 / 96.0 * ui_scale * mac27::mini_k() * mac27::siri_zoom_now();
             let work = mi.rcWork;
             let (wpx, hpx) = (((W3 + 2.0 * mac27::wide_extra()) * scale).ceil() as i32, (FULL_H * scale).ceil() as i32);
+            // (p622: its foot, only shadow, may go past the lower edge: the bar stays where it was)
+            let foot = (mac27::foot_extra() * scale).ceil() as i32;
             let x = (work.left + work.right) / 2 - wpx / 2;
             // the two boxes sit in the middle of the screen (a bit above the exact middle); the list drops below them
             let mid = work.top + ((work.bottom - work.top) as f32 * 0.40) as i32;
@@ -1526,6 +1528,7 @@ impl Launcher {
             // p576: where Siri's card was dragged to
             let (sx, sy) = mac27::siri_shift_now();
             let (x, y) = (x + sx, y + sy);
+            let hpx = hpx + foot;
             let geom = (x, y, wpx, hpx);
             if geom != self.win_px || (scale - self.scale).abs() > 0.001 {
                 self.scale = scale;

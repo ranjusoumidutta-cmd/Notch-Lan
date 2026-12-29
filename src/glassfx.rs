@@ -40,7 +40,7 @@ Texture2D InputTexture1 : register(t1);
 SamplerState InputSampler1 : register(s1);
 Texture2D InputTexture2 : register(t2);
 SamplerState InputSampler2 : register(s2);
-cbuffer constants : register(b0) { float4 scales; float4 to_r; float4 to_g; float4 to_b; };
+cbuffer constants : register(b0) { float4 scales; float4 to_r; float4 to_g; float4 to_b; float4 veil; };
 
 float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 : TEXCOORD0, float4 uv1 : TEXCOORD1,
             float4 uv2 : TEXCOORD2) : SV_Target
@@ -65,6 +65,7 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
         float4 f = InputTexture2.SampleLevel(InputSampler2, uv2.xy, 0);
         o = f + o * (1.0 - f.a);
     }
+    [branch] if (veil.x > 0.0) { o.rgb = lerp(o.rgb, o.aaa * veil.y, veil.x); }
     [branch] if (to_g.w + to_b.w > 0.0)
     {
         float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722)) / max(o.a, 0.0001);
@@ -80,11 +81,12 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
 
 /// What the shader is given: how far the colours reach (and whether they part at all), then what each colour is made of, from the
 /// colour matrix as Direct2D has it (a row for each colour that comes in). `scales`' last place: 1 a single bend, + 2 frost.
-fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 16] {
+/// p622: and, last, the tint of the Liquid Glass slider: how much, how light (see `veil_look`).
+fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 20] {
     let single = scales[3] as i32 & 1 == 1;
     let frost = scales[3] as i32 & 2 == 2;
     let apart = !single && (scales[0] != scales[1] || scales[0] != scales[2]);
-    let mut c = [0f32; 16];
+    let mut c = [0f32; 20];
     c[..3].copy_from_slice(&scales[..3]);
     c[3] = f32::from(u8::from(apart));
     for out in 0..3 {
@@ -95,6 +97,7 @@ fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 16] {
     c[7] = f32::from(u8::from(frost));
     // (the matrix's last row adds nothing to the glass's colour: it carries the range, see `shift_look`)
     (c[11], c[15]) = (m[16], m[17]);
+    (c[16], c[17]) = (m[18], m[19]);
     c
 }
 
@@ -106,6 +109,35 @@ pub fn shift_look(look: &mut [u8], ink: f32) {
         if let Some(b) = look.get_mut(at..at + 4) {
             b.copy_from_slice(&v.to_le_bytes());
         }
+    }
+}
+
+/// p622: puts into the glass's colour (its bytes, see `set_look_on`) how much of it a plain tint covers (0 - 1) and how light that tint
+/// is (0 black - 1 white).
+pub fn veil_look(look: &mut [u8], amount: f32, tone: f32) {
+    for (at, v) in [(72, amount.clamp(0.0, 1.0)), (76, tone.clamp(0.0, 1.0))] {
+        if let Some(b) = look.get_mut(at..at + 4) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// p622: the same tint worked into a colour matrix of Direct2D's own (for a PC without the one-pass shader).
+pub fn veil_plain(look: &mut [u8], amount: f32, tone: f32) {
+    let (k, add) = (1.0 - amount.clamp(0.0, 1.0), amount.clamp(0.0, 1.0) * tone.clamp(0.0, 1.0));
+    if look.len() != 80 || amount <= 0.0 {
+        return;
+    }
+    for (i, b) in look.chunks_exact_mut(4).enumerate() {
+        let (row, col) = (i / 4, i % 4);
+        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let v = match (row, col) {
+            (_, 3) => v,
+            (4, _) => v * k + add,
+            (0..=2, _) => v * k,
+            _ => v,
+        };
+        b.copy_from_slice(&v.to_le_bytes());
     }
 }
 
@@ -195,7 +227,7 @@ impl ID2D1EffectImpl_Impl for GlassFx_Impl {
     }
     fn PrepareForRender(&self, _change: D2D1_CHANGE_TYPE) -> Result<()> {
         let c = constants(self.scales.get(), &self.look.get());
-        let mut bytes = [0u8; 64];
+        let mut bytes = [0u8; 80];
         for (b, v) in bytes.chunks_exact_mut(4).zip(c) {
             b.copy_from_slice(&v.to_le_bytes());
         }
@@ -445,7 +477,7 @@ mod tests {
     }
 
     /// The same as the shader works it out now.
-    fn now(p: [f32; 4], c: &[f32; 16]) -> [f32; 4] {
+    fn now(p: [f32; 4], c: &[f32; 20]) -> [f32; 4] {
         let d = |i: usize| (p[0] * c[i] + p[1] * c[i + 1] + p[2] * c[i + 2]).clamp(0.0, p[3]);
         [d(4), d(8), d(12), p[3]]
     }
@@ -527,7 +559,41 @@ mod tests {
         let moved = constants([1.0, 2.0, 3.0, 2.0], &read(&look));
         assert_eq!((moved[11], moved[15]), (0.75, 0.25));
         // (nothing else of it changed)
-        assert!((0..16).filter(|i| ![11, 15].contains(i)).all(|i| plain[i] == moved[i]));
+        assert!((0..20).filter(|i| ![11, 15].contains(i)).all(|i| plain[i] == moved[i]));
+        // p622: nor does the tint of the Liquid Glass slider touch the rest
+        assert_eq!((plain[16], plain[17]), (0.0, 0.0));
+        veil_look(&mut look, 0.26, 0.975);
+        let tinted = constants([1.0, 2.0, 3.0, 2.0], &read(&look));
+        assert_eq!((tinted[16], tinted[17]), (0.26, 0.975));
+        assert!((0..16).all(|i| tinted[i] == moved[i]));
+    }
+
+    /// p622: the tint is the same with Direct2D's own colour matrix as with the one-pass shader.
+    #[test]
+    fn the_tint_is_the_same_either_way() {
+        let read = |b: &[u8]| {
+            let mut m = [0f32; 20];
+            for (v, b) in m.iter_mut().zip(b.chunks_exact(4)) {
+                *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            m
+        };
+        for (amount, tone) in [(0.0, 0.5), (0.26, 0.975), (0.52, 0.09)] {
+            let look = crate::glasscap::look_bytes(1.0, 0.0, 0.0);
+            let mut one = look.clone();
+            veil_look(&mut one, amount, tone);
+            let mut plain = look.clone();
+            veil_plain(&mut plain, amount, tone);
+            let c = constants([1.0, 2.0, 3.0, 0.0], &read(&one));
+            for p in [[0.2, 0.6, 0.9, 1.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]] {
+                let o = now(p, &c);
+                let b = before(p, &read(&plain));
+                for i in 0..3 {
+                    let a = o[i] + (o[3] * c[17] - o[i]) * c[16];
+                    assert!((a - b[i]).abs() < 0.002, "{amount} {tone}: {a} {}", b[i]);
+                }
+            }
+        }
     }
 
     #[test]

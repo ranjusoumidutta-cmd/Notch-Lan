@@ -90,7 +90,7 @@ const OURS: [Item; 16] = [
     (13, "Launcher", G::Magnifier, 0x8E8E93, "spotlight search ask blur darkness black size tint light siri orb results"),
     (14, "Control Center", G::Toggles, 0x8E8E93, "tiles"),
     (8, "Desktop & Dock", G::Dock, 0x1C1C1E, "dock magnification icons taskbar hide auto-hide size rim switcher alt tab blur"),
-    (9, "Liquid Glass", G::Drop, 0x64D2FF, "glass refraction rim blur edge bend fringe frost highlight shadow glow snell screenshots power"),
+    (9, "Liquid Glass", G::Drop, 0x64D2FF, "glass clear tinted tint slider refraction rim blur edge bend fringe frost highlight shadow glow snell screenshots power"),
     (15, "Tint", G::Circles, 0xFF375F, "colour color accent"),
     (10, "Shortcuts", G::Command, 0x8E8E93, "combos hotkeys keys"),
     (11, "Radial Menu", G::Ring, 0xAF52DE, "radial wheel slices apps win+m"),

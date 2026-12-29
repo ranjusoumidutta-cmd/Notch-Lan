@@ -84,7 +84,31 @@ pub(crate) fn set_bar_width(k: f32) {
 /// How much wider than before the launcher's window is on each side, so a wide bar (and its shadow) still fits.
 /// 0 at the original width.
 pub(super) fn wide_extra() -> f32 {
+    // (p622: and the Applications, which are wider than the bar)
+    if mini() {
+        bar_extra()
+    } else {
+        bar_extra().max((grid_w() + 2.0 * 46.0 - W3) * 0.5)
+    }
+}
+
+/// p622: how much further down the window goes than what is in it ever does: room for the shadow under the Applications.
+pub(super) fn foot_extra() -> f32 {
+    if mini() {
+        0.0
+    } else {
+        40.0
+    }
+}
+
+/// The room the bar alone needs.
+fn bar_extra() -> f32 {
     ((pw() + 2.0 * 60.0 - W3) * 0.5).max(0.0)
+}
+
+/// p622: how wide the Applications are: as Apple's, 1.63 times its bar at the bar's usual width.
+fn grid_w() -> f32 {
+    pw().max(GRID_W)
 }
 
 /// Where the card's own coordinates start inside the window.
@@ -178,11 +202,74 @@ const ROW: f32 = 46.0;
 /// The Applications grid: columns, rows, the height of a cell and the space above it.
 /// A file Siri found: the height of its row in the answer.
 const FROW: f32 = 56.0;
-const GCOLS: usize = 6;
-const GCELL: f32 = 78.0;
-const GHEAD: f32 = 50.0;
-/// The grid shows this many rows at a time (the half row says there is more below); it scrolls smoothly.
-const GVIS: f32 = 4.5;
+/// p622: all of it as in the user's picture of Apple's (one of its points is 1.21 pixels there): 7 to a row, 98 apart, the icons 52
+/// large with their names 40 under their middles, the rows 88 apart; first the ones used most, then a line, then all of them.
+const GCOLS: usize = 7;
+const GCELL: f32 = 88.0;
+const GHEAD: f32 = 52.0;
+const GRID_W: f32 = 723.0;
+const GSIDE: f32 = 18.0;
+const GICON: f32 = 52.0;
+/// The space over the first row and under the last one; and how much further down the rows under the line are.
+const GPAD: f32 = 7.0;
+const GGAP: f32 = 11.0;
+/// At most this much of the rows shows at a time (part of a row says that there is more below); it scrolls smoothly.
+const GVIEW: f32 = 424.0;
+
+/// How wide one column is.
+fn grid_cw() -> f32 {
+    (grid_w() - 2.0 * GSIDE) / GCOLS as f32
+}
+
+/// p622: how far down row `r` of the Applications begins (between two rows: on the way from the one to the other), with the row of
+/// the ones used most (`sug`) and its line or without.
+fn grid_y(r: f32, sug: bool) -> f32 {
+    GPAD + r * GCELL + if sug { GGAP * r.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// How tall `n` of them are.
+fn grid_all(n: usize, sug: bool) -> f32 {
+    let rows = n.div_ceil(GCOLS);
+    grid_y(rows as f32, sug && rows > 1) + GPAD
+}
+
+/// How much of them shows.
+fn grid_view(n: usize, sug: bool) -> f32 {
+    grid_all(n, sug).min(GVIEW)
+}
+
+/// The one at `x`, `y` (from the left of the first column, from the top of all the rows).
+fn grid_at(x: f32, y: f32, cw: f32, n: usize, sug: bool) -> Option<usize> {
+    if x < 0.0 || y < GPAD {
+        return None;
+    }
+    let c = (x / cw) as usize;
+    let first = sug && y < GPAD + GCELL;
+    let rest = y - GPAD - if sug && !first { GGAP } else { 0.0 };
+    // (on the line between them there is nothing)
+    if rest < 0.0 || (sug && !first && rest < GCELL) {
+        return None;
+    }
+    let i = (rest / GCELL) as usize * GCOLS + c;
+    (c < GCOLS && i < n).then_some(i)
+}
+
+/// p622: the apps used most, for the first row: by how often they were opened from here, then the ones whose kind is known.
+/// Exactly a row of them, or none when there are hardly more apps than that.
+fn grid_first(all: &[Hit], used: impl Fn(&str) -> u32) -> Vec<Hit> {
+    if all.len() < 2 * GCOLS {
+        return Vec::new();
+    }
+    let mut v: Vec<(u32, bool, usize)> =
+        all.iter().enumerate().map(|(i, h)| (used(&h.path), gcat_of(&h.name) != 0, i)).collect();
+    v.sort_by_key(|&(n, known, i)| (std::cmp::Reverse(n), !known, i));
+    v.iter().take(GCOLS).map(|&(_, _, i)| all[i].clone()).collect()
+}
+
+/// The first row is the apps used most: all of the apps follow it, among them those again.
+fn grid_sug(hits: &[Hit]) -> bool {
+    hits.len() > 2 * GCOLS && hits[GCOLS..].iter().any(|h| h.path == hits[0].path)
+}
 
 /// Launchpad's categories (the chips along the top of the grid of applications) and the words in an app's name that
 /// put it in each one. Windows does not say what kind an app is, so the name decides.
@@ -513,30 +600,120 @@ fn row_from(at: f32, goal: f32) -> f32 {
 /// rows move bends their way instead of starting it again.
 type RowPos = (u64, crate::quick::Glide);
 
+/// p622: how a row of chips looks: how tall and how round they are, the space at either side of their words, between them and
+/// before the first; how bright they and their words are, and how much more the chosen one is.
+struct ChipLook {
+    h: f32,
+    r: f32,
+    pad: f32,
+    gap: f32,
+    left: f32,
+    fill: f32,
+    fill_on: f32,
+    word: f32,
+    word_on: f32,
+}
+
+/// The results' chips, as they were.
+const HIT_CHIPS: ChipLook = ChipLook {
+    h: 24.0,
+    r: 12.0,
+    pad: 12.0,
+    gap: 6.0,
+    left: 12.0,
+    fill: 0.10,
+    fill_on: 0.14,
+    word: 0.66,
+    word_on: 0.30,
+};
+
+/// The categories over the Applications, as on Apple's: lower and less round, hardly lighter than the glass, with bright words.
+const APP_CHIPS: ChipLook =
+    ChipLook { h: 22.0, r: 8.0, pad: 9.0, gap: 7.5, left: 19.0, fill: 0.075, fill_on: 0.17, word: 0.85, word_on: 0.13 };
+
+/// p622: the Applications: what is in the grid and where it is.
+struct AppGrid<'a> {
+    hits: &'a [Hit],
+    icons: &'a HashMap<String, Option<ImageData>>,
+    /// The panel's left edge, and whether its first row is the one of the apps used most.
+    x: f32,
+    sug: bool,
+}
+
+impl AppGrid<'_> {
+    /// The place of an app (`c`, `r`: its column and row; between two of them on the way), the rows starting at `top`.
+    fn cell(&self, c: f32, r: f32, top: f32) -> Rect {
+        Rect::new(self.x + GSIDE + c * grid_cw(), top + grid_y(r, self.sug), grid_cw(), GCELL)
+    }
+
+    /// All of them (`view`: only the ones that show in it), each as far as it has come in (`age`: how long it has been here).
+    fn draw(&self, p: &mut Painter, top: f32, view: Option<Rect>, age: impl Fn(usize, &Hit) -> f32) {
+        let a0 = p.alpha;
+        if self.sug {
+            let y = top + GPAD + GCELL + GGAP * 0.5 - 0.5;
+            let r = p.snap_px(Rect::new(self.x + GSIDE - 1.0, y, grid_w() - 2.0 * GSIDE + 2.0, 1.0));
+            p.fill_rect(r, Color::white(0.17));
+        }
+        let word = TextStyle::new(11.5, Color::white(0.96)).medium().center();
+        for (i, h) in self.hits.iter().enumerate() {
+            let cell = self.cell((i % GCOLS) as f32, (i / GCOLS) as f32, top);
+            if view.is_some_and(|v| cell.bottom() < v.y - 1.0 || cell.y > v.bottom() + 1.0) {
+                continue;
+            }
+            let age = age(i, h);
+            p.alpha = a0 * glide(age / 0.20);
+            let icon = Rect::centered(cell.cx(), cell.y + 35.0, GICON, GICON);
+            // (p622: no spring past their size: only the notch has a bounce)
+            glyph(p, grow(icon, 0.80 + 0.20 * glide(age / 0.26)), h, pick_img(self.icons, h));
+            p.alpha = a0 * glide((age - 0.05) / 0.22);
+            // (p605: as much of the name as there is room for, not 11 letters)
+            p.text(&h.name, Rect::new(cell.x + 4.0, cell.y + 67.0, cell.w - 8.0, 16.0), &word);
+        }
+        p.alpha = a0;
+    }
+
+    /// What their picture shows, in one number, once all of them are here with their icons (0 before).
+    fn key(&self, scale: f32, gen: u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if self.hits.is_empty() || self.hits.iter().any(|h| !self.icons.contains_key(&h.path)) {
+            return 0;
+        }
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        for h in self.hits {
+            h.path.hash(&mut s);
+            h.name.hash(&mut s);
+            pick_img(self.icons, h).map(|i| i.id).hash(&mut s);
+        }
+        (scale.to_bits(), grid_w().to_bits(), self.sug, gen).hash(&mut s);
+        s.finish().max(1)
+    }
+}
+
 /// p605: a row of chips over the results or the grid: the chosen one brighter, each lit a little under the pointer. A
 /// row wider than the panel is scrolled sideways (by `x`), and what runs past an edge fades out there. Each chip's
-/// place goes in `out` (24 dips tall, 30 to click). Returns how far the row can be scrolled, and where to scroll to
+/// place goes in `out` (6 dips taller than it looks). Returns how far the row can be scrolled, and where to scroll to
 /// so that the chosen chip shows whole.
 fn chip_row<'a, T: Copy>(
     p: &mut Painter,
     pr: Rect,
     y: f32,
     x: f32,
+    look: &ChipLook,
     items: impl Iterator<Item = (&'a str, T, bool)>,
     out: &mut Vec<(Rect, T)>,
 ) -> (f32, f32) {
     let a0 = p.alpha;
-    let st = TextStyle::new(12.0, Color::white(0.66)).medium().center();
-    let (left, right) = (pr.x + 12.0, pr.right() - 12.0);
+    let st = TextStyle::new(12.0, Color::white(look.word)).medium().center();
+    let (left, right) = (pr.x + look.left, pr.right() - 12.0);
     let (mut at, mut show) = (0.0, x);
     for (label, id, on) in items {
-        let w = p.measure(label, &st).0.ceil() + 24.0;
-        let r = Rect::new(left + at - x, y, w, 24.0);
+        let w = p.measure(label, &st).0.ceil() + 2.0 * look.pad;
+        let r = Rect::new(left + at - x, y, w, look.h);
         if on {
             // (with a little of its neighbour, so that it is seen that there is one)
             show = x.min((at - 28.0).max(0.0)).max(at + w + 28.0 - (right - left));
         }
-        at += w + 6.0;
+        at += w + look.gap;
         let seen = ((r.right().min(right) - r.x.max(left)) / w).clamp(0.0, 1.0);
         if seen <= 0.02 {
             continue;
@@ -547,19 +724,24 @@ fn chip_row<'a, T: Copy>(
         let ck = L_HOV.with(|h| h.borrow_mut().chosen(p, r, on));
         p.alpha = a0 * k;
         let prev = p.push_scale(crate::motion::press_scale(w, dk), r.cx(), r.cy());
-        p.fill_rounded(r, 12.0, Color::white(0.10 + 0.14 * ck + 0.05 * hk + 0.07 * dk));
-        p.text(label, r, &st.color(Color::white(0.66 + 0.30 * ck)));
+        p.fill_rounded(r, look.r, Color::white(look.fill + look.fill_on * ck + 0.05 * hk + 0.07 * dk));
+        p.text(label, r, &st.color(Color::white(look.word + look.word_on * ck)));
         p.pop_local(prev);
-        out.push((Rect::new(r.x, r.y - 3.0, r.w, 30.0), id));
+        out.push((Rect::new(r.x, r.y - 3.0, r.w, look.h + 6.0), id));
     }
     p.alpha = a0;
-    let max = (at - 6.0 - (right - left)).max(0.0);
+    let max = (at - look.gap - (right - left)).max(0.0);
     (max, show.clamp(0.0, max))
 }
 
 /// p605: the scroll bar of a list or a grid (as the Mac's: there while it scrolls and just after, then gone).
 /// `pos`, `view` and `all`: how far down it is, how much shows and how tall it is, in dips.
 fn scroll_bar(p: &mut Painter, track: Rect, pos: f32, view: f32, all: f32, age: f32) {
+    scroll_bar_of(p, track, pos, view, all, age, (5.0, 0.50));
+}
+
+/// p622: the same, as wide and as white as `look` says.
+fn scroll_bar_of(p: &mut Painter, track: Rect, pos: f32, view: f32, all: f32, age: f32, look: (f32, f32)) {
     let a = 1.0 - ((age - BAR_STAY) / BAR_FADE).clamp(0.0, 1.0);
     if a <= 0.01 || all <= view + 1.0 || track.h < 40.0 {
         return;
@@ -568,7 +750,7 @@ fn scroll_bar(p: &mut Painter, track: Rect, pos: f32, view: f32, all: f32, age: 
     let y = track.y + (track.h - h) * (pos / (all - view)).clamp(0.0, 1.0);
     let a0 = p.alpha;
     p.alpha = a0 * a;
-    p.fill_rounded(Rect::new(track.right() - 5.0, y, 5.0, h), 2.5, Color::white(0.50));
+    p.fill_rounded(Rect::new(track.right() - look.0, y, look.0, h), look.0 * 0.5, Color::white(look.1));
     p.alpha = a0;
 }
 
@@ -7273,7 +7455,12 @@ pub(super) struct Spot {
     /// p566: whether the results panel is on its closing curve (see `panel_curve`).
     pclose: bool,
     /// p618: how tall the results' glass is made (see `glass_h`).
-    glass_h: f32,
+    /// (p622: how wide too, and with what kind of glass)
+    glass_h: Option<(f32, f32, u8)>,
+    /// p622: how far the panel is in opening from the bar's width to the Applications' (0 - 1), where it goes, and its speed.
+    wd: f32,
+    wd_to: f32,
+    wd_v: f32,
     /// p567: the two best hits on "Show Results", the two before them, and when they changed (for their swap).
     chip_now: Vec<Hit>,
     chip_was: Vec<Hit>,
@@ -7437,7 +7624,10 @@ impl Spot {
             tshow: 10.0,
             pk: 1.0,
             pclose: false,
-            glass_h: 0.0,
+            glass_h: None,
+            wd: 0.0,
+            wd_to: 0.0,
+            wd_v: 0.0,
             chip_now: Vec::new(),
             chip_was: Vec::new(),
             chip_at: Instant::now(),
@@ -7664,19 +7854,6 @@ fn more_black(was: f32, down: f32, more: f32) -> f32 {
     was + ((0.96 - 0.16 * down) - was).max(0.0) * more.clamp(0.0, 1.0)
 }
 
-/// Black at the top easing out to `floor` over most of the height, with an extra-smooth curve (smootherstep: no
-/// visible start or end) on 16 steps, so it never seems to stop.
-fn black_soft(top: f32, hold: f32, end: f32, floor: f32) -> [(f32, Color); 18] {
-    let mut out = [(0.0, Color::rgba(0.0, 0.0, 0.0, top)); 18];
-    out[1] = (hold, Color::rgba(0.0, 0.0, 0.0, top));
-    for i in 0..16 {
-        let u = (i + 1) as f32 / 16.0;
-        let s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
-        out[2 + i] = (hold + (end - hold) * u, Color::rgba(0.0, 0.0, 0.0, top + (floor - top) * s));
-    }
-    out
-}
-
 /// The cyan light along the sides and lower corners of the launcher's bar (the iOS 27 video): the glass bends the
 /// light of what is behind it, so its edge glows, brightest at the lower corners and fading up the sides.
 #[allow(dead_code)]
@@ -7899,12 +8076,14 @@ fn panel_box(chip: Rect, chip_r: f32, pr: Rect, pan_r: f32, m: f32) -> (Rect, f3
     (r, l(chip_r, pan_r, m).min(r.h * 0.5))
 }
 
-/// p621: the dark of the "Show Results" button, from its top to its foot: with its clear glass on (`glass` 1) the launcher's own look,
-/// dark and clearing downward, enough behind the words to read them over a white page; without it, the even dark one.
-fn chip_dark(glass: f32) -> [(f32, Color); 4] {
-    let g = glass.clamp(0.0, 1.0);
-    [(0.0, 0.80), (0.5, 0.72), (0.8, 0.54), (1.0, 0.26)]
-        .map(|(t, a): (f32, f32)| (t, Color::rgba(0.04, 0.04, 0.045, 0.86 + (a - 0.86) * g)))
+/// p622: the dark of the "Show Results" button: with its glass on (`glass` 1) that of Apple's "Edit Controls", the same from its top to
+/// its foot: a smoky grey that is lighter than a dark screen and darker than a light one, so the glass shows all over (p621 had the
+/// launcher's black at its top). The lighter it is behind it (`light`), the darker and thicker, so its white words read over a
+/// white page too. Without the glass, the even dark one.
+fn chip_dark(glass: f32, light: f32) -> Color {
+    let (g, l) = (glass.clamp(0.0, 1.0), light.clamp(0.0, 1.0));
+    let (tone, a) = (0.30 - 0.22 * l, 0.42 + 0.23 * l);
+    Color::rgba(0.04 + (tone - 0.04) * g, 0.04 + (tone - 0.04) * g, 0.045 + (tone - 0.04) * g, 0.86 + (a - 0.86) * g)
 }
 
 thread_local! {
@@ -7929,19 +8108,31 @@ fn panel_fit(box_: Rect, pr: Rect) -> Option<(f32, f32)> {
     (s < 0.9995).then(|| (s, (box_.y - s * pr.y) / (1.0 - s)))
 }
 
-/// p618: how tall the results' glass is made (`was` until now, 0: there was none), while the panel is `sh` tall and on its way to
-/// `target`. Made again for every height on the way, it moved in steps: it is made once, for where the panel is going, as soon as
-/// it can be (`ready`); a panel that shrinks covers up the taller one until it has arrived.
-fn glass_h(was: f32, sh: f32, target: f32, ready: impl FnOnce(f32) -> bool) -> f32 {
-    if was <= 0.0 {
-        return target.max(sh);
+/// p618: how large the results' glass is made (`was` until now), while the panel is `now` large and on its way to `goal`. Made again
+/// for every size on the way, it moved in steps: it is made once, for where the panel is going, as soon as it can be (`ready`); a
+/// panel that shrinks covers up the larger one until it has arrived. p622: its width as its height, and its kind with them.
+fn glass_size(
+    was: Option<(f32, f32, u8)>,
+    now: (f32, f32),
+    goal: (f32, f32, u8),
+    ready: impl FnOnce(f32, f32, u8) -> bool,
+) -> (f32, f32, u8) {
+    let Some(was) = was else { return (goal.0.max(now.0), goal.1.max(now.1), goal.2) };
+    if goal.1 <= 8.0 {
+        return was;
     }
-    let there = (sh - target).abs() < 0.01;
-    if target <= 8.0 || target == was || (target < was && !there) || !ready(target) {
+    let there = (now.0 - goal.0).abs() < 0.01 && (now.1 - goal.1).abs() < 0.01;
+    let to = if there { goal } else { (goal.0.max(was.0), goal.1.max(was.1), goal.2) };
+    if to == was || !ready(to.0, to.1, to.2) {
         was
     } else {
-        target
+        to
     }
+}
+
+/// p622: how round the results' corners are, `k` of the way to the Applications' (30, as on Apple's; the results' as they were).
+fn grid_r(k: f32) -> f32 {
+    PANEL_R + (30.0 - PANEL_R) * k
 }
 
 /// p566: turned round mid-way: where the other way is at the same size (no jump).
@@ -8160,7 +8351,10 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
     const APPLE: [(f32, f32); 9] = BAR_APPLE;
     // p561: Siri's card: black over its top, then a long, deep fade. p621: as the bar's now: dark over most of it, half gone at
     // about 80% (at 60% before), almost clear at its foot
-    let soft = black_soft(0.95, CARD_HOLD, 1.0, floor);
+    let soft: [(f32, f32); 18] = std::array::from_fn(|i| {
+        let u = i as f32 / 17.0;
+        (u, 0.95 + (floor - 0.95) * soft_fall((u - CARD_HOLD) / (1.0 - CARD_HOLD)))
+    });
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
         for w in st.windows(2) {
             if u <= w[1].0 {
@@ -8170,19 +8364,26 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
         }
         st[st.len() - 1].1
     };
-    let soft_a: Vec<(f32, f32)> = soft.iter().map(|s| (s.0, s.1.a)).collect();
     let c = card.clamp(0.0, 1.0);
     let mut out = [(0.0, Color::black(0.0)); 18];
     for (i, o) in out.iter_mut().enumerate() {
         let u = i as f32 / 17.0;
-        let v = at(u, &APPLE) * (1.0 - c) + at(u, &soft_a) * c;
+        let v = at(u, &APPLE) * (1.0 - c) + at(u, &soft) * c;
         *o = (u, Color::rgba(0.0, 0.0, 0.0, v));
     }
     out
 }
 
 /// p621: how far down Siri's card is all dark, before its fade to clear glass begins.
-const CARD_HOLD: f32 = 0.60;
+/// p622: from a third of the way down (0.60 before: all of the fall was in the last part, and one could see where it began), in
+/// a curve that never falls steeply. The blur under it is the same all the way down, so only the black goes.
+const CARD_HOLD: f32 = 0.34;
+
+/// p622: the fall of Siri's black, `u` of the way through it (0 - 1): in and out as gently as there is, and over the longest way.
+fn soft_fall(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
 
 /// The black of the launcher's shape at `card` (0 the bar - 1 Siri's card) over a background as light as `light` (0 dark
 /// - 1 light). Siri's card fades from black to clear glass; over a light screen the fall sits lower, so the white words stay
@@ -8192,10 +8393,9 @@ fn card_fade(card: f32, light: f32) -> [(f32, Color); 18] {
     let (c, l) = (card.clamp(0.0, 1.0), light.clamp(0.0, 1.0));
     let mut out = bar_fade(c, SIRI_FLOOR * c);
     if c * l > 0.001 {
-        let (hold, end, floor) = (CARD_HOLD + 0.06 * l, 1.0, SIRI_FLOOR + 0.12 * l);
+        let (hold, end, floor) = (CARD_HOLD + 0.20 * l, 1.0, SIRI_FLOOR + 0.12 * l);
         for (u, col) in out.iter_mut() {
-            let t = ((*u - hold) / (end - hold)).clamp(0.0, 1.0);
-            let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+            let s = soft_fall((*u - hold) / (end - hold));
             let want = 0.95 + (floor - 0.95) * s;
             col.a = col.a.max(col.a + (want - col.a) * c);
         }
@@ -10760,7 +10960,7 @@ impl Launcher {
             Panel::Dict => 214.0,
             Panel::Timer => 116.0,
             Panel::Empty => EMPTY_H,
-            Panel::Grid => GHEAD + (self.hits.len().div_ceil(GCOLS) as f32).min(GVIS) * GCELL + 8.0,
+            Panel::Grid => GHEAD + grid_view(self.hits.len(), grid_sug(&self.hits)),
         }
     }
 
@@ -10823,9 +11023,23 @@ impl Launcher {
             return;
         }
         let max = self.grid_max();
-        grid_scroll(|s| s.turn(-d * GCELL * 0.85, raw % 120 != 0, max));
+        // (p622: a wheel's notches run into one another: each has its whole way in a third of a second, so the speed of one is
+        // still there as the next one comes. It was quick at each notch and slow between them.)
+        let fine = raw % 120 != 0;
+        grid_scroll(|s| s.turn_in(-d * GCELL, if fine { 0.10 } else { 0.36 }, max));
         self.sp.bar_at = Instant::now();
         self.kick();
+    }
+
+    /// p622: the categories over the Applications: the ones that have apps (there is no "All": all of them show until one is chosen,
+    /// as on Apple's).
+    fn grid_cats(&self, cat: usize) -> Vec<usize> {
+        // (in Apple's order)
+        const ORDER: [usize; 8] = [3, 1, 2, 4, 6, 7, 8, 5];
+        ORDER
+            .into_iter()
+            .filter(|&k| k == cat || self.apps.iter().any(|e| !e.path.starts_with("shell:") && gcat_of(e.name()) == k))
+            .collect()
     }
 
     /// p612: the column and the row of the chosen app in the grid.
@@ -10835,7 +11049,8 @@ impl Launcher {
 
     /// p612: how far the grid of applications can be scrolled.
     fn grid_max(&self) -> f32 {
-        ((self.hits.len().div_ceil(GCOLS) as f32 - GVIS) * GCELL).max(0.0)
+        let (n, sug) = (self.hits.len(), grid_sug(&self.hits));
+        (grid_all(n, sug) - grid_view(n, sug)).max(0.0)
     }
 
     pub(super) fn sp_moving(&self) -> bool {
@@ -10844,6 +11059,7 @@ impl Launcher {
         (self.sp.top - t).abs() > 0.05
             || (self.sp.sh - self.sp_list_target()).abs() > 0.2
             || self.sp.sv.abs() > 2.0
+            || self.sp.wd != self.sp.wd_to
             || (self.sp.phase == Phase::Working && self.sp.label_t < 0.995)
             || grid_moving()
             || (self.sp.a_look - alk).abs() > 0.004
@@ -11032,7 +11248,7 @@ impl Launcher {
     fn sp_scrolls(&self) -> bool {
         match self.sp_panel() {
             Panel::Hits => self.hits.len() > VIS,
-            Panel::Grid => self.hits.len().div_ceil(GCOLS) as f32 > GVIS,
+            Panel::Grid => self.grid_max() > 0.5,
             _ => false,
         }
     }
@@ -11046,11 +11262,13 @@ impl Launcher {
             // p612: the chosen app is brought into view (the same one as before: the wheel may have gone past it)
             let max = self.grid_max();
             let seen = GSEEN.with(|g| g.replace(self.sel)) == self.sel;
-            let y = (self.sel / GCOLS) as f32 * GCELL;
+            let sug = grid_sug(&self.hits);
+            let y = grid_y((self.sel / GCOLS) as f32, sug);
+            let view = grid_view(self.hits.len(), sug);
             grid_scroll(|s| {
                 s.fit(max);
                 if !seen {
-                    s.go(bring(s.to(), y, y + GCELL, GVIS * GCELL), max);
+                    s.go(bring(s.to(), y - GPAD, y + GCELL + GPAD, view), max);
                 }
             });
             // its highlight glides there, as the one of the results does
@@ -11170,9 +11388,7 @@ impl Launcher {
             }
             Panel::Grid => {
                 let cat = GCAT.with(|c| c.get());
-                let list: Vec<usize> = (0..GCATS.len())
-                    .filter(|&k| k == 0 || k == cat || self.apps.iter().any(|e| gcat_of(e.name()) == k))
-                    .collect();
+                let list: Vec<usize> = std::iter::once(0).chain(self.grid_cats(cat)).collect();
                 let at = list.iter().position(|&k| k == cat).unwrap_or(0);
                 GCAT.with(|c| c.set(list[next(list.len(), at)]));
                 self.sp_pick_cat(0);
@@ -11290,6 +11506,10 @@ impl Launcher {
         let (af, aw, asi, alk) = self.sp.alpha_goal();
         let label_len = label_text(self.sp.label, &self.sp.bubble).chars().count();
         let target = self.sp_list_target();
+        // p622: the Applications are wider than the rest (closing, a panel keeps the width it has)
+        if target > 6.0 {
+            self.sp.wd_to = f32::from(u8::from(self.sp_panel() == Panel::Grid));
+        }
         let chip_goal = self.sp_chip_goal();
         let g_on = !self.sp_ghost().is_empty();
         let lkey = hash_of(&(
@@ -11343,6 +11563,7 @@ impl Launcher {
             (s.a_find, s.a_work, s.a_siri, s.a_look) = (af, aw, asi, alk);
             s.sh = target;
             s.sv = 0.0;
+            (s.wd, s.wd_v) = (s.wd_to, 0.0);
             s.pk = 1.0;
             s.label_t = 1.0;
             (s.vt, s.vw, s.vh) = (0.0, 0.0, 0.0);
@@ -11400,6 +11621,7 @@ impl Launcher {
                 if s.sh < 6.0 && target > 6.0 {
                     s.sh = target;
                     s.sv = 0.0;
+                    (s.wd, s.wd_v) = (s.wd_to, 0.0);
                     s.pk = 0.0;
                     s.pclose = false;
                     s.ghost.clear();
@@ -11419,6 +11641,13 @@ impl Launcher {
                 let acc = 300.0 * (target - s.sh) - 34.6 * s.sv;
                 s.sv += acc * st;
                 s.sh += s.sv * st;
+                // (p622: and to its width, in step)
+                let acc = 300.0 * (s.wd_to - s.wd) - 34.6 * s.wd_v;
+                s.wd_v += acc * st;
+                s.wd += s.wd_v * st;
+            }
+            if (s.wd_to - s.wd).abs() < 0.001 && s.wd_v.abs() < 0.01 {
+                (s.wd, s.wd_v) = (s.wd_to, 0.0);
             }
             if s.sh < 0.0 {
                 s.sh = 0.0;
@@ -11888,7 +12117,12 @@ impl Launcher {
                     .map(mk)
                     .collect();
                 all.sort_by_key(|h| h.name.to_lowercase());
-                self.hits = all;
+                // (p622: over all of them the ones used most)
+                let usage = &self.usage;
+                let mut hits =
+                    if cat == 0 { grid_first(&all, |p| usage.get(p).copied().unwrap_or(0)) } else { Vec::new() };
+                hits.append(&mut all);
+                self.hits = hits;
                 grid_scroll_reset();
             }
             1 => {
@@ -11932,6 +12166,8 @@ impl Launcher {
         }
         if self.sp.cat != Some(i) {
             (self.sp.chip_x, self.sp.chip_to) = (0.0, 0.0);
+            // (p622: no app is lit before one is pointed at or an arrow is pressed, as on Apple's)
+            self.sp.picked = false;
         }
         self.sp.cat = Some(i);
         self.sel = 0;
@@ -12171,8 +12407,8 @@ impl Launcher {
 
     /// p584: where Quick Look sits: over the launcher, wider than the results and nearly as tall as the window.
     fn sp_look_rect(&self) -> Rect {
-        let lw = (W3 + 2.0 * wide_extra() - 56.0).clamp(300.0, 640.0);
-        let wh = if self.win_px.3 > 0 { self.win_px.3 as f32 / self.scale } else { FULL_H };
+        let lw = (W3 + 2.0 * bar_extra() - 56.0).clamp(300.0, 640.0);
+        let wh = if self.win_px.3 > 0 { self.win_px.3 as f32 / self.scale - foot_extra() } else { FULL_H };
         let top = ctop();
         let h = (wh - top - 46.0).clamp(240.0, 600.0);
         Rect::new(W * 0.5 - lw * 0.5, top, lw, h)
@@ -13039,7 +13275,13 @@ impl Launcher {
                 if self.sp_panel() == Panel::Grid {
                     let n = self.hits.len().saturating_sub(1);
                     let mut moved = true;
+                    // (p622: the first arrow lights the app that Enter opens, the next ones move on from it)
+                    let first = !self.sp.picked;
                     match k {
+                        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if first => {
+                            self.sp.picked = true;
+                            self.sp.gsel = None;
+                        }
                         VK_LEFT => self.sel = self.sel.saturating_sub(1),
                         VK_RIGHT => self.sel = (self.sel + 1).min(n),
                         VK_UP => self.sel = self.sel.saturating_sub(GCOLS),
@@ -13271,21 +13513,15 @@ impl Launcher {
     /// The row of the dropped panel under the pointer.
     fn sp_row_at(&self, x: f32, y: f32) -> Option<usize> {
         if self.sp_panel() == Panel::Grid {
-            let left = W * 0.5 - pw() * 0.5 + 8.0;
             let py = self.sp.top + self.sp.h + PANEL_GAP;
-            let cw = (pw() - 16.0) / GCOLS as f32;
-            let (dx, dy) = (x - left, y - py - GHEAD);
-            if dx < 0.0 || dy < 0.0 {
-                return None;
-            }
+            let (dx, dy) = (x - (W * 0.5 - grid_w() * 0.5 + GSIDE), y - py - GHEAD);
+            let (n, sug) = (self.hits.len(), grid_sug(&self.hits));
             // only what shows (the grid scrolls)
-            if dy > GVIS * GCELL {
+            if dy < 0.0 || dy > grid_view(n, sug) {
                 return None;
             }
-            let dy = (dy + GSCROLL.with(|s| s.get().at(GVIS * GCELL))).max(0.0);
-            let (c, r) = ((dx / cw) as usize, (dy / GCELL) as usize);
-            let i = r * GCOLS + c;
-            return (c < GCOLS && i < self.hits.len()).then_some(i);
+            let dy = dy + GSCROLL.with(|s| s.get().at(GVIEW));
+            return grid_at(dx, dy, grid_cw(), n, sug);
         }
         if self.sp_panel() == Panel::Hits {
             // (where the rows are drawn right now, on their way or not)
@@ -13429,7 +13665,12 @@ impl Launcher {
                         self.draw(gfx);
                     }
                 }
-                Panel::Grid if i != self.sel => {
+                Panel::Grid if i != self.sel || !self.sp.picked => {
+                    if !self.sp.picked {
+                        // (it comes up right there, not on its way from the first app)
+                        self.sp.picked = true;
+                        self.sp.gsel = None;
+                    }
                     self.sel = i;
                     // (p612: the half row at the bottom does not scroll away under the pointer)
                     GSEEN.with(|g| g.set(i));
@@ -13631,9 +13872,10 @@ impl Launcher {
                     .with(|g| g.borrow().iter().find(|(r, _)| r.contains(x, y)).map(|(_, c)| *c))
                     .filter(|_| self.sp_panel() == Panel::Grid)
                 {
-                    // a category chip of Launchpad
-                    GCAT.with(|g| g.set(c));
+                    // a category chip of Launchpad (p622: the chosen one once more: all the apps again)
+                    GCAT.with(|g| g.set(if g.get() == c { 0 } else { c }));
                     self.sp_pick_cat(0);
+                    self.sp.picked = false;
                     self.sp.chip_show = true;
                 } else if let Some(i) = self.sp_row_at(x, y).filter(|i| held == Some(*i)) {
                     // (p605: let go on the row it was pressed on, as any button: sliding off it does nothing)
@@ -13788,11 +14030,12 @@ impl Launcher {
         let s = &self.sp;
         let mut r = Rect::new(cx - s.w * 0.5, s.top, s.w, s.h);
         if self.sp.sh > 1.0 {
-            r = r.union(&Rect::new(cx - pw() * 0.5, s.top + s.h + PANEL_GAP, pw(), self.sp.sh));
+            let w = pw() + (grid_w() - pw()) * s.wd.max(s.wd_to);
+            r = r.union(&Rect::new(cx - w * 0.5, s.top + s.h + PANEL_GAP, w, self.sp.sh));
         }
         if self.sp.kmenu || self.sp.kk > 0.01 {
             // the dock under the shape
-            let win_h = hpx as f32 / sc;
+            let win_h = hpx as f32 / sc - foot_extra();
             r = r.union(&Rect::new(cx - 290.0, (s.top + s.h + 4.0).min(win_h - 124.0).max(0.0), 580.0, 124.0));
         }
         if self.sp.phase == Phase::Find && (!self.sp.attach.is_empty() || self.sp.ask_first) && !mini() {
@@ -13990,8 +14233,11 @@ impl Launcher {
         // p608: Siri's card less round (28 at its corners, 44 before), easing there from the bar's own as it grows
         let shape_r = (shape.h * 0.5).min(34.0 - 6.0 * card_t + (orb_d() * 0.5 + 7.0 - 34.0).max(14.0) * orb_raw);
         let lh = self.sp.sh.max(0.0);
-        let pr = Rect::new(cx - pw() * 0.5, shape.bottom() + PANEL_GAP, pw(), lh);
-        let pan_r = PANEL_R.min(lh * 0.5);
+        // (p622: the Applications are wider, and a little rounder)
+        let wd = self.sp.wd.clamp(0.0, 1.0);
+        let pan_w = pw() + (grid_w() - pw()) * wd;
+        let pr = Rect::new(cx - pan_w * 0.5, shape.bottom() + PANEL_GAP, pan_w, lh);
+        let pan_r = grid_r(wd).min(lh * 0.5);
         let map = |r: Rect| Rect::new((ex() + r.x) * sc, r.y * sc, r.w * sc, r.h * sc);
         // the panel: one eased value for its fade, its scale and its blur (a smooth ease in and out), so the glass,
         // the blur and the rows always move together
@@ -14104,7 +14350,10 @@ impl Launcher {
             // the results and Siri's card bend like the Control Center: what lies past the edge is drawn in, hardest at the
             // corners (with the launcher's own blur when it is on)
             let curve: u8 = if own == 4 { 7 } else { 2 };
-            let card = if self.sp.phase == Phase::Siri { curve } else { own };
+            let siri = self.sp.phase == Phase::Siri;
+            // p622: Siri's card and the Applications always have the app's own heavy blur (7), whatever "Launcher blur" says: with that
+            // at its default they had the light one of the bar
+            let card = if siri { 7 } else { own };
             // the light glass (the setting, or a blur slider under 17 %): a real but very light blur (4 px), the rest
             // refraction with rich colour, so the words stay easy to read; and every bottom edge stretches what leaves
             let to_cover = |s: u8| match s {
@@ -14113,11 +14362,16 @@ impl Launcher {
             };
             let lt0 = self.cfg.glass_light || sbar < 0.17;
             let lt1 = self.cfg.glass_light || self.cfg.blur_panel < 0.17;
-            let s0 = if lt0 { to_cover(card) | 0x80 } else { card } | 0x40;
+            let s0 = if lt0 && !siri { to_cover(card) | 0x80 } else { card } | 0x40;
             // p617: the strong blur of Siri's card thins out toward its foot, so what shows there is the glass's bend, not a haze
             // (p621: the bar's too, now that its foot is almost clear)
-            let s0 = s0 | 0x20;
+            // p622: Siri's card not any more: its blur is a heavy one (`glasscap::SIRI_BLUR`) and the same down to its foot, so the
+            // black goes over into blur and into nothing else. The bar's thins as before, but goes by the launcher's own slider
+            // again (0x30; since 617 it went by the results', both having the same mark).
+            let s0 = if siri { s0 } else { s0 | 0x30 };
             let s1 = if lt1 { to_cover(curve) | 0x80 } else { curve } | fade | 0x40;
+            // p622: the Applications lie on an even, heavily blurred glass, as Apple's (the kind Siri's card has)
+            let s1 = if self.sp.wd_to > 0.5 { 7 | 0x40 } else { s1 };
             // p570: the orb keeps the launcher's own glass (dark over the top, the blurred screen showing lower down),
             // as in the video: no switch to another kind of glass halfway, which left a faint pill outline behind
             let mut styles: Vec<u8> = vec![s0, s1];
@@ -14159,18 +14413,25 @@ impl Launcher {
             }
             // p618: the results' glass is made once, for the size they are going to, and only uncovered on the way. It is worked
             // out before they are asked for, while "Show Results" waits.
-            let sized = |h: f32| map(Rect::new(pr.x, pr.y, pr.w, h));
+            // (p622: and for the width; with a wider panel its corners are rounder)
+            let sized = |w: f32, h: f32| map(Rect::new(cx - w * 0.5, pr.y, w, h));
+            let round = |w: f32, h: f32| {
+                let k = (w - pw()) / (grid_w() - pw()).max(1.0);
+                grid_r(k.clamp(0.0, 1.0)).min(h * 0.5) * sc
+            };
             let host = &self.host;
             if lh > 8.0 {
-                let ready = |h: f32| host.glass_ready(sized(h), PANEL_R.min(h * 0.5) * sc, s1);
-                let h = glass_h(self.sp.glass_h, lh, self.sp_list_target(), ready);
-                self.sp.glass_h = h;
-                self.host.set_grown(Some((1, sized(h), PANEL_R.min(h * 0.5) * sc)));
+                let ready = |w: f32, h: f32, s: u8| host.glass_ready(sized(w, h), round(w, h), s);
+                let goal = (pw() + (grid_w() - pw()) * self.sp.wd_to, self.sp_list_target(), s1);
+                let g = glass_size(self.sp.glass_h, (pan_w, lh), goal, ready);
+                self.sp.glass_h = Some(g);
+                styles[1] = g.2;
+                self.host.set_grown(Some((1, sized(g.0, g.1), round(g.0, g.1))));
             } else {
-                self.sp.glass_h = 0.0;
+                self.sp.glass_h = None;
                 if has_chip && panel == Panel::None {
                     let h = self.hits_head() + self.hits_rows_h() + 10.0;
-                    let _ = host.glass_ready(sized(h), PANEL_R.min(h * 0.5) * sc, s1);
+                    let _ = host.glass_ready(sized(pw(), h), round(pw(), h), s1);
                 }
                 self.host.set_grown(None);
             }
@@ -14290,6 +14551,16 @@ impl Launcher {
         let hold = L_HOV.with(|h| h.borrow_mut().ease(63, hold, if hold > 0.0 { 0.05 } else { 0.18 }));
         let hl_c = Color::white(0.13 + 0.07 * hold);
         let bar_age = self.sp.bar_at.elapsed().as_secs_f32();
+        // p622: the categories over the Applications; and all of them as one picture, once they are all here with their icons
+        let on_grid = panel == Panel::Grid;
+        let grid_present = if on_grid { self.grid_cats(GCAT.with(|c| c.get())) } else { Vec::new() };
+        let grid_x = cx - grid_w() * 0.5;
+        let grid_key = if on_grid {
+            AppGrid { hits: &self.hits, icons: &self.icons, x: grid_x, sug: grid_sug(&self.hits) }
+                .key(sc, u64::from(self.icon_gen))
+        } else {
+            0
+        };
         let (dc, _) = match self.host.begin_draw() {
             Ok(v) => v,
             Err(err) => {
@@ -14319,6 +14590,15 @@ impl Launcher {
             // app's smoothing (60%, measured from the user's icon), not from 100%
             p.smoothing = crate::gfx::SMOOTHING + (SIRI_SMOOTHING - crate::gfx::SMOOTHING) * card_t;
             p.clear();
+            // p622: the Applications are drawn once, all of them in one picture, and scrolling only moves it: every icon and every
+            // name was drawn anew in each of its frames. It is let go with the panel.
+            if !on_grid {
+                p.drop_kept();
+            } else if grid_key != 0 && (still || !self.sp.fresh) {
+                let apps = AppGrid { hits: &self.hits, icons: &self.icons, x: grid_x, sug: grid_sug(&self.hits) };
+                let size = Rect::new(grid_x, 0.0, grid_w(), grid_all(self.hits.len(), apps.sug));
+                p.keep(grid_key, size, |p| apps.draw(p, 0.0, None, |_, _| 9.0));
+            }
             p.alpha = e;
             {
                 // (where the pointer is, for the highlights)
@@ -14351,10 +14631,8 @@ impl Launcher {
                 let chip_k = if on_way { panel_words(pan_m).0 } else { 0.0 };
                 let base = base * (1.0 - chip_k);
                 if chip_k > 0.0 {
-                    let st = chip_dark(if as_chip && calm { 1.0 } else { 0.0 }).map(|(t, c)| (t, c.alpha(chip_k)));
-                    if let Some(g) = p.path(|b| rr(b, pr, box_r)) {
-                        p.fill_geometry_vgrad(&g, pr.y, pr.bottom(), &st);
-                    }
+                    let c = chip_dark(if as_chip && calm { 1.0 } else { 0.0 }, light_bg);
+                    p.fill_rounded(pr, box_r, c.alpha(chip_k));
                 }
                 p.alpha = base;
                 soft_shadow(&mut p, pr, box_r, self.cfg.glass_shadow, light_bg, None);
@@ -14370,7 +14648,9 @@ impl Launcher {
                     // p553: as in the video: 0.50 at the top easing to about 0.20 at the bottom (at the default slider)
                     // p617: clearer at the bottom, so the bent glass shows through more: 0.13 there (0.26 before); over a light
                     // screen it stays dark enough for the white words
-                    let mut st = black_fade(0.50, 0.04, 0.96, 0.13 + 0.17 * light_bg);
+                    // (p622: the Applications keep it to their foot, as Apple's)
+                    let foot = 0.13 + 0.17 * light_bg;
+                    let mut st = black_fade(0.50, 0.04, 0.96, foot + (0.42 - foot).max(0.0) * wd);
                     for s in st.iter_mut() {
                         // the slider clears the lower part (at zero the bottom is clear)
                         let k = s.0 * s.0 * (3.0 - 2.0 * s.0);
@@ -14488,7 +14768,8 @@ impl Launcher {
                             // what to show: All, or one kind of result
                             let mut rects: Vec<(Rect, Option<Kind>)> = Vec::with_capacity(kchips.len());
                             let items = kchips.iter().map(|(l, k)| (*l, *k, *k == kind_f));
-                            let (max, show) = chip_row(&mut p, pr, pr.y + 8.0, self.sp.chip_x, items, &mut rects);
+                            let (max, show) =
+                                chip_row(&mut p, pr, pr.y + 8.0, self.sp.chip_x, &HIT_CHIPS, items, &mut rects);
                             self.sp.chip_max = max;
                             self.sp.chip_to =
                                 if std::mem::take(&mut self.sp.chip_show) { show } else { self.sp.chip_to.min(max) };
@@ -14633,71 +14914,52 @@ impl Launcher {
                     Panel::Timer => draw_timer(&mut p, pr, tshow, base * (lh / 60.0).clamp(0.0, 1.0)),
                     Panel::Grid => {
                         let n = self.hits.len();
-                        let cw = (pr.w - 16.0) / GCOLS as f32;
-                        // the category chips along the top (only the ones that have apps), scrolled sideways if
-                        // they do not fit
+                        let sug = grid_sug(&self.hits);
                         let cat = GCAT.with(|c| c.get());
                         let mut chips: Vec<(Rect, usize)> = Vec::new();
-                        {
-                            let present: Vec<usize> = (0..GCATS.len())
-                                .filter(|&k| k == 0 || k == cat || self.apps.iter().any(|e| gcat_of(e.name()) == k))
-                                .collect();
-                            p.alpha = base * (lh / 50.0).clamp(0.0, 1.0);
-                            let items = present.iter().map(|&k| (GCATS[k].0, k, k == cat));
-                            let (max, show) = chip_row(&mut p, pr, pr.y + 12.0, self.sp.chip_x, items, &mut chips);
-                            self.sp.chip_max = max;
-                            self.sp.chip_to =
-                                if std::mem::take(&mut self.sp.chip_show) { show } else { self.sp.chip_to.min(max) };
-                        }
+                        // (what is in it stays where it belongs while the panel opens to its width over it)
+                        let whole = Rect::new(cx - grid_w() * 0.5, pr.y, grid_w(), pr.h);
+                        // the category chips along the top, scrolled sideways if they do not fit
+                        p.alpha = base * (lh / 50.0).clamp(0.0, 1.0);
+                        let items = grid_present.iter().map(|&k| (GCATS[k].0, k, k == cat));
+                        let (max, show) =
+                            chip_row(&mut p, whole, pr.y + 17.0, self.sp.chip_x, &APP_CHIPS, items, &mut chips);
+                        self.sp.chip_max = max;
+                        self.sp.chip_to =
+                            if std::mem::take(&mut self.sp.chip_show) { show } else { self.sp.chip_to.min(max) };
                         GCHIPS.with(|g| *g.borrow_mut() = chips);
                         // the grid scrolls smoothly; the selection is kept in view (`sp_rows_tick`)
-                        let rows = n.div_ceil(GCOLS) as f32;
-                        let scroll = GSCROLL.with(|s| s.get().at(GVIS * GCELL));
+                        // (p622: by whole pixels, all of it together: the names and the icons' tiles stood on whole pixels and the
+                        // icons did not, so they shook against each other all the way)
+                        let scroll = GSCROLL.with(|s| s.get().at(GVIEW));
+                        let scroll = (scroll * sc).round() / sc;
                         let view = Rect::new(pr.x, y0, pr.w, (pr.bottom() - y0).max(0.0));
-                        p.push_scroll_clip(view, scroll, rows * GCELL - scroll - view.h);
+                        let all = grid_all(n, sug);
+                        p.alpha = base;
+                        p.push_scroll_clip(view, scroll, all - scroll - view.h);
+                        let apps = AppGrid { hits: &self.hits, icons: &self.icons, x: whole.x, sug };
                         // (p612: the highlight under them all, on its way from the one app to the next)
                         let (gc, gr) = self.sp.gsel.unwrap_or(((self.sel % GCOLS) as f32, (self.sel / GCOLS) as f32));
-                        let ga = ((lh - head - (gr * GCELL - scroll).max(0.0) * 0.5) / GCELL).clamp(0.0, 1.0);
-                        p.alpha = base * ga;
-                        let gy = y0 + gr * GCELL - scroll + (1.0 - ga) * 8.0;
-                        p.fill_rounded(Rect::new(pr.x + 8.0 + gc * cw, gy, cw, GCELL - 4.0), 14.0, hl_c);
-                        for i in 0..n {
-                            let (c, r) = (i % GCOLS, i / GCOLS);
-                            let ry = y0 + r as f32 * GCELL - scroll;
-                            if ry + GCELL < view.y - 1.0 || ry > view.bottom() + 1.0 {
-                                continue;
-                            }
-                            let vr = ((ry - y0) / GCELL).max(0.0);
-                            let ra = ((lh - head - vr * GCELL * 0.5) / GCELL).clamp(0.0, 1.0);
-                            if ra <= 0.01 {
-                                continue;
-                            }
-                            p.alpha = base * ra;
-                            let cell = Rect::new(pr.x + 8.0 + c as f32 * cw, ry + (1.0 - ra) * 8.0, cw, GCELL - 4.0);
-                            let h = &self.hits[i];
-                            let age = if still { 9.0 } else { age_of(&self.sp.rborn, &h.path) - i as f32 * 0.02 };
-                            p.alpha = base * ra * glide(age / 0.20);
-                            glyph(
-                                &mut p,
-                                grow(
-                                    Rect::centered(cell.cx(), cell.y + 31.0, 44.0, 44.0),
-                                    0.72 + 0.28 * pop(age / 0.34),
-                                ),
-                                h,
-                                pick_img(&self.icons, h),
-                            );
-                            p.alpha = base * ra * glide((age - 0.06) / 0.25);
-                            p.text(
-                                // (p605: as much of the name as there is room for, not 11 letters)
-                                &h.name,
-                                Rect::new(cell.x + 3.0, cell.y + 55.0, cell.w - 6.0, 16.0),
-                                &TextStyle::new(11.0, Color::white(0.92)).center(),
-                            );
+                        if self.sp.picked {
+                            p.fill_rounded(apps.cell(gc, gr, y0 - scroll), 16.0, hl_c);
+                        }
+                        if !p.show_kept(grid_key, whole.x, y0 - scroll, view) {
+                            // (while they come in one by one, and until all of their icons are there)
+                            let born = &self.sp.rborn;
+                            let age = |i: usize, h: &Hit| {
+                                if still || i >= BORN_N {
+                                    9.0
+                                } else {
+                                    age_of(born, &h.path) - i as f32 * 0.012
+                                }
+                            };
+                            apps.draw(&mut p, y0 - scroll, Some(view), age);
                         }
                         p.pop_clip();
                         p.alpha = base;
-                        let track = Rect::new(pr.x, y0 + 2.0, pr.w - 3.0, view.h - 14.0);
-                        scroll_bar(&mut p, track, scroll, GVIS * GCELL, rows * GCELL, bar_age);
+                        let track = Rect::new(pr.x, y0 + 30.0, pr.w - 5.0, view.h - 58.0);
+                        // (p622: a finer one than a list's, as Apple's: 4 points, a third white)
+                        scroll_bar_of(&mut p, track, scroll, view.h, all, bar_age, (4.0, 0.36));
                     }
                     Panel::None => {}
                 }
@@ -15053,16 +15315,17 @@ impl Launcher {
                     let press = p.push_scale(crate::motion::press_scale(c.w, dk), c.cx(), c.cy());
                     let g = if on_way { c } else { grow(c, 0.94 + 0.06 * pop(self.sp.ck)) };
                     if !on_way {
-                        if let Some(shape) = p.path(|b| rr(b, g, 15.0)) {
-                            p.fill_geometry_vgrad(&shape, g.y, g.bottom(), &chip_dark(lk));
-                        }
+                        p.fill_rounded(g, 15.0, chip_dark(lk, light_bg));
                         if hk > 0.0 {
                             p.fill_rounded(g, 15.0, Color::white(0.05 * hk + 0.07 * dk));
                         }
                     }
                     // p617: a rim again, one soft pixel; it goes with the glass as that grows into the results
                     let (er, err) = if on_way { (pan_box, pan_box_r) } else { (g, 15.0) };
-                    crate::menubar::fine_rim(&p, er, err, false);
+                    // (p622: the one of the Control Center's buttons: a fine line along its top and foot, and its glow)
+                    crate::gfx::set_cc_lit(true);
+                    crate::menubar::thick_rim(&p, er, err);
+                    crate::gfx::set_cc_lit(false);
                     // p594: a real rim, as the Control Center's glass has (a band of light along the top and the
                     // bottom, a dark line down the ends, a breath of shadow outside), where it had only a hairline
                     // (p595: the Control Center's own rim, full width as it draws it)
@@ -15072,7 +15335,8 @@ impl Launcher {
                     let slot = |i: usize| c.x + 9.0 + ic * 0.5 + i as f32 * ic * 0.62;
                     let n = self.sp.chip_now.len().min(2);
                     let room = if n == 0 { 14.0 } else { 9.0 + ic + (n as f32 - 1.0) * ic * 0.62 + 7.0 };
-                    let word = TextStyle::new(13.0, Color::white(0.94)).medium();
+                    // (p622: a soft white over a dark screen, as Apple's; full over a light one, where it needs to be)
+                    let word = TextStyle::new(13.5, Color::white(0.84 + 0.12 * light_bg)).medium();
                     // (p621: as wide as what is in it)
                     let wide = (room + p.measure("Show Results", &word).0 + 14.0).round();
                     // (from the next picture on: they still come, for the icons change over and the button comes in)
@@ -15931,7 +16195,7 @@ impl Launcher {
                     })
                     .collect();
                 let total = sizes.iter().sum::<f32>() + gap * (n as f32 - 1.0);
-                let win_h = self.win_px.3 as f32 / sc;
+                let win_h = self.win_px.3 as f32 / sc - foot_extra();
                 let ty = (shape.bottom() + 18.0).min(win_h - 124.0).max(0.0);
                 let yc = ty + 36.0 - (1.0 - kk) * 8.0;
                 p.alpha = base * kk;
@@ -17535,29 +17799,125 @@ mod panel_tests {
             assert!(wide >= down, "{m}: {wide} {down}");
             assert!(panel_words(m).1 < 0.05 || b.w / panel.w > 0.82, "{m}: {}", b.w / panel.w);
         }
-        let at = |t: f32| {
-            let st = chip_dark(1.0);
-            let i = (0..3).find(|i| t <= st[i + 1].0).unwrap_or(2);
-            let k = (t - st[i].0) / (st[i + 1].0 - st[i].0);
-            st[i].1.a + (st[i + 1].1.a - st[i].1.a) * k
+        // (p622: the contrast of its words on what a screen as light as `s` gives under its glass; `l` is how light the launcher
+        // takes it to be)
+        let lin = |v: f32| ((v + 0.055) / 1.055).powf(2.4);
+        for s in [0.0f32, 0.2, 0.42, 0.5, 0.6, 0.75, 0.9, 1.0] {
+            let l = ((s - 0.42) / 0.33).clamp(0.0, 1.0);
+            let l = l * l * (3.0 - 2.0 * l);
+            let c = chip_dark(1.0, l);
+            let v = s * (1.0 - c.a) + c.r * c.a;
+            let (w, l) = (0.84 + 0.12 * l, 0.0f32.max(l));
+            let words = v * (1.0 - w) + w;
+            let k = (lin(words) + 0.05) / (lin(v) + 0.05);
+            assert!(k > 4.5, "{s} ({l}): {v} {words} {k}");
+        }
+        // (over a dark screen it is the lighter of the two, over a light one the darker)
+        let on = |s: f32, l: f32| s * (1.0 - chip_dark(1.0, l).a) + chip_dark(1.0, l).r * chip_dark(1.0, l).a;
+        assert!(on(0.07, 0.0) > 0.13 && on(0.9, 1.0) < 0.45);
+    }
+
+    /// p622: the Applications: a click finds the app that is drawn there, the row used most is exactly one row, and the line between it
+    /// and the rest is nobody's.
+    #[test]
+    fn the_applications_are_where_they_are_drawn() {
+        let cw = 98.0;
+        for sug in [false, true] {
+            let n = 100;
+            for i in 0..n {
+                let (c, r) = ((i % GCOLS) as f32, (i / GCOLS) as f32);
+                let y = grid_y(r, sug);
+                for (dx, dy) in [(1.0, 1.0), (cw * 0.5, GCELL * 0.5), (cw - 1.0, GCELL - 1.0)] {
+                    assert_eq!(grid_at(c * cw + dx, y + dy, cw, n, sug), Some(i), "{sug} {i} {dx} {dy}");
+                }
+            }
+            assert_eq!(grid_at(cw * 7.0 + 1.0, 50.0, cw, n, sug), None);
+            assert_eq!(grid_at(10.0, grid_all(n, sug) - 2.0, cw, n, sug), None);
+        }
+        assert_eq!(grid_at(10.0, GPAD + GCELL + 5.0, cw, 100, true), None);
+        // Apple's, from the panel's top: the first icons' middles, the line, the next icons' middles
+        let icon = |r: f32| GHEAD + grid_y(r, true) + 35.0;
+        assert!((icon(0.0) - 94.0).abs() < 1.0 && (icon(1.0) - 193.0).abs() < 1.0 && (icon(2.0) - 281.0).abs() < 1.0);
+        let hit = |n: &str| Hit {
+            name: n.into(),
+            detail: String::new(),
+            path: format!("c:/{n}.lnk"),
+            kind: Kind::App,
+            spans: Vec::new(),
+            idx: 0,
         };
-        // (the words are from about 0.3 to 0.7 of its height; the contrast of white on what a white page gives there)
-        for t in [0.3f32, 0.5, 0.7] {
-            let v = 1.0 - at(t) * 0.96;
-            let lin = ((v + 0.055) / 1.055).powf(2.4);
-            assert!(0.94 * 1.05 / (lin + 0.05) > 4.5, "{t}: {v}");
+        let all: Vec<Hit> = (0..40).map(|i| hit(&format!("app {i}"))).collect();
+        let first =
+            grid_first(&all, |p| if p.ends_with("app 9.lnk") { 5 } else { u32::from(p.ends_with("app 30.lnk")) });
+        assert_eq!(first.len(), GCOLS);
+        assert_eq!(
+            (first[0].name.as_str(), first[1].name.as_str(), first[2].name.as_str()),
+            ("app 9", "app 30", "app 0")
+        );
+        assert!(grid_first(&all[..10], |_| 1).is_empty());
+        let both: Vec<Hit> = first.iter().chain(&all).cloned().collect();
+        assert!(grid_sug(&both) && !grid_sug(&all));
+    }
+
+    /// p622: turning the wheel steadily, the Applications move at an even speed (never much slower between two notches), never past
+    /// where they go.
+    #[test]
+    fn the_applications_scroll_evenly() {
+        let mut s = crate::motion::Scroll::new();
+        let (mut t, mut speeds, mut was) = (0.0f32, Vec::new(), 0.0);
+        for f in 0..144 {
+            if f % 14 == 0 {
+                s.turn_in(GCELL, 0.36, 10_000.0);
+            }
+            s.step(1.0 / 144.0);
+            let at = s.at(GVIEW);
+            assert!(at <= s.to() + 0.5);
+            t += 1.0 / 144.0;
+            if t > 0.45 {
+                speeds.push((at - was) * 144.0);
+            }
+            was = at;
+        }
+        let (lo, hi) = speeds.iter().fold((f32::MAX, 0.0f32), |(a, b), v| (a.min(*v), b.max(*v)));
+        assert!(lo > 0.65 * hi, "{lo} {hi}");
+    }
+
+    /// p622: Siri's card goes over from black to blur without a step: it only ever gets lighter, and never steeply.
+    #[test]
+    fn siris_black_fades_gently() {
+        for light in [0.0f32, 0.5, 1.0] {
+            let st = card_fade(1.0, light);
+            assert!(st[0].1.a > 0.9 && st[17].1.a < 0.2, "{light}");
+            for w in st.windows(2) {
+                let d = w[0].1.a - w[1].1.a;
+                assert!((-0.001..0.19 - 0.02 * (1.0 - light)).contains(&d), "{light}: {d}");
+            }
+            // (the steepest part comes on slowly: no two steps differ by much)
+            for w in st.windows(3) {
+                let (a, b) = (w[0].1.a - w[1].1.a, w[1].1.a - w[2].1.a);
+                assert!((a - b).abs() < 0.065, "{light}: {a} {b}");
+            }
         }
     }
 
     /// p618: the glass is made once for each height the panel goes to, never on the way.
     #[test]
     fn the_glass_is_made_once() {
-        let yes = |_: f32| true;
+        let yes = |_: f32, _: f32, _: u8| true;
+        let glass_h = |was: f32, sh: f32, target: f32, ready: fn(f32, f32, u8) -> bool| {
+            glass_size((was > 0.0).then_some((400.0, was, 7)), (400.0, sh), (400.0, target, 7), ready).1
+        };
         // opening; closing; growing (as soon as it is worked out); shrinking (only when it is there)
         assert_eq!(glass_h(0.0, 300.0, 300.0, yes), 300.0);
         assert_eq!(glass_h(300.0, 300.0, 0.0, yes), 300.0);
-        assert_eq!(glass_h(300.0, 310.0, 420.0, |_| false), 300.0);
+        assert_eq!(glass_h(300.0, 310.0, 420.0, |_, _, _| false), 300.0);
         assert_eq!(glass_h(300.0, 310.0, 420.0, yes), 420.0);
+        // (p622: to the wider Applications and back; from a short row of them to more of the results: never smaller than either)
+        let (few, apps, hits) = ((723.0, 200.0, 71), (723.0, 476.0, 71), (400.0, 300.0, 87));
+        assert_eq!(glass_size(Some(hits), (450.0, 320.0), apps, yes), apps);
+        assert_eq!(glass_size(Some(apps), (450.0, 320.0), hits, yes), (723.0, 476.0, 87));
+        assert_eq!(glass_size(Some(few), (600.0, 240.0), hits, yes), (723.0, 300.0, 87));
+        assert_eq!(glass_size(Some(few), (400.0, 300.0), hits, yes), hits);
         assert_eq!(glass_h(420.0, 300.0, 200.0, yes), 420.0);
         assert_eq!(glass_h(420.0, 200.0, 200.0, yes), 200.0);
     }

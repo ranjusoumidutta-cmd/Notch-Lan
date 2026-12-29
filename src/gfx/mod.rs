@@ -328,6 +328,8 @@ pub struct Res {
     /// Real Gaussian blurs (see `gauss_pass`), and the two spare pictures text is blurred in.
     true_blur: bool,
     tb: Option<(u32, u32, ID2D1Bitmap1, ID2D1Bitmap1)>,
+    /// p622: a long list drawn once (see `Painter::keep`): what it shows, its size in pixels, and the picture.
+    kept: Option<(u64, u32, u32, ID2D1Bitmap1)>,
 }
 
 /// Spare glass pictures: (width, height of the picture, the picture).
@@ -512,6 +514,7 @@ impl Res {
                 halo_y: None,
                 true_blur: true,
                 tb: None,
+                kept: None,
             })
         }
     }
@@ -2448,6 +2451,27 @@ thread_local! {
     static FULL_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// p622: the Control Center's rims, lit as Apple's are: on only while it draws.
+    static CC_LIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// p622: Apple's own numbers, off its Control Center (a pixel at a time, over what lies beside the rim): the line along the top and the
+/// foot is one pixel wide and adds about 80 of 255 to what is behind it; the light that comes off it adds 25 beside the line and is
+/// gone six points in: it is the glow that makes a line that fine look so bright. (The line, the glow; the dark sides' line, theirs.)
+const CC_LINE: f32 = 0.46;
+const CC_GLOW: f32 = 0.17;
+const CC_SIDE: (f32, f32) = (0.44, 0.26);
+
+/// p622: see `CC_LIT`.
+pub fn set_cc_lit(on: bool) {
+    CC_LIT.with(|c| c.set(on));
+}
+
+pub fn cc_lit() -> bool {
+    CC_LIT.with(|c| c.get())
+}
+
 /// p568: the Control Center's rims as they were before 564: on while it draws, off again once it is drawn.
 pub fn set_full_rims(on: bool) {
     FULL_RIMS.with(|c| c.set(on));
@@ -2564,6 +2588,12 @@ const GLOW_RINGS_FULL: [(f32, f32); 4] = [(1.2, 0.055), (2.4, 0.034), (3.6, 0.01
 const GLOW_ENDS: [(f32, f32); 6] = [(0.0, 1.0), (0.22, 0.3), (0.38, 0.0), (0.62, 0.0), (0.78, 0.25), (1.0, 0.75)];
 
 impl<'a> Painter<'a> {
+    /// p622: where a point of the drawing is in the window (pixels).
+    pub fn in_window(&self, x: f32, y: f32) -> (f32, f32) {
+        let m = self.local * self.base;
+        (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
+    }
+
     /// The dock's rim glow (Settings -> "Glass: rim glow"), as its rim: along the top and the foot (p616: its sides are dark).
     pub fn glass_glow(&self, r: Rect, radius: f32) {
         light_off_corners(r, radius, || {
@@ -2764,6 +2794,7 @@ impl<'a> Painter<'a> {
             step.rem_euclid(32) as u32
                 + 32 * (sc * 8.0).round() as u32
                 + if full { 1 << 20 } else { 0 }
+                + if CC_LIT.with(|c| c.get()) { 1 << 19 } else { 0 }
                 + if round { 1 << 21 } else { 0 }
                 + if icon { 1 << 22 } else { 0 }
                 + if PALE_RIMS.with(|c| c.get()) { 1 << 27 } else { 0 }
@@ -3033,6 +3064,103 @@ impl<'a> Painter<'a> {
             self.dc.SetTransform(&m);
         }
         true
+    }
+
+    /// p622: draws what `draw` draws in `area` into a picture of its own, once for each `key`, for `show_kept` to show: a long list
+    /// that scrolls is then one picture that moves. Only while no clip is open. False (and nothing is kept) when the picture would
+    /// be too large or the graphics card says no.
+    pub fn keep(&mut self, key: u64, area: Rect, draw: impl FnOnce(&mut Self)) -> bool {
+        if self.res.kept.as_ref().is_some_and(|k| k.0 == key) {
+            return true;
+        }
+        let was = self.res.kept.take();
+        let (w, h) = ((area.w * self.scale).ceil().max(1.0) as u32, (area.h * self.scale).ceil().max(1.0) as u32);
+        // (48 MB, about 380 apps at 150 %)
+        if !self.clips.borrow().is_empty() || h > 16_000 || w as u64 * h as u64 * 4 > 48 << 20 {
+            return false;
+        }
+        unsafe {
+            let Ok(prev) = self.dc.GetTarget() else { return false };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            // (one of the same size is drawn over)
+            let bmp = match was.filter(|k| (k.1, k.2) == (w, h)) {
+                Some(k) => k.3,
+                None => match self.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props) {
+                    Ok(b) => b,
+                    Err(_) => return false,
+                },
+            };
+            let (base, local, alpha) = (self.base, self.local, self.alpha);
+            self.dc.SetTarget(&bmp);
+            self.base = Matrix3x2 {
+                M11: self.scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: self.scale,
+                M31: (-area.x * self.scale).round(),
+                M32: (-area.y * self.scale).round(),
+            };
+            self.local = Matrix3x2::identity();
+            self.alpha = 1.0;
+            self.dc.SetTransform(&self.base);
+            self.dc.Clear(None);
+            draw(self);
+            (self.base, self.local, self.alpha) = (base, local, alpha);
+            self.dc.SetTarget(&prev);
+            let m = self.local * self.base;
+            self.dc.SetTransform(&m);
+            self.res.kept = Some((key, w, h, bmp));
+        }
+        true
+    }
+
+    /// p622: the picture kept for `key`, its upper left corner at `x`, `y`, as much of it as shows in `view`. False when there is none.
+    pub fn show_kept(&mut self, key: u64, x: f32, y: f32, view: Rect) -> bool {
+        let Some((_, w, h, bmp)) = self.res.kept.as_ref().filter(|k| k.0 == key && key != 0) else { return false };
+        let sc = self.scale;
+        // (pixel for pixel: whole rows of it, and it lies on whole pixels)
+        let from = ((view.y - y) * sc).floor().clamp(0.0, *h as f32);
+        let to = ((view.bottom() - y) * sc).ceil().clamp(from, *h as f32);
+        if to - from < 1.0 {
+            return true;
+        }
+        let src = D2D_RECT_F { left: 0.0, top: from, right: *w as f32, bottom: to };
+        let m = self.local * self.base;
+        let whole = (m.M11 - sc).abs() < 1e-4 && (m.M22 - sc).abs() < 1e-4;
+        unsafe {
+            if whole {
+                let (px, py) = ((x * sc + m.M31).round(), (y * sc + m.M32).round());
+                let d = D2D_RECT_F { left: px, top: py + from, right: px + *w as f32, bottom: py + to };
+                self.dc.SetTransform(&Matrix3x2::identity());
+                self.dc.DrawBitmap(
+                    bmp,
+                    Some(&d),
+                    self.alpha,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    Some(&src),
+                    None,
+                );
+                self.dc.SetTransform(&m);
+            } else {
+                let d = D2D_RECT_F { left: x, top: y + from / sc, right: x + *w as f32 / sc, bottom: y + to / sc };
+                self.dc.DrawBitmap(bmp, Some(&d), self.alpha, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+            }
+        }
+        true
+    }
+
+    /// p622: the kept picture is let go.
+    pub fn drop_kept(&mut self) {
+        self.res.kept = None;
     }
 
     /// p567: a section drawn aside: what is drawn from here to `end_soft` is kept, to be drawn there out of focus (as
@@ -4876,6 +5004,7 @@ pub(crate) fn bevel_pixels(
     // (p606: light glass, as a light alert's card)
     let pale = PALE_RIMS.with(|c| c.get());
     let sides = SIDE_RIMS.with(|c| c.get());
+    let cc = CC_LIT.with(|c| c.get());
     // -- the corner's outline, as smooth_rounded_rect draws it, in the corner's own frame: the corner at (0, 0), the
     // top edge along +x and the left edge along +y; the glass is at +x, +y
     let s = sm.clamp(0.0, 1.0);
@@ -5053,6 +5182,8 @@ pub(crate) fn bevel_pixels(
                 // (light glass: p610: one fine line all the way round: the glass is as light as what is behind it now, so that
                 // line is all that draws it; no light spread inside it. p611: not darker down the sides)
                 (0.0, 0.0, 0.10 * side + 0.10 * fs + 0.14 * bs)
+            } else if cc {
+                (tail * CC_GLOW * (fs + bs), CC_LINE * (fs + bs) + 0.060 * side, 0.0)
             } else {
                 // (p611: no black down the sides any more, on any glass: the same line of light goes on there, faint)
                 (tail * (0.02 * fs + 0.05 * bs), 0.235 * fs + 0.125 * bs + 0.060 * side, 0.0)
@@ -5064,7 +5195,11 @@ pub(crate) fn bevel_pixels(
                 // (p621: on Apple's glass the two never meet: the dark is gone about 30 degrees round from the side (0.92 before,
                 // under the light already), the light about 45 degrees round from the top, and between them the edge is bare)
                 let flat = ease((ny.abs() - SIDE_FROM) / (SIDE_GONE - SIDE_FROM));
-                let (dark, soft) = if pale { (SIDE_DARK.1, SIDE_GLOW.1) } else { (SIDE_DARK.0, SIDE_GLOW.0) };
+                let (dark, soft) = match (pale, cc) {
+                    (true, _) => (SIDE_DARK.1, SIDE_GLOW.1),
+                    (_, true) => CC_SIDE,
+                    _ => (SIDE_DARK.0, SIDE_GLOW.0),
+                };
                 let light = if sides == 2 { 0.0 } else { ease((ny.abs() - 0.72) / 0.24) };
                 // p616: and its glow into the glass, the same way the light has one
                 let far = (SIDE_GLOW_W * px1).min(rad.max(band + 2.5 * px1));
@@ -5460,6 +5595,22 @@ mod tests {
             assert!(last_dark >= 20 && first_light <= 62, "{rad}: dark to {last_dark}, light from {first_light}");
             assert!(first_light - last_dark >= 8, "{rad}: dark to {last_dark}, light from {first_light}");
         }
+    }
+
+    /// p622: the Control Center's rim is one bright pixel, and its light goes on into the glass, less with every pixel, for about six.
+    #[test]
+    fn the_control_centers_rim_is_a_fine_line_with_a_glow() {
+        let top = |cc: bool| -> Vec<f32> {
+            set_cc_lit(cc);
+            let (n, mid, o, px) = dark_sides(|| bevel_pixels(36.0, 36.0, 0.0, 8.5, 1.0, 0.0, -1.0, false, 0.0, 0.0));
+            set_cc_lit(false);
+            (0..10).map(|i| (px[(o + i) * n + mid] & 0xFF) as f32).collect()
+        };
+        let (cc, other) = (top(true), top(false));
+        assert!(cc[0] > other[0] * 1.8 && cc[0] > 110.0, "{cc:?}");
+        assert!(cc[1] < cc[0] * 0.35, "one pixel: {cc:?}");
+        assert!(cc[1] > 20.0 && cc[4] > 5.0 && cc[8] < 2.0, "the glow: {cc:?}");
+        assert!(cc.windows(2).all(|w| w[1] <= w[0]), "{cc:?}");
     }
 
     /// p616: the dark sides have a glow into the glass, as the light has: softer with every pixel, never as strong as the line,

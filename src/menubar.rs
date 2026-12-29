@@ -600,7 +600,8 @@ fn cc_light_dir(r: Rect) -> (f32, f32) {
 /// The thick look's edge, as in the video: lit from above, so a bright line along the top and the bottom fading down
 /// the sides, a thin dark line along the sides, and only a breath of shadow outside.
 pub(crate) fn thick_rim(p: &Painter, r: Rect, rad: f32) {
-    if tahoe_glass() {
+    // (p622: the Control Center has Apple's rim whichever look is set)
+    if tahoe_glass() || crate::gfx::cc_lit() {
         tahoe_rim(p, r, rad);
         return;
     }
@@ -997,6 +998,7 @@ fn menus_moving() -> bool {
         || touch_moving()
         || PLAYER_ON.load(Ordering::Relaxed)
         || cc_light_moving()
+        || edit_moving()
 }
 /// The song's place and length for the big player: (seconds played, length in seconds, when that was read).
 static MEDIA_TL: Mutex<(f32, f32, Option<Instant>)> = Mutex::new((0.0, 0.0, None));
@@ -1139,11 +1141,6 @@ pub(crate) fn cc26() -> bool {
 /// The macOS 26 accent (as in the video): the symbol on a switched-on control, the Done button.
 const ACCENT26: Color = Color::rgba(1.0, 0.80, 0.14, 1.0);
 
-/// A control being dragged out of the gallery: which, and where the pointer is.
-static GAL_GHOST: Mutex<Option<(Ctl, f32, f32)>> = Mutex::new(None);
-/// Where the Control Center is while the gallery is open (a control dropped there is added).
-static CC_AREA: Mutex<Option<Rect>> = Mutex::new(None);
-
 /// The size a control has in the macOS 26 gallery (as it would come into the Control Center).
 /// (p621: the ones with words on them are wide, one is a large square, as in Apple's.)
 fn gal_size(c: Ctl) -> Sz {
@@ -1152,14 +1149,6 @@ fn gal_size(c: Ctl) -> Sz {
         Ctl::Tile | Ctl::Apps | Ctl::Battery | Ctl::Wifi | Ctl::Bluetooth | Ctl::Focus => Sz::M,
         _ => ctl_sizes(c)[0],
     }
-}
-
-/// A control as the macOS 26 gallery shows it: in its own shape (a circle, a capsule or a square) on liquid glass, with
-/// its symbol (and its name on the bigger ones).
-fn gal_preview(p: &mut Painter, lay: &mut Lay, c: Ctl, r: Rect, battery: Option<(u8, bool)>, lit: bool) {
-    let rad = if r.h > 110.0 && r.w > 110.0 { 26.0 } else { r.w.min(r.h) * 0.5 };
-    tile(p, lay, r, rad, lit);
-    gal_face(p, c, r, battery);
 }
 
 /// What is on it: the symbol, and the name on the bigger ones.
@@ -1676,20 +1665,15 @@ fn draw_gallery26(
     gal_window(p, lay, win_w, 736.0, hot, all, &rows, kind, 0, &parts, battery, news, foot, Hit::DoneC)
 }
 
-/// The control being dragged out of the gallery, lifted under the pointer.
-fn draw_gal_ghost(p: &mut Painter, lay: &mut Lay, c: Ctl, x: f32, y: f32, battery: Option<(u8, bool)>) {
-    let (dw, dh) = ctl_dims(c, gal_size(c));
-    let w = dw as f32 * CC_COLW + (dw - 1) as f32 * CC_COLG;
-    let h = dh as f32 * CC_ROWH + (dh - 1) as f32 * CC_ROWG;
-    let r = Rect::centered(x, y, w, h);
-    let rad = if dw > 1 && dh > 1 { 26.0 } else { w.min(h) * 0.5 };
-    let a0 = p.alpha;
-    p.alpha = a0 * 0.95;
-    let prev = p.push_scale(1.06, x, y);
-    p.shadow(r.translate(0.0, 6.0), rad, 0.35);
-    gal_preview(p, lay, c, r, battery, true);
-    p.pop_local(prev);
-    p.alpha = a0;
+/// p622: the gallery's glass, the piece that was drawn last, `a` of it: beside the Control Center it goes into the place that is kept
+/// for it (`draw_control`), so what is added there or taken out never moves it to another piece.
+fn gal_glass(lay: &mut Lay, kept: bool, a: f32) {
+    let Some(mut g) = lay.glass.pop() else { return };
+    g.2 *= a;
+    match lay.glass.first_mut().filter(|_| kept) {
+        Some(at) => *at = g,
+        None => lay.glass.push(g),
+    }
 }
 
 /// The thin slider of macOS 26's Control Center: a slim track, filled with white up to the value, no knob (a little
@@ -2380,7 +2364,8 @@ fn wid_label(w: Wid) -> &'static str {
 fn ctl_sizes(c: Ctl) -> &'static [Sz] {
     match c {
         Ctl::Display | Ctl::Sound => &[Sz::S, Sz::M, Sz::L],
-        Ctl::Media => &[Sz::M, Sz::L],
+        // (p622: a small one too, as Apple's: a round play button)
+        Ctl::Media => &[Sz::S, Sz::M, Sz::L],
         _ => &[Sz::S, Sz::M, Sz::L],
     }
 }
@@ -2391,6 +2376,7 @@ fn ctl_dims(c: Ctl, s: Sz) -> (usize, usize) {
         (Ctl::Display | Ctl::Sound, Sz::S) => (2, 1),
         (Ctl::Display | Ctl::Sound, Sz::L) => (1, 2),
         (Ctl::Display | Ctl::Sound, _) => (4, 1),
+        (Ctl::Media, Sz::S) => (1, 1),
         (Ctl::Media, Sz::L) => (2, 2),
         (Ctl::Media, _) => (4, 1),
         (_, Sz::S) => (1, 1),
@@ -2408,7 +2394,7 @@ fn wid_dims(s: Sz) -> (usize, usize) {
     }
 }
 
-const CC_ROWS: usize = 7;
+const CC_ROWS: usize = 8;
 const WD_ROWS: usize = 3;
 /// p607: how big a widget is beside its first drawings (it is as big as the Control Center's tiles), and its corners.
 const WD_K: f32 = 172.5 / 202.7;
@@ -2417,10 +2403,11 @@ const CC_TOP: f32 = 53.5;
 /// p617: how far the blur behind the Control Center reaches past it, fading out on the way (as asked).
 /// (p621: 96 before; much further and much softer, so nobody can tell where it ends)
 const BACK_REACH: f32 = 230.0;
-const CC_COLW: f32 = 77.5;
-const CC_COLG: f32 = 17.5;
-const CC_ROWH: f32 = 78.0;
-const CC_ROWG: f32 = 17.0;
+// (p622: Apple's own proportions: a round button is a true circle, and what lies between two is 0.19 of one: it was 0.22)
+const CC_COLW: f32 = 79.5;
+const CC_COLG: f32 = 44.5 / 3.0;
+const CC_ROWH: f32 = 79.5;
+const CC_ROWG: f32 = 15.0;
 const BLUE: Color = Color::rgba(0.0, 0.569, 1.0, 1.0);
 
 /// Where each thing goes: the first free spot, reading left to right and top to bottom (None: no room).
@@ -2454,7 +2441,354 @@ fn pack(sizes: &[(usize, usize)], cols: usize, rows: usize) -> Vec<Option<(usize
 
 fn fits_ctl(v: &[(Ctl, Sz)]) -> bool {
     let sizes: Vec<(usize, usize)> = v.iter().map(|&(c, s)| ctl_dims(c, s)).collect();
-    pack(&sizes, 4, CC_ROWS).iter().all(|s| s.is_some())
+    pack(&sizes, 4, cc_rows()).iter().all(|s| s.is_some())
+}
+
+/// A place in the grid: its column and its row (or how many of each a control covers).
+type Cell = (usize, usize);
+
+/// p622: where the person put each control (its top left place in the grid). Places left free stay free, as in Apple's.
+static CELLS: Mutex<Vec<(Ctl, Cell)>> = Mutex::new(Vec::new());
+
+/// p622: where everything goes: each to the place it is `want`ed in, the one at `first` before all others. What stood there, and what
+/// has no place yet, goes to the nearest free place (the big ones first: there are fewer places for them), all the rest stays
+/// where it is. None: there is no room for that one.
+fn settle(sizes: &[Cell], want: &[Option<Cell>], first: Option<usize>, cols: usize, rows: usize) -> Vec<Option<Cell>> {
+    let mut used = vec![false; cols * rows];
+    let mut out = vec![None; sizes.len()];
+    let free = |used: &[bool], (w, h): Cell, (c, r): Cell| {
+        w >= 1
+            && h >= 1
+            && c + w <= cols
+            && r + h <= rows
+            && (r..r + h).all(|y| (c..c + w).all(|x| !used[y * cols + x]))
+    };
+    let take = |used: &mut [bool], (w, h): Cell, (c, r): Cell| {
+        (r..r + h).for_each(|y| (c..c + w).for_each(|x| used[y * cols + x] = true));
+    };
+    // (never over the grid's edge)
+    let inside = |i: usize| {
+        let (w, h) = sizes[i];
+        want.get(i).copied().flatten().map(|(c, r)| (c.min(cols.saturating_sub(w)), r.min(rows.saturating_sub(h))))
+    };
+    let mut left: Vec<usize> = Vec::new();
+    for i in first.into_iter().chain((0..sizes.len()).filter(|i| Some(*i) != first)) {
+        match inside(i).filter(|at| free(&used, sizes[i], *at)) {
+            Some(at) => {
+                take(&mut used, sizes[i], at);
+                out[i] = Some(at);
+            }
+            None => left.push(i),
+        }
+    }
+    let area = |i: usize| if inside(i).is_some() { sizes[i].0 * sizes[i].1 } else { 0 };
+    left.sort_by_key(|&i| std::cmp::Reverse(area(i)));
+    for i in left {
+        let to = inside(i).unwrap_or((0, 0));
+        let far =
+            |(c, r): Cell| if inside(i).is_some() { c.abs_diff(to.0).pow(2) + r.abs_diff(to.1).pow(2) } else { 0 };
+        let spots = (0..rows).flat_map(|r| (0..cols).map(move |c| (c, r)));
+        let at = spots.filter(|at| free(&used, sizes[i], *at)).min_by_key(|at| (far(*at), at.1, at.0));
+        if let Some(at) = at {
+            take(&mut used, sizes[i], at);
+        }
+        out[i] = at;
+    }
+    out
+}
+
+/// p622: how many rows of the grid there are on this screen: eight, or as many as fit above its lower edge.
+fn cc_rows() -> usize {
+    let fit = (menu_room(CC_TOP) + CC_ROWG - 12.0) / (CC_ROWH + CC_ROWG);
+    (fit.floor().max(0.0) as usize).clamp(4, CC_ROWS)
+}
+
+/// p622: where the Control Center's controls stand.
+fn ctl_spots(ctls: &[(Ctl, Sz)]) -> Vec<Option<Cell>> {
+    let sizes: Vec<Cell> = ctls.iter().map(|&(c, s)| ctl_dims(c, s)).collect();
+    let want: Vec<Option<Cell>> = match CELLS.lock() {
+        Ok(g) => ctls.iter().map(|(c, _)| g.iter().find(|k| k.0 == *c).map(|k| k.1)).collect(),
+        Err(_) => vec![None; ctls.len()],
+    };
+    let v = settle(&sizes, &want, None, 4, cc_rows());
+    // (a screen too low for all of them: they stand as they did, the last ones past its edge)
+    if v.iter().all(|s| s.is_some()) {
+        v
+    } else {
+        settle(&sizes, &want, None, 4, CC_ROWS)
+    }
+}
+
+/// p622: of the sizes a control can have, the one its lower right corner says while it is dragged there (`x`, `y`: where that corner is
+/// asked to be, from the Control Center's left edge and the window's top; `home`: its place in the grid). The next one is taken
+/// halfway there, and the one it has holds on a little, so it does not flicker between two.
+fn size_at(c: Ctl, now: Sz, home: Cell, x: f32, y: f32) -> Sz {
+    let off = |s: Sz| {
+        let (w, h) = ctl_dims(c, s);
+        let r = cc_rect(0.0, home.0.min(4 - w), home.1.min(cc_rows().saturating_sub(h)), w, h);
+        (r.right() - x).hypot(r.bottom() - y) - if s == now { 10.0 } else { 0.0 }
+    };
+    ctl_sizes(c).iter().copied().min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(now)
+}
+
+/// p622: the place in the grid a control `w` x `h` big has when its top left corner is at (`x`, `y`) (as in `size_at`).
+fn cell_at(x: f32, y: f32, (w, h): Cell) -> Cell {
+    let n = |v: f32, step: f32, most: usize| (v / step).round().clamp(0.0, most as f32) as usize;
+    (n(x, CC_COLW + CC_COLG, 4 - w), n(y - CC_TOP, CC_ROWH + CC_ROWG, cc_rows().saturating_sub(h)))
+}
+
+/// p622: a control on its way to another place or another size: its shape glides there in about 0.4 seconds, quickly at first and
+/// with a soft stop, never past it, as in Apple's (from the speed it has, when it is sent somewhere else on the way).
+struct Glide {
+    c: Ctl,
+    /// Its left, top, width and height.
+    s: [crate::anim::Spring; 4],
+    sz: Sz,
+    /// The size it had before, and how far what is on it has changed to this one (1: all of it).
+    was: Sz,
+    k: crate::anim::Spring,
+    at: Instant,
+    /// Put here while the panel was open: it fades in.
+    born: Option<Instant>,
+}
+/// How long a control that was just put in takes to fade in.
+const BORN_S: f32 = 0.13;
+static GLIDES: Mutex<Vec<Glide>> = Mutex::new(Vec::new());
+const GLIDE_S: f32 = 0.38;
+
+/// How many pixels there are to a dip (for what glides: see `whole`).
+static PX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// p622: on whole pixels, its size as it is: a thing that only moves keeps one size, so its glass is not made anew on the way.
+fn whole(r: Rect) -> Rect {
+    let s = f32::from_bits(PX.load(Ordering::Relaxed)).max(0.5);
+    let w = |v: f32| (v * s).round() / s;
+    Rect::new(w(r.x), w(r.y), r.w, r.h)
+}
+
+/// Where the control is now on its way to `to`, what its content is changing from and how far (0 - 1), and how much of it shows.
+/// `new`: one that was not there before was just put in.
+fn glide(c: Ctl, sz: Sz, to: Rect, new: bool) -> (Rect, Option<(Sz, f32)>, f32) {
+    let now = crate::pacer::now();
+    let Ok(mut g) = GLIDES.lock() else { return (to, None, 1.0) };
+    let goal = [to.x, to.y, to.w, to.h];
+    let Some(e) = g.iter_mut().find(|e| e.c == c) else {
+        let s = goal.map(|v| crate::anim::Spring::new(v, GLIDE_S, 1.0));
+        let born = new.then_some(now);
+        g.push(Glide { c, s, sz, was: sz, k: crate::anim::Spring::unit(1.0, GLIDE_S, 1.0), at: now, born });
+        return (to, None, if new { 0.0 } else { 1.0 });
+    };
+    let shows = e.born.map_or(1.0, |t| (now.saturating_duration_since(t).as_secs_f32() / BORN_S).min(1.0));
+    if shows >= 1.0 {
+        e.born = None;
+    }
+    let resting = e.s.iter().all(|s| s.value == s.target) && e.k.value >= 1.0;
+    let dt = if resting { 0.0 } else { now.saturating_duration_since(e.at).as_secs_f32().min(0.05) };
+    e.at = now;
+    if e.sz != sz {
+        // (back to the size it came from, on the way: from where it is)
+        e.k.value = if e.was == sz && e.k.value < 1.0 { 1.0 - e.k.value } else { 0.0 };
+        e.k.velocity = 0.0;
+        (e.was, e.sz) = (e.sz, sz);
+        e.k.set_target(1.0);
+    }
+    for (s, v) in e.s.iter_mut().zip(goal) {
+        if s.target != v {
+            s.set_target(v);
+        }
+        s.step(dt);
+    }
+    e.k.step(dt);
+    if STILL.load(Ordering::Relaxed) {
+        e.s.iter_mut().for_each(|s| {
+            s.finish();
+        });
+        e.k.finish();
+    }
+    let r = Rect::new(e.s[0].value, e.s[1].value, e.s[2].value, e.s[3].value);
+    let r = if resting { r } else { whole(r) };
+    (r, (e.k.value < 1.0).then_some((e.was, e.k.value)), shows)
+}
+
+/// The control has gone: it keeps nothing of where it was.
+fn glide_drop(c: Ctl) {
+    if let Ok(mut g) = GLIDES.lock() {
+        g.retain(|e| e.c != c);
+    }
+}
+
+/// The control is held at `r` (under the pointer): from there it glides when it is let go.
+fn glide_from(c: Ctl, sz: Sz, r: Rect) {
+    glide(c, sz, r, false);
+    if let Ok(mut g) = GLIDES.lock() {
+        if let Some(e) = g.iter_mut().find(|e| e.c == c) {
+            e.s.iter_mut().zip([r.x, r.y, r.w, r.h]).for_each(|(s, v)| s.snap(v));
+        }
+    }
+}
+
+/// p622: a control lifted out of its place in edit mode, under the pointer.
+#[derive(Clone, Copy, Debug)]
+struct Lift {
+    c: Ctl,
+    sz: Sz,
+    /// Where in it the pointer holds it, and where the pointer is.
+    hold: (f32, f32),
+    at: (f32, f32),
+    /// The place it would go to: a faint shape there says so.
+    cell: Cell,
+    /// It comes out of the gallery (it has no place yet, and none until it is over free ones).
+    new: bool,
+    /// The pointer has been over free places.
+    placed: bool,
+}
+
+impl Lift {
+    /// Where it is drawn.
+    fn rect(&self) -> Rect {
+        let (w, h) = ctl_dims(self.c, self.sz);
+        let r = cc_rect(0.0, 0, 0, w, h);
+        whole(Rect::new(self.at.0 - self.hold.0, self.at.1 - self.hold.1, r.w, r.h))
+    }
+
+    /// The place it is over, in a Control Center that begins at `x0`; None: it is nowhere near it.
+    fn over(&self, x0: f32) -> Option<Cell> {
+        let r = self.rect();
+        let near = Rect::new(x0, CC_TOP, 4.0 * CC_COLW + 3.0 * CC_COLG, cc_rows() as f32 * (CC_ROWH + CC_ROWG));
+        near.expand(36.0).contains(r.cx(), r.cy()).then(|| cell_at(r.x - x0, r.y, ctl_dims(self.c, self.sz)))
+    }
+}
+static LIFT: Mutex<Option<Lift>> = Mutex::new(None);
+
+fn lifted() -> Option<Lift> {
+    LIFT.lock().ok().and_then(|g| *g)
+}
+
+/// p622: a control whose corner is dragged: which, its place in the grid when that began, and how far the pointer is from the corner.
+static SIZING: Mutex<Option<(Ctl, Cell, (f32, f32))>> = Mutex::new(None);
+
+/// p622: the gallery and the edit mode's marks (the badges, the free places) coming and going, as in Apple's: the gallery is there at
+/// once, in its place; a tenth of a second later the marks fade in and the Edit Controls button fades out. Done: the gallery goes
+/// quickly, the marks more slowly. (On or off, since when, and how much of each showed then.)
+static EDIT_SHOW: Mutex<Option<(bool, Instant, f32, f32)>> = Mutex::new(None);
+
+fn edit_mix((on, _, g0, b0): (bool, Instant, f32, f32), t: f32) -> (f32, f32) {
+    use crate::anim::{lerp, smoothstep};
+    if on {
+        (lerp(g0, 1.0, smoothstep(0.0, 0.07, t)), lerp(b0, 1.0, smoothstep(0.10, 0.38, t)))
+    } else {
+        (g0 * (1.0 - smoothstep(0.0, 0.13, t)), b0 * (1.0 - smoothstep(0.0, 0.28, t)))
+    }
+}
+
+/// How much of the gallery and of the marks shows now, with the edit mode `on` or off. `wait`: the gallery's glass is not drawn yet
+/// (a tenth of a second at most).
+fn edit_show(on: bool, wait: bool) -> (f32, f32) {
+    let now = crate::pacer::now();
+    let Ok(mut g) = EDIT_SHOW.lock() else { return (f32::from(u8::from(on)), f32::from(u8::from(on))) };
+    let e = g.get_or_insert((false, now.checked_sub(Duration::from_secs(1)).unwrap_or(now), 0.0, 0.0));
+    let t = now.saturating_duration_since(e.1).as_secs_f32();
+    if e.0 != on {
+        let (a, b) = edit_mix(*e, t);
+        *e = (on, now, a, b);
+    } else if on && wait && t < 0.1 && e.2 == 0.0 {
+        e.1 = now;
+    }
+    edit_mix(*e, now.saturating_duration_since(e.1).as_secs_f32())
+}
+
+/// p622: the small things of the edit mode, each easing to where it should be: the badges (away while a control is moved), the grip in
+/// a control's corner (only on the one under the pointer), and the free places.
+struct Marks {
+    at: Instant,
+    badge: f32,
+    grips: Vec<(Ctl, f32)>,
+    slots: [f32; 4 * CC_ROWS],
+    /// Something of it is still on its way.
+    moving: bool,
+}
+static MARKS: Mutex<Option<Marks>> = Mutex::new(None);
+
+/// One frame of them: `held`: a control is being moved; `on`: the one with the grip; `free`: the free places that show.
+fn marks(held: bool, on: Option<Ctl>, free: &[bool; 4 * CC_ROWS]) -> (f32, Option<(Ctl, f32)>, [f32; 4 * CC_ROWS]) {
+    let now = crate::pacer::now();
+    let target = |b: bool| f32::from(u8::from(b));
+    let Ok(mut g) = MARKS.lock() else { return (1.0, None, free.map(target)) };
+    let m = g.get_or_insert_with(|| Marks {
+        at: now,
+        badge: 1.0,
+        grips: Vec::new(),
+        slots: free.map(target),
+        moving: false,
+    });
+    let dt = if m.moving { now.saturating_duration_since(m.at).as_secs_f32().min(0.05) } else { 0.008 };
+    m.at = now;
+    let mut moving = false;
+    let mut ease = |v: &mut f32, to: f32, tau: f32| {
+        *v += (to - *v) * (1.0 - (-dt / tau).exp());
+        if (to - *v).abs() < 0.01 {
+            *v = to;
+        }
+        moving |= *v != to;
+    };
+    ease(&mut m.badge, target(!held), 0.05);
+    if let Some(c) = on.filter(|c| !m.grips.iter().any(|k| k.0 == *c)) {
+        m.grips.push((c, 0.0));
+    }
+    m.grips.iter_mut().for_each(|k| ease(&mut k.1, target(Some(k.0) == on), 0.045));
+    m.grips.retain(|k| k.1 > 0.0 || Some(k.0) == on);
+    m.slots.iter_mut().zip(free).for_each(|(v, f)| ease(v, target(*f), 0.09));
+    m.moving = moving;
+    (m.badge, m.grips.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)), m.slots)
+}
+
+/// p622: something of the edit mode is moving, so the next frame is drawn too.
+fn edit_moving() -> bool {
+    let glides = GLIDES.lock().map(|g| {
+        g.iter().any(|e| e.born.is_some() || e.k.value != e.k.target || e.s.iter().any(|s| s.value != s.target))
+    });
+    let show = EDIT_SHOW.lock().map(|g| g.is_some_and(|e| e.1.elapsed().as_secs_f32() < if e.0 { 0.42 } else { 0.32 }));
+    let small = MARKS.lock().map(|g| g.as_ref().is_some_and(|m| m.moving));
+    lifted().is_some() || glides.unwrap_or(false) || show.unwrap_or(false) || small.unwrap_or(false)
+}
+
+/// p622: the panel is gone: nothing of all that is kept.
+fn edit_end() {
+    if let Ok(mut g) = GLIDES.lock() {
+        g.clear();
+    }
+    if let (Ok(mut a), Ok(mut b)) = (EDIT_SHOW.lock(), MARKS.lock()) {
+        (*a, *b) = (None, None);
+    }
+    if let (Ok(mut a), Ok(mut b)) = (LIFT.lock(), SIZING.lock()) {
+        (*a, *b) = (None, None);
+    }
+    if let Ok(mut g) = SEATS.lock() {
+        g.clear();
+    }
+}
+
+/// p622: which piece of glass each control has, for as long as the panel is open: one taken out leaves its piece free for the next
+/// one, and nobody else's glass has to be made again (it was, for every control after it).
+static SEATS: Mutex<Vec<Option<Ctl>>> = Mutex::new(Vec::new());
+
+fn seat(c: Ctl, all: &[(Ctl, Sz)]) -> usize {
+    let Ok(mut g) = SEATS.lock() else { return all.iter().position(|k| k.0 == c).unwrap_or(all.len()) };
+    if let Some(i) = g.iter().position(|k| *k == Some(c)) {
+        return i;
+    }
+    let held = lifted().map(|l| l.c);
+    let gone = |k: &Option<Ctl>| k.map_or(true, |k| Some(k) != held && !all.iter().any(|a| a.0 == k));
+    match g.iter().position(gone) {
+        Some(i) => {
+            g[i] = Some(c);
+            i
+        }
+        None => {
+            g.push(Some(c));
+            g.len() - 1
+        }
+    }
 }
 
 fn fits_wid(v: &[(Wid, Sz)]) -> bool {
@@ -2495,8 +2829,14 @@ fn layout_file() -> std::path::PathBuf {
 
 fn write_layout(ctls: &[(Ctl, Sz)], wids: &[(Wid, Sz)]) {
     let mut s = String::from("v layout 2\n");
-    for (c, z) in ctls {
-        s.push_str(&format!("c {c:?} {z:?}\n"));
+    // (p622: with the place each one has, in reading order: an older version of the app reads the rest and places them itself)
+    let mut all: Vec<(Option<Cell>, &(Ctl, Sz))> = ctl_spots(ctls).into_iter().zip(ctls).collect();
+    all.sort_by_key(|(at, _)| at.map_or((99, 99), |(c, r)| (r, c)));
+    for (at, (c, z)) in all {
+        match at {
+            Some((col, row)) => s.push_str(&format!("c {c:?} {z:?} {col} {row}\n")),
+            None => s.push_str(&format!("c {c:?} {z:?}\n")),
+        }
     }
     for (w, z) in wids {
         s.push_str(&format!("w {w:?} {z:?}\n"));
@@ -2509,7 +2849,24 @@ fn read_layout() -> (Vec<(Ctl, Sz)>, Vec<(Wid, Sz)>) {
     let Ok(text) = std::fs::read_to_string(layout_file()) else {
         return (default_ctls(), default_wids());
     };
+    let (cv, wv, cells) = parse_layout(&text);
+    if let Ok(mut g) = CELLS.lock() {
+        *g = cells;
+    }
+    if !ctl_spots(&cv).iter().all(|s| s.is_some()) || !fits_wid(&wv) {
+        if let Ok(mut g) = CELLS.lock() {
+            g.clear();
+        }
+        return (default_ctls(), default_wids());
+    }
+    (cv, wv)
+}
+
+/// What such a file says: the controls, the widgets, and where the controls stand (p622).
+#[allow(clippy::type_complexity)]
+fn parse_layout(text: &str) -> (Vec<(Ctl, Sz)>, Vec<(Wid, Sz)>, Vec<(Ctl, Cell)>) {
     let (mut cv, mut wv): (Vec<(Ctl, Sz)>, Vec<(Wid, Sz)>) = (Vec::new(), Vec::new());
+    let mut cells: Vec<(Ctl, Cell)> = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(kind), Some(name), Some(size)) = (parts.next(), parts.next(), parts.next()) else { continue };
@@ -2523,6 +2880,10 @@ fn read_layout() -> (Vec<(Ctl, Sz)>, Vec<(Wid, Sz)>) {
             if let Some(c) = ALL_CTL.iter().copied().find(|c| format!("{c:?}") == name) {
                 if ctl_sizes(c).contains(&sz) && !cv.iter().any(|(k, _)| *k == c) {
                     cv.push((c, sz));
+                    let mut n = || parts.next().and_then(|v| v.parse::<usize>().ok());
+                    if let (Some(col), Some(row)) = (n(), n()) {
+                        cells.push((c, (col.min(3), row.min(CC_ROWS - 1))));
+                    }
                 }
             }
         } else if kind == "w" {
@@ -2547,10 +2908,7 @@ fn read_layout() -> (Vec<(Ctl, Sz)>, Vec<(Wid, Sz)>) {
             write_layout(&cv, &wv);
         }
     }
-    if !fits_ctl(&cv) || !fits_wid(&wv) {
-        return (default_ctls(), default_wids());
-    }
-    (cv, wv)
+    (cv, wv, cells)
 }
 
 /// The timer: when it ends and how long it was set for.
@@ -2910,6 +3268,8 @@ enum Hit {
     Tile(usize),
     /// The badge that removes a control while editing.
     Remove(usize),
+    /// p622: the grip in its corner that changes its size.
+    Grip(usize),
     EditControls,
     DoneC,
     AddCtl,
@@ -2951,6 +3311,8 @@ struct Lay {
     menus: Vec<(Rect, f32)>,
     /// The "Add" button while editing (the gallery opens under it).
     add: Rect,
+    /// p622: the panel without what the edit mode adds to it: this is where everything behind it is blurred.
+    back: Rect,
 }
 
 /// Which keys an open panel holds.
@@ -3746,6 +4108,9 @@ impl MenuBar {
         // p608: the Control Center makes way as the panel grows over it, and on the way back each control is there again as
         // soon as the panel has left it (it all came back at the very end, in one go)
         let under_a = if growing.is_some() { 1.0 - ease_in(0.40, 0.96, grow_e) } else { 0.0 };
+        // p622: the Control Center (its edit mode too) is one with what it does: it only fades, in its place, as Apple's does
+        let plain = matches!(self.pan, Some(Panel::Control | Panel::AddCtl));
+        PX.store(sc.to_bits(), Ordering::Relaxed);
         // (only a Control Center button's menu morphs: everything else opens the way it always did)
         let morphing = grown.is_none()
             // (p612: with "Animation effects" off nothing grows: it only fades)
@@ -3756,6 +4121,8 @@ impl MenuBar {
         let fa = if morphing {
             let u = ((e - 0.10) / 0.55).clamp(0.0, 1.0);
             u * u * (3.0 - 2.0 * u)
+        } else if plain {
+            e
         } else {
             (e * 1.5).min(1.0)
         };
@@ -3770,6 +4137,20 @@ impl MenuBar {
         // p561: panels open and close in one piece: while it waits its glass is drawn unseen, and its opening waits too
         let gate = hold < 0.5 && self.pan.is_some();
         OPEN_GATE.with(|g| g.set(gate));
+        // p622: how much of the gallery, and of the edit mode's marks, shows
+        let editing = match self.pan {
+            Some(Panel::AddCtl | Panel::ClockEdit) => true,
+            Some(Panel::Control) => self.cedit,
+            _ => false,
+        };
+        let (gal_a, mark_a) = match self.pan {
+            Some(Panel::Control | Panel::AddCtl | Panel::Clock | Panel::ClockEdit) => {
+                edit_show(editing, self.host.glass_waiting())
+            }
+            _ => (0.0, 0.0),
+        };
+        // (the older look has its own gallery, over the panel, and its Control Center stays in edit mode without it)
+        let with_gal = cc26() || self.pan != Some(Panel::Control) || !self.cedit;
         let blur_a = self.blur_a;
         let cards = self.lay.rims.clone();
         CARD_A.store(self.cfg.glass_blur.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -3859,12 +4240,15 @@ impl MenuBar {
         {
             let lp = self.lay.panel;
             let (zx, zy) = if lp.w > 1.0 { (lp.cx(), lp.cy()) } else { (self.win_w - 199.0, 300.0) };
-            // p600: the Control Center opens as it did before 599 (from a little larger, settling as it fades in)
-            Some((1.0 + 0.06 * (1.0 - e), zx, zy))
+            // p600: opens as it did before 599 (from a little larger, settling as it fades in); p622: but for the Control
+            // Center itself, which Apple only fades
+            Some((if plain { 1.0 } else { 1.0 + 0.06 * (1.0 - e) }, zx, zy))
         } else {
             None
         };
-        FOCUS_T.store(e.to_bits(), Ordering::Relaxed);
+        // (p622: its round symbols and its words come with it, not one after the other)
+        let parts_in = if plain { 1.0 } else { e };
+        FOCUS_T.store(parts_in.to_bits(), Ordering::Relaxed);
         let seek_now = match self.drag {
             Some((Hit::Seek, _)) => Some(self.drag_value),
             _ => None,
@@ -3878,8 +4262,12 @@ impl MenuBar {
         let (cedit, wedit, ram_sum) = (self.cedit, self.wedit, self.ram_sum);
         // what a dropdown holds, read before the painter takes the resources
         let list = pan.filter(|k| k.is_dropdown()).map(|k| self.items(k));
-        let gal: Vec<Ctl> = if pan == Some(Panel::AddCtl) { self.missing_ctls() } else { Vec::new() };
-        let wgal: Vec<Wid> = if pan == Some(Panel::ClockEdit) { self.missing_wids() } else { Vec::new() };
+        // (p622: a gallery that is closing is still drawn while it fades)
+        let gal_left = with_gal && gal_a > 0.002;
+        let has_gal = pan == Some(Panel::AddCtl) || pan == Some(Panel::Control) && gal_left && cc26();
+        let gal: Vec<Ctl> = if has_gal { self.missing_ctls() } else { Vec::new() };
+        let has_wgal = pan == Some(Panel::ClockEdit) || pan == Some(Panel::Clock) && gal_left;
+        let wgal: Vec<Wid> = if has_wgal { self.missing_wids() } else { Vec::new() };
         let (dc, _) = match self.host.begin_draw() {
             Ok(v) => v,
             Err(err) => {
@@ -4090,7 +4478,9 @@ impl MenuBar {
             // -- the open panel
             if let Some(pn) = pan {
                 // p568: the Control Center's rims as they were before 564 (everything else keeps its thin rims)
-                crate::gfx::set_full_rims(matches!(pn, Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_)));
+                let family = matches!(pn, Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_));
+                crate::gfx::set_full_rims(family);
+                crate::gfx::set_cc_lit(family);
                 let capr = lay.items.iter().find(|(_, b)| *b == pn.bar()).map(|(r, _)| *r).unwrap_or_default();
                 // (small words on the tiles get a soft shade behind them; a menu has its own dark)
                 let menu = pn.is_dropdown() && !matches!(pn, Panel::AddCtl | Panel::ClockEdit);
@@ -4105,8 +4495,8 @@ impl MenuBar {
                     p.alpha = under_a * fa;
                     FOCUS_T.store(1.0f32.to_bits(), Ordering::Relaxed);
                     let mut u = Lay::default();
-                    draw_control(&mut p, win_w, None, volume, brightness, &ctls, false, battery, &mut u);
-                    FOCUS_T.store(e.to_bits(), Ordering::Relaxed);
+                    draw_control(&mut p, win_w, None, volume, brightness, &ctls, false, 0.0, battery, &mut u);
+                    FOCUS_T.store(parts_in.to_bits(), Ordering::Relaxed);
                     under_cc = Some(u);
                 }
                 // it grows from the top and settles
@@ -4123,25 +4513,16 @@ impl MenuBar {
                     draw_player(&mut p, win_w, hot, &mut lay, seek_now);
                 } else if let Some(items) = &list {
                     if matches!(pn, Panel::AddCtl | Panel::ClockEdit) {
-                        // the panel stays behind, and the gallery opens under its Add button
-                        let (ox, oy) =
-                            if pn == Panel::ClockEdit { (win_w - 199.0, CC_TOP) } else { (win_w - 199.0, 54.0) };
-                        p.set_local(s, ox, oy, 0.0, off);
+                        // the panel stays as it is, and the gallery opens beside it (p622: both only fade as they close)
+                        p.set_local(1.0, 0.0, 0.0, 0.0, dy);
                         p.alpha = fa;
                         draw_blurs(&mut p, &self.blurs, &cards, blur_a);
                         if pn == Panel::ClockEdit {
                             draw_clock_panel(&mut p, win_w, None, &wids, true, battery, ram_sum, &mut lay);
                         } else {
+                            let hot = if cc26() { hot } else { None };
                             draw_control(
-                                &mut p,
-                                win_w,
-                                if cc26() { hot } else { None },
-                                volume,
-                                brightness,
-                                &ctls,
-                                true,
-                                battery,
-                                &mut lay,
+                                &mut p, win_w, hot, volume, brightness, &ctls, true, mark_a, battery, &mut lay,
                             );
                         }
                         let behind = lay.panel;
@@ -4150,34 +4531,21 @@ impl MenuBar {
                             lay.hits.clear();
                             lay.tracks.clear();
                         }
-                        if pn == Panel::AddCtl {
-                            // the gallery: a glass window beside the Control Center (it fades in)
-                            p.set_local(1.0, 0.0, 0.0, 0.0, dy);
-                            p.alpha = fa;
-                            let gr = if cc26() {
-                                // (macOS 26: the gallery slides in from the left as it fades in)
-                                p.set_local(1.0, 0.0, 0.0, -36.0 * (1.0 - fa), dy);
-                                if let Ok(mut g) = CC_AREA.lock() {
-                                    *g = Some(behind);
-                                }
-                                draw_gallery26(&mut p, win_w, hot, &gal, battery, &mut lay)
-                            } else {
-                                draw_gallery(&mut p, win_w, hot, &gal, battery, &mut lay)
-                            };
-                            lay.panel = behind.union(&gr);
-                            // (a control dragged out of the gallery, under the pointer)
-                            if let Some((c, gx, gy)) = GAL_GHOST.lock().ok().and_then(|g| *g) {
-                                p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
-                                p.alpha = 1.0;
-                                draw_gal_ghost(&mut p, &mut lay, c, gx, gy, battery);
-                            }
-                        } else {
-                            // (the widget gallery: the same glass window as the Control Center's, beside the widgets)
-                            p.set_local(1.0, 0.0, 0.0, 0.0, dy);
-                            p.alpha = fa;
-                            let gr = draw_wid_gallery(&mut p, win_w, hot, &wgal, &mut lay);
-                            lay.panel = behind.union(&gr);
+                        let n = lay.hits.len();
+                        // (p622: it is there at once, in its place, as soon as its glass is; until then that is drawn unseen)
+                        p.alpha = fa * gal_a;
+                        let gr = match (pn, cc26()) {
+                            (Panel::ClockEdit, _) => draw_wid_gallery(&mut p, win_w, hot, &wgal, &mut lay),
+                            (_, true) => draw_gallery26(&mut p, win_w, hot, &gal, battery, &mut lay),
+                            _ => draw_gallery(&mut p, win_w, hot, &gal, battery, &mut lay),
+                        };
+                        gal_glass(&mut lay, pn == Panel::AddCtl && cc26(), gal_a.max(0.02));
+                        // (nothing of the gallery is clicked while a control is held over it)
+                        if lifted().is_some() {
+                            lay.hits.truncate(n);
                         }
+                        lay.panel = behind.union(&gr);
+                        p.alpha = fa;
                     } else if let Panel::Ctl(c) = pn {
                         // (p607: a control's menu lies exactly where the Control Center does, as big as it; p608: laid
                         // out as a page that fills it)
@@ -4214,11 +4582,24 @@ impl MenuBar {
                     p.alpha = fa;
                     draw_blurs(&mut p, &self.blurs, &cards, blur_a);
                     match pn {
-                        Panel::Control => {
-                            draw_control(&mut p, win_w, hot, volume, brightness, &ctls, cedit, battery, &mut lay)
-                        }
+                        Panel::Control => draw_control(
+                            &mut p, win_w, hot, volume, brightness, &ctls, cedit, mark_a, battery, &mut lay,
+                        ),
                         Panel::Focus => draw_focus(&mut p, win_w, hot, &mut lay),
                         _ => draw_clock_panel(&mut p, win_w, hot, &wids, wedit, battery, ram_sum, &mut lay),
+                    }
+                    // p622: the gallery on its way out
+                    if has_gal || has_wgal {
+                        let n = lay.hits.len();
+                        p.alpha = fa * gal_a;
+                        if has_gal {
+                            draw_gallery26(&mut p, win_w, None, &gal, battery, &mut lay);
+                        } else {
+                            draw_wid_gallery(&mut p, win_w, None, &wgal, &mut lay);
+                        }
+                        gal_glass(&mut lay, has_gal, gal_a);
+                        lay.hits.truncate(n);
+                        p.alpha = fa;
                     }
                 }
                 draw_rims(&mut p, &lay, &self.rims, rim_a);
@@ -4230,6 +4611,7 @@ impl MenuBar {
                     }
                 }
                 crate::gfx::set_full_rims(false);
+                crate::gfx::set_cc_lit(false);
                 p.shade = 0.0;
             }
             // the pop-ups under the bar: over everything, and still while the bar slides away
@@ -4240,7 +4622,8 @@ impl MenuBar {
         }
         // p552: a very light blur in the gaps between the Control Center's buttons and between the clock's widgets: one
         // piece the size of the panel, under the buttons' own glass (drawn first, and lying under them)
-        let gap_first = matches!(self.pan, Some(Panel::Control | Panel::Clock))
+        // (p622: and it stays while the gallery is open: it went, and all the glass was made anew)
+        let gap_first = matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::AddCtl | Panel::ClockEdit))
             && !lay.glass.is_empty()
             && lay.panel.w > 40.0
             && lay.panel.h > 40.0;
@@ -4249,7 +4632,16 @@ impl MenuBar {
         crate::glasscap::set_back_reach(BACK_REACH * sc);
         let back_piece = |r: Rect| (r.expand(BACK_REACH), MENU_R + BACK_REACH);
         if gap_first {
-            let (pr, rad) = back_piece(lay.panel);
+            thread_local! {
+                static BACK: std::cell::Cell<Rect> = const { std::cell::Cell::new(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) };
+            }
+            // (p622: as large as it is while nothing is being changed: it is the largest piece, and dear to make)
+            let now = if lay.back.w > 0.0 { lay.back } else { lay.panel };
+            let kept = BACK.with(|b| b.get());
+            let same = kept.w > 0.0 && (kept.x, kept.w) == (now.x, now.w);
+            let at = if same && (editing || edit_moving()) { kept } else { now };
+            BACK.with(|b| b.set(at));
+            let (pr, rad) = back_piece(at);
             lay.glass.insert(0, (pr, rad, 1.0));
         }
         // p607: a control's menu: the Control Center's pieces keep their places in the list while they fade, and the menu's
@@ -4274,7 +4666,7 @@ impl MenuBar {
         }
         self.res.end_frame();
         // the blur pieces keep their final shape and only fade: moving the shape of many of them is the costly part
-        let eg = if growing.is_some() { fa } else { (self.pan_t * 1.6).min(1.0) };
+        let eg = if growing.is_some() || plain { fa } else { (self.pan_t * 1.6).min(1.0) };
         let has_blur = !self.blurs.is_empty();
         let shapes: Vec<(Rect, f32, f32)> = lay
             .glass
@@ -4759,6 +5151,10 @@ impl MenuBar {
                     _ => 0.30,
                 };
                 self.pan_s.set_params(s, 1.0);
+            } else if self.pan_next.is_none() && matches!(self.pan, Some(Panel::Control | Panel::AddCtl)) {
+                // p622: the Control Center fades in, in its place, and out: Apple's own pace, as measured frame by frame (6, 37,
+                // 69, 84, 95 % a thirtieth of a second apart)
+                self.pan_s.set_params(if self.pan_to > self.pan_t { 0.19 } else { 0.22 }, 1.0);
             } else if cc_in {
                 // (p612: it glides open and stops at its size: it ran a touch past and came back)
                 self.pan_s.set_params(crate::motion::SMOOTH.0, crate::motion::SMOOTH.1);
@@ -4827,6 +5223,7 @@ impl MenuBar {
         }
         if self.pan_t <= 0.0 && self.pan_to <= 0.0 && self.pan_next.is_none() {
             self.pan = None;
+            edit_end();
             if let Ok(mut g) = LIST.lock() {
                 *g = None;
             }
@@ -5574,14 +5971,8 @@ impl MenuBar {
         match h {
             Hit::SizePick(n) => {
                 let sz = [Sz::S, Sz::M, Sz::L][n.min(2)];
-                if let Some(i) = size_menu.filter(|&i| i < self.ctls.len()) {
-                    let mut v = self.ctls.clone();
-                    v[i].1 = sz;
-                    if fits_ctl(&v) {
-                        self.ctls = v;
-                        self.save_layout();
-                        self.relayout();
-                    }
+                if let Some(i) = size_menu {
+                    self.size_ctl(i, sz);
                 }
             }
             Hit::GalKind(k) => {
@@ -5636,9 +6027,13 @@ impl MenuBar {
             Hit::Remove(i) => {
                 GAL_FULL.store(false, Ordering::Relaxed);
                 if i < self.ctls.len() {
-                    self.ctls.remove(i);
-                    self.save_layout();
-                    self.relayout();
+                    // (p622: the others stay where they are, and its place is free)
+                    let at = ctl_spots(&self.ctls);
+                    let (c, _) = self.ctls.remove(i);
+                    let stay = at.into_iter().enumerate().filter(|(k, _)| *k != i).map(|(_, s)| s).collect();
+                    let v = self.ctls.clone();
+                    self.place_ctls(v, stay, None);
+                    glide_drop(c);
                 }
             }
             Hit::EditControls => {
@@ -5666,9 +6061,10 @@ impl MenuBar {
             // p566: Reset Control Center (the second click does it): the standard controls in their standard sizes
             Hit::ResetC => {
                 if RESET_ARMED.swap(false, Ordering::Relaxed) {
-                    self.ctls = default_ctls();
-                    self.save_layout();
-                    self.relayout();
+                    if let Ok(mut g) = CELLS.lock() {
+                        g.clear();
+                    }
+                    self.place_ctls(default_ctls(), Vec::new(), None);
                 } else {
                     RESET_ARMED.store(true, Ordering::Relaxed);
                 }
@@ -5698,7 +6094,7 @@ impl MenuBar {
                 self.open_panel(None);
                 crate::sys::shell_open("ms-settings:notifications");
             }
-            Hit::Display | Hit::Sound | Hit::Row(_) => {}
+            Hit::Display | Hit::Sound | Hit::Row(_) | Hit::Grip(_) => {}
         }
     }
 
@@ -5911,34 +6307,10 @@ impl MenuBar {
                 if self.pointer_near() {
                     self.away = None;
                 }
-                // (macOS 26: a control pulled out of the gallery follows the pointer)
-                if cc26() && self.open == Some(Panel::AddCtl) {
-                    let dragging = GAL_GHOST.lock().map(|g| g.is_some()).unwrap_or(false);
-                    if dragging {
-                        if let Ok(mut g) = GAL_GHOST.lock() {
-                            if let Some(gh) = g.as_mut() {
-                                gh.1 = x;
-                                gh.2 = y;
-                            }
-                        }
-                        self.redraw(gfx);
-                        return Some(LRESULT(0));
-                    }
-                    if let (Some(Hit::Row(k)), Some((px, py, _))) =
-                        (self.pressed, PRESS_AT.lock().ok().and_then(|g| *g))
-                    {
-                        let missing = self.missing_ctls();
-                        if k >= 2 && k - 2 < missing.len() && (x - px).abs() + (y - py).abs() > 6.0 {
-                            if let Ok(mut g) = GAL_GHOST.lock() {
-                                *g = Some((missing[k - 2], x, y));
-                            }
-                            unsafe {
-                                let _ = SetCapture(self.hwnd);
-                            }
-                            self.redraw(gfx);
-                            return Some(LRESULT(0));
-                        }
-                    }
+                // (p622: the edit mode: a control under the pointer, or its corner)
+                if self.edit_drag(x, y) {
+                    self.edit_cursor();
+                    return Some(LRESULT(0));
                 }
                 if let Some((h, track)) = self.drag {
                     let v = self.slider_value(track, x, y);
@@ -5979,6 +6351,7 @@ impl MenuBar {
                         self.armed = None;
                         redraw = true;
                     }
+                    self.edit_cursor();
                     if redraw {
                         self.redraw(gfx);
                     } else if crate::glasscap::light_follow() && self.in_panel(x, y) {
@@ -6045,6 +6418,14 @@ impl MenuBar {
                     if let Some(h) = self.hit_at(x, y) {
                         self.pressed = Some(h);
                         self.slide = matches!(h, Hit::Row(_)) && self.open.is_some_and(Panel::is_list);
+                        if let Hit::Grip(i) = h {
+                            let at = ctl_spots(&self.ctls).get(i).copied().flatten();
+                            if let (Some(&(c, sz)), Some(cell), Ok(mut g)) = (self.ctls.get(i), at, SIZING.lock()) {
+                                let (w, h) = ctl_dims(c, sz);
+                                let r = cc_rect(self.win_w - 380.0, cell.0, cell.1, w, h);
+                                *g = Some((c, cell, (r.right() - x, r.bottom() - y)));
+                            }
+                        }
                         if self.open == Some(Panel::Control) {
                             self.redraw(gfx);
                         }
@@ -6093,22 +6474,11 @@ impl MenuBar {
             WM_LBUTTONUP => {
                 let (x, y) = self.point(lp);
                 PRESS_DOWN.store(false, Ordering::Relaxed);
-                // (macOS 26: a control dropped on the Control Center is added there, before the control it is dropped on)
-                let ghost = GAL_GHOST.lock().ok().and_then(|mut g| g.take());
-                if let Some((c, _, _)) = ghost {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                // (p622: a control that was held goes into its place)
+                if self.edit_drop() {
                     self.pressed = None;
-                    let area = CC_AREA.lock().ok().and_then(|g| *g);
-                    if area.is_some_and(|a| a.expand(20.0).contains(x, y)) && !self.ctls.iter().any(|(k, _)| *k == c) {
-                        let at = match self.hit_at(x, y) {
-                            Some(Hit::Tile(b)) => b.min(self.ctls.len()),
-                            _ => self.ctls.len(),
-                        };
-                        self.add_ctl(at, c);
-                    }
-                    self.relayout();
+                    self.hot = self.hit_at(x, y);
+                    self.edit_cursor();
                     self.redraw(gfx);
                     return Some(LRESULT(0));
                 }
@@ -6157,10 +6527,6 @@ impl MenuBar {
                             Hit::Row(k) => self.activate_row(k),
                             _ => self.activate(h),
                         }
-                        self.redraw(gfx);
-                    } else if let (Hit::Tile(a), Some(Hit::Tile(b))) = (h, up) {
-                        // while editing, a control dropped on another takes its place
-                        self.move_ctl(a, b);
                         self.redraw(gfx);
                     } else if let (Hit::WTile(a), Some(Hit::WTile(b))) = (h, up) {
                         self.move_wid(a, b);
@@ -6708,6 +7074,8 @@ impl MenuBar {
             WGAL_KIND.store(0, Ordering::Relaxed);
             GAL_FULL.store(false, Ordering::Relaxed);
         }
+        // (p622: the panel stays where it is, with its glass: only the gallery comes or goes)
+        GROWN_SWAP.with(|g| g.set(self.pan.is_some()));
         self.open = Some(pn);
         self.pan = Some(pn);
         self.hot = None;
@@ -6730,21 +7098,154 @@ impl MenuBar {
         ALL_WID.iter().copied().filter(|w| !self.wids.iter().any(|(k, _)| k == w)).collect()
     }
 
+    /// p622: these controls, each where it is `want`ed (the one at `first` before all others). False, and nothing changes, when there
+    /// is no room for them.
+    fn place_ctls(&mut self, v: Vec<(Ctl, Sz)>, want: Vec<Option<Cell>>, first: Option<usize>) -> bool {
+        let sizes: Vec<Cell> = v.iter().map(|&(c, s)| ctl_dims(c, s)).collect();
+        let at = settle(&sizes, &want, first, 4, cc_rows());
+        if at.iter().any(|a| a.is_none()) {
+            return false;
+        }
+        if let Ok(mut g) = CELLS.lock() {
+            *g = v.iter().zip(&at).filter_map(|(k, a)| a.map(|a| (k.0, a))).collect();
+        }
+        self.ctls = v;
+        self.save_layout();
+        self.relayout();
+        true
+    }
+
+    /// p622: another size for a control: its top left corner stays where it is, the ones in its way make room.
+    fn size_ctl(&mut self, i: usize, sz: Sz) -> bool {
+        if self.ctls.get(i).map_or(true, |&(c, was)| was == sz || !ctl_sizes(c).contains(&sz)) {
+            return false;
+        }
+        let at = ctl_spots(&self.ctls);
+        let mut v = self.ctls.clone();
+        v[i].1 = sz;
+        self.place_ctls(v, at, Some(i))
+    }
+
     /// Click on a control in edit mode: the next size that fits.
     fn cycle_ctl(&mut self, i: usize) {
         let Some(&(c, sz)) = self.ctls.get(i) else { return };
         let opts = ctl_sizes(c);
         let at = opts.iter().position(|&s| s == sz).unwrap_or(0);
-        for step in 1..=opts.len() {
-            let mut v = self.ctls.clone();
-            v[i].1 = opts[(at + step) % opts.len()];
-            if fits_ctl(&v) {
-                self.ctls = v;
-                self.save_layout();
-                self.relayout();
-                return;
+        (1..opts.len()).any(|step| self.size_ctl(i, opts[(at + step) % opts.len()]));
+    }
+
+    /// p622: the edit mode's pointer: a control held up follows it, a corner that is dragged changes its control's size, and one that
+    /// is pressed and pulled comes out of its place (or out of the gallery). True: that is all this movement does.
+    fn edit_drag(&mut self, x: f32, y: f32) -> bool {
+        if !matches!(self.open, Some(Panel::Control | Panel::AddCtl)) || !self.cedit {
+            return false;
+        }
+        let x0 = self.win_w - 380.0;
+        if let Some(mut l) = lifted() {
+            l.at = (x, y);
+            // (its place shows where there is room for it; over the others it stays where it was)
+            if let Some(cell) = l.over(x0).filter(|c| self.free_at(*c, l)) {
+                (l.cell, l.placed) = (cell, true);
+            }
+            if let Ok(mut g) = LIFT.lock() {
+                *g = Some(l);
+            }
+            self.start_anim();
+            return true;
+        }
+        let sizing = SIZING.lock().ok().and_then(|g| *g);
+        if let Some((c, home, off)) = sizing {
+            if let Some(i) = self.ctls.iter().position(|k| k.0 == c) {
+                let sz = size_at(c, self.ctls[i].1, home, x + off.0 - x0, y + off.1);
+                if sz != self.ctls[i].1 && self.size_ctl(i, sz) {
+                    crate::haptic::tick();
+                }
+            }
+            self.start_anim();
+            return true;
+        }
+        let Some((px, py, _)) = PRESS_AT.lock().ok().and_then(|g| *g) else { return false };
+        if (x - px).hypot(y - py) < 5.0 {
+            return false;
+        }
+        let l = match self.pressed {
+            Some(Hit::Tile(i)) if i < self.ctls.len() => {
+                let (c, sz) = self.ctls[i];
+                let Some(cell) = ctl_spots(&self.ctls)[i] else { return false };
+                let (w, h) = ctl_dims(c, sz);
+                let r = cc_rect(x0, cell.0, cell.1, w, h);
+                Lift { c, sz, hold: (px - r.x, py - r.y), at: (x, y), cell, new: false, placed: true }
+            }
+            Some(Hit::Row(k)) if self.open == Some(Panel::AddCtl) && cc26() => {
+                let missing = self.missing_ctls();
+                let Some(&c) = k.checked_sub(2).and_then(|k| missing.get(k)) else { return false };
+                let sz = gal_size(c);
+                let (w, h) = ctl_dims(c, sz);
+                let r = cc_rect(0.0, 0, 0, w, h);
+                Lift { c, sz, hold: (r.w * 0.5, r.h * 0.5), at: (x, y), cell: (0, 0), new: true, placed: false }
+            }
+            _ => return false,
+        };
+        self.hot = None;
+        if let Ok(mut g) = LIFT.lock() {
+            *g = Some(l);
+        }
+        crate::haptic::tick();
+        self.start_anim();
+        true
+    }
+
+    /// Whether the places a held control would take there are all free (its own are).
+    fn free_at(&self, (col, row): Cell, l: Lift) -> bool {
+        let (w, h) = ctl_dims(l.c, l.sz);
+        let all = self.ctls.iter().zip(ctl_spots(&self.ctls)).filter(|(k, _)| k.0 != l.c);
+        !all.filter_map(|(k, s)| s.map(|s| (ctl_dims(k.0, k.1), s)))
+            .any(|((kw, kh), (kc, kr))| kc < col + w && col < kc + kw && kr < row + h && row < kr + kh)
+    }
+
+    /// p622: the button is let go: the control that was held goes into the places under it (what stands there makes room), or back to
+    /// where it was. True when there was one, or a corner was being dragged.
+    fn edit_drop(&mut self) -> bool {
+        let sized = SIZING.lock().ok().and_then(|mut g| g.take()).is_some();
+        let Some(l) = LIFT.lock().ok().and_then(|mut g| g.take()) else { return sized };
+        let to = l.over(self.win_w - 380.0);
+        let (mut v, mut at) = (self.ctls.clone(), ctl_spots(&self.ctls));
+        let i = v.iter().position(|k| k.0 == l.c).unwrap_or_else(|| {
+            v.push((l.c, l.sz));
+            at.push(None);
+            v.len() - 1
+        });
+        let mut done = false;
+        if let Some(cell) = to {
+            at[i] = Some(cell);
+            done = self.place_ctls(v, at, Some(i));
+            GAL_FULL.store(l.new && !done, Ordering::Relaxed);
+        }
+        if l.new && !done {
+            glide_drop(l.c);
+        }
+        crate::haptic::tick();
+        self.start_anim();
+        true
+    }
+
+    /// p622: the pointer over a control's corner shows that it can be pulled.
+    fn edit_cursor(&self) {
+        thread_local! {
+            static SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let on = self.cedit
+            && self.open.is_some()
+            && (matches!(self.hot, Some(Hit::Grip(_))) || SIZING.lock().is_ok_and(|g| g.is_some()));
+        if on || SIZE.with(|s| s.get()) {
+            let which = if on { IDC_SIZENWSE } else { IDC_ARROW };
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, which) {
+                    SetCursor(Some(c));
+                }
             }
         }
+        SIZE.with(|s| s.set(on));
     }
 
     fn cycle_wid(&mut self, i: usize) {
@@ -6763,21 +7264,6 @@ impl MenuBar {
         }
     }
 
-    /// Drag one control onto another: it takes that place.
-    fn move_ctl(&mut self, a: usize, b: usize) {
-        if !self.cedit || a == b || a >= self.ctls.len() || b >= self.ctls.len() {
-            return;
-        }
-        let mut v = self.ctls.clone();
-        let item = v.remove(a);
-        v.insert(b, item);
-        if fits_ctl(&v) {
-            self.ctls = v;
-            self.save_layout();
-            self.relayout();
-        }
-    }
-
     fn move_wid(&mut self, a: usize, b: usize) {
         if !self.wedit || a == b || a >= self.wids.len() || b >= self.wids.len() {
             return;
@@ -6792,20 +7278,18 @@ impl MenuBar {
         }
     }
 
-    /// p621: puts a control into the Control Center, before the one at `at`: in the size the gallery shows it in, or, with no room for
-    /// that, in its smallest. False when it does not fit at all.
-    fn add_ctl(&mut self, at: usize, c: Ctl) -> bool {
+    /// p621: puts a control into the Control Center: in the size the gallery shows it in, or, with no room for that, in its smallest.
+    /// False when it does not fit at all.
+    fn add_ctl(&mut self, c: Ctl) -> bool {
         let sizes = if cc26() { [gal_size(c), ctl_sizes(c)[0]] } else { [ctl_sizes(c)[0]; 2] };
-        let fits = sizes.iter().find_map(|sz| {
+        let at = ctl_spots(&self.ctls);
+        let done = sizes.iter().any(|sz| {
             let mut v = self.ctls.clone();
-            v.insert(at.min(v.len()), (c, *sz));
-            fits_ctl(&v).then_some(v)
+            v.push((c, *sz));
+            self.place_ctls(v, at.clone(), None)
         });
-        GAL_FULL.store(fits.is_none(), Ordering::Relaxed);
-        let Some(v) = fits else { return false };
-        self.ctls = v;
-        self.save_layout();
-        true
+        GAL_FULL.store(!done, Ordering::Relaxed);
+        done
     }
 
     /// A pick in the gallery of controls or widgets (row 0 and 1 are the heading, then the things that can be added).
@@ -6813,7 +7297,7 @@ impl MenuBar {
         if pn == Panel::AddCtl {
             let missing = self.missing_ctls();
             if k >= 2 && k < 2 + missing.len() {
-                let added = self.add_ctl(self.ctls.len(), missing[k - 2]);
+                let added = self.add_ctl(missing[k - 2]);
                 // (macOS 26: the gallery stays open for the next one; p621: and when there is no room, to say so)
                 if cc26() {
                     self.relayout();
@@ -6874,6 +7358,8 @@ impl MenuBar {
             Ctl::Bluetooth if sz == Sz::S => self.toggle_radio(false),
             Ctl::Dark if sz == Sz::S => self.activate(Hit::Dark),
             Ctl::Audio if sz == Sz::S => send_keys(false, false, false, false, 0xAD),
+            // p622: the small Now Playing is a play button
+            Ctl::Media if sz == Sz::S => self.activate(Hit::Play),
             // p566: the small stopwatch starts and stops with a click; Quick Note opens a new note at once
             Ctl::Stopwatch if sz == Sz::S => stopwatch_act(0),
             Ctl::Note => {
@@ -7187,7 +7673,7 @@ fn draw_blurs(p: &mut Painter, blurs: &[(Rect, RimPic)], cards: &[(Rect, f32)], 
 
 fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
     for (r, rad) in &lay.rims {
-        panel_ink();
+        own_ink(p, *r);
         if a > 0.002 {
             let same = |k: &Rect| (k.x - r.x).abs() < 0.6 && (k.y - r.y).abs() < 0.6 && (k.w - r.w).abs() < 0.6;
             if let Some((_, pic)) = rims.iter().find(|(k, _)| same(k)) {
@@ -7267,8 +7753,14 @@ fn glass(lay: &mut Lay, r: Rect, rad: f32) {
     lay.glass.push((r, rad, 1.0));
 }
 
-/// What is drawn next goes by the look of this window's glass (p620: one look for all its buttons; from p616 on each had its own,
-/// and dark words stood next to white ones).
+/// p622: what is drawn next is on the button (or the widget) `r`: white words where it is dark behind that button, dark words where
+/// it is light, whatever the others have.
+fn own_ink(p: &Painter, r: Rect) {
+    let (x, y) = p.in_window(r.cx(), r.cy());
+    crate::gfx::set_ink(crate::glasscap::ink_at(x, y));
+}
+
+/// What is drawn next is on no button: its words go by the look of all of this window's glass together.
 fn panel_ink() {
     crate::gfx::set_ink(crate::glasscap::words_ink());
 }
@@ -7848,7 +8340,7 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
 /// A glass tile of the control center.
 fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
     bglass(lay, r, rad);
-    panel_ink();
+    own_ink(p, r);
     lay.rims.push((r, rad));
     // (p607: the control that is growing into its menu: the menu's own panel is drawn over it already)
     if GROWING.with(|g| g.get()).is_some_and(|g| g.from == r) {
@@ -7858,11 +8350,6 @@ fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
     if lit {
         p.fill_rounded(r, rad, Color::white(0.07));
     }
-}
-
-fn circle_icon(p: &mut Painter, c: (f32, f32), d: f32, fill: Color, icon: Icon, ink: Color) {
-    p.fill_circle(c.0, c.1, d * 0.5, fill);
-    p.icon(icon, Rect::centered(c.0, c.1, d * 0.52, d * 0.52), ink);
 }
 
 fn cc_rect(x0: f32, col: usize, row: usize, w: usize, h: usize) -> Rect {
@@ -7909,63 +8396,65 @@ fn soft_circle(a: f32) -> Color {
     crate::gfx::either(Color::white(a), Color::black(0.07))
 }
 
-/// A round picture on a tile: white with a colored symbol while on, grey with a white symbol while off.
-fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Icon>, blue_ink: bool) {
-    let white = Color::white(0.97);
-    // (as in the screenshot: on is a white circle with the symbol in colour)
-    let (fill, ink) = if on {
-        on_inks(blue_ink)
-    } else {
-        // (off: a lighter glass circle behind the symbol, as Apple's Focus)
-        (soft_circle(0.24), white)
-    };
-    match icon {
-        // (the blue symbol keeps its blue, even in the monochrome look)
-        Some(ic) if on && blue_ink => {
-            p.fill_circle(c.0, c.1, d * 0.5, fill);
-            p.icon_keep(ic, Rect::centered(c.0, c.1, d * 0.52, d * 0.52), ink);
-        }
-        Some(ic) => circle_icon(p, c, d, fill, ic, ink),
-        None => {
-            p.fill_circle(c.0, c.1, d * 0.5, fill);
-            dark_glyph(p, c.0, c.1, d / 62.0, ink);
-        }
+/// What a tile looks like while the controls are being edited: a remove badge in its corner, `a` of it.
+fn edit_chrome(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, remove: Hit, a: f32) {
+    if a <= 0.004 {
+        return;
     }
-    if !on && clear_glass() {
-        p.glass_rim(Rect::centered(c.0, c.1, d, d), d * 0.5, RIM_DARK, (0.0, -1.0));
-    }
-}
-
-/// What a tile looks like while the controls are being edited: a remove badge in its corner.
-fn edit_chrome(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, remove: Hit) {
-    let off = r.w.min(r.h) * 0.146 + 1.0;
+    let old = p.alpha;
+    p.alpha = old * a;
+    // (p622: on the curve of its corner, as Apple's, however big the tile is: on a large one it stood well inside)
+    let off = rad.min(r.w * 0.5).min(r.h * 0.5) * 0.25 + 1.0;
     let (bx, by) = (r.x + off, r.y + off);
     // (macOS 26: the tile stays as it is; a light grey badge with a dark minus sits on its corner)
     if cc26() {
-        p.fill_circle(bx, by + 1.0, 11.0, Color::black(0.20));
-        p.fill_circle(bx, by, 10.5, Color::rgba(0.88, 0.88, 0.90, 0.97));
-        p.line(bx - 5.0, by, bx + 5.0, by, 2.2, Color::rgba(0.20, 0.20, 0.22, 1.0));
+        // (p622: the same on every tile, whatever colour its words are)
+        crate::gfx::raw(|| {
+            p.fill_circle(bx, by + 1.0, 11.0, Color::black(0.20));
+            p.fill_circle(bx, by, 10.5, Color::rgba(0.88, 0.88, 0.90, 0.97));
+            p.line(bx - 5.0, by, bx + 5.0, by, 2.2, Color::rgba(0.20, 0.20, 0.22, 1.0));
+        });
+    } else {
+        p.fill_rounded(r, rad, Color::white(0.05));
+        p.fill_circle(bx, by, 11.0, Color::rgba(0.12, 0.12, 0.14, 0.96));
+        p.stroke_circle(bx, by, 10.5, 1.0, Color::white(0.35));
+        p.line(bx - 5.0, by, bx + 5.0, by, 2.2, Color::white(0.95));
+    }
+    p.alpha = old;
+    if a > 0.5 {
         lay.hits.push((Rect::centered(bx, by, 28.0, 28.0), remove));
+    }
+}
+
+/// p622: the grip in the lower right corner of the control under the pointer, as Apple's: a thick white line on the curve of that
+/// corner, `a` of it. Dragged, it changes the control's size.
+fn grip(p: &Painter, r: Rect, rad: f32, a: f32) {
+    if a <= 0.004 {
         return;
     }
-    p.fill_rounded(r, rad, Color::white(0.05));
-    p.fill_circle(bx, by, 11.0, Color::rgba(0.12, 0.12, 0.14, 0.96));
-    p.stroke_circle(bx, by, 10.5, 1.0, Color::white(0.35));
-    p.line(bx - 5.0, by, bx + 5.0, by, 2.2, Color::white(0.95));
-    lay.hits.push((Rect::centered(bx, by, 28.0, 28.0), remove));
+    let rad = rad.min(r.w * 0.5).min(r.h * 0.5);
+    let (cx, cy) = (r.right() - rad, r.bottom() - rad);
+    crate::gfx::raw(|| {
+        // (a soft shade under it, so it shows on a white page too)
+        // (the angles are from the top, clockwise: the corner's middle is at 135)
+        let (from, over) = (108f32.to_radians(), 54f32.to_radians());
+        p.arc(cx, cy + 0.8, rad, from, over, 7.0, Color::black(0.16 * a));
+        p.arc(cx, cy, rad, from, over, 5.5, Color::rgba(0.97, 0.97, 1.0, 0.97 * a));
+    });
 }
 
 /// A glass button (Edit Controls, Done, Add Widget).
 fn pill(p: &mut Painter, lay: &mut Lay, r: Rect, label: &str, lit: bool, h: Hit) {
     let rad = r.h * 0.5;
     bglass(lay, r, rad);
-    panel_ink();
+    own_ink(p, r);
     lay.rims.push((r, rad));
     milk_clear(p, r, rad);
     if lit {
         p.fill_rounded(r, rad, Color::white(0.08));
     }
-    p.text(label, r, &TextStyle::new(15.0, Color::white(0.97)).semibold().center());
+    // (p622: Apple's: a little smaller, and a soft grey-white)
+    p.text(label, r, &TextStyle::new(14.0, Color::white(if lit { 0.97 } else { 0.80 })).medium().center());
     lay.hits.push((r, h));
 }
 
@@ -7995,10 +8484,115 @@ fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: 
     } else {
         (Icon::Brightness, Color::rgba(1.0, 0.78, 0.0, 1.0))
     };
-    p.icon(icon, ic, if covered { crate::gfx::either(on, Color::white(0.97)) } else { Color::white(0.85) });
+    // (p622: with icons in one colour the symbol was white on the white level: nothing to be seen. It is dark there.)
+    let on = if crate::ui::mono_icons() { Color::rgba(0.17, 0.17, 0.18, 0.92) } else { on };
+    let c = if covered { crate::gfx::either(on, Color::white(0.97)) } else { Color::white(0.85) };
+    p.icon_keep(icon, ic, c);
     if !edit {
         lay.tracks.push((r, h));
         lay.hits.push((r, h));
+    }
+}
+
+fn mix_rect(a: Rect, b: Rect, k: f32) -> Rect {
+    let m = |a: f32, b: f32| a + (b - a) * k;
+    Rect::new(m(a.x, b.x), m(a.y, b.y), m(a.w, b.w), m(a.h, b.h))
+}
+
+/// p622: where the things on a Now Playing tile are in one of its sizes.
+#[derive(Clone, Copy)]
+struct Player {
+    art: Rect,
+    art_a: f32,
+    name: Rect,
+    by: Rect,
+    words: f32,
+    /// Back, play and next: the middle, how big, how much of it shows.
+    keys: [(f32, f32, f32, f32); 3],
+}
+
+fn player_at(sz: Sz, r: Rect) -> Player {
+    let key = |x: f32, y: f32| (x, y, 24.0, 1.0);
+    match sz {
+        // (a round play button)
+        Sz::S => Player {
+            art: Rect::centered(r.cx(), r.cy(), 40.0, 40.0),
+            art_a: 0.0,
+            name: Rect::new(r.x + 19.0, r.cy() - 25.0, 142.0, 30.0),
+            by: Rect::new(r.x + 19.0, r.cy() - 4.0, 142.0, 30.0),
+            words: 0.0,
+            keys: [(r.cx() - 24.0, r.cy(), 20.0, 0.0), (r.cx(), r.cy(), 30.0, 1.0), (r.cx() + 24.0, r.cy(), 20.0, 0.0)],
+        },
+        Sz::L => Player {
+            art: Rect::new(r.x + 19.0, r.y + 16.5, 58.5, 58.5),
+            art_a: 1.0,
+            name: Rect::new(r.x + 19.0, r.y + 81.0, (r.w - 30.0).max(20.0), 30.0),
+            by: Rect::new(r.x + 19.0, r.y + 101.0, (r.w - 30.0).max(20.0), 30.0),
+            words: 1.0,
+            keys: [40.0, 85.0, 131.0].map(|x| key(r.x + x, r.bottom() - 26.0)),
+        },
+        Sz::M => Player {
+            art: Rect::new(r.x + 11.0, r.cy() - 29.25, 58.5, 58.5),
+            art_a: 1.0,
+            name: Rect::new(r.x + 80.0, r.cy() - 25.0, (r.w - 220.0).max(20.0), 30.0),
+            by: Rect::new(r.x + 80.0, r.cy() - 4.0, (r.w - 220.0).max(20.0), 30.0),
+            words: 1.0,
+            keys: [120.0, 80.0, 38.0].map(|x| key(r.right() - x, r.cy())),
+        },
+    }
+}
+
+/// p622: where the things on a button are in one of its sizes: the circle behind the symbol (its middle, how wide, how much of it
+/// shows), the symbol, and the words.
+#[derive(Clone, Copy)]
+struct Button {
+    c: (f32, f32),
+    d: f32,
+    ring: f32,
+    icon: f32,
+    glyph: f32,
+    name: Rect,
+    sub: Rect,
+    words: f32,
+}
+
+fn button_at(sz: Sz, r: Rect, on: bool, alone: bool) -> Button {
+    let line = |x: f32, y: f32, w: f32| Rect::new(x, y, w.max(20.0), 30.0);
+    match sz {
+        Sz::S => {
+            // (the whole of it is the circle when it is on; its middle stays where it is while the tile grows)
+            let (w, h) = (r.w.min(CC_COLW + 0.5), r.h.min(CC_ROWH));
+            let m = if r.w - w < 1.0 && r.h - h < 1.0 { (r.cx(), r.cy()) } else { (r.x + w * 0.5, r.y + h * 0.5) };
+            let (name, sub) = (line(r.x + 69.5, m.1 - 25.0, r.w - 75.5), line(r.x + 69.5, m.1 - 4.0, r.w - 75.5));
+            let ring = f32::from(u8::from(on));
+            Button { c: m, d: r.w.min(w), ring, icon: 28.0, glyph: 1.0, name, sub, words: 0.0 }
+        }
+        Sz::M => {
+            let tw = r.w - 75.5;
+            let name =
+                if alone { Rect::new(r.x + 69.5, r.y, tw.max(20.0), r.h) } else { line(r.x + 69.5, r.cy() - 25.0, tw) };
+            Button {
+                // (as wide as Apple's, and as far from the end of the capsule)
+                c: (r.x + 17.5 + 22.5, r.cy()),
+                d: 45.0,
+                ring: 1.0,
+                icon: 45.0 * 0.52,
+                glyph: 45.0 / 62.0,
+                name,
+                sub: line(r.x + 69.5, r.cy() - 4.0, tw),
+                words: 1.0,
+            }
+        }
+        Sz::L => Button {
+            c: (r.x + 19.0 + 29.0, r.y + 19.0 + 29.0),
+            d: 58.0,
+            ring: 1.0,
+            icon: 58.0 * 0.52,
+            glyph: 58.0 / 62.0,
+            name: line(r.x + 19.0, r.bottom() - 66.0, r.w - 30.0),
+            sub: line(r.x + 19.0, r.bottom() - 44.0, r.w - 30.0),
+            words: 1.0,
+        },
     }
 }
 
@@ -8016,6 +8610,11 @@ fn draw_ctl(
     brightness: f32,
     battery: Option<(u8, bool)>,
     edit: bool,
+    // p622: the size it is changing from and how far; how much of its badge and of its grip shows; whether it is held up under
+    // the pointer
+    from: Option<(Sz, f32)>,
+    (mark, pull): (f32, f32),
+    held_up: bool,
 ) {
     let white = Color::white(0.97);
     // (Apple's sizes, as measured on its Control Center)
@@ -8024,11 +8623,14 @@ fn draw_ctl(
     let own = own_hit(c);
     let hov = !edit && hot.is_some() && (hot == Some(Hit::Tile(i)) || hot == own);
     // (Sound and Display as wide cards: Apple's gentler corners, not a capsule)
-    let rad = if matches!(c, Ctl::Sound | Ctl::Display) && sz != Sz::L {
-        (r.h * 0.35).clamp(14.0, 28.0)
-    } else {
-        (r.w.min(r.h) * 0.5).min(40.0)
+    let round = |s: Sz| {
+        if matches!(c, Ctl::Sound | Ctl::Display) && s != Sz::L {
+            (r.h * 0.35).clamp(14.0, 28.0)
+        } else {
+            (r.w.min(r.h) * 0.5).min(40.0)
+        }
     };
+    let rad = from.map_or(round(sz), |(was, k)| round(was) + (round(sz) - round(was)) * k);
     // Liquid Glass: a held button swells and goes softly back when let go; a dragged slider swells a little
     let press = CC_PRESS.lock().ok().and_then(|g| *g);
     let drag = matches!((c, CC_DRAG.load(Ordering::Relaxed)), (Ctl::Sound, 1) | (Ctl::Display, 2));
@@ -8093,26 +8695,39 @@ fn draw_ctl(
             None => p.fill_rounded(r, rad, Color::white(k * 0.10)),
         }
     }
-    lay.hits.push((r, Hit::Tile(i)));
+    if !held_up {
+        lay.hits.push((r, Hit::Tile(i)));
+    }
+    // (p622: from the size it had to the one it gets: what both have glides, the rest fades)
+    let (was, k) = from.unwrap_or((sz, 1.0));
+    let mix = |a: f32, b: f32| a + (b - a) * k;
+    let a0 = p.alpha;
     match c {
         Ctl::Display | Ctl::Sound => {
-            let (name, v, small, big, left, right, h) = if c == Ctl::Display {
-                ("Display", brightness, Icon::Brightness, Icon::Brightness, 44.0f32, 47.5f32, Hit::Display)
-            } else {
-                ("Sound", volume, Icon::Mute, Icon::Volume, 44.0, 92.5, Hit::Sound)
-            };
-            let track_bg = slider_ink(Color::rgba(0.05, 0.05, 0.06, 0.65)).1;
-            if sz == Sz::L {
-                ios_slider(p, lay, r, rad, v, c == Ctl::Sound, h, edit);
-            } else if sz == Sz::M {
-                p.text(name, Rect::new(r.x + 19.0, r.y + 7.5, 200.0, 30.0), &title);
-                let track = Rect::new(r.x + left, r.y + 47.0, r.w - left - right, 8.0);
+            let (name, v, h) =
+                if c == Ctl::Display { ("Display", brightness, Hit::Display) } else { ("Sound", volume, Hit::Sound) };
+            // (how much of the tall one shows, and how much of the wide one's own button)
+            let tall = mix(f32::from(u8::from(was == Sz::L)), f32::from(u8::from(sz == Sz::L)));
+            let wide = |s: Sz| f32::from(u8::from(s == Sz::M && c == Ctl::Sound));
+            let own = mix(wide(was), wide(sz));
+            if tall > 0.004 {
+                p.alpha = a0 * tall;
+                ios_slider(p, lay, r, rad, v, c == Ctl::Sound, h, edit || sz != Sz::L);
+            }
+            if tall < 0.996 {
+                p.alpha = a0 * (1.0 - tall);
+                // (p622: the small one has its name above its line too, as Apple's)
+                p.text(name, Rect::new(r.x + 19.0, r.y + 7.5, (r.w - 34.0).clamp(20.0, 200.0), 30.0), &title);
+                let left = 44.0;
+                let right = 47.5 + 45.0 * own;
+                let track = Rect::new(r.x + left, r.y + 47.0, (r.w - left - right).max(8.0), 8.0);
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = slider_ink(crate::modules::widgets::GLASS_GREY).0;
                 crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
                 if cc26() {
                     thin_slider(p, track, v, drag);
                 } else {
+                    let track_bg = slider_ink(Color::rgba(0.05, 0.05, 0.06, 0.65)).1;
                     crate::modules::widgets::glass_slider(
                         p,
                         track,
@@ -8124,55 +8739,23 @@ fn draw_ctl(
                         TILE_BEHIND,
                     );
                 }
+                let (small, big) =
+                    if c == Ctl::Display { (Icon::Brightness, Icon::Brightness) } else { (Icon::Mute, Icon::Volume) };
                 p.icon(small, Rect::centered(r.x + 25.0, track.cy(), 17.0, 17.0), Color::white(0.8));
                 p.icon(big, Rect::centered(track.right() + 22.0, track.cy(), 22.0, 22.0), Color::white(0.8));
-                if c == Ctl::Sound {
+                if own > 0.004 {
+                    let b0 = p.alpha;
+                    p.alpha = b0 * own;
                     let out = Rect::centered(r.right() - 29.0, r.y + 52.0, 35.0, 35.0);
                     if clear_glass() {
-                        p.fill_circle(out.cx(), out.cy(), 17.5, soft_circle(0.24));
-                        p.glass_rim(out, 17.5, RIM_DARK, (0.0, -1.0));
+                        p.fill_circle(out.cx(), out.cy(), 17.5, soft_circle(0.22));
                     }
                     p.icon(Icon::Headphones, out.center_square(20.0), white);
+                    p.alpha = b0;
                 }
-                if !edit {
+                if !edit && sz != Sz::L {
                     lay.tracks.push((track.inset_xy(0.0, -10.0), h));
                     lay.hits.push((Rect::new(r.x, r.y + 28.0, r.w, r.h - 28.0), h));
-                }
-            } else {
-                let track = Rect::new(r.x + 54.0, r.cy() - 4.0, r.w - 54.0 - 24.0, 8.0);
-                // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
-                let fill = slider_ink(crate::modules::widgets::GLASS_GREY).0;
-                crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
-                if cc26() {
-                    thin_slider(p, track, v, drag);
-                } else {
-                    crate::modules::widgets::glass_slider(
-                        p,
-                        track,
-                        v,
-                        cc_lift(h),
-                        fill,
-                        track_bg,
-                        (28.0, 20.0),
-                        TILE_BEHIND,
-                    );
-                }
-                p.icon(
-                    if c == Ctl::Sound {
-                        if v <= 0.01 {
-                            Icon::Mute
-                        } else {
-                            Icon::Volume
-                        }
-                    } else {
-                        small
-                    },
-                    Rect::centered(r.x + 29.0, r.cy(), 20.0, 20.0),
-                    Color::white(0.85),
-                );
-                if !edit {
-                    lay.tracks.push((track.inset_xy(0.0, -14.0), h));
-                    lay.hits.push((r, h));
                 }
             }
         }
@@ -8180,88 +8763,82 @@ fn draw_ctl(
             let (mt, ma, playing) = MEDIA.lock().map(|m| m.clone()).unwrap_or_default();
             let name = if mt.is_empty() { "Not Playing".to_string() } else { mt };
             let play_icon = if playing { Icon::Pause } else { Icon::Play };
-            let buttons: [(f32, f32, Icon, Hit); 3] = if sz == Sz::L {
-                let cy = r.y + 147.0;
-                [
-                    (r.x + 40.0, cy, Icon::Prev, Hit::Prev),
-                    (r.x + 85.0, cy, play_icon, Hit::Play),
-                    (r.x + 131.0, cy, Icon::Next, Hit::Next),
-                ]
-            } else {
-                [
-                    (r.right() - 120.0, r.cy(), Icon::Prev, Hit::Prev),
-                    (r.right() - 80.0, r.cy(), play_icon, Hit::Play),
-                    (r.right() - 38.0, r.cy(), Icon::Next, Hit::Next),
-                ]
-            };
-            if sz == Sz::L {
-                let art = Rect::new(r.x + 19.0, r.y + 16.5, 58.5, 58.5);
-                art_box(p, art, 11.0, 28.0);
-                p.text(&name, Rect::new(r.x + 19.0, r.y + 81.0, r.w - 30.0, 30.0), &title);
-                p.text(&ma, Rect::new(r.x + 19.0, r.y + 101.0, r.w - 30.0, 30.0), &subst);
-            } else {
-                let art = Rect::new(r.x + 11.0, r.cy() - 29.25, 58.5, 58.5);
-                art_box(p, art, 11.0, 28.0);
-                p.text(&name, Rect::new(r.x + 80.0, r.cy() - 25.0, r.w - 220.0, 30.0), &title);
-                p.text(&ma, Rect::new(r.x + 80.0, r.cy() - 4.0, r.w - 220.0, 30.0), &subst);
+            let (a, b) = (player_at(was, r), player_at(sz, r));
+            let art_a = mix(a.art_a, b.art_a);
+            if art_a > 0.004 {
+                p.alpha = a0 * art_a;
+                art_box(p, mix_rect(a.art, b.art, k), 11.0, 28.0);
             }
-            for (bx, by, icon, h) in buttons {
-                let b = Rect::centered(bx, by, 34.0, 28.0);
-                p.icon(
-                    icon,
-                    Rect::centered(b.cx(), b.cy(), 24.0, 24.0),
-                    if hot == Some(h) { Color::white(1.0) } else { white },
-                );
-                if !edit {
-                    lay.hits.push((b, h));
+            let words = mix(a.words, b.words);
+            if words > 0.004 {
+                p.alpha = a0 * words * words;
+                p.text(&name, mix_rect(a.name, b.name, k), &title);
+                p.text(&ma, mix_rect(a.by, b.by, k), &subst);
+            }
+            let keys = [(Icon::Prev, Hit::Prev), (play_icon, Hit::Play), (Icon::Next, Hit::Next)];
+            for ((icon, h), (u, v)) in keys.into_iter().zip(a.keys.into_iter().zip(b.keys)) {
+                let show = mix(u.3, v.3);
+                if show <= 0.004 {
+                    continue;
+                }
+                p.alpha = a0 * show;
+                let (x, y, d) = (mix(u.0, v.0), mix(u.1, v.1), mix(u.2, v.2));
+                let ink = if hot == Some(h) { Color::white(1.0) } else { white };
+                p.icon(icon, Rect::centered(x, y, d, d), ink);
+                if !edit && v.3 > 0.5 && sz != Sz::S {
+                    lay.hits.push((Rect::centered(x, y, 34.0, 28.0), h));
                 }
             }
         }
         _ => {
             let (icon, name, subtitle, on) = ctl_info(c, battery);
             let blue_ink = matches!(c, Ctl::Wifi | Ctl::Bluetooth) || (cc26() && c == Ctl::AirDrop);
-            match sz {
-                Sz::S => {
-                    let (fill, ink) = if on { on_inks(blue_ink) } else { (white, white) };
-                    if on {
-                        p.fill_circle(r.cx(), r.cy(), r.w * 0.5, fill);
-                    }
-                    match icon {
-                        Some(ic) if on && blue_ink => p.icon_keep(ic, r.center_square(28.0), ink),
-                        Some(ic) => p.icon(ic, r.center_square(28.0), ink),
-                        None => dark_glyph(p, r.cx(), r.cy(), 1.0, ink),
-                    }
+            let alone = subtitle.is_empty();
+            let (a, b) = (button_at(was, r, on, alone), button_at(sz, r, on, alone));
+            let c = (mix(a.c.0, b.c.0), mix(a.c.1, b.c.1));
+            let (d, ring) = (mix(a.d, b.d), mix(a.ring, b.ring));
+            // (as in the screenshot: on is a white circle with the symbol in colour; off a lighter glass circle behind the
+            // symbol, as Apple's Focus; a small one has none)
+            let (fill, ink) = if on { on_inks(blue_ink) } else { (soft_circle(0.22), white) };
+            if ring > 0.004 {
+                p.alpha = a0 * ring;
+                p.fill_circle(c.0, c.1, d * 0.5, fill);
+                p.alpha = a0;
+            }
+            let ir = Rect::centered(c.0, c.1, mix(a.icon, b.icon), mix(a.icon, b.icon));
+            match icon {
+                // (the blue symbol keeps its blue, even in the monochrome look)
+                Some(ic) if on && blue_ink => p.icon_keep(ic, ir, ink),
+                Some(ic) => p.icon(ic, ir, ink),
+                None => dark_glyph(p, c.0, c.1, mix(a.glyph, b.glyph), ink),
+            }
+            // (words that go somewhere else are gone on the way there)
+            let far = a.words > 0.5 && b.words > 0.5;
+            let words = if far { (2.0 * k - 1.0).abs() } else { mix(a.words, b.words).powi(2) };
+            let at = if b.words > 0.5 && (k >= 0.5 || !far) { b } else { a };
+            if words > 0.004 {
+                p.alpha = a0 * words;
+                p.text(name, at.name, &title);
+                if !alone {
+                    p.text(&subtitle, at.sub, &subst);
                 }
-                Sz::M => {
-                    let cc = (r.x + 17.0 + 22.0, r.cy());
-                    ctl_circle(p, cc, 44.0, on, icon, blue_ink);
-                    let tw = r.w - 75.5;
-                    if subtitle.is_empty() {
-                        p.text(name, Rect::new(r.x + 69.5, r.y, tw, r.h), &title);
-                    } else {
-                        p.text(name, Rect::new(r.x + 69.5, r.cy() - 25.0, tw, 30.0), &title);
-                        p.text(&subtitle, Rect::new(r.x + 69.5, r.cy() - 4.0, tw, 30.0), &subst);
-                    }
-                    if let (false, Some(h)) = (edit, own) {
-                        lay.hits.push((Rect::centered(cc.0, cc.1, 44.0, 44.0), h));
-                    }
-                }
-                Sz::L => {
-                    let cc = (r.x + 19.0 + 29.0, r.y + 19.0 + 29.0);
-                    ctl_circle(p, cc, 58.0, on, icon, blue_ink);
-                    p.text(name, Rect::new(r.x + 19.0, r.bottom() - 66.0, r.w - 30.0, 30.0), &title);
-                    if !subtitle.is_empty() {
-                        p.text(&subtitle, Rect::new(r.x + 19.0, r.bottom() - 44.0, r.w - 30.0, 30.0), &subst);
-                    }
-                    if let (false, Some(h)) = (edit, own) {
-                        lay.hits.push((Rect::centered(cc.0, cc.1, 58.0, 58.0), h));
-                    }
-                }
+            }
+            if let (false, Some(h), true) = (edit, own, sz != Sz::S) {
+                lay.hits.push((Rect::centered(c.0, c.1, d, d), h));
             }
         }
     }
-    if edit {
-        edit_chrome(p, lay, r, rad, Hit::Remove(i));
+    p.alpha = a0;
+    if !held_up {
+        edit_chrome(p, lay, r, rad, Hit::Remove(i), mark);
+        if edit {
+            grip(p, r, rad, pull);
+            // (on the curve of its corner, as big as a finger tip)
+            if ctl_sizes(c).len() > 1 && mark > 0.5 {
+                let off = rad.min(r.w * 0.5).min(r.h * 0.5) * 0.293;
+                lay.hits.push((Rect::centered(r.right() - off, r.bottom() - off, 30.0, 30.0), Hit::Grip(i)));
+            }
+        }
     }
     if let Some(prev) = jprev {
         p.pop_local(prev);
@@ -8277,61 +8854,116 @@ fn draw_control(
     brightness: f32,
     ctls: &[(Ctl, Sz)],
     edit: bool,
+    // p622: how much of the edit mode's marks shows (its badges and its free places; the Edit Controls button is the rest)
+    show: f32,
     battery: Option<(u8, bool)>,
     lay: &mut Lay,
 ) {
     let x0 = win_w - 380.0;
-    let sizes: Vec<(usize, usize)> = ctls.iter().map(|&(c, s)| ctl_dims(c, s)).collect();
-    let spots = pack(&sizes, 4, CC_ROWS);
-    let mut bottom = CC_TOP - 17.5;
-    for (i, spot) in spots.iter().enumerate() {
-        let Some((col, row)) = *spot else { continue };
-        let (w, h) = sizes[i];
-        let r = cc_rect(x0, col, row, w, h);
-        bottom = bottom.max(r.bottom());
-        let a0 = p.alpha;
-        draw_ctl(p, lay, hot, i, ctls[i].0, ctls[i].1, r, volume, brightness, battery, edit);
-        p.alpha = a0;
+    let sizes: Vec<Cell> = ctls.iter().map(|&(c, s)| ctl_dims(c, s)).collect();
+    let spots = ctl_spots(ctls);
+    let held = lifted().filter(|_| edit);
+    let is_held = |i: usize| held.is_some_and(|l| l.c == ctls[i].0);
+    let place = |i: usize| spots[i].map(|(col, row)| cc_rect(x0, col, row, sizes[i].0, sizes[i].1));
+    let bottom = (0..ctls.len()).filter_map(place).map(|r| r.bottom()).fold(CC_TOP - 17.5, f32::max);
+    // p622: the pieces of glass, each always in the same place in the list: the gallery's, the button's under the controls, then
+    // the controls'
+    let base = lay.glass.len();
+    let mut own: Vec<(Rect, f32, f32)> = vec![(Rect::default(), 0.0, 0.0); 2];
+    let put = |own: &mut Vec<(Rect, f32, f32)>, lay: &mut Lay, at: usize, k: f32| {
+        if let Some((r, rad, op)) = lay.glass.drain(base..).next() {
+            own.resize(own.len().max(at + 1), (Rect::default(), 0.0, 0.0));
+            own[at] = (r, rad, op * k);
+        }
+    };
+    let a_all = p.alpha;
+    // the free places first: everything else lies over them
+    let mut slot_bottom = bottom;
+    let old_look = !cc26();
+    if !old_look {
+        let mut free = [false; 4 * CC_ROWS];
+        let mut last = 0usize;
+        let mut taken = [false; 4 * CC_ROWS];
+        let mut take = |(col, row): Cell, (w, h): Cell| {
+            (row..(row + h).min(CC_ROWS)).for_each(|r| (col..(col + w).min(4)).for_each(|c| taken[r * 4 + c] = true));
+        };
+        for (i, spot) in spots.iter().enumerate() {
+            let Some(at) = *spot else { continue };
+            last = last.max(at.1 + sizes[i].1);
+            if !is_held(i) {
+                take(at, sizes[i]);
+            }
+        }
+        let shape = held.filter(|l| l.placed);
+        if let Some(l) = shape {
+            take(l.cell, ctl_dims(l.c, l.sz));
+        }
+        // (two more rows under the controls)
+        let rows = (last + 2).min(cc_rows());
+        if edit {
+            (0..rows * 4).for_each(|i| free[i] = !taken[i]);
+        }
+        let on = hot.filter(|_| edit && held.is_none()).and_then(|h| match h {
+            Hit::Tile(i) | Hit::Grip(i) | Hit::Remove(i) => ctls.get(i).map(|k| k.0),
+            _ => None,
+        });
+        let on = SIZING.lock().ok().and_then(|g| g.map(|s| s.0)).or(on);
+        let m = marks(held.is_some(), on, &free);
+        MARKS_NOW.with(|k| k.set((m.0, m.1)));
+        panel_ink();
+        if show > 0.004 {
+            for (i, a) in m.2.iter().enumerate() {
+                let r = cc_rect(x0, i % 4, i / 4, 1, 1);
+                if free[i] {
+                    slot_bottom = slot_bottom.max(r.bottom());
+                }
+                if *a > 0.004 {
+                    // macOS 26: the free places of the grid show as faint round glass
+                    p.alpha = a_all * show * a;
+                    p.fill_circle(r.cx(), r.cy(), r.w * 0.5, gal_soft(0.13));
+                    p.stroke_circle(r.cx(), r.cy(), r.w * 0.5 - 0.5, 1.0, Color::white(0.12));
+                }
+            }
+            if let Some(l) = shape {
+                // p622: where the control under the pointer goes when it is let go
+                let (w, h) = ctl_dims(l.c, l.sz);
+                let r = cc_rect(x0, l.cell.0, l.cell.1, w, h);
+                p.alpha = a_all * show;
+                p.fill_rounded(r, (r.w.min(r.h) * 0.5).min(40.0), gal_soft(0.20));
+            }
+            p.alpha = a_all;
+        }
+    } else {
+        MARKS_NOW.with(|k| k.set((1.0, None)));
+    }
+    let (badge, grip_on) = MARKS_NOW.with(|k| k.get());
+    let pull_of = |c: Ctl| grip_on.filter(|g| g.0 == c).map_or(0.0, |g| g.1);
+    let over = held.map(|l| l.rect());
+    for (i, &(c, sz)) in ctls.iter().enumerate() {
+        let Some(to) = place(i).filter(|_| !is_held(i)) else { continue };
+        let (r, from, shows) = glide(c, sz, to, edit);
+        // (a control under the one that is held up steps back, so the two are not read as one)
+        let under = over.map_or(0.0, |o| {
+            let (w, h) = (r.right().min(o.right()) - r.x.max(o.x), r.bottom().min(o.bottom()) - r.y.max(o.y));
+            (w.max(0.0) * h.max(0.0) / (r.w * r.h).max(1.0) * 2.0).min(1.0)
+        });
+        p.alpha = a_all * shows * (1.0 - 0.75 * under);
+        let mark = (show * badge, pull_of(c) * show);
+        draw_ctl(p, lay, hot, i, c, sz, r, volume, brightness, battery, edit, from, mark, false);
+        p.alpha = a_all;
+        put(&mut own, lay, 2 + seat(c, ctls), shows);
     }
     panel_ink();
-    let y = bottom + 17.5;
     let lit = |h: Hit| hot == Some(h);
-    let end;
-    if edit && cc26() {
-        // macOS 26: the free places of the grid show as faint glass circles (two more rows under the controls); the gallery
-        // beside the Control Center has Done
-        let mut used = vec![false; 4 * CC_ROWS];
-        let mut last = 0usize;
-        for (i, spot) in spots.iter().enumerate() {
-            let Some((col, row)) = *spot else { continue };
-            let (w, h) = sizes[i];
-            for rr in row..(row + h).min(CC_ROWS) {
-                for cc in col..(col + w).min(4) {
-                    used[rr * 4 + cc] = true;
-                }
-            }
-            last = last.max(row + h);
-        }
-        let rows = (last + 2).min(CC_ROWS);
-        let mut slot_bottom = bottom;
-        for row in 0..rows {
-            for col in 0..4 {
-                if used[row * 4 + col] {
-                    continue;
-                }
-                let r = cc_rect(x0, col, row, 1, 1);
-                p.fill_circle(r.cx(), r.cy(), r.w * 0.5, gal_soft(0.13));
-                p.stroke_circle(r.cx(), r.cy(), r.w * 0.5 - 0.5, 1.0, Color::white(0.12));
-                slot_bottom = slot_bottom.max(r.bottom());
-            }
-        }
-        lay.add = Rect::new(x0 + 112.5, slot_bottom + 17.5, 137.5, 28.5);
-        end = slot_bottom + 10.0;
-    } else if edit {
+    let mut end = slot_bottom + 10.0;
+    if edit && old_look {
+        let y = bottom + 17.5;
         let add = Rect::new(x0 + 25.0, y, 150.0, 28.5);
         let done = Rect::new(x0 + 190.0, y, 147.5, 28.5);
         pill(p, lay, add, "Add Control", lit(Hit::AddCtl), Hit::AddCtl);
+        put(&mut own, lay, 1, 1.0);
         pill(p, lay, done, "Done", lit(Hit::DoneC), Hit::DoneC);
+        put(&mut own, lay, 2 + CC_ROWS * 4, 1.0);
         lay.add = add;
         panel_ink();
         p.text(
@@ -8341,25 +8973,52 @@ fn draw_control(
         );
         end = y + 58.0;
     } else {
-        let r = Rect::new(x0 + 112.5, y, 137.5, 28.5);
-        let a0 = p.alpha;
-        p.alpha *= grown_near(r);
-        pill(p, lay, r, "Edit Controls", lit(Hit::EditControls), Hit::EditControls);
-        p.alpha = a0;
-        end = y + 28.5;
+        let r = Rect::new(x0 + 123.0, bottom + 20.0, 116.5, 29.0);
+        // (p622: it fades out as the edit mode's marks come, and back in as they go)
+        let left = if old_look { 1.0 } else { 1.0 - show } * grown_near(r);
+        if left > 0.004 {
+            p.alpha = a_all * left;
+            let n = lay.hits.len();
+            pill(p, lay, r, "Edit Controls", lit(Hit::EditControls), Hit::EditControls);
+            put(&mut own, lay, 1, if old_look { 1.0 } else { 1.0 - show });
+            if left < 0.6 || edit {
+                lay.hits.truncate(n);
+            }
+            p.alpha = a_all;
+        }
+        if edit {
+            lay.add = Rect::new(x0 + 112.5, slot_bottom + 17.5, 137.5, 28.5);
+        } else {
+            end = r.bottom();
+        }
     }
+    // the control that is held up, over everything
+    if let Some(l) = held {
+        let r = l.rect();
+        let i = ctls.iter().position(|k| k.0 == l.c).unwrap_or(ctls.len());
+        p.shadow(r.translate(0.0, 6.0), (r.w.min(r.h) * 0.5).min(40.0), 0.30);
+        draw_ctl(p, lay, None, i, l.c, l.sz, r, volume, brightness, battery, true, None, (0.0, 0.0), true);
+        put(&mut own, lay, 2 + seat(l.c, ctls), 1.0);
+        glide_from(l.c, l.sz, r);
+    }
+    lay.glass.truncate(base);
+    lay.glass.extend(own);
     // (the size menu of a control: where it is drawn, over everything)
     let menu_at = if edit { None } else { SIZE_MENU.lock().ok().and_then(|g| *g) }.and_then(|i| {
-        let (col, row) = spots.get(i).copied().flatten()?;
         let &(c, cur) = ctls.get(i)?;
-        let (w, h) = sizes[i];
-        Some((cc_rect(x0, col, row, w, h), c, cur))
+        Some((spots.get(i).and_then(|_| place(i))?, c, cur))
     });
     if let Ok(mut g) = SIZE_MENU_AT.lock() {
         *g = menu_at;
     }
     lay.panel = Rect::new(x0, CC_TOP, 362.5, end - CC_TOP);
+    lay.back = Rect::new(x0, CC_TOP, 362.5, bottom + 49.0 - CC_TOP);
     CC_H.store((end - CC_TOP).to_bits(), Ordering::Relaxed);
+}
+
+thread_local! {
+    /// p622: how much of the badges, and of which control's grip, shows this frame.
+    static MARKS_NOW: std::cell::Cell<(f32, Option<(Ctl, f32)>)> = const { std::cell::Cell::new((1.0, None)) };
 }
 
 /// p608: how the rows between two lines of a control's menu are drawn. p610: all of it on one plain sheet, as Apple's Control
@@ -9287,7 +9946,7 @@ fn draw_wid(
     let orange = MONO;
     let green = MONO;
     bglass(lay, r, WD_R);
-    panel_ink();
+    own_ink(p, r);
     lay.rims.push((r, WD_R));
     // (the same glass as every other piece: grey or not as set)
     if clear_glass() {
@@ -9526,7 +10185,7 @@ fn draw_wid(
     let r = out;
     if edit {
         lay.hits.push((r, Hit::WTile(i)));
-        edit_chrome(p, lay, r, WD_R, Hit::WRemove(i));
+        edit_chrome(p, lay, r, WD_R, Hit::WRemove(i), 1.0);
     }
 }
 
@@ -10229,6 +10888,72 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod gal_tests {
     use super::*;
+
+    #[test]
+    fn controls_keep_their_places() {
+        // (nobody has a place yet: they go in one after the other, as they always did)
+        let sizes = [(2, 1), (2, 2), (2, 1), (1, 1), (1, 1), (4, 1)];
+        assert_eq!(settle(&sizes, &[], None, 4, 8), pack(&sizes, 4, 8));
+        // a gap that was left stays
+        let want = [Some((0, 0)), Some((2, 3)), None];
+        let v = settle(&[(2, 1), (2, 2), (1, 1)], &want, None, 4, 8);
+        assert_eq!(v, vec![Some((0, 0)), Some((2, 3)), Some((2, 0))]);
+        // one put on two others: it has its place, they go to the nearest free ones, nobody lies over anybody
+        let sizes = [(2, 2), (1, 1), (1, 1), (4, 1)];
+        let want = [Some((2, 1)), Some((2, 2)), Some((3, 2)), Some((0, 3))];
+        let v = settle(&sizes, &want, Some(0), 4, 8);
+        assert_eq!((v[0], v[3]), (Some((2, 1)), Some((0, 3))));
+        let mut used = [0u8; 32];
+        for (s, at) in sizes.iter().zip(&v) {
+            let (c, r) = at.unwrap();
+            (r..r + s.1).for_each(|y| (c..c + s.0).for_each(|x| used[y * 4 + x] += 1));
+        }
+        assert!(used.iter().all(|u| *u <= 1), "{v:?}");
+        // (as on Apple's: where the big one came down, the small ones go up into the places it left)
+        assert_eq!((v[1], v[2]), (Some((1, 2)), Some((3, 0))), "they stay near");
+        // past the edge it is put inside, and with no room there is none
+        assert_eq!(settle(&[(4, 1)], &[Some((3, 9))], None, 4, 8), vec![Some((0, 7))]);
+        assert_eq!(settle(&[(4, 1), (1, 1)], &[], None, 4, 1), vec![Some((0, 0)), None]);
+    }
+
+    #[test]
+    fn the_file_keeps_the_places() {
+        let text = "v layout 2\nc Wifi M 0 0\nc Media L 2 1\nc Sound M\nw Clock S\n";
+        let (c, _, at) = parse_layout(text);
+        assert_eq!(c.len(), 3);
+        assert_eq!(at, vec![(Ctl::Wifi, (0, 0)), (Ctl::Media, (2, 1))]);
+    }
+
+    #[test]
+    fn a_corner_snaps_to_the_sizes_there_are() {
+        // Now Playing, two by two at the left: its corner pulled to the right makes it wide, back up to the left small
+        let at = |sz: Sz| {
+            let (w, h) = ctl_dims(Ctl::Media, sz);
+            let r = cc_rect(0.0, 0, 0, w, h);
+            (r.right(), r.bottom())
+        };
+        for sz in [Sz::S, Sz::M, Sz::L] {
+            let (x, y) = at(sz);
+            assert_eq!(size_at(Ctl::Media, Sz::L, (0, 0), x, y), sz);
+        }
+        // (a little pull changes nothing)
+        let (x, y) = at(Sz::L);
+        assert_eq!(size_at(Ctl::Media, Sz::L, (0, 0), x + 30.0, y - 10.0), Sz::L);
+    }
+
+    #[test]
+    fn the_edit_mode_comes_and_goes_as_apples() {
+        let now = Instant::now();
+        let on = |t: f32| edit_mix((true, now, 0.0, 0.0), t);
+        // the gallery is there at once, the badges a moment later
+        assert_eq!(on(0.0), (0.0, 0.0));
+        assert!(on(0.07).0 > 0.99 && on(0.10).1 < 0.01);
+        assert_eq!(on(0.40), (1.0, 1.0));
+        // Done: the gallery goes first
+        let off = |t: f32| edit_mix((false, now, 1.0, 1.0), t);
+        assert!(off(0.13).0 < 0.01 && off(0.13).1 > 0.4);
+        assert_eq!(off(0.30), (0.0, 0.0));
+    }
 
     #[test]
     fn every_control_is_in_the_gallery_once() {

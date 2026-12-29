@@ -649,6 +649,8 @@ pub struct LauncherCfg {
     pub glass_fringe: f32,
     /// Apple's Liquid Glass: how much every piece of live glass blurs (x the usual, 0 - 3; 0 = no blur).
     pub glass_blur_k: f32,
+    /// p622: Apple's Liquid Glass slider: 0 clear (as it always was) - 1 tinted: a tint and more blur, together.
+    pub glass_tinted: f32,
     /// p562: four blur sliders: the live glass's blur for the dock, the menu bar (with Control Center, its menus and the
     /// widgets panel), the desktop widgets, and the launcher (with Siri), each times `glass_blur_k` (0 - 2; 1 = as it is).
     pub lg_blur_dock: f32,
@@ -733,6 +735,7 @@ impl Default for LauncherCfg {
             glass_stretch: 1.0,
             glass_fringe: 0.35,
             glass_blur_k: 1.0,
+            glass_tinted: 0.0,
             lg_blur_dock: 1.0,
             lg_blur_bar: 1.0,
             lg_blur_desk: 1.0,
@@ -778,6 +781,7 @@ impl LauncherCfg {
         self.blur_panel = self.blur_panel.clamp(0.0, 1.0);
         self.results_black = if self.results_black.is_finite() { self.results_black.clamp(0.0, 1.0) } else { 0.0 };
         self.glass_lens = self.glass_lens.clamp(0.0, 1.0);
+        self.glass_tinted = if self.glass_tinted.is_finite() { self.glass_tinted.clamp(0.0, 1.0) } else { 0.0 };
         // the glass's old starting rim and bend (445) move to Apple's thin, gentle one
         if (self.glass_band - 90.0).abs() < 0.01 && (self.glass_pull - 2.1).abs() < 0.001 {
             self.glass_band = 24.0;
