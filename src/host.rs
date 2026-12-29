@@ -71,6 +71,8 @@ pub struct Host {
     piece_amt: Option<f32>,
     /// How each piece of glass bends (by its place in the list; 0 = the usual way).
     styles: Vec<u8>,
+    /// p623: how many of the first pieces are a panel that only fades (see `set_fade`).
+    fade: usize,
     lens_failed: bool,
     _content: SpriteVisual,
     sbrush: CompositionSurfaceBrush,
@@ -395,6 +397,7 @@ impl Host {
                 lens_amt: 0.0,
                 piece_amt: None,
                 styles: Vec::new(),
+                fade: 0,
                 lens_failed: false,
                 _content: content,
                 sbrush,
@@ -968,6 +971,13 @@ impl Host {
         });
     }
 
+    /// p623: the first `n` pieces of the next `set_glass` are one panel that only fades, in its place, all of it exactly as much as what
+    /// is drawn on it (0: none). If the first of them is the blur behind all the others (style 10), its opacity is the whole panel's and
+    /// each other's is only that piece's own share of it.
+    pub fn set_fade(&mut self, n: usize) {
+        self.fade = n;
+    }
+
     pub fn set_glass_styles(&mut self, styles: &[u8]) {
         self.styles.clear();
         self.styles.extend_from_slice(styles);
@@ -996,12 +1006,32 @@ impl Host {
         let amt = self.piece_amt.unwrap_or_else(bend_amount);
         let key = self._root.as_raw() as usize;
         let c = self.compositor.clone();
+        // p623: a panel that only fades. All the glass is one picture, so the blur behind the panel shows the buttons' glass as well, and
+        // with each button's own layer over it, that glass was there twice while it faded: at half way 75 % of it, under words at 50.
+        // Now that one layer fades all of it, and a button's own comes over it only once it is all there.
+        let stage = shapes.first().copied().filter(|s| {
+            self.fade > 1
+                && self.styles.first().is_some_and(|v| v & 15 == 10)
+                && s.2 > 0.002
+                && self.glass.first().is_some_and(|g| g.cap.is_some())
+                && !solid()
+                && crate::glasscap::shown(key, 0)
+        });
+        let has_stage = self.fade > 1 && self.styles.first().is_some_and(|v| v & 15 == 10);
+        let whole = shapes.first().map_or(1.0, |s| s.2);
         for (i, g) in self.glass.iter_mut().enumerate() {
             let (r, rad, op) = shapes.get(i).copied().unwrap_or((Rect::default(), 0.0, 0.0));
+            let plain = i < self.fade;
+            // (its own share of the panel, and what comes of the two)
+            let (mix, op) = if has_stage && plain && i > 0 { (op, op * whole) } else { (1.0, op) };
+            // (however little of it shows: it is drawn, so it is there when it does)
+            let op = if has_stage && plain && mix.min(whole) > 0.002 { op.max(0.0025) } else { op };
             let on = op > 0.002 && r.w > 1.0 && r.h > 1.0;
             // p552: the gaps' blur has no Windows blur under it (strong and grey: it would look milky)
             // (p579: nor the Siri orb's glass ball: it lies over the launcher's own glass, which blurs already)
+            let staged = plain && i > 0 && stage.is_some_and(|s| lies_in(r, s.0, s.1));
             let base_on = on
+                && !(staged && op < 0.996)
                 && self.styles.get(i).map_or(true, |s| !matches!(s & 15, 3 | 10 | 11))
                 && BASE_HOLD.with(|h| h.get()) != key;
             if base_on != g.visible {
@@ -1009,7 +1039,7 @@ impl Host {
                 g.visible = base_on;
             }
             if !on {
-                bend_piece(&c, &self.skins, key, i, g, r, rad, 0.0, 0.0, 0);
+                bend_piece(&c, &self.skins, key, i, g, r, rad, 0.0, 0.0, 0, None);
                 continue;
             }
             // the shape and the opacity are set apart: a fade should not touch the (costly) clip
@@ -1026,13 +1056,25 @@ impl Host {
             // the end, and the glass and what is drawn on it come and go as one
             let covers = matches!(style & 15, 4..=9) || style & 0x80 != 0;
             let live = op < 0.996 && covers && g.cap.is_some() && !solid() && crate::glasscap::shown(key, i);
-            let base_op = if live { op.powi(3) } else { op };
+            // (p623: a panel that only fades: none of it until then, so all of it fades by the same amount)
+            let base_op = match live {
+                true if plain => 0.0,
+                true => op.powi(3),
+                _ => op,
+            };
             if (base_op - g.op).abs() > 0.004 {
                 g.op = base_op;
                 let _ = g.sprite.SetOpacity(base_op);
             }
             let amt = bend_of(style, amt);
-            bend_piece(&c, &self.skins, key, i, g, r, rad, op, amt, style);
+            // (p623: how much its own layer shows, and how much of it is mixed into the glass's one picture)
+            let fade = plain.then(|| match (staged, has_stage && i > 0) {
+                (true, _) if mix > 0.996 => (((whole - 0.9) / 0.1).clamp(0.0, 1.0), 1.0),
+                (true, _) => (0.0, mix),
+                (_, true) => (whole, mix),
+                _ => (op, 1.0),
+            });
+            bend_piece(&c, &self.skins, key, i, g, r, rad, op, amt, style, fade);
         }
         // p562: waiting live glass that is drawn now shows this frame (not only at the timer's next tick)
         unsafe { cap_check() };
@@ -1794,7 +1836,11 @@ fn bend_piece(
     op: f32,
     amt: f32,
     style: u8,
+    fade: Option<(f32, f32)>,
 ) {
+    // (p623: a panel that only fades: how much of its own layer shows, and how much of it there is in the glass's picture, which is
+    // made as it is at rest from the first frame on)
+    let (seen, mix) = fade.unwrap_or((op, 1.0));
     // ("Liquid glass" off: only the desktop widgets keep their live glass; the rest is plain blur)
     let want = amt > 0.001 && op > 0.002 && r.w > 8.0 && r.h > 8.0 && crate::glasscap::glass_allowed(key);
     // (Windows' transparency off: a solid surface, nothing live over it; the orbs keep their balls)
@@ -1829,7 +1875,8 @@ fn bend_piece(
         }
     }
     let now = if want {
-        [r.x, r.y, r.w, r.h, rad, op, amt, f32::from(style) + if crate::menubar::thick_glass() { 0.5 } else { 0.0 }]
+        let kind = f32::from(style) + if crate::menubar::thick_glass() { 0.5 } else { 0.0 };
+        [r.x, r.y, r.w, r.h, rad, seen, amt, kind + mix * 0.25]
     } else {
         [-1.0; 8]
     };
@@ -1884,11 +1931,14 @@ fn bend_piece(
             }
         }
     }
-    let _ = v.SetOpacity(op);
-    let _ = sv.SetOpacity(op);
+    let _ = v.SetOpacity(seen);
+    let _ = sv.SetOpacity(seen);
     match GROWN.with(|g| g.get()).filter(|g| g.0 == key && g.1 == idx) {
         Some((_, _, f, frad)) => {
             crate::glasscap::place(key, idx, Some([f.x, f.y, f.w, f.h, frad, amt]), style, 1.0);
+        }
+        None if fade.is_some() => {
+            crate::glasscap::place_mixed(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, 1.0, mix);
         }
         None => crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op),
     }
@@ -1915,6 +1965,16 @@ fn bend_piece(
         let _ = sv.SetIsVisible(false);
         cap_wait(key, idx, v, rim_on.then_some(sv));
     }
+}
+
+/// p623: whether all of `r` lies in the rounded shape `s` (its corner radius `rad`).
+fn lies_in(r: Rect, s: Rect, rad: f32) -> bool {
+    let rad = rad.min(s.w.min(s.h) * 0.5).max(0.0);
+    [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())].iter().all(|(x, y)| {
+        let dx = (s.x + rad - x).max(x - s.right() + rad).max(0.0);
+        let dy = (s.y + rad - y).max(y - s.bottom() + rad).max(0.0);
+        dx * dx + dy * dy <= rad * rad + 0.5
+    })
 }
 
 /// How much a piece of glass of this style bends, `amt` being the edge-bend setting.

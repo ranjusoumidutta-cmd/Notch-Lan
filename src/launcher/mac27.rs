@@ -13559,10 +13559,6 @@ impl Launcher {
     /// The pointer moved: the row under it is the chosen one.
     pub(super) fn sp_move(&mut self, gfx: &Gfx, lp: LPARAM) {
         let (x, y) = self.pt(lp);
-        // (the highlights follow the pointer: draw again as it moves)
-        if crate::glasscap::light_follow() {
-            self.kick();
-        }
         // pulling the grabber down: the card follows (with some resistance)
         if let Some((y0, _)) = GRAB_DRAG.with(|g| g.get()) {
             let dy = (y - y0).max(0.0);

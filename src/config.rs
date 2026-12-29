@@ -70,6 +70,8 @@ pub struct General {
     pub start_with_windows: bool,
     /// p576: Windows' plain message boxes (in any app) are shown as macOS alerts.
     pub mac_alerts: bool,
+    /// p623: the corners of every screen are round, as a MacBook's.
+    pub round_screen: bool,
 }
 
 impl Default for General {
@@ -88,6 +90,7 @@ impl Default for General {
             idle_style: "notch".into(),
             start_with_windows: false,
             mac_alerts: true,
+            round_screen: true,
         }
     }
 }
@@ -666,7 +669,7 @@ pub struct LauncherCfg {
     pub glass_tint: f32,
     /// How much glass swells and wobbles when it is pressed (1 = as designed).
     pub glass_jelly: f32,
-    /// The highlights on the glass take their light from the pointer.
+    /// (Not used since p623: the highlights always come from straight above. Kept so that older settings files still load.)
     pub glass_light_follow: bool,
     /// A soft shadow round the launcher's glass, lighter over light backgrounds (0 = none).
     pub glass_shadow: f32,

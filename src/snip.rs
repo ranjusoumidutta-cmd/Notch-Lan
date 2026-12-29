@@ -165,6 +165,8 @@ impl Snip {
             }
             let _ = SetFocus(Some(self.hwnd));
         }
+        // (p623: the screen's round corners lie over it)
+        crate::roundscreen::raise();
     }
 
     fn close(&mut self) {

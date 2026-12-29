@@ -1031,6 +1031,7 @@ impl Mission {
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             }
         }
+        crate::roundscreen::raise();
         if whole {
             self.settle();
         }
@@ -1054,6 +1055,8 @@ impl Mission {
             }
             let _ = SetFocus(Some(self.hwnd));
         }
+        // (p623: the screen's round corners lie over it)
+        crate::roundscreen::raise();
     }
 
     /// p612: the icons not known yet are looked up on a thread of their own (they used to be looked up between two frames).

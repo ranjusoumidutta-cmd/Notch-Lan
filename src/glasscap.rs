@@ -85,6 +85,8 @@ struct Piece {
     maps: Option<Maps>,
     /// How far in it is (0 - 1): the refraction grows in with it (materialize).
     op: f32,
+    /// p623: how much of it is mixed into the glass's one picture (1: all of it; see `place_mixed`).
+    mix: f32,
     /// p558: which time it was put where it is (a new number each time it comes again or jumps to another place)
     gen: u32,
 }
@@ -191,7 +193,7 @@ struct Gpu {
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 12], [u32; 6])>>,
+    told: Cell<Option<([f32; 13], [u32; 6])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -921,10 +923,9 @@ static TINT_HUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 static TINT_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static JELLY_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0
 static MATERIALIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-static LIGHT_FOLLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Settings -> the Liquid Glass settings (see the statics above).
-pub fn set_liquid(blur_k: f32, tint_hue: f32, tint: f32, jelly: f32, follow: bool, materialize: bool) {
+pub fn set_liquid(blur_k: f32, tint_hue: f32, tint: f32, jelly: f32, materialize: bool) {
     let ok = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
     use std::sync::atomic::Ordering::Relaxed;
     // (0: no blur at all, clear glass; 3: three times the usual)
@@ -932,7 +933,6 @@ pub fn set_liquid(blur_k: f32, tint_hue: f32, tint: f32, jelly: f32, follow: boo
     TINT_HUE.store(ok(tint_hue, 0.0, 360.0, 210.0).to_bits(), Relaxed);
     TINT_K.store(ok(tint, 0.0, 1.0, 0.0).to_bits(), Relaxed);
     JELLY_K.store(ok(jelly, 0.0, 2.0, 1.0).to_bits(), Relaxed);
-    LIGHT_FOLLOW.store(follow, Relaxed);
     MATERIALIZE.store(materialize, Relaxed);
 }
 
@@ -990,11 +990,6 @@ pub fn jelly() -> f32 {
     f32::from_bits(JELLY_K.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The highlights on the glass take their light from the pointer.
-pub fn light_follow() -> bool {
-    LIGHT_FOLLOW.load(std::sync::atomic::Ordering::Relaxed) && !still()
-}
-
 /// p622: Apple's Liquid Glass slider: 0 clear glass (as it always was) - 1 tinted.
 static TINTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1025,9 +1020,14 @@ fn tinted_blur(s: f32) -> f32 {
     0.65 * s + 0.35 * s.powi(7)
 }
 
+/// p623: what the slider adds to the blur of any glass at the tinted end at least (screen pixels): as much as to the Control Center's.
+/// Glass that blurs a lot by itself (a menu, the launcher's results, Siri's card) had little of it or nothing: it was only brought up
+/// to `TINTED_BLUR`, and some of it is past that already.
+const TINTED_MORE: f32 = 8.5;
+
 /// p622: the blur (small pixels) of a piece that blurs `own` by itself: never less than its own.
 fn with_tint(own: f32, s: f32) -> f32 {
-    own + (TINTED_BLUR / DOWN - own).max(0.0) * tinted_blur(s)
+    own + (TINTED_BLUR / DOWN - own).max(TINTED_MORE / DOWN) * tinted_blur(s)
 }
 
 /// p622: how much tint this piece has and how light that is (0 black - 1 white). White under dark words, almost black under white
@@ -1555,6 +1555,12 @@ pub fn moved() {
 }
 
 pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f32) {
+    place_mixed(root, idx, shape, style, op, 1.0);
+}
+
+/// p623: `place` for a piece that lies in front of another one of the same panel and fades by itself there: all the glass is one
+/// picture, so a piece behind it shows it too, whole, however faint its own layer is. It is mixed into the picture instead, `mix` strong.
+pub fn place_mixed(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f32, mix: f32) {
     DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(hwnd) = ROOTS.with(|r| r.borrow().get(&root).copied()) else {
         return;
@@ -1568,23 +1574,24 @@ pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f3
     // (only noted: the drawing thread may hold the lock for a while, and the windows must never wait for it)
     let mut q = PENDING.lock().unwrap_or_else(|p| p.into_inner());
     match q.iter_mut().find(|e| e.0 == root && e.1 == idx) {
-        Some(e) => *e = (root, idx, hwnd, shape, style, op, gen),
-        None => q.push((root, idx, hwnd, shape, style, op, gen)),
+        Some(e) => *e = (root, idx, hwnd, shape, style, (op, mix), gen),
+        None => q.push((root, idx, hwnd, shape, style, (op, mix), gen)),
     }
 }
 
 /// Pieces moved, made or taken away since the drawing thread last looked: (root, piece, window, shape, style). The app's
 /// windows only note their changes here, so they never wait while the glass is being drawn.
-type Pend = (usize, usize, isize, Option<[f32; 6]>, u8, f32, u32);
+type Pend = (usize, usize, isize, Option<[f32; 6]>, u8, (f32, f32), u32);
 static PENDING: Mutex<Vec<Pend>> = Mutex::new(Vec::new());
 
 /// Takes the noted changes into the pieces (with the drawing lock held).
 fn apply_pending(s: &mut Shared) {
     let list = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|p| p.into_inner()));
-    for (root, idx, hwnd, shape, style, op, gen) in list {
+    for (root, idx, hwnd, shape, style, (op, mix), gen) in list {
         match shape {
             Some(sh) => {
-                let p = s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None, op, gen });
+                let p =
+                    s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None, op, mix, gen });
                 // p558: it jumped: the shape made for where it was is not kept for it
                 if p.gen != gen {
                     p.gen = gen;
@@ -1594,7 +1601,7 @@ fn apply_pending(s: &mut Shared) {
                         }
                     }
                 }
-                p.op = op;
+                (p.op, p.mix) = (op, mix);
                 p.hwnd = hwnd;
                 p.style = style;
                 p.shape = sh;
@@ -2892,7 +2899,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 12], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 13], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -3016,8 +3023,8 @@ struct Geo {
     /// p604: how many times smaller than the screen it is drawn
     d: f32,
     crop: usize,
-    /// (the last one: how much more its middle blurs, for text behind it)
-    nums: [f32; 12],
+    /// (what it is drawn with, in the order it is taken apart where it is drawn; the last one: p623, how much of it is mixed in)
+    nums: [f32; 13],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -3227,6 +3234,7 @@ fn draw_in(
                     words_range(p, *pk),
                     veil,
                     tone,
+                    p.mix,
                 ],
                 gen: p.gen,
                 widget: is_widget(p.hwnd),
@@ -3422,7 +3430,7 @@ fn draw_in(
             let single = geo.len() == 1;
             let job = |g: &Geo| {
                 let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone] =
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone, m_mix] =
                     g.nums;
                 let want = m_frost > 0.5;
                 // p615: text behind it: its middle blurs a little more
@@ -3528,6 +3536,21 @@ fn draw_in(
                 // p613: only the part where any glass shows; Direct2D then blurs only what that part needs, too
                 let part = D2D_RECT_F { left: g.inner[0], top: g.inner[1], right: g.inner[2], bottom: g.inner[3] };
                 let (lin, over) = (D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                // p623: a piece coming or going in front of another (see `place_mixed`)
+                let faint = m_mix < 0.996;
+                if faint {
+                    let far = 1.0e6;
+                    let all = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: D2D_RECT_F { left: -far, top: -far, right: far, bottom: far },
+                        geometricMask: ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                        maskTransform: windows_numerics::Matrix3x2::identity(),
+                        opacity: m_mix.clamp(0.0, 1.0),
+                        opacityBrush: ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    dc.PushLayer(&all, None::<&ID2D1Layer>);
+                }
                 if g.z == (1.0, 1.0) {
                     let at = Vector2 { X: g.at[0], Y: g.at[1] };
                     dc.DrawImage(img, Some(&at), Some(&part), lin, over);
@@ -3544,6 +3567,9 @@ fn draw_in(
                     dc.SetTransform(&m(g.z.0, g.z.1, g.at[0], g.at[1]));
                     dc.DrawImage(img, None, Some(&part), lin, over);
                     dc.SetTransform(&m(1.0, 1.0, 0.0, 0.0));
+                }
+                if faint {
+                    dc.PopLayer();
                 }
             };
             // p569: the widgets' glass first, then cleared out of the app's other glass (it lies under every window: the
@@ -5361,7 +5387,13 @@ mod tests {
     fn the_liquid_glass_slider_blurs_from_the_start() {
         assert_eq!(with_tint(1.7, 0.0), 1.7);
         assert!((with_tint(1.7, 1.0) - TINTED_BLUR / DOWN).abs() < 1e-5);
-        assert_eq!(with_tint(15.0, 1.0), 15.0);
+        // (p623: glass that blurs a lot already gets as much on top as the Control Center's; at the clear end all of it is as it was)
+        for own in [5.5f32, 9.9, 14.0, 24.0] {
+            let own = own / DOWN;
+            assert_eq!(with_tint(own, 0.0), own);
+            assert!(with_tint(own, 1.0) - own >= 8.49 / DOWN && with_tint(own, 0.65) - own > 3.5 / DOWN, "{own}");
+        }
+        assert!((with_tint(5.5 / DOWN, 1.0) - TINTED_BLUR / DOWN).abs() < 1e-5);
         assert!((0.30..0.40).contains(&tinted_blur(0.5)) && tinted_blur(0.1) > 0.05);
         let all: Vec<f32> = (0..=100).map(|i| tinted_blur(i as f32 / 100.0)).collect();
         assert!(all.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 0.035));

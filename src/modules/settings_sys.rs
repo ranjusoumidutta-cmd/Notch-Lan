@@ -79,7 +79,7 @@ type Item = (usize, &'static str, G, u32, &'static str);
 
 const OURS: [Item; 16] = [
     (0, "General", G::Gear, 0x8E8E93, "startup hover fullscreen update version config bubbles dial idle pill hidden monitor greeting name hello font"),
-    (1, "Look & Feel", G::Palette, 0xFF9F0A, "appearance blur shadow opacity size font width bounce animation speed accent colour color clock frame rate icons island hot corners top bar menu bar weather genie position"),
+    (1, "Look & Feel", G::Palette, 0xFF9F0A, "appearance blur shadow opacity size font width bounce animation speed accent colour color clock frame rate icons island hot corners round screen corners macbook top bar menu bar weather genie position"),
     (6, "Notch", G::Notch, 0x1C1C1E, "closed notch clock battery"),
     (2, "Home", G::House, 0x0A84FF, "home page widgets"),
     (3, "Modules", G::Dots, 0x34C759, "features on off"),

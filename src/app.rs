@@ -1085,6 +1085,7 @@ impl App {
         // p576: plain Windows message boxes become macOS alerts
         crate::alerts::set_on(self.cfg.general.mac_alerts);
         crate::corners::configure(self.hwnd, &self.cfg.menubar);
+        crate::roundscreen::sync(self.cfg.general.round_screen);
         self.genie_ready();
         crate::host::access_changed();
         crate::anim::set_still(!crate::launcher::windows_animates());
@@ -1102,7 +1103,6 @@ impl App {
             self.cfg.launcher.glass_tint_hue,
             self.cfg.launcher.glass_tint,
             self.cfg.launcher.glass_jelly,
-            self.cfg.launcher.glass_light_follow,
             self.cfg.launcher.glass_materialize,
         );
         crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
@@ -1247,6 +1247,7 @@ impl App {
             }
             WM_TIMER if wp.0 == TIMER_PARK => {
                 crate::host::park_hidden(&self.gfx);
+                crate::roundscreen::raise();
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == TIMER_TOP => {
@@ -1445,6 +1446,7 @@ impl App {
                 self.place();
                 // (the widgets of a screen that went, or came back, take their places)
                 self.desk_sync();
+                crate::roundscreen::sync(self.cfg.general.round_screen);
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
@@ -2809,6 +2811,7 @@ impl App {
                 crate::ui::set_white_beams(self.cfg.appearance.white_beams);
                 crate::haptic::set_enabled(self.cfg.general.haptics);
                 crate::corners::configure(self.hwnd, &self.cfg.menubar);
+                crate::roundscreen::sync(self.cfg.general.round_screen);
                 self.genie_ready();
                 crate::host::set_bend(self.cfg.launcher.glass_lens);
                 crate::host::set_bend_dock(self.cfg.launcher.glass_dock);
@@ -2824,7 +2827,6 @@ impl App {
                     self.cfg.launcher.glass_tint_hue,
                     self.cfg.launcher.glass_tint,
                     self.cfg.launcher.glass_jelly,
-                    self.cfg.launcher.glass_light_follow,
                     self.cfg.launcher.glass_materialize,
                 );
                 crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
@@ -3024,6 +3026,7 @@ impl App {
                     SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
+        crate::roundscreen::raise();
     }
 
     fn check_fullscreen(&mut self) {
@@ -5861,6 +5864,10 @@ impl App {
             let mut pid = 0u32;
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
             if pid == std::process::id() {
+                return;
+            }
+            // (p623: in front already, but for the screen's round corners)
+            if crate::roundscreen::over(self.hwnd).is_none() {
                 return;
             }
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

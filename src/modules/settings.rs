@@ -652,7 +652,7 @@ fn dock_rows(page: u8) -> f32 {
 fn tab_rows(tab: usize) -> f32 {
     match tab {
         0 => 14.0,
-        1 => 43.0,
+        1 => 44.0,
         2 => 5.6,
         3 => 5.5,
         4 => 4.0,
@@ -660,7 +660,7 @@ fn tab_rows(tab: usize) -> f32 {
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
-        9 => 52.5 + LIQUID_ROWS,
+        9 => 51.5 + LIQUID_ROWS,
         10 => 14.0,
         11 => 22.0,
         12 => 28.0,
@@ -744,19 +744,20 @@ const DOCK_MAP: [(u8, u8); 78] = [
     (4, 3),
     (4, 4),
     (3, 7),
-    (3, 9),
+    // (p623: "highlights follow the pointer" is gone: the light comes from above, always)
+    (9, 0),
     (3, 8),
-    (3, 10),
+    (3, 9),
     (2, 2),
     (0, 14),
     (0, 15),
     (2, 3),
+    (3, 10),
     (3, 11),
     (3, 12),
     (3, 13),
     (3, 14),
     (3, 15),
-    (3, 16),
     (2, 4),
     (1, 23),
     (1, 24),
@@ -765,7 +766,7 @@ const DOCK_MAP: [(u8, u8); 78] = [
     (2, 7),
     (2, 8),
     // p556: glass that screenshots can see
-    (3, 17),
+    (3, 16),
     // p562: four blur sliders
     (2, 9),
     (2, 10),
@@ -1896,14 +1897,16 @@ impl Settings {
                 put(ui, "menubar", key, toml_str(keys[i]));
             }
         }
+        let round = self.cfg.general.round_screen;
+        toggle_row(ui, row_rect(body, 41), "Round screen corners, like a MacBook", round, "general", "round_screen");
         let genie = self.cfg.dock.genie;
-        toggle_row(ui, row_rect(body, 41), "Dock: genie effect when minimizing", genie, "dock", "genie");
+        toggle_row(ui, row_rect(body, 42), "Dock: genie effect when minimizing", genie, "dock", "genie");
         // (only with the genie: without it Windows does this by itself)
         if genie {
             let motion = self.cfg.dock.app_motion;
             toggle_row(
                 ui,
-                row_rect(body, 42),
+                row_rect(body, 43),
                 "Dock: animate apps as they open and close",
                 motion,
                 "dock",
@@ -2625,15 +2628,7 @@ impl Settings {
             "launcher",
             "glass_shadow",
         );
-        let (follow, mat) = (l2.glass_light_follow, l2.glass_materialize);
-        toggle_row(
-            ui,
-            dock_row(body, 51, page),
-            "Live glass: highlights follow the pointer",
-            follow,
-            "launcher",
-            "glass_light_follow",
-        );
+        let mat = l2.glass_materialize;
         toggle_row(
             ui,
             dock_row(body, 53, page),

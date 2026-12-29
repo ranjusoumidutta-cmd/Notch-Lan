@@ -44,6 +44,7 @@ mod quick;
 mod radial;
 mod refract;
 mod remind;
+mod roundscreen;
 mod settings_win;
 mod showdesk;
 mod snip;

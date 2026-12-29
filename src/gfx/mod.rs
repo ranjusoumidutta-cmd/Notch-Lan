@@ -2456,12 +2456,40 @@ thread_local! {
     static CC_LIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// p622: Apple's own numbers, off its Control Center (a pixel at a time, over what lies beside the rim): the line along the top and the
-/// foot is one pixel wide and adds about 80 of 255 to what is behind it; the light that comes off it adds 25 beside the line and is
-/// gone six points in: it is the glow that makes a line that fine look so bright. (The line, the glow; the dark sides' line, theirs.)
-const CC_LINE: f32 = 0.46;
-const CC_GLOW: f32 = 0.17;
-const CC_SIDE: (f32, f32) = (0.44, 0.26);
+/// p623: Apple's own rim, read off its Control Center along every direction round its buttons (over what lies beside the rim). The
+/// light is one line, brightest along the top and the foot, thinner and thinner as the edge turns, and all but gone at the sides: it
+/// never stops with an end to it. The dark line lies outside it, only where the edge faces sideways, and moves the light one pixel in. It
+/// has no glow any more (p618: that (0.52 / 0.20 and 11 dips) was too much, and what was left of it still was).
+/// How strong the light's line is for the Control Center, along the top and the foot of all other glass, and the dark line on each.
+const RIM_LIT: f32 = 0.55;
+const RIM_TOP: f32 = 0.28;
+const RIM_FOOT: f32 = 0.20;
+const RIM_SHADE: (f32, f32) = (0.42, 0.44);
+
+/// p623: how much of the light is there where the edge faces `u` toward straight up or down (1: right at it, 0: sideways): 83 % at 15
+/// degrees round, 64 at 30, 48 at 45, 28 at 60, 10 at 75, as measured.
+fn rim_lit(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    let t = ((u - 0.94) / 0.06).clamp(0.0, 1.0);
+    0.05 + 0.95 * (0.8 * u.powf(1.5) + 0.2 * t * t * (3.0 - 2.0 * t))
+}
+
+/// p623: how much of the dark line is there where the edge faces `v` sideways: all of it at the side, 78 % at 15 degrees round, 37 at 30,
+/// 9 at 45, none under the light along the top. A line, no glow.
+fn rim_shade(v: f32) -> f32 {
+    v.clamp(0.0, 1.0).powi(7)
+}
+
+/// p623: the line round a button on light glass: grey, thin, all the way round, three times as strong at the sides as along the top.
+fn pale_line(v: f32) -> f32 {
+    0.075 + 0.145 * v.clamp(0.0, 1.0).powf(2.2)
+}
+
+/// p623: the light that comes off the line, `t` dips further into the glass, by how squarely the edge faces it: a soft shoulder right
+/// beside the line, and a breath that reaches further only along the top and the foot.
+fn rim_soft(t: f32, u: f32) -> f32 {
+    0.28 * (-t / 0.7).exp() + 0.14 * (-t / 3.2).exp() * u.powi(6)
+}
 
 /// p622: see `CC_LIT`.
 pub fn set_cc_lit(on: bool) {
@@ -2555,19 +2583,6 @@ fn with_sides<T>(mode: u8, f: impl FnOnce() -> T) -> T {
     SIDE_RIMS.with(|c| c.set(was));
     out
 }
-
-/// p614: how dark that line is on dark glass and on light glass (0 - 1, before the rim's own strength). p616: on light glass 0.33
-/// before, one hard pencil line: part of it is in the glow now.
-const SIDE_DARK: (f32, f32) = (0.55, 0.20);
-/// p621: where round a corner that line starts to thin out and where it is gone (how far the edge has turned from the side
-/// toward the top: 0 facing sideways, 1 facing up).
-const SIDE_FROM: f32 = 0.10;
-const SIDE_GONE: f32 = 0.52;
-/// p616: the dark line's glow, as the light has one: darkest at the line (this much, on dark and on light glass), gone this far
-/// into the glass (dips). p617: 0.34 / 0.16 and 7 dips before; it could hardly be seen beside the line, least of all over a dark
-/// page. p618: that (0.52 / 0.20 and 11 dips) was too much: a soft breath beside the line.
-const SIDE_GLOW: (f32, f32) = (0.34, 0.14);
-const SIDE_GLOW_W: f32 = 8.0;
 
 thread_local! {
     /// p583: rims drawn as 582 drew them (as Apple's icons are lit): on only while the Siri window's chat cards draw.
@@ -5148,71 +5163,60 @@ pub(crate) fn bevel_pixels(
             // (turned back for a mirrored corner)
             let (nx, ny) = (nx * fx, ny * fy);
             let f = nx * lx + ny * ly;
-            // p609: one line exactly one pixel of the screen wide, just inside the edge: light along the top and the bottom,
-            // full about 25 degrees round a corner and gone by about 50, dark down the sides, the one turning into the other
-            // as the corner turns. (It was a light and a dark line side by side, about two pixels together.) Each pixel takes
-            // the share of the line it covers (8 x 8 points), so it never breaks up into beads on a curve
+            // p609: lines exactly one pixel of the screen wide, just inside the edge. Each pixel takes the share of the line it
+            // covers (8 x 8 points), so it never breaks up into beads on a curve.
+            // p623: Apple's rim: see `rim_lit` and `rim_shade` (before, the light ended with a gap to the dark line, and that one had
+            // a glow)
             const W: f32 = 1.0;
-            let mut line = 0.0f32;
-            if sd > -1.5 && sd < W + 1.5 {
+            let ease = |t: f32| {
+                let t = t.clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let u = f.abs().min(1.0);
+            let v = (1.0 - u * u).max(0.0).sqrt();
+            // (the dark line takes the outermost pixel, and the light goes on beside it)
+            let step = if sides > 0 && !pale { ease((v - 0.5) / 0.47) * W } else { 0.0 };
+            let (mut line, mut outer) = (0.0f32, 0.0f32);
+            if sd > -1.5 && sd < 2.0 * W + 1.5 {
                 for sy in 0..8 {
                     let oy = (sy as f32 + 0.5) / 8.0 - 0.5;
                     for sx in 0..8 {
                         let ox = (sx as f32 + 0.5) / 8.0 - 0.5;
                         let t = sd - (ox * nx + oy * ny);
-                        if (0.0..W).contains(&t) {
+                        if (step..step + W).contains(&t) {
                             line += 1.0 / 64.0;
+                        }
+                        if (0.0..W).contains(&t) {
+                            outer += 1.0 / 64.0;
                         }
                     }
                 }
             }
-            // (how squarely the edge faces the light: 1 along the top, 0 on the sides; a circle is lit the same way)
-            let ease = |t: f32| {
-                let t = t.clamp(0.0, 1.0);
-                t * t * (3.0 - 2.0 * t)
-            };
-            // (p616: gone before a corner is half way round, it does not run on round it. p611: over the whole turn of it)
-            let fs = ease((f - 0.72) / 0.24);
-            let bs = ease((-f - 0.72) / 0.24);
-            let side = 1.0 - fs.max(bs);
-            // the light coming off the line into the glass: only a breath of it, so the line stays one pixel to the eye; a
-            // little more over the bottom one, as light gathers at the foot of real glass
-            let tail = if sd > 0.0 && sd < band { (1.0 - sd / band).powi(2) * cov } else { 0.0 };
-            let (glow, line_k, shade_k) = if pale {
-                // (light glass: p610: one fine line all the way round: the glass is as light as what is behind it now, so that
-                // line is all that draws it; no light spread inside it. p611: not darker down the sides)
-                (0.0, 0.0, 0.10 * side + 0.10 * fs + 0.14 * bs)
-            } else if cc {
-                (tail * CC_GLOW * (fs + bs), CC_LINE * (fs + bs) + 0.060 * side, 0.0)
+            // (how far into the glass from the line's inner side, in dips; nothing of the light is left where the picture ends)
+            let t = ((sd - step - W) / px1).max(0.0);
+            let left = if sd > step { (1.0 - line) * cov * (1.0 - sd / (band + 2.5 * px1)).max(0.0) } else { 0.0 };
+            let (lit, shade) = if pale {
+                // light glass: a thin grey line all the way round, darker at the sides, and just inside it white light along the
+                // top and the foot
+                // (measured: 14 of 255 brighter right at the line, 9 for the next three dips, then slowly nothing)
+                let white = 0.55 * (-t / 1.0).exp() * u.powi(8) + 0.56 * (-t / 6.0).exp() * u * u;
+                (if sides == 2 { 0.0 } else { white * (1.0 - outer) * left }, outer * pale_line(v))
             } else {
-                // (p611: no black down the sides any more, on any glass: the same line of light goes on there, faint)
-                (tail * (0.02 * fs + 0.05 * bs), 0.235 * fs + 0.125 * bs + 0.060 * side, 0.0)
-            };
-            // p614: the Control Center, the menu bar's lists and widgets: a dark line down the sides again, and always there. It goes by
-            // which way the edge faces, not by where the light stands: the light follows the pointer, and wherever the pointer
-            // was beside a tall list it wiped the line off that side
-            let (glow, line_k, shade_k, dusk) = if sides > 0 {
-                // (p621: on Apple's glass the two never meet: the dark is gone about 30 degrees round from the side (0.92 before,
-                // under the light already), the light about 45 degrees round from the top, and between them the edge is bare)
-                let flat = ease((ny.abs() - SIDE_FROM) / (SIDE_GONE - SIDE_FROM));
-                let (dark, soft) = match (pale, cc) {
-                    (true, _) => (SIDE_DARK.1, SIDE_GLOW.1),
-                    (_, true) => CC_SIDE,
-                    _ => (SIDE_DARK.0, SIDE_GLOW.0),
+                let k = match (cc, f > 0.0) {
+                    (true, _) => RIM_LIT,
+                    (_, true) => RIM_TOP,
+                    _ => RIM_FOOT,
                 };
-                let light = if sides == 2 { 0.0 } else { ease((ny.abs() - 0.72) / 0.24) };
-                // p616: and its glow into the glass, the same way the light has one
-                let far = (SIDE_GLOW_W * px1).min(rad.max(band + 2.5 * px1));
-                let dusk = if sd > 0.0 && sd < far { (1.0 - sd / far).powi(2) * cov } else { 0.0 };
-                (glow * light, line_k * light, shade_k * light + dark * (1.0 - flat), dusk * soft * (1.0 - flat))
-            } else {
-                (glow, line_k, shade_k, 0.0)
+                let dark = if cc { RIM_SHADE.0 } else { RIM_SHADE.1 };
+                (
+                    if sides == 2 { 0.0 } else { k * rim_lit(u) * (line + left * rim_soft(t, u)) },
+                    if sides > 0 { outer * dark * rim_shade(v) } else { 0.0 },
+                )
             };
-            let lit = line * line_k + glow;
-            let shade = (line * shade_k + dusk * (1.0 - line * shade_k)).min(1.0);
-            // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it
+            // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it (on light glass it
+            // is plain white: there is no room to add any)
             let aw = lit.clamp(0.0, 1.0);
-            let at = (aw * 0.38).clamp(0.0, 1.0);
+            let at = if pale { aw } else { aw * 0.38 };
             // (the dark line: only its black shows)
             let at = at + shade * (1.0 - at);
             let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
@@ -5536,106 +5540,99 @@ mod tests {
 
     #[test]
     fn the_dark_side_lines_stay_wherever_the_light_is() {
-        for deg in (0..360).step_by(15) {
-            let (y, x) = (deg as f32).to_radians().sin_cos();
-            for (side, v) in dark_sides(|| sides_of(x, y)).into_iter().enumerate() {
-                // (p616: the line with the start of its glow on it)
-                let all = 1.0 - (1.0 - SIDE_DARK.0) * (1.0 - SIDE_GLOW.0);
-                assert!((SIDE_DARK.0 - 0.02..=all + 0.01).contains(&v), "light at {deg} degrees, side {side}: {v}");
-            }
-            // (everywhere else the glass is as it was: no dark line)
-            assert!(sides_of(x, y).iter().all(|v| *v < 0.02), "{deg}");
+        for v in dark_sides(|| sides_of(0.0, -1.0)) {
+            assert!((RIM_SHADE.1 - 0.03..=RIM_SHADE.1 + 0.01).contains(&v), "{v}");
         }
+        // (glass without them: no dark line)
+        assert!(sides_of(0.0, -1.0).iter().all(|v| *v < 0.02));
     }
 
-    /// p616: the white light along the top and the foot never runs on round a corner: gone before 45 degrees on a button, a
-    /// capsule, a tall list and the dock alike (a small corner: within 4 points of the edge).
-    #[test]
-    fn the_light_stays_off_the_corners() {
-        for (w, h, rad) in
-            [(158.0, 160.0, 28.0), (158.0, 71.0, 35.5), (320.0, 760.0, 26.0), (900.0, 66.0, 21.0), (60.0, 30.0, 8.0)]
-        {
-            let gone = corner_squeeze(Rect::new(0.0, 0.0, w, h), rad) * 0.2 * h;
-            assert!(gone <= (0.293 * rad).max(4.01) && gone > 3.5, "{w} x {h}: {gone}");
-        }
-        // (a rim worked out pixel by pixel: full light in the middle of the top, none of it past half way round the corner)
-        let (n, mid, o, px) = dark_sides(|| bevel_pixels(24.0, 24.0, 0.0, 6.0, 1.0, 0.0, -1.0, false, 0.0, 0.0));
-        let white = |x: usize, y: usize| px[y * n + x] & 0xFF;
-        assert!(white(mid, o) > 40);
-        // (the corner's outline from its middle, 24 round it: where it stands at 50 degrees and more from the top)
-        for deg in (50..=90).step_by(5) {
-            let (s, c) = (deg as f32).to_radians().sin_cos();
-            let at = |v: f32| (o as f32 + 24.0 - 23.5 * v) as usize;
-            assert!(white(at(s), at(c)) <= 3, "{deg}: {}", white(at(s), at(c)));
-        }
-    }
-
-    /// p621: the light and the dark of a rim never meet, as on Apple's glass: going round a corner the dark side ends, then the edge
-    /// is bare for a while, and only then does the light begin. On dark glass and on light, on small corners and large ones.
-    #[test]
-    fn the_light_and_the_dark_of_a_rim_never_touch() {
-        for (rad, px1) in [(14.0f32, 1.0f32), (24.0, 1.0), (36.0, 1.5), (52.0, 2.0)] {
-            let (n, _, o, px) = dark_sides(|| bevel_pixels(rad, rad, 0.0, 6.0 * px1, px1, 0.0, -1.0, false, 0.0, 0.0));
-            let (mut last_dark, mut first_light) = (0, 90);
-            for deg in 0..=90 {
+    /// The rim of a button, a corner of `rad` dips: per degree round from straight up, the most light and the most dark there is
+    /// across the edge, and how deep in each lies.
+    fn round_the_rim(rad: f32, px1: f32, cc: bool, pale: bool) -> Vec<(f32, f32)> {
+        set_cc_lit(cc);
+        PALE_RIMS.with(|c| c.set(pale));
+        let band = 8.5 * px1;
+        let (n, _, o, px) = dark_sides(|| bevel_pixels(rad, rad, 0.0, band, px1, 0.0, -1.0, false, 0.0, 0.0));
+        PALE_RIMS.with(|c| c.set(false));
+        set_cc_lit(false);
+        (0..=90)
+            .map(|deg| {
                 let (s, c) = (deg as f32).to_radians().sin_cos();
-                // (the middle of the line, that far round from the side toward the top)
-                let at = |v: f32| (o as f32 + rad - (rad - 0.5) * v) as usize;
-                let p = px[at(s) * n + at(c)];
-                let light = p & 0xFF;
-                let dark = (p >> 24) as i32 - light as i32;
-                assert!(light < 4 || dark < 6, "{rad}: at {deg} degrees both: {light} and {dark}");
-                if dark >= 6 {
-                    last_dark = deg;
+                let (mut light, mut dark) = (0.0f32, 0.0f32);
+                for i in 0..10 {
+                    let k = rad - i as f32 * 0.5;
+                    let at = |v: f32| (o as f32 + rad - k * v).max(0.0) as usize;
+                    let p = px[at(c) * n + at(s)];
+                    let l = (p & 0xFF) as f32;
+                    light = light.max(l);
+                    dark = dark.max((p >> 24) as f32 - if pale { l } else { l * 0.38 });
                 }
-                if light >= 4 {
-                    first_light = first_light.min(deg);
-                }
-            }
-            assert!(last_dark >= 20 && first_light <= 62, "{rad}: dark to {last_dark}, light from {first_light}");
-            assert!(first_light - last_dark >= 8, "{rad}: dark to {last_dark}, light from {first_light}");
+                (light, dark)
+            })
+            .collect()
+    }
+
+    /// p623: Apple's rim: the light is brightest straight up, thins out as the edge turns and never ends in a gap: at 45 degrees round
+    /// about half of it is left, at 70 hardly any. The dark line is only at the side: whole there, a third of it 30 degrees up, nothing
+    /// of it half way round the corner.
+    #[test]
+    fn the_rims_light_thins_out_as_apples_does() {
+        for (rad, px1, cc) in [(40.0f32, 1.0f32, true), (24.0, 1.0, false), (52.0, 1.5, true), (40.0, 2.0, true)] {
+            let v = round_the_rim(rad, px1, cc, false);
+            let top = v[0].0;
+            let share = |d: usize| (d - 2..=d + 2).map(|i| v[i].0).fold(0.0, f32::max) / top;
+            assert!(
+                (0.70..=0.95).contains(&share(15)) && (0.36..=0.62).contains(&share(45)),
+                "{} {}",
+                share(15),
+                share(45)
+            );
+            assert!((0.06..=0.30).contains(&share(70)), "{}", share(70));
+            // (no bare place anywhere: there is some light or some dark at every degree)
+            assert!(v.iter().all(|(l, d)| *l > top * 0.12 || *d > 12.0), "{v:?}");
+            let dark = |d: usize| (d - 2..=(d + 2).min(90)).map(|i| v[i].1).fold(0.0, f32::max);
+            assert!(dark(88) > 80.0 && dark(60) < dark(88) * 0.75 && dark(45) < dark(88) * 0.35, "{v:?}");
+            assert!(dark(10) < 6.0, "none along the top: {}", dark(10));
         }
     }
 
-    /// p622: the Control Center's rim is one bright pixel, and its light goes on into the glass, less with every pixel, for about six.
+    /// p623: on light glass the line goes all the way round, thin and grey, darker at the sides than along the top (it had gaps).
     #[test]
-    fn the_control_centers_rim_is_a_fine_line_with_a_glow() {
-        let top = |cc: bool| -> Vec<f32> {
+    fn the_rim_on_light_glass_goes_all_the_way_round() {
+        for cc in [true, false] {
+            let v = round_the_rim(40.0, 1.0, cc, true);
+            // (a line across the pixels' corners shares its grey between two of them)
+            assert!(v.iter().all(|(_, d)| *d > 5.0), "{v:?}");
+            let (top, side) = (v[2].1, v[88].1);
+            assert!(side > top * 2.0 && side < 62.0, "{top} {side}");
+        }
+    }
+
+    /// p623: the light is one bright pixel with a soft shoulder that fades into the glass; the dark line is one pixel and nothing more:
+    /// no glow beside it.
+    #[test]
+    fn the_light_has_a_glow_and_the_dark_has_none() {
+        let run = |cc: bool, side: bool| -> Vec<(f32, f32)> {
             set_cc_lit(cc);
             let (n, mid, o, px) = dark_sides(|| bevel_pixels(36.0, 36.0, 0.0, 8.5, 1.0, 0.0, -1.0, false, 0.0, 0.0));
             set_cc_lit(false);
-            (0..10).map(|i| (px[(o + i) * n + mid] & 0xFF) as f32).collect()
+            (0..12)
+                .map(|i| {
+                    let p = if side { px[mid * n + o + i] } else { px[(o + i) * n + mid] };
+                    let l = (p & 0xFF) as f32;
+                    (l, (p >> 24) as f32 - l * 0.38)
+                })
+                .collect()
         };
-        let (cc, other) = (top(true), top(false));
-        assert!(cc[0] > other[0] * 1.8 && cc[0] > 110.0, "{cc:?}");
-        assert!(cc[1] < cc[0] * 0.35, "one pixel: {cc:?}");
-        assert!(cc[1] > 20.0 && cc[4] > 5.0 && cc[8] < 2.0, "the glow: {cc:?}");
-        assert!(cc.windows(2).all(|w| w[1] <= w[0]), "{cc:?}");
-    }
-
-    /// p616: the dark sides have a glow into the glass, as the light has: softer with every pixel, never as strong as the line,
-    /// gone after a few pixels, less of it on light glass, and none at the top and the foot of the glass.
-    #[test]
-    fn the_dark_sides_glow_into_the_glass() {
-        let row = |pale: bool| {
-            PALE_RIMS.with(|c| c.set(pale));
-            let (n, mid, o, px) = dark_sides(|| bevel_pixels(24.0, 24.0, 0.0, 6.0, 1.0, 0.0, -1.0, false, 0.0, 0.0));
-            PALE_RIMS.with(|c| c.set(false));
-            let black = |x: usize, y: usize| {
-                let c = px[y * n + x];
-                ((c >> 24) as f32 - (c & 0xFF) as f32) / 255.0
-            };
-            let left: Vec<f32> = (0..12).map(|i| black(o + i, mid)).collect();
-            let top: Vec<f32> = (1..9).map(|i| black(mid, o + i)).collect();
-            (left, top)
-        };
-        let ((dark, top), (pale, _)) = (row(false), row(true));
-        for v in [&dark, &pale] {
-            assert!(v.windows(2).all(|w| w[1] <= w[0] + 0.005), "{v:?}");
-            assert!(v[2] > 0.04 && v[2] < v[0] * 0.6, "{v:?}");
-            assert!(v[11..].iter().all(|k| *k < 0.005), "{v:?}");
+        for cc in [true, false] {
+            let (top, side) = (run(cc, false), run(cc, true));
+            assert!(top[1].0 < top[0].0 * 0.35 && top[1].0 > top[0].0 * 0.12, "{top:?}");
+            assert!(top.windows(2).all(|w| w[1].0 <= w[0].0) && top[11].0 < 2.0, "{top:?}");
+            assert!(side[0].1 > 90.0 && side[1..].iter().all(|s| s.1 < 2.0), "{side:?}");
+            // (and a breath of light just inside it, as Apple's)
+            assert!(side[1].0 > 1.0 && side[1].0 < 12.0, "{side:?}");
         }
-        assert!(dark[2] > pale[2] * 1.4 && dark[0] > pale[0] * 1.4);
-        assert!(top.iter().all(|k| *k < 0.02), "{top:?}");
+        assert!(run(true, false)[0].0 > run(false, false)[0].0 * 1.7);
     }
 }
