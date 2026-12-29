@@ -55,6 +55,12 @@ fn reg_dword(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<u32> {
     (r.0 == 0).then_some(v)
 }
 
+/// p621: Windows' "Animate windows when minimizing and maximizing", as it is written in the user's settings.
+pub fn windows_move() -> Option<bool> {
+    let v = reg_str(HKEY_CURRENT_USER, w!(r"Control Panel\Desktop\WindowMetrics"), w!("MinAnimate"))?;
+    Some(v.trim() != "0")
+}
+
 fn reg_set_dword(root: HKEY, key: PCWSTR, name: PCWSTR, v: u32) -> bool {
     unsafe { RegSetKeyValueW(root, key, name, REG_DWORD.0, Some(&v as *const u32 as _), 4) }.0 == 0
 }

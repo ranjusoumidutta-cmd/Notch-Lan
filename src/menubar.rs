@@ -1145,38 +1145,59 @@ static GAL_GHOST: Mutex<Option<(Ctl, f32, f32)>> = Mutex::new(None);
 static CC_AREA: Mutex<Option<Rect>> = Mutex::new(None);
 
 /// The size a control has in the macOS 26 gallery (as it would come into the Control Center).
+/// (p621: the ones with words on them are wide, one is a large square, as in Apple's.)
 fn gal_size(c: Ctl) -> Sz {
-    if c == Ctl::Media {
-        Sz::L
-    } else {
-        ctl_sizes(c)[0]
+    match c {
+        Ctl::Media | Ctl::Record => Sz::L,
+        Ctl::Tile | Ctl::Apps | Ctl::Battery | Ctl::Wifi | Ctl::Bluetooth | Ctl::Focus => Sz::M,
+        _ => ctl_sizes(c)[0],
     }
 }
 
 /// A control as the macOS 26 gallery shows it: in its own shape (a circle, a capsule or a square) on liquid glass, with
 /// its symbol (and its name on the bigger ones).
 fn gal_preview(p: &mut Painter, lay: &mut Lay, c: Ctl, r: Rect, battery: Option<(u8, bool)>, lit: bool) {
-    let white = Color::white(0.96);
-    let (icon, name, _, _) = ctl_info(c, battery);
-    let round = (r.w - r.h).abs() < 1.0;
     let rad = if r.h > 110.0 && r.w > 110.0 { 26.0 } else { r.w.min(r.h) * 0.5 };
     tile(p, lay, r, rad, lit);
+    gal_face(p, c, r, battery);
+}
+
+/// What is on it: the symbol, and the name on the bigger ones.
+fn gal_face(p: &mut Painter, c: Ctl, r: Rect, battery: Option<(u8, bool)>) {
+    let white = Color::white(0.96);
+    let (icon, name, sub, _) = ctl_info(c, battery);
+    // (p621: these three have no symbol of their own there)
+    let (icon, name) = match c {
+        Ctl::Media => (Some(Icon::Music), "Now Playing"),
+        Ctl::Display => (Some(Icon::Brightness), ""),
+        Ctl::Sound => (Some(Icon::Volume), ""),
+        Ctl::Record => (icon, "Screen Recording"),
+        Ctl::Tile => (icon, "Tile Windows"),
+        Ctl::Apps => (icon, "Quick Apps"),
+        Ctl::Battery if battery.is_some() => (icon, sub.as_str()),
+        _ => (icon, name),
+    };
+    let round = (r.w - r.h).abs() < 1.0;
     let draw_icon = |p: &mut Painter, at: Rect| match icon {
         Some(ic) => p.icon(ic, at, white),
         None => dark_glyph(p, at.cx(), at.cy(), at.w / 26.0, white),
     };
     if round && r.h <= 110.0 {
         draw_icon(p, r.center_square(r.h * 0.40));
+    } else if r.h <= 110.0 && name.is_empty() {
+        // (p621: a slider: its symbol and its line)
+        draw_icon(p, Rect::centered(r.x + r.h * 0.46, r.cy(), r.h * 0.34, r.h * 0.34));
+        thin_slider(p, Rect::new(r.x + r.h * 0.80, r.cy() - 2.0, r.w - r.h * 1.15, 4.0), 0.6, false);
     } else if r.h <= 110.0 {
         // a capsule: the symbol in a soft circle, the name beside it
         let d = r.h * 0.70;
         let cc = (r.x + r.h * 0.5, r.cy());
-        p.fill_circle(cc.0, cc.1, d * 0.5, Color::white(0.18));
+        p.fill_circle(cc.0, cc.1, d * 0.5, soft_circle(0.18));
         draw_icon(p, Rect::centered(cc.0, cc.1, d * 0.5, d * 0.5));
         p.text(
             name,
             Rect::new(r.x + r.h * 0.95, r.y, r.w - r.h * 1.05, r.h),
-            &TextStyle::new(14.0, white).semibold().wrap(),
+            &TextStyle::new((r.h * 0.2).clamp(12.0, 14.0), white).semibold().wrap(),
         );
     } else {
         // a square: the symbol at the top left, the name at the bottom
@@ -1198,9 +1219,441 @@ fn add_badge(p: &mut Painter, x: f32, y: f32) {
     p.line(x, y - 5.0, x, y + 5.0, 2.2, white);
 }
 
-/// The gallery of controls in macOS 26's look (Edit Controls): a tall glass window beside the Control Center with "What's
-/// New" at the top, then the controls that can be added, each in its own shape with its name under it (the pointer on one
-/// shows a green add badge; a click adds it, or it can be dragged into the Control Center), and Done at the bottom.
+/// p621: a kind of thing in a gallery's side bar: its name, its symbol, the colour of its little tile and of the symbol on it.
+struct GalRow(&'static str, Icon, u32, u32);
+
+/// p621: the kinds of control, as in Apple's gallery, with the controls of each (every control is in one of them).
+const CTL_KINDS: [(GalRow, &[Ctl]); 13] = [
+    (GalRow("Accessibility", Icon::Mouse, 0x0A84FF, 0xFFFFFF), &[Ctl::Access]),
+    (GalRow("Battery", Icon::Bolt, 0x34C759, 0xFFFFFF), &[Ctl::Battery]),
+    (GalRow("Clock", Icon::Timer, 0xF2F2F7, 0x1C1C1E), &[Ctl::Timer, Ctl::Stopwatch]),
+    (GalRow("Connectivity", Icon::Wifi, 0x0A84FF, 0xFFFFFF), &[Ctl::Wifi, Ctl::Bluetooth, Ctl::AirDrop, Ctl::Cast]),
+    (GalRow("Desktop & Windows", Icon::Copy, 0x1C1C1E, 0xFFFFFF), &[Ctl::Tile, Ctl::Tasks]),
+    (GalRow("Display & Brightness", Icon::Brightness, 0x0A84FF, 0xFFFFFF), &[Ctl::Display, Ctl::Dark, Ctl::Project]),
+    (GalRow("Focus", Icon::Moon, 0x5E5CE6, 0xFFFFFF), &[Ctl::Focus]),
+    (GalRow("Lock Screen", Icon::Lock, 0x1C1C1E, 0xFFFFFF), &[Ctl::Lock]),
+    (GalRow("Notes", Icon::Edit, 0xFFCC00, 0x3A2F00), &[Ctl::Note, Ctl::Clipboard]),
+    (GalRow("Now Playing", Icon::Music, 0xF2F2F7, 0xFF375F), &[Ctl::Media]),
+    (GalRow("Screenshot", Icon::Camera, 0xF2F2F7, 0x1C1C1E), &[Ctl::Shot, Ctl::Record]),
+    (GalRow("Shortcuts", Icon::Package, 0xBF5AF2, 0xFFFFFF), &[Ctl::Apps]),
+    (GalRow("Sounds", Icon::Volume, 0xFF375F, 0xFFFFFF), &[Ctl::Sound, Ctl::Audio]),
+];
+/// p621: what "Suggestions" offers first (only what is not in the Control Center yet).
+const CTL_SUGGEST: [Ctl; 11] = [
+    Ctl::Record,
+    Ctl::Timer,
+    Ctl::Stopwatch,
+    Ctl::Tile,
+    Ctl::Apps,
+    Ctl::Note,
+    Ctl::Clipboard,
+    Ctl::Shot,
+    Ctl::Access,
+    Ctl::Project,
+    Ctl::Cast,
+];
+/// p621: the colours of the widgets' kinds .
+const WID_KINDS: [GalRow; 3] = [
+    GalRow("Clock & Calendar", Icon::Timer, 0xF2F2F7, 0x1C1C1E),
+    GalRow("System", Icon::Cpu, 0x0A84FF, 0xFFFFFF),
+    GalRow("Media & Timers", Icon::Music, 0xFF375F, 0xFFFFFF),
+];
+
+/// p621: what is typed in a gallery's search field, and whether the keys go there.
+static GAL_FIND: Mutex<(bool, String)> = Mutex::new((false, String::new()));
+/// p621: the control just picked had no room left in the Control Center.
+static GAL_FULL: AtomicBool = AtomicBool::new(false);
+/// The search field's blinking line (see `ui::caret_clock`).
+const FIND_ID: u32 = 9;
+
+fn gal_typing() -> bool {
+    GAL_FIND.lock().is_ok_and(|g| g.0)
+}
+
+/// The search is over and its words are gone; true when the keys went there.
+fn gal_end() -> bool {
+    GAL_FIND.lock().is_ok_and(|mut g| std::mem::take(&mut *g).0)
+}
+
+/// A gallery shows its top.
+fn gal_top() {
+    if let Ok(mut g) = MENU_SCROLL.lock() {
+        *g = (Scroll::default(), None);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum GalFace {
+    Ctl(Ctl),
+    Wid(Wid),
+}
+
+/// p621: one thing in a gallery: what it looks like, its name, the places of the grid it covers, and what a click on it does (none:
+/// it is there already).
+struct GalItem {
+    face: GalFace,
+    name: &'static str,
+    dims: (usize, usize),
+    hit: Option<Hit>,
+}
+
+/// A heading with the things under it.
+struct GalPart {
+    name: &'static str,
+    items: Vec<GalItem>,
+}
+
+/// p621: what the gallery of controls shows: of the kind `kind` (0: all of them, the suggestions first), or what `q` finds.
+fn ctl_parts(missing: &[Ctl], kind: usize, q: &str) -> Vec<GalPart> {
+    let item = |c: Ctl| GalItem {
+        face: GalFace::Ctl(c),
+        name: ctl_label(c),
+        dims: ctl_dims(c, gal_size(c)),
+        hit: missing.iter().position(|m| *m == c).map(|i| Hit::Row(2 + i)),
+    };
+    let mut v = Vec::new();
+    if kind == 0 && q.is_empty() {
+        let new: Vec<GalItem> = CTL_SUGGEST.iter().filter(|c| missing.contains(c)).take(8).map(|c| item(*c)).collect();
+        if !new.is_empty() {
+            v.push(GalPart { name: "Suggestions", items: new });
+        }
+    }
+    for (i, (row, has)) in CTL_KINDS.iter().enumerate() {
+        if q.is_empty() && kind != 0 && kind != i + 1 {
+            continue;
+        }
+        let found = |c: &&Ctl| q.is_empty() || gal_finds(q, &[row.0, ctl_label(**c)]);
+        let items: Vec<GalItem> = has.iter().filter(found).map(|c| item(*c)).collect();
+        if !items.is_empty() {
+            v.push(GalPart { name: row.0, items });
+        }
+    }
+    v
+}
+
+/// The same for the gallery of widgets.
+fn wid_parts(missing: &[Wid], kind: usize, q: &str) -> Vec<GalPart> {
+    let mut v = Vec::new();
+    for (i, row) in WID_KINDS.iter().enumerate() {
+        if q.is_empty() && kind != 0 && kind != i + 1 {
+            continue;
+        }
+        let of = |w: &&Wid| wid_kind(**w) == i + 1 && (q.is_empty() || gal_finds(q, &[row.0, wid_label(**w)]));
+        let items: Vec<GalItem> = ALL_WID
+            .iter()
+            .filter(of)
+            .map(|w| GalItem {
+                face: GalFace::Wid(*w),
+                name: wid_label(*w),
+                dims: (1, 1),
+                hit: missing.iter().position(|m| m == w).map(|i| Hit::Row(2 + i)),
+            })
+            .collect();
+        if !items.is_empty() {
+            v.push(GalPart { name: row.0, items });
+        }
+    }
+    v
+}
+
+/// One of `names` has a word that begins with what is typed (`q`, in small letters).
+fn gal_finds(q: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| {
+        let n = n.to_lowercase();
+        n.starts_with(q) || n.split([' ', '-']).any(|w| w.starts_with(q))
+    })
+}
+
+/// The grid under a heading, `w` wide: how many columns, how wide each, how large a round control is.
+fn gal_grid(w: f32) -> (usize, f32, f32) {
+    let cols = ((w / 77.0).floor() as usize).clamp(4, 7);
+    let cw = w / cols as f32;
+    (cols, cw, (cw - 13.0).min(64.0))
+}
+
+/// The room a control's name has under it, and a heading's height with the line over it.
+const GAL_NAME: f32 = 36.0;
+const GAL_HEAD: f32 = 40.0;
+/// The card at the top of the gallery of controls.
+const GAL_NEWS: f32 = 138.0;
+
+/// Where the things under a heading go, and how tall all of it is.
+fn gal_place(part: &GalPart, w: f32) -> (Vec<Option<(usize, usize)>>, f32) {
+    let (cols, _, u) = gal_grid(w);
+    let dims: Vec<(usize, usize)> = part.items.iter().map(|i| i.dims).collect();
+    let spots = pack(&dims, cols, 60);
+    let rows = spots.iter().zip(&dims).filter_map(|(s, d)| s.map(|(_, r)| r + d.1)).max().unwrap_or(0);
+    (spots, GAL_HEAD + rows as f32 * (u + GAL_NAME) + 4.0)
+}
+
+/// p621: a field, a chosen row or a button on the gallery's glass: `a` of white over something dark, over something light only a
+/// breath of dark (turned round by itself it would be a grey patch there).
+fn gal_soft(a: f32) -> Color {
+    crate::gfx::either(Color::white(a), Color::black(a * 0.5))
+}
+
+/// p621: a round, wide or square piece in the gallery with its control on it. It lies on the gallery's glass, so it is drawn, with the
+/// Control Center's own rim, and has no glass of its own (glass on glass, and it could not scroll under an edge).
+fn gal_piece(p: &mut Painter, face: GalFace, r: Rect, battery: Option<(u8, bool)>, lit: bool) {
+    let rad = if r.h > 90.0 { 24.0 } else { r.h * 0.5 };
+    group_fill(p, r, rad, if lit { 0.13 } else { 0.06 });
+    crate::gfx::dark_sides(|| thick_rim(p, r, rad));
+    match face {
+        GalFace::Ctl(c) => gal_face(p, c, r, battery),
+        GalFace::Wid(w) => p.icon(wid_icon(w), r.center_square(r.h * 0.40), Color::white(0.96)),
+    }
+}
+
+/// A heading and what is under it, from `y` down; only what lies in `view` is drawn and can be clicked.
+#[allow(clippy::too_many_arguments)]
+fn gal_part(
+    p: &mut Painter,
+    lay: &mut Lay,
+    area: Rect,
+    view: Rect,
+    y: f32,
+    part: &GalPart,
+    first: bool,
+    hot: Option<Hit>,
+    battery: Option<(u8, bool)>,
+) -> f32 {
+    let (spots, tall) = gal_place(part, area.w);
+    if y > view.bottom() || y + tall < view.y {
+        return y + tall;
+    }
+    if !first {
+        p.fill_rounded(Rect::new(area.x, y + 2.0, area.w, 1.0), 0.5, Color::white(0.10));
+    }
+    let head = Rect::new(area.x + 2.0, y + 11.0, area.w, 18.0);
+    p.text(part.name, head, &TextStyle::new(12.5, Color::white(0.66)).semibold());
+    let (_, cw, u) = gal_grid(area.w);
+    let rh = u + GAL_NAME;
+    let at = crate::gfx::pointer();
+    for (it, spot) in part.items.iter().zip(&spots) {
+        let Some((col, row)) = *spot else { continue };
+        let (dw, dh) = it.dims;
+        let w = dw as f32 * cw - (cw - u);
+        let h = if dh > 1 { w.min(dh as f32 * rh - GAL_NAME) } else { u };
+        let cell_x = area.x + col as f32 * cw;
+        let r = Rect::new(cell_x + (cw - u) * 0.5, y + GAL_HEAD + row as f32 * rh, w, h);
+        let cell = Rect::new(cell_x, r.y - 4.0, dw as f32 * cw, h + GAL_NAME);
+        let (top, foot) = (cell.y.max(view.y), cell.bottom().min(view.bottom()));
+        if foot - top < 1.0 {
+            continue;
+        }
+        let a0 = p.alpha;
+        // (the same control may show twice, under "Suggestions" too: only the one under the pointer lights up)
+        let lit = it.hit.is_some() && hot == it.hit && at.is_some_and(|(x, y)| cell.contains(x, y));
+        if it.hit.is_none() {
+            p.alpha = a0 * 0.45;
+        }
+        gal_piece(p, it.face, r, battery, lit);
+        p.text(
+            it.name,
+            Rect::new(cell.x + 1.0, r.bottom() + 5.0, cell.w - 2.0, GAL_NAME - 6.0),
+            &TextStyle::new(11.5, Color::white(0.90)).center().top().wrap(),
+        );
+        p.alpha = a0;
+        let off = r.w.min(r.h).min(64.0) * 0.146 + 1.0;
+        if lit {
+            add_badge(p, r.x + off, r.y + off);
+        } else if it.hit.is_none() {
+            // (it is in the Control Center already)
+            p.fill_circle(r.x + off, r.y + off, 8.5, crate::gfx::keep(Color::rgba(0.62, 0.62, 0.65, 0.95)));
+            let tick = Rect::centered(r.x + off, r.y + off, 10.5, 10.5);
+            p.icon_keep(Icon::Check, tick, crate::gfx::keep(Color::white(1.0)));
+        }
+        if let Some(h) = it.hit {
+            lay.hits.push((Rect::new(cell.x, top, cell.w, foot - top), h));
+        }
+    }
+    y + tall
+}
+
+/// "What's New" at the top of the gallery of controls: a few words, Reset, and a small picture of it all.
+fn gal_news(p: &mut Painter, lay: &mut Lay, wn: Rect, view: Rect, hot: Option<Hit>) {
+    let white = Color::white(0.96);
+    group_fill(p, wn, 16.0, 0.10);
+    let pic =
+        Rect::new(wn.right() - 14.0 - (wn.w * 0.40).min(184.0), wn.y + 14.0, (wn.w * 0.40).min(184.0), wn.h - 28.0);
+    let left = Rect::new(wn.x + 16.0, wn.y + 13.0, pic.x - wn.x - 30.0, 20.0);
+    p.text("What\u{2019}s New", left, &TextStyle::new(14.5, white).semibold());
+    p.text(
+        "Resize and rearrange controls to keep what matters most to you close at hand. Click a control to add it, or \
+         drag it to its place.",
+        Rect::new(left.x, left.bottom() + 2.0, left.w, 64.0),
+        &TextStyle::new(12.0, Color::white(0.82)).top().wrap(),
+    );
+    // p566: Reset Control Center, under the words (the first click asks)
+    let rr = Rect::new(left.x - 2.0, wn.bottom() - 35.0, 158.0, 23.0);
+    let armed = RESET_ARMED.load(Ordering::Relaxed);
+    let a = match (armed, hot == Some(Hit::ResetC)) {
+        (true, _) => 0.24,
+        (_, true) => 0.18,
+        _ => 0.11,
+    };
+    p.fill_rounded(rr, 11.5, gal_soft(a));
+    let ask = if armed { "Click Again to Reset" } else { "Reset Control Center" };
+    p.text(ask, rr, &TextStyle::new(11.5, white).medium().center());
+    if rr.y > view.y {
+        lay.hits.push((rr, Hit::ResetC));
+    }
+    if let Some(g) = p.path(|b| b.smooth_rounded_rect(pic, 9.0)) {
+        let st = [
+            (0.0, Color::rgba(0.25, 0.62, 0.93, 1.0)),
+            (0.5, Color::rgba(0.45, 0.42, 0.86, 1.0)),
+            (1.0, Color::rgba(0.62, 0.28, 0.78, 1.0)),
+        ];
+        p.fill_geometry_vgrad(&g, pic.y, pic.bottom(), &st.map(|(t, c)| (t, crate::gfx::keep(c))));
+    }
+    let pale = |a: f32| crate::gfx::keep(Color::white(a));
+    // (the gallery in it, with its side bar and its controls, and the Control Center beside it)
+    let g = Rect::new(pic.x + pic.w * 0.17, pic.y + 12.0, pic.w * 0.46, pic.h - 22.0);
+    p.fill_rounded(g, 5.0, pale(0.30));
+    for i in 0..6 {
+        p.fill_rounded(Rect::new(g.x + 5.0, g.y + 7.0 + i as f32 * 11.0, g.w * 0.24, 3.0), 1.5, pale(0.55));
+    }
+    for (i, (x, y, w, h)) in [(0, 0, 2, 2), (2, 0, 1, 1), (2, 1, 1, 1), (0, 2, 1, 1), (1, 2, 2, 1)].iter().enumerate() {
+        let s = 11.5;
+        let q = Rect::new(
+            g.x + g.w * 0.40 + *x as f32 * (s + 3.0),
+            g.y + 9.0 + *y as f32 * (s + 6.0),
+            *w as f32 * (s + 3.0) - 3.0,
+            *h as f32 * (s + 6.0) - 6.0,
+        );
+        p.fill_rounded(q, if i == 0 { 5.0 } else { s * 0.5 }, pale(0.62));
+    }
+    for row in 0..5 {
+        for col in 0..2 {
+            let q = Rect::new(pic.right() - 41.0 + col as f32 * 18.0, pic.y + 12.0 + row as f32 * 17.0, 14.0, 12.0);
+            p.fill_rounded(q, 5.0, pale(0.60));
+        }
+    }
+}
+
+/// p621: a gallery (of the Control Center's controls or of the widgets), after macOS 26's: one tall window of glass with a search
+/// field and the kinds down its left, each with its small coloured tile, and at the right everything under headings that scroll,
+/// each thing as it would look, with its name under it; what to do and a blue Done at the foot. Returns where it is.
+#[allow(clippy::too_many_arguments)]
+fn gal_window(
+    p: &mut Painter,
+    lay: &mut Lay,
+    win_w: f32,
+    tall: f32,
+    hot: Option<Hit>,
+    all: (&str, &str),
+    rows: &[&GalRow],
+    kind: usize,
+    base: usize,
+    parts: &[GalPart],
+    battery: Option<(u8, bool)>,
+    news: bool,
+    foot: &str,
+    done: Hit,
+) -> Rect {
+    let white = Color::white(0.96);
+    let w = (win_w - 380.0 - 26.0 - 16.0).clamp(520.0, 716.0);
+    let h = menu_room(54.0).min(tall);
+    let r = Rect::new((win_w - 380.0 - 26.0 - w).max(16.0), 54.0, w, h);
+    tile(p, lay, r, 24.0, false);
+    let side = if w > 640.0 { 208.0 } else { 172.0 };
+    // the search field, with Apple's blue ring while the keys go there
+    let f = Rect::new(r.x + 13.0, r.y + 13.0, side - 22.0, 28.0);
+    let (typing, q) = GAL_FIND.lock().map(|g| g.clone()).unwrap_or_default();
+    p.fill_rounded(f, 9.0, gal_soft(if hot == Some(Hit::GalFind) && !typing { 0.15 } else { 0.11 }));
+    if typing {
+        p.stroke_rounded(f.expand(0.75), 9.75, 2.5, crate::gfx::keep(BLUE.alpha(0.90)));
+    }
+    let dim = Color::white(0.62);
+    p.stroke_circle(f.x + 14.0, f.cy() - 1.0, 4.4, 1.5, dim);
+    p.line(f.x + 17.3, f.cy() + 2.3, f.x + 20.4, f.cy() + 5.4, 1.6, dim);
+    let words = Rect::new(f.x + 27.0, f.y, f.w - 34.0, f.h);
+    let st = TextStyle::new(13.0, white);
+    if q.is_empty() {
+        p.text(all.1, words, &TextStyle::new(13.0, Color::white(0.52)));
+    } else {
+        p.text(&q, words, &st);
+    }
+    if typing {
+        let x = words.x + if q.is_empty() { 0.0 } else { p.measure(&q, &st).0.min(words.w) + 0.5 };
+        let lit = crate::ui::caret_level(crate::ui::caret_clock(FIND_ID, &q));
+        let line = Rect::new(x - 0.75, f.cy() - 8.0, 1.5, 16.0);
+        p.fill_rounded(line, 0.75, crate::gfx::keep(BLUE.alpha(lit)));
+    }
+    lay.hits.push((f, Hit::GalFind));
+    // the kinds
+    let n = rows.len() + 1;
+    let top = f.bottom() + 9.0;
+    let row_h = ((r.bottom() - 10.0 - top) / n as f32).min(33.0);
+    for i in 0..n {
+        let row = Rect::new(r.x + 9.0, top + i as f32 * row_h, side - 14.0, row_h - 1.0);
+        let hk = Hit::GalKind(base + i);
+        if q.is_empty() && i == kind {
+            p.fill_rounded(row, 8.0, gal_soft(0.16));
+        } else if hot == Some(hk) {
+            p.fill_rounded(row, 8.0, gal_soft(0.07));
+        }
+        let ic = Rect::centered(row.x + 18.0, row.cy(), 20.0, 20.0);
+        let name = match i.checked_sub(1).map(|k| rows[k]) {
+            Some(GalRow(name, icon, back, ink)) => {
+                p.fill_rounded(ic, 5.4, crate::gfx::keep(Color::hex(*back)));
+                p.icon_keep(*icon, Rect::centered(ic.cx(), ic.cy(), 12.5, 12.5), crate::gfx::keep(Color::hex(*ink)));
+                *name
+            }
+            None => {
+                p.icon(Icon::Grid, Rect::centered(ic.cx(), ic.cy(), 15.0, 15.0), white);
+                all.0
+            }
+        };
+        p.text(name, Rect::new(row.x + 36.0, row.y, row.w - 42.0, row.h), &TextStyle::new(13.0, white).medium());
+        lay.hits.push((row, hk));
+    }
+    p.fill_rounded(Rect::new(r.x + side, r.y + 1.0, 1.0, r.h - 2.0), 0.0, Color::white(0.10));
+    // what there is, under its headings
+    let view = Rect::new(r.x + side + 1.0, r.y + 1.0, r.w - side - 2.0, r.h - 53.0);
+    let area = Rect::new(view.x + 15.0, view.y, view.w - 30.0, view.h);
+    let card = if news { GAL_NEWS + 13.0 } else { 0.0 };
+    let full = card + parts.iter().map(|g| gal_place(g, area.w).1).sum::<f32>() + 8.0;
+    let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
+        let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
+        g.0.fit(full, view.h);
+        g.0.step(dt, STILL.load(Ordering::Relaxed));
+        g.1 = Some(Instant::now());
+        g.0
+    });
+    p.push_scroll_clip(view, scroll.at, scroll.max - scroll.at);
+    let mut y = view.y - scroll.at;
+    if news {
+        let wn = Rect::new(area.x, y + 13.0, area.w, GAL_NEWS);
+        if wn.bottom() > view.y {
+            gal_news(p, lay, wn, view, hot);
+        }
+        y += card;
+    }
+    for (i, g) in parts.iter().enumerate() {
+        y = gal_part(p, lay, area, view, y, g, i == 0, hot, battery);
+    }
+    p.pop_clip();
+    if parts.is_empty() {
+        let mid = Rect::new(area.x, view.cy() - 24.0, area.w, 24.0);
+        p.text("No Results", mid, &TextStyle::new(17.0, Color::white(0.80)).semibold().center());
+        let under = Rect::new(area.x, mid.bottom() + 2.0, area.w, 20.0);
+        p.text(&format!("for \u{201c}{q}\u{201d}"), under, &TextStyle::new(12.5, Color::white(0.55)).center());
+    }
+    // the foot: what to do, and Done
+    let fy = r.bottom() - 51.0;
+    p.fill_rounded(Rect::new(view.x, fy, view.w, 1.0), 0.0, Color::white(0.10));
+    let btn = Rect::new(r.right() - 16.0 - 66.0, fy + 12.0, 66.0, 27.0);
+    p.text(foot, Rect::new(area.x, fy, btn.x - area.x - 10.0, 51.0), &TextStyle::new(12.0, Color::white(0.80)));
+    let back = if hot == Some(done) { Color::rgba(0.22, 0.60, 1.0, 1.0) } else { BLUE };
+    p.fill_rounded(btn, 13.5, crate::gfx::keep(back));
+    p.text("Done", btn, &TextStyle::new(13.0, crate::gfx::keep(Color::white(1.0))).semibold().center());
+    lay.hits.push((btn, done));
+    r
+}
+
+/// The gallery of controls in macOS 26's look (Edit Controls), beside the Control Center: a click adds a control, or it is dragged
+/// into the Control Center (see `gal_window`).
 fn draw_gallery26(
     p: &mut Painter,
     win_w: f32,
@@ -1209,129 +1662,18 @@ fn draw_gallery26(
     battery: Option<(u8, bool)>,
     lay: &mut Lay,
 ) -> Rect {
-    let white = Color::white(0.96);
-    let (w, h) = (560.0, 660.0);
-    let x = (win_w - 380.0 - w - 26.0).max(16.0);
-    let r = Rect::new(x, 54.0, w, h);
-    tile(p, lay, r, 30.0, false);
-    // What's New: a card with a few words and a small picture of the Control Center
-    let wn = Rect::new(r.x + 18.0, r.y + 18.0, r.w - 36.0, 150.0);
-    group_fill(p, wn, 20.0, 0.09);
-    p.text(
-        "What\u{2019}s New",
-        Rect::new(wn.x + 18.0, wn.y + 14.0, 250.0, 24.0),
-        &TextStyle::new(17.0, white).semibold(),
-    );
-    p.text(
-        "Control Center is more flexible than ever \u{2014} resize and rearrange items to customize and access what \
-         matters most to you. Click a control below or drag it into Control Center.",
-        Rect::new(wn.x + 18.0, wn.y + 42.0, wn.w * 0.52, 100.0),
-        &TextStyle::new(12.5, Color::white(0.82)).top().wrap(),
-    );
-    // p566: Reset Control Center, under the words (the first click asks)
-    {
-        let rr = Rect::new(wn.x + 18.0, wn.bottom() - 36.0, 172.0, 24.0);
-        let armed = RESET_ARMED.load(Ordering::Relaxed);
-        let a = if armed {
-            0.24
-        } else if hot == Some(Hit::ResetC) {
-            0.18
-        } else {
-            0.11
-        };
-        p.fill_rounded(rr, 12.0, Color::white(a));
-        p.text(
-            if armed { "Click Again to Reset" } else { "Reset Control Center" },
-            rr,
-            &TextStyle::new(12.0, white).medium().center(),
-        );
-        lay.hits.push((rr, Hit::ResetC));
-    }
-    let pic = Rect::new(wn.right() - 16.0 - 200.0, wn.y + 16.0, 200.0, wn.h - 32.0);
-    if let Some(g) = p.path(|b| b.smooth_rounded_rect(pic, 12.0)) {
-        p.fill_geometry_vgrad(
-            &g,
-            pic.y,
-            pic.bottom(),
-            &[(0.0, Color::rgba(0.36, 0.62, 0.78, 1.0)), (1.0, Color::rgba(0.66, 0.30, 0.60, 1.0))],
-        );
-    }
-    p.fill_rounded(Rect::new(pic.x + 6.0, pic.y + 5.0, pic.w - 12.0, 3.0), 1.5, Color::white(0.45));
-    for row in 0..4 {
-        for col in 0..3 {
-            let t = Rect::new(pic.right() - 64.0 + col as f32 * 19.0, pic.y + 14.0 + row as f32 * 17.0, 15.0, 13.0);
-            p.fill_rounded(t, 5.0, Color::white(0.55));
-        }
-    }
-    p.fill_rounded(Rect::new(pic.cx() - 40.0, pic.bottom() - 13.0, 80.0, 8.0), 4.0, Color::white(0.38));
-    // the controls that can be added
-    let head_y = wn.bottom() + 16.0;
-    p.text(
-        "Suggestions",
-        Rect::new(r.x + 22.0, head_y, 300.0, 22.0),
-        &TextStyle::new(14.0, crate::gfx::either(Color::rgba(0.60, 0.78, 1.0, 1.0), Color::rgba(0.0, 0.36, 0.80, 1.0)))
-            .semibold(),
-    );
-    let area = Rect::new(r.x + 14.0, head_y + 32.0, r.w - 28.0, r.bottom() - 62.0 - (head_y + 32.0));
-    if missing.is_empty() {
-        p.text(
-            "Everything is already in Control Center",
-            Rect::new(area.x + 8.0, area.y + 8.0, area.w, 20.0),
-            &TextStyle::new(13.0, cc_soft(0.55)),
-        );
-    }
-    let dims: Vec<(usize, usize)> = missing.iter().map(|&c| ctl_dims(c, gal_size(c))).collect();
-    let spots = pack(&dims, 4, 40);
-    let rows = spots.iter().zip(&dims).filter_map(|(s, d)| s.map(|(_, row)| row + d.1)).max().unwrap_or(0);
-    let cw = area.w / 4.0;
-    let label_h = 34.0;
-    // (many controls: everything gets a little smaller so they all fit)
-    let full_rh = cw - 18.0 + label_h;
-    let k = if rows > 0 { (area.h / (rows as f32 * full_rh)).clamp(0.55, 1.0) } else { 1.0 };
-    let u = (cw - 18.0) * k;
-    let rh = u + label_h;
-    for (i, c) in missing.iter().enumerate() {
-        let Some((col, row)) = spots[i] else { continue };
-        let (dw, dh) = dims[i];
-        let cell = Rect::new(area.x + col as f32 * cw, area.y + row as f32 * rh, dw as f32 * cw, dh as f32 * rh);
-        let tr = if dw == 1 && dh == 1 {
-            Rect::centered(cell.cx(), cell.y + u * 0.5, u, u)
-        } else {
-            Rect::new(cell.x + 9.0 * k, cell.y, cell.w - 18.0 * k, dh as f32 * rh - label_h)
-        };
-        if tr.bottom() > area.bottom() + 2.0 {
-            continue;
-        }
-        let hk = Hit::Row(2 + i);
-        let lit = hot == Some(hk);
-        gal_preview(p, lay, *c, tr, battery, lit);
-        let (_, name, _, _) = ctl_info(*c, battery);
-        p.text(
-            name,
-            Rect::new(cell.x + 2.0, tr.bottom() + 4.0, cell.w - 4.0, label_h - 4.0),
-            &TextStyle::new(11.5, Color::white(0.88)).center().top().wrap(),
-        );
-        if lit {
-            let off = tr.w.min(tr.h) * 0.146 + 1.0;
-            add_badge(p, tr.x + off, tr.y + off);
-        }
-        lay.hits.push((Rect::new(cell.x, cell.y, cell.w, tr.h + label_h), hk));
-    }
-    // the bottom: what to do, and Done
-    let foot = r.bottom() - 50.0;
-    p.fill_rounded(Rect::new(r.x + 22.0, foot - 6.0, r.w - 44.0, 1.0), 0.5, Color::white(0.10));
-    p.text(
-        "Click a control, or drag it to place it in Control Center",
-        Rect::new(r.x + 22.0, foot, r.w - 150.0, 34.0),
-        &TextStyle::new(12.0, cc_soft(0.58)),
-    );
-    let done = Rect::new(r.right() - 22.0 - 84.0, foot + 3.0, 84.0, 28.0);
-    let lit = hot == Some(Hit::DoneC);
-    p.fill_rounded(done, 14.0, if lit { Color::rgba(1.0, 0.86, 0.32, 1.0) } else { ACCENT26 });
-    let words = crate::gfx::keep(Color::rgba(0.10, 0.08, 0.02, 1.0));
-    p.text("Done", done, &TextStyle::new(13.5, words).semibold().center());
-    lay.hits.push((done, Hit::DoneC));
-    r
+    let kind = GAL_KIND.load(Ordering::Relaxed).min(CTL_KINDS.len());
+    let q = GAL_FIND.lock().map(|g| g.1.trim().to_lowercase()).unwrap_or_default();
+    let parts = ctl_parts(missing, kind, &q);
+    let rows: Vec<&GalRow> = CTL_KINDS.iter().map(|k| &k.0).collect();
+    let foot = if GAL_FULL.load(Ordering::Relaxed) {
+        "Control Center is full. Remove a control to make room."
+    } else {
+        "Click a control, or drag it to place it in Control Center"
+    };
+    let all = ("All Controls", "Search Controls");
+    let news = kind == 0 && q.is_empty();
+    gal_window(p, lay, win_w, 736.0, hot, all, &rows, kind, 0, &parts, battery, news, foot, Hit::DoneC)
 }
 
 /// The control being dragged out of the gallery, lifted under the pointer.
@@ -1517,18 +1859,10 @@ fn draw_gallery(
     r
 }
 
-/// Which kind of widget the widget gallery shows (an index into `WGAL_KINDS`).
+/// Which kind of widget the widget gallery shows (0: all, then `WID_KINDS`).
 static WGAL_KIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The kinds of widget in the widget gallery's side bar (as the Control Center's gallery).
-const WGAL_KINDS: [(&str, Icon); 4] = [
-    ("All Widgets", Icon::Grid),
-    ("Clock & Calendar", Icon::Timer),
-    ("System", Icon::Cpu),
-    ("Media & Timers", Icon::Music),
-];
-
-/// Which kind (in `WGAL_KINDS`) a widget is.
+/// Which kind of widget it is (in `WID_KINDS`, from 1).
 fn wid_kind(w: Wid) -> usize {
     match w {
         Wid::Calendar | Wid::Clock | Wid::World | Wid::Month | Wid::Year => 1,
@@ -1553,78 +1887,18 @@ fn wid_icon(w: Wid) -> Icon {
     }
 }
 
-/// The gallery of widgets (Edit Widgets → Add Widget), the same window as the Control Center's gallery of controls: a
-/// glass window beside the notification center with the kinds of widgets down the left and the widgets of the chosen kind
-/// as round buttons with their names; a click adds one. "Done" goes back to the widgets. Returns where the window is.
+/// The gallery of widgets (Edit Widgets → Add Widget), the same window as the Control Center's gallery of controls (p621, see
+/// `gal_window`): a click adds a widget, "Done" goes back to them. Returns where the window is.
 fn draw_wid_gallery(p: &mut Painter, win_w: f32, hot: Option<Hit>, missing: &[Wid], lay: &mut Lay) -> Rect {
-    let white = Color::white(0.96);
-    let kind = WGAL_KIND.load(Ordering::Relaxed).min(WGAL_KINDS.len() - 1);
-    let (w, h) = (640.0, 440.0);
-    let x = (win_w - 380.0 - w - 24.0).max(16.0);
-    let r = Rect::new(x, 110.0, w, h);
-    tile(p, lay, r, 28.0, false);
-    // the side bar
-    let side = Rect::new(r.x + 10.0, r.y + 10.0, 178.0, r.h - 20.0);
-    p.fill_rounded(side, 19.0, Color::white(0.05));
-    for (i, (name, icon)) in WGAL_KINDS.iter().enumerate() {
-        let row = Rect::new(side.x + 6.0, side.y + 10.0 + i as f32 * 36.0, side.w - 12.0, 32.0);
-        // (the widget gallery's kinds are told apart from the controls' by 100 and up)
-        let hk = Hit::GalKind(100 + i);
-        if i == kind {
-            p.fill_rounded(row, 10.0, Color::white(0.16));
-        } else if hot == Some(hk) {
-            p.fill_rounded(row, 10.0, Color::white(0.07));
-        }
-        p.icon(*icon, Rect::centered(row.x + 17.0, row.cy(), 15.0, 15.0), Color::white(0.85));
-        p.text(name, Rect::new(row.x + 34.0, row.y, row.w - 38.0, row.h), &TextStyle::new(13.0, white).medium());
-        lay.hits.push((row, hk));
-    }
-    // the widgets of that kind (only the ones not yet shown)
-    let area = Rect::new(side.right() + 18.0, r.y + 18.0, r.right() - side.right() - 36.0, r.h - 18.0 - 64.0);
-    p.text(WGAL_KINDS[kind].0, Rect::new(area.x, area.y, area.w, 22.0), &TextStyle::new(15.0, white).semibold());
-    let shown: Vec<(usize, Wid)> =
-        missing.iter().copied().enumerate().filter(|(_, w)| kind == 0 || wid_kind(*w) == kind).collect();
-    if shown.is_empty() {
-        p.text(
-            "Everything here is already in your widgets",
-            Rect::new(area.x, area.y + 40.0, area.w, 20.0),
-            &TextStyle::new(13.0, Color::white(0.5)),
-        );
-    }
-    let cols = 4usize;
-    let cw = area.w / cols as f32;
-    for (n, (i, wd)) in shown.iter().enumerate() {
-        let (col, row) = (n % cols, n / cols);
-        let top = area.y + 36.0 + row as f32 * 92.0;
-        if top + 84.0 > area.bottom() {
-            break;
-        }
-        let (cx, cy) = (area.x + cw * (col as f32 + 0.5), top + 28.0);
-        let hk = Hit::Row(2 + i);
-        p.fill_circle(cx, cy, 26.0, Color::white(if hot == Some(hk) { 0.24 } else { 0.14 }));
-        p.stroke_circle(cx, cy, 25.5, 1.0, Color::white(0.18));
-        p.icon(wid_icon(*wd), Rect::centered(cx, cy, 24.0, 24.0), white);
-        p.text(
-            wid_label(*wd),
-            Rect::new(cx - cw * 0.5, cy + 32.0, cw, 18.0),
-            &TextStyle::new(11.5, Color::white(0.85)).center(),
-        );
-        lay.hits.push((Rect::centered(cx, cy + 12.0, cw - 6.0, 84.0), hk));
-    }
-    // the bottom: what to do, and Done (the gallery's "Close" row: back to the widgets, still editing)
-    let foot = r.bottom() - 48.0;
-    p.fill_rounded(Rect::new(area.x, foot - 8.0, area.w, 1.0), 0.5, Color::white(0.10));
-    p.text(
-        "Click a widget to add it",
-        Rect::new(area.x, foot, area.w - 100.0, 32.0),
-        &TextStyle::new(12.0, Color::white(0.55)),
-    );
-    let done = Rect::new(r.right() - 18.0 - 86.0, foot + 1.0, 86.0, 30.0);
-    let close = Hit::Row(2 + missing.len().max(1) + 1);
-    p.fill_rounded(done, 15.0, if hot == Some(close) { Color::rgba(0.25, 0.60, 1.0, 1.0) } else { BLUE });
-    p.text("Done", done, &TextStyle::new(13.5, white).semibold().center());
-    lay.hits.push((done, close));
-    r
+    let kind = WGAL_KIND.load(Ordering::Relaxed).min(WID_KINDS.len());
+    let q = GAL_FIND.lock().map(|g| g.1.trim().to_lowercase()).unwrap_or_default();
+    let parts = wid_parts(missing, kind, &q);
+    let rows: Vec<&GalRow> = WID_KINDS.iter().collect();
+    // (Done is the gallery's "Close" row: back to the widgets, still editing)
+    let done = Hit::Row(2 + missing.len().max(1) + 1);
+    let all = ("All Widgets", "Search Widgets");
+    // (the widgets' kinds are told apart from the controls' by 100 and up)
+    gal_window(p, lay, win_w, 560.0, hot, all, &rows, kind, 100, &parts, None, false, "Click a widget to add it", done)
 }
 
 /// The widgets' one accent (monochrome, as macOS 27's widgets in that look).
@@ -2141,7 +2415,8 @@ const WD_K: f32 = 172.5 / 202.7;
 const WD_R: f32 = 31.0;
 const CC_TOP: f32 = 53.5;
 /// p617: how far the blur behind the Control Center reaches past it, fading out on the way (as asked).
-const BACK_REACH: f32 = 96.0;
+/// (p621: 96 before; much further and much softer, so nobody can tell where it ends)
+const BACK_REACH: f32 = 230.0;
 const CC_COLW: f32 = 77.5;
 const CC_COLG: f32 = 17.5;
 const CC_ROWH: f32 = 78.0;
@@ -2654,6 +2929,8 @@ enum Hit {
     SizePick(usize),
     /// A kind of control in the gallery's side bar.
     GalKind(usize),
+    /// p621: a gallery's search field.
+    GalFind,
     /// p566: Reset Control Center (in the gallery).
     ResetC,
     Gear,
@@ -2714,6 +2991,9 @@ pub struct MenuBar {
     scale: f32,
     win_w: f32,
     win_px: (i32, i32, i32, i32),
+    /// p621: how tall the window is (pixels): as the screen, so the blur behind a panel has room to fade out below it. What is
+    /// drawn stays as tall as it was (`win_px`), so this costs no picture memory.
+    tall: i32,
     region: Option<u8>,
     shown: bool,
     hook: Option<HWINEVENTHOOK>,
@@ -2859,6 +3139,7 @@ impl MenuBar {
             scale: 1.0,
             win_w: 0.0,
             win_px: (0, 0, 0, 0),
+            tall: 0,
             region: None,
             shown: false,
             hook: Some(hook),
@@ -3068,7 +3349,9 @@ impl MenuBar {
                 self.scale = scale;
                 self.win_w = wpx as f32 / scale;
                 self.win_px = geom;
-                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), geom.0, geom.1, wpx, hpx, SWP_NOACTIVATE);
+                // (p621: two pixels short of the screen: a window as big as the screen is taken for a full-screen app)
+                self.tall = hpx.max(m.bottom - m.top - 2);
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), geom.0, geom.1, wpx, self.tall, SWP_NOACTIVATE);
                 let _ = self.host.resize(wpx, hpx);
                 self.region = None;
             }
@@ -3154,7 +3437,7 @@ impl MenuBar {
             return;
         }
         self.region = Some(mode);
-        let (wpx, hpx) = (self.win_px.2, self.win_px.3);
+        let (wpx, hpx) = (self.win_px.2, self.win_px.3.max(self.tall));
         let bottom = match mode {
             1 => hpx,
             // (auto-hide: a thin strip at the edge wakes it; always show: its whole black strip)
@@ -4123,6 +4406,12 @@ impl MenuBar {
                 }
             }
         }
+        if gal_typing() {
+            let t = GAL_FIND.lock().map_or(0.0, |g| crate::ui::caret_clock(FIND_ID, &g.1));
+            unsafe {
+                SetTimer(Some(self.hwnd), T_CARET, crate::ui::caret_wait_ms(t), None);
+            }
+        }
         self.menu_rows = list.as_ref().map_or(0, |l| l.len());
         self.lay = lay;
     }
@@ -4912,7 +5201,11 @@ impl MenuBar {
     /// While a panel is open it holds the keys it uses, and gives them back when it closes (or while a password is
     /// typed). The bar never takes the keyboard from the app in front, so they are hot keys for as long as that.
     fn hold_keys(&mut self) {
-        let typing = WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false);
+        // (p621: a gallery that is gone takes its search with it, and gives the keys back)
+        if !matches!(self.open, Some(Panel::AddCtl | Panel::ClockEdit)) && gal_end() {
+            self.pw_focus(false);
+        }
+        let typing = WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false) || gal_typing();
         let want = match self.open {
             Some(_) if typing => Keys::None,
             Some(p) if p.is_list() => Keys::List,
@@ -5291,8 +5584,24 @@ impl MenuBar {
                     }
                 }
             }
-            Hit::GalKind(k) if k >= 100 => WGAL_KIND.store(k - 100, Ordering::Relaxed),
-            Hit::GalKind(k) => GAL_KIND.store(k, Ordering::Relaxed),
+            Hit::GalKind(k) => {
+                if k >= 100 {
+                    WGAL_KIND.store(k - 100, Ordering::Relaxed);
+                } else {
+                    GAL_KIND.store(k, Ordering::Relaxed);
+                }
+                gal_top();
+                if gal_end() {
+                    self.pw_focus(false);
+                }
+            }
+            Hit::GalFind => {
+                if let Ok(mut g) = GAL_FIND.lock() {
+                    g.0 = true;
+                }
+                crate::ui::caret_restart(FIND_ID);
+                self.pw_focus(true);
+            }
             Hit::Seek => {}
             Hit::Wifi => self.toggle_radio(true),
             Hit::Bluetooth => self.toggle_radio(false),
@@ -5325,6 +5634,7 @@ impl MenuBar {
                 }
             }
             Hit::Remove(i) => {
+                GAL_FULL.store(false, Ordering::Relaxed);
                 if i < self.ctls.len() {
                     self.ctls.remove(i);
                     self.save_layout();
@@ -5446,6 +5756,36 @@ impl MenuBar {
                 }
                 Some(LRESULT(0))
             }
+            // p621: a gallery's search field
+            WM_CHAR if gal_typing() => {
+                let ch = wp.0 as u32;
+                if let Ok(mut g) = GAL_FIND.lock() {
+                    match char::from_u32(ch) {
+                        Some('\u{8}') => {
+                            g.1.pop();
+                        }
+                        Some(c) if !c.is_control() && g.1.chars().count() < 32 => g.1.push(c),
+                        _ => {}
+                    }
+                }
+                gal_top();
+                crate::ui::caret_restart(FIND_ID);
+                self.redraw(gfx);
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN if gal_typing() => {
+                if wp.0 as u16 != VK_ESCAPE.0 {
+                    return None;
+                }
+                // (Esc takes the words away first, then the keys go back)
+                let words = GAL_FIND.lock().is_ok_and(|mut g| !std::mem::take(&mut g.1).is_empty());
+                if !words && gal_end() {
+                    self.pw_focus(false);
+                }
+                gal_top();
+                self.redraw(gfx);
+                Some(LRESULT(0))
+            }
             WM_KEYDOWN if WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false) => {
                 let vk = wp.0 as u16;
                 if vk == VK_RETURN.0 {
@@ -5479,7 +5819,7 @@ impl MenuBar {
                 Some(LRESULT(0))
             }
             WM_DATA => {
-                if WIFI_PW.lock().map(|g| g.is_none()).unwrap_or(true) {
+                if WIFI_PW.lock().map(|g| g.is_none()).unwrap_or(true) && !gal_typing() {
                     self.pw_focus(false);
                 }
                 // pictures for the tray list (loaded here: the icon helper belongs to this thread)
@@ -5766,12 +6106,7 @@ impl MenuBar {
                             Some(Hit::Tile(b)) => b.min(self.ctls.len()),
                             _ => self.ctls.len(),
                         };
-                        let mut v = self.ctls.clone();
-                        v.insert(at, (c, gal_size(c)));
-                        if fits_ctl(&v) {
-                            self.ctls = v;
-                            self.save_layout();
-                        }
+                        self.add_ctl(at, c);
                     }
                     self.relayout();
                     self.redraw(gfx);
@@ -5935,8 +6270,9 @@ impl MenuBar {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_CARET);
                 }
-                if matches!(self.pan, Some(Panel::Wifi | Panel::Ctl(Ctl::Wifi)))
-                    && WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false)
+                if gal_typing()
+                    || matches!(self.pan, Some(Panel::Wifi | Panel::Ctl(Ctl::Wifi)))
+                        && WIFI_PW.lock().map(|g| g.is_some()).unwrap_or(false)
                 {
                     self.redraw(gfx);
                 }
@@ -6365,6 +6701,13 @@ impl MenuBar {
     /// Show another panel without the pop (for the gallery over the control center and back). `redo`: the
     /// tiles changed, so their glass edges are made again.
     fn go_to(&mut self, pn: Panel, redo: bool) {
+        // (p621: a gallery opens at its top, with everything in it)
+        if matches!(pn, Panel::AddCtl | Panel::ClockEdit) && self.open != Some(pn) {
+            gal_top();
+            GAL_KIND.store(0, Ordering::Relaxed);
+            WGAL_KIND.store(0, Ordering::Relaxed);
+            GAL_FULL.store(false, Ordering::Relaxed);
+        }
         self.open = Some(pn);
         self.pan = Some(pn);
         self.hot = None;
@@ -6449,22 +6792,34 @@ impl MenuBar {
         }
     }
 
+    /// p621: puts a control into the Control Center, before the one at `at`: in the size the gallery shows it in, or, with no room for
+    /// that, in its smallest. False when it does not fit at all.
+    fn add_ctl(&mut self, at: usize, c: Ctl) -> bool {
+        let sizes = if cc26() { [gal_size(c), ctl_sizes(c)[0]] } else { [ctl_sizes(c)[0]; 2] };
+        let fits = sizes.iter().find_map(|sz| {
+            let mut v = self.ctls.clone();
+            v.insert(at.min(v.len()), (c, *sz));
+            fits_ctl(&v).then_some(v)
+        });
+        GAL_FULL.store(fits.is_none(), Ordering::Relaxed);
+        let Some(v) = fits else { return false };
+        self.ctls = v;
+        self.save_layout();
+        true
+    }
+
     /// A pick in the gallery of controls or widgets (row 0 and 1 are the heading, then the things that can be added).
     fn gallery_pick(&mut self, pn: Panel, k: usize) {
         if pn == Panel::AddCtl {
             let missing = self.missing_ctls();
             if k >= 2 && k < 2 + missing.len() {
-                let c = missing[k - 2];
-                let mut v = self.ctls.clone();
-                v.push((c, if cc26() { gal_size(c) } else { ctl_sizes(c)[0] }));
-                if fits_ctl(&v) {
-                    self.ctls = v;
-                    self.save_layout();
-                    // (macOS 26: the gallery stays open for the next one)
-                    if cc26() {
-                        self.relayout();
-                        return;
-                    }
+                let added = self.add_ctl(self.ctls.len(), missing[k - 2]);
+                // (macOS 26: the gallery stays open for the next one; p621: and when there is no room, to say so)
+                if cc26() {
+                    self.relayout();
+                    return;
+                }
+                if added {
                     self.go_to(Panel::Control, true);
                     return;
                 }
@@ -7965,7 +8320,7 @@ fn draw_control(
                     continue;
                 }
                 let r = cc_rect(x0, col, row, 1, 1);
-                p.fill_circle(r.cx(), r.cy(), r.w * 0.5, Color::white(0.13));
+                p.fill_circle(r.cx(), r.cy(), r.w * 0.5, gal_soft(0.13));
                 p.stroke_circle(r.cx(), r.cy(), r.w * 0.5 - 0.5, 1.0, Color::white(0.12));
                 slot_bottom = slot_bottom.max(r.bottom());
             }
@@ -9867,5 +10222,77 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     match r {
         Ok(Some(v)) => v,
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// p621: the galleries of controls and widgets.
+#[cfg(test)]
+mod gal_tests {
+    use super::*;
+
+    #[test]
+    fn every_control_is_in_the_gallery_once() {
+        for c in ALL_CTL {
+            assert_eq!(CTL_KINDS.iter().filter(|k| k.1.contains(&c)).count(), 1, "{c:?}");
+        }
+        assert_eq!(CTL_KINDS.iter().map(|k| k.1.len()).sum::<usize>(), ALL_CTL.len());
+        // (Apple's order: by name)
+        assert!(CTL_KINDS.windows(2).all(|w| w[0].0 .0 < w[1].0 .0));
+        // (and every widget, whichever kind is chosen)
+        let n = |k: usize| wid_parts(&[], k, "").iter().map(|g| g.items.len()).sum::<usize>();
+        assert_eq!((n(0), n(1) + n(2) + n(3)), (ALL_WID.len(), ALL_WID.len()));
+    }
+
+    /// Only what is not there yet can be added, and a click says which one it is: its place in the list of the missing ones.
+    #[test]
+    fn a_click_adds_what_is_under_it() {
+        let missing = [Ctl::Record, Ctl::Timer, Ctl::Battery];
+        let all = ctl_parts(&missing, 0, "");
+        assert_eq!(all[0].name, "Suggestions");
+        for it in all.iter().flat_map(|g| &g.items) {
+            let GalFace::Ctl(c) = it.face else { panic!() };
+            match it.hit {
+                Some(Hit::Row(k)) => assert_eq!(missing[k - 2], c),
+                None => assert!(!missing.contains(&c)),
+                h => panic!("{h:?}"),
+            }
+        }
+        // (nothing is left to suggest when everything is there)
+        assert_ne!(ctl_parts(&[], 0, "")[0].name, "Suggestions");
+        assert_eq!(ctl_parts(&missing, 2, "").len(), 1);
+    }
+
+    #[test]
+    fn the_search_finds_controls_by_name_and_by_kind() {
+        let names = |q: &str| -> Vec<&str> {
+            ctl_parts(&[], 5, q).iter().flat_map(|g| g.items.iter().map(|i| i.name)).collect()
+        };
+        assert_eq!(names("stop"), ["Stopwatch"]);
+        assert_eq!(names("wi"), ["Wi-Fi", "Tile Windows", "Task View"]);
+        assert_eq!(names("clock"), ["Timer", "Stopwatch"]);
+        assert!(names("xyz").is_empty());
+    }
+
+    /// The things under a heading lie beside and under each other, never over each other, and inside the window at any width.
+    #[test]
+    fn nothing_in_the_gallery_overlaps() {
+        for w in [318.0f32, 420.0, 478.0] {
+            let (cols, cw, u) = gal_grid(w);
+            assert!(u >= 48.0 && cw * cols as f32 <= w + 0.01, "{w}");
+            for part in ctl_parts(&ALL_CTL, 0, "") {
+                let (spots, tall) = gal_place(&part, w);
+                let mut used = std::collections::HashSet::new();
+                for (it, s) in part.items.iter().zip(&spots) {
+                    let (c, r) = s.expect("no room");
+                    assert!(c + it.dims.0 <= cols, "{w} {}", it.name);
+                    assert!(GAL_HEAD + (r + it.dims.1) as f32 * (u + GAL_NAME) <= tall, "{w} {}", it.name);
+                    for x in c..c + it.dims.0 {
+                        for y in r..r + it.dims.1 {
+                            assert!(used.insert((x, y)), "{w} {}", it.name);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

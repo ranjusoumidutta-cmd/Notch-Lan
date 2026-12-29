@@ -261,13 +261,15 @@ fn mid_mask(key: &[i32; 6], cw: u32, ch: u32, band: f32) -> Vec<u8> {
     let (cp, cn) = crate::gfx::smooth_corner_shape(rad, hx.min(hy), crate::gfx::SMOOTHING);
     // (the room round the piece, the same on all sides, in whole pixels: as `map_data` lays it out)
     let (mx, my) = (((cw as f32 - w) * 0.5).round(), ((ch as f32 - h) * 0.5).round());
+    // (p621: measured as the bend is, from inside the strip that does not bend)
+    let lip = band * CLEAR_LIP / CLEAR_DEPTH;
     let mut v = Vec::with_capacity((cw * ch * 4) as usize);
     for j in 0..ch {
         let py = j as f32 + 0.5 - my - hy;
         for i in 0..cw {
             let px = i as f32 + 0.5 - mx - hx;
             let d = -crate::gfx::smooth_rr_dist(px, py, hx, hy, cp, cn).0;
-            let t = ((d / band.max(1.0) - WORDS_FROM) / (WORDS_FULL - WORDS_FROM)).clamp(0.0, 1.0);
+            let t = (((d - lip) / (band - lip).max(0.5) - WORDS_FROM) / (WORDS_FULL - WORDS_FROM)).clamp(0.0, 1.0);
             v.extend_from_slice(&[(t * t * (3.0 - 2.0 * t) * 255.0 + 0.5) as u8; 4]);
         }
     }
@@ -731,6 +733,20 @@ const CLEAR_REACH: f32 = 0.8;
 
 /// ...over a band this share of the shorter side...
 const CLEAR_DEPTH: f32 = 0.3;
+
+/// p621: Apple's glass does not bend right up to its edge: a thin strip there (this share of the glass's depth, and more on the
+/// launcher, see `CLEAR_LIP_BAR`) shows what is under it as it is, and the bend starts inside it. What is bent in ends in a round
+/// little shape before the edge, instead of being cut off by it.
+const CLEAR_LIP: f32 = 0.045;
+const CLEAR_LIP_BAR: f32 = 0.065;
+
+/// p621: how far in the glass looks at depth `s` (0 at its edge), as a share of the most: nothing in the strip along the edge, all of
+/// it just inside, then easing to nothing where the band ends.
+fn clear_pull(s: f32, band: f32, lip: f32) -> f32 {
+    let u = ((s - lip).max(0.0) / (band - lip).max(0.5)).min(1.0);
+    let t = ((s - lip * 0.45) / (lip * 1.1).max(0.01)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t) * (1.0 - u).powf(CLEAR_CURVE)
+}
 
 /// ...easing to nothing as (1 - depth)^this, so the middle shows what is behind exactly.
 const CLEAR_CURVE: f32 = 2.0;
@@ -1205,6 +1221,10 @@ static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// When the last picture of the screen came in (ms on `clock_ms`, 0 = never), so a catch-up redraw that a new picture
 /// has already made is skipped.
 static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// p621: when the last drawing for a new picture of the screen began. What is asked for while the glass is being drawn has to be
+/// drawn after it: by when that drawing ended, such a redraw looked done already and was dropped. With a video playing anywhere
+/// on the screen the Control Center's words turned dark over a light page and its glass stayed dimmed for white ones.
+static LAST_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The catch-up redraw is wanted (and the wake-up for its thread).
 static WAKE: Mutex<bool> = Mutex::new(false);
 static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -1421,7 +1441,7 @@ fn glass_redraw() {
         let tail = TAIL.swap(false, std::sync::atomic::Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(if tail { 20 } else { 4 }));
         // a new picture of the screen came in after the change: it has drawn the pieces where they are now
-        if LAST_FRAME.load(std::sync::atomic::Ordering::Relaxed) >= asked {
+        if LAST_BEGUN.load(std::sync::atomic::Ordering::Relaxed) > asked {
             continue;
         }
         let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
@@ -2346,6 +2366,7 @@ fn on_frame() {
         *w = true;
         WAKE_CV.notify_one();
     } else {
+        LAST_BEGUN.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = draw(gpu, pieces, Some(&frame)) {
             diag(format_args!("drawing the glass failed: {e}"));
             note_lost(&e);
@@ -2542,7 +2563,8 @@ const GAP_SAT: f32 = 1.1;
 /// p617: the blur behind the whole Control Center (the same piece as the gaps' blur, with 0x20 in its style): how strong it is
 /// under the panel (screen pixels). It reaches past the panel on every side, thins to a light blur there and then to nothing,
 /// so it has no edge. How far it reaches (screen pixels) is set by the menu bar, for the screen's scale.
-const BACK_BLUR: f32 = 11.0;
+/// p621: 11 before, too strong, and it was gone after 96 dips: one could see where it ends.
+const BACK_BLUR: f32 = 6.5;
 static BACK_REACH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Sets how far the Control Center's blur reaches past it (screen pixels).
@@ -2553,11 +2575,12 @@ pub fn set_back_reach(px: f32) {
 /// p617: how much of that blur shows, and how much of it is the strong one (the rest is light), `t` of the way in from its
 /// outer edge (0) to the panel's edge (1).
 fn back_fade(t: f32) -> (f32, f32) {
+    // (p621: over the whole way, with no visible start or end)
     let soft = |t: f32| {
         let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+        t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
     };
-    (soft(t / 0.72), soft((t - 0.30) / 0.70))
+    (soft(t), soft((t - 0.20) / 0.80))
 }
 
 /// The size a shape's maps are made for (small pixels, and the strength in 50ths), so a growing piece only makes
@@ -3639,6 +3662,7 @@ fn map_data(key: [i32; 6]) -> MapData {
     let q = if bottom || cc { 1.0 + (q - 1.0) * 1.1 } else { q };
     // (the clear look: squeezed hard toward the edge, so lines curve until they run along it)
     let q = if clear { q.max(4.0).min(4.0) } else { q };
+    let lip = deep * if bottom { CLEAR_LIP_BAR } else { CLEAR_LIP };
     let reach = if ball {
         (w.min(h) * 0.5 * BALL_REACH).max(0.5)
     } else if orb {
@@ -3768,7 +3792,8 @@ fn map_data(key: [i32; 6]) -> MapData {
                 if clear {
                     // (the clear look: how far in each pixel looks, the most at the rim; the pull is made 1.6 times
                     // stronger further on, hence / gain)
-                    full * (1.0 - u).powf(CLEAR_CURVE) / gain
+                    // (p621: and nothing in the thin strip along the edge)
+                    full * clear_pull(-d, band, lip) / gain
                 } else {
                     band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
                 }
@@ -4938,7 +4963,9 @@ fn st_frame(hwnd: isize) {
         WAKE_CV.notify_one();
         return;
     }
+    let begun = clock_ms();
     if st_compose(gpu, pieces, b) {
+        LAST_BEGUN.store(begun, std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = draw(gpu, pieces, None) {
             diag(format_args!("drawing the glass failed: {e}"));
             note_lost(&e);

@@ -68,7 +68,7 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     [branch] if (to_g.w + to_b.w > 0.0)
     {
         float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722)) / max(o.a, 0.0001);
-        float over = max(y - 0.32, 0.0);
+        float over = max(y - 0.40, 0.0);
         float low = y - to_g.w * (over - 0.14 * (1.0 - exp(-over / 0.14)));
         float under = max(0.64 - low, 0.0);
         float lift = to_b.w * (under - 0.14 * (1.0 - exp(-under / 0.14)));

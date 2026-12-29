@@ -64,6 +64,7 @@ pub fn come_back() {
     let put = |h: isize| unsafe {
         let _ = ShowWindowAsync(HWND(h as *mut _), SW_RESTORE);
     };
+    crate::genie::hush();
     // the lowest first; the ones that were seen whole pour out of the dock over them
     back.iter().rev().filter(|b| !b.1).for_each(|b| put(b.0));
     for &(h, _) in back.iter().rev().filter(|b| b.1) {

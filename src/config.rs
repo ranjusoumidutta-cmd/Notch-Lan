@@ -897,6 +897,8 @@ pub struct DockCfg {
     pub icon_size: f32,
     /// The genie effect: a minimized window pours down into its icon in the dock.
     pub genie: bool,
+    /// p621: Windows moves the windows that open and close (and are maximized): they grow in and shrink away softly.
+    pub app_motion: bool,
     /// How much an icon grows under the pointer (1.0 = not at all).
     pub magnify: f32,
     /// Also show the apps that are open but not pinned.
@@ -939,6 +941,7 @@ impl Default for DockCfg {
             enabled: true,
             icon_size: 56.0,
             genie: true,
+            app_motion: true,
             magnify: 1.6,
             show_running: true,
             bottom_margin: 6.0,

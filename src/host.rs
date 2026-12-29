@@ -316,6 +316,16 @@ impl Host {
             root.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
             target.SetRoot(&root)?;
             crate::glasscap::register(root.as_raw() as usize, hwnd);
+            // p621: what this app shows comes and goes by itself: Windows does not move it as well (a window with a title bar, as
+            // Settings, it does)
+            {
+                use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+                use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_CAPTION};
+                let on = windows::core::BOOL(1);
+                if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0 {
+                    let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
+                }
+            }
 
             // Blurred backdrop
             let skins = Skins::new(hwnd);

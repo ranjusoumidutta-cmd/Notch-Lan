@@ -650,7 +650,7 @@ fn dock_rows(page: u8) -> f32 {
 fn tab_rows(tab: usize) -> f32 {
     match tab {
         0 => 14.0,
-        1 => 42.0,
+        1 => 43.0,
         2 => 5.6,
         3 => 5.5,
         4 => 4.0,
@@ -1861,6 +1861,18 @@ impl Settings {
         }
         let genie = self.cfg.dock.genie;
         toggle_row(ui, row_rect(body, 41), "Dock: genie effect when minimizing", genie, "dock", "genie");
+        // (only with the genie: without it Windows does this by itself)
+        if genie {
+            let motion = self.cfg.dock.app_motion;
+            toggle_row(
+                ui,
+                row_rect(body, 42),
+                "Dock: animate apps as they open and close",
+                motion,
+                "dock",
+                "app_motion",
+            );
+        }
     }
 
     fn home(&mut self, ui: &mut Ui, body: Rect) {

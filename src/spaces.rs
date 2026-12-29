@@ -8,6 +8,7 @@
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -174,7 +175,31 @@ pub fn frame_of(h: HWND) -> Option<RECT> {
             GetWindowRect(h, &mut r).ok()?;
         }
     }
+    // p621: a maximized window reaches past the screen with its invisible border, and Windows counts that in: taken as it is, the
+    // window's picture in Mission Control ended a few pixels too large, and jumped as the window itself took over
+    if unsafe { IsZoomed(h) }.as_bool() {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mon = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+        if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            r = filled(r, mi.rcWork, mi.rcMonitor);
+        }
+    }
     (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+/// p621: what is seen of a maximized window that Windows puts at `r`, on a screen (`mon`) with this much room (`work`): the room,
+/// if it is off by no more than such a border on each side, else what is on the screen of it.
+fn filled(r: RECT, work: RECT, mon: RECT) -> RECT {
+    let near = |a: i32, b: i32| (a - b).abs() <= 18;
+    if near(r.left, work.left) && near(r.top, work.top) && near(r.right, work.right) && near(r.bottom, work.bottom) {
+        return work;
+    }
+    RECT {
+        left: r.left.max(mon.left),
+        top: r.top.max(mon.top),
+        right: r.right.min(mon.right),
+        bottom: r.bottom.min(mon.bottom),
+    }
 }
 
 /// The windows of the desktops that are not shown, the one in front last. (COM must be there on the thread that asks.)
@@ -229,6 +254,20 @@ fn guid(b: &[u8; 16]) -> GUID {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// p621: a maximized window's picture ends exactly where the window itself is.
+    #[test]
+    fn a_maximized_window_is_as_large_as_its_room() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let (mon, work) = (r(0, 0, 1920, 1080), r(0, 30, 1920, 1080));
+        // (with its invisible border counted in, at 100% and at 200%, and without it)
+        assert_eq!(filled(r(-8, 22, 1928, 1088), work, mon), work);
+        assert_eq!(filled(r(-16, 14, 1936, 1096), work, mon), work);
+        assert_eq!(filled(work, work, mon), work);
+        // (one that keeps clear of the dock by itself stays as it is, and what reaches past the screen is not seen)
+        assert_eq!(filled(r(0, 30, 1920, 1000), work, mon), r(0, 30, 1920, 1000));
+        assert_eq!(filled(r(-8, -8, 1928, 1000), work, mon), r(0, 0, 1920, 1000));
+    }
 
     #[test]
     fn the_desktops_have_names_and_an_order() {

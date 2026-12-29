@@ -205,6 +205,9 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
             let alt = k.flags.0 & 0x20 != 0;
             match wp.0 as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    if matches!(vk, 0x5B | 0x5C) {
+                        crate::genie::win_key();
+                    }
                     if is_modifier(vk) {
                         // a new chord starts: a key left over from the last one must not count as a repeat
                         HELD.store(0, Relaxed);

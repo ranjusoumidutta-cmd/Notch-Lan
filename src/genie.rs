@@ -12,9 +12,10 @@
 //! the same shape, in a few dozen strips. Nothing runs between minimizes, and what else changes on the screen as a window
 //! goes (the dock, the menu bar, the widgets) is drawn when it has arrived (`after`).
 //!
-//! While it is on, Windows' own minimize animation is switched off for this session (only for as long as Notch-Land
-//! runs: it is put back when Notch-Land quits or the effect is turned off, and Windows forgets the change at sign
-//! out anyway).
+//! p621: Windows' own minimize animation would be seen beside it, so it is switched off for the moment in which a window goes or
+//! comes back (`hush`): as a mouse button goes down near a window's buttons, as this app is about to minimize or restore one, and
+//! while a Windows key is held. All the rest of the time it is on, for with it Windows also moves the windows that open and close.
+//! (It was off for as long as Notch-Land ran, and apps came and went without any motion.)
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -70,6 +71,8 @@ const SHOT_MS: u32 = 2500;
 const FRONT_MS: u32 = 70;
 /// How far from the upper right corner of a window its buttons may be (dips: to the left and down).
 const BUTTONS: (f32, f32) = (230.0, 56.0);
+/// p621: how wide one of them is.
+const BUTTON_W: f32 = 46.0;
 /// p619: a window without such a picture pours in so many strips (one for so many pixels of its height, within these limits).
 const STRIP: f32 = 14.0;
 const STRIPS: (f32, f32) = (20.0, 72.0);
@@ -90,6 +93,13 @@ const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 static ON: AtomicBool = AtomicBool::new(false);
 /// Windows' own minimize animation before Notch-Land changed it (-1: not changed).
 static ORIG_ANIM: AtomicI32 = AtomicI32::new(-1);
+/// p621: Windows may move the windows that open and close (the setting), and its animations are off for a moment (`hush`).
+static MOTION: AtomicBool = AtomicBool::new(true);
+static HUSHED: AtomicBool = AtomicBool::new(false);
+/// For how long at least (milliseconds); the message that begins it anew, and the one that begins it (the watching thread's).
+const HUSH_MS: u32 = 650;
+const WM_HUSH: u32 = WM_APP + 13;
+const WM_WIN_KEY: u32 = WM_APP + 14;
 
 // The system settings, declared here with exactly the types Windows uses.
 #[repr(C)]
@@ -254,13 +264,16 @@ pub fn recover(gfx: &Gfx) {
 }
 
 /// Turns the effect on or off (from the settings; called on the app's thread at start and when settings change).
-pub fn configure(on: bool) {
+/// `motion`: Windows moves the windows that open and close.
+pub fn configure(on: bool, motion: bool) {
     ON.store(on, Relaxed);
+    MOTION.store(motion, Relaxed);
     if on {
         if WATCH.load(Relaxed) == 0 && overlay().is_some() {
             watch();
         }
-        set_windows_anim(false);
+        // (nobody to put it back after a moment: then off for good, as it was before 621)
+        set_windows_anim(motion && WATCH.load(Relaxed) != 0);
     } else {
         set_windows_anim(true);
         let t = WATCH.swap(0, Relaxed);
@@ -303,25 +316,52 @@ pub fn shutdown() {
     set_windows_anim(true);
 }
 
-/// Windows' minimize animation off (`false`, the old setting kept) or back as it was (`true`). Only for this
+/// Windows' window animations off (`false`, the old setting kept) or as the user has them (`true`). Only for this
 /// session: nothing is written to the user's settings.
-fn set_windows_anim(restore: bool) {
+fn set_windows_anim(on: bool) {
+    HUSHED.store(!on, Relaxed);
     unsafe {
         let mut ai = AnimInfo { size: std::mem::size_of::<AnimInfo>() as u32, min_animate: 0 };
-        if restore {
-            let orig = ORIG_ANIM.swap(-1, Relaxed);
-            if orig >= 0 {
-                ai.min_animate = orig;
-                spi(SPI_SETANIMATION, ai.size, &mut ai as *mut _ as *mut c_void, 0);
-            }
-        } else {
-            if ORIG_ANIM.load(Relaxed) < 0 && spi(SPI_GETANIMATION, ai.size, &mut ai as *mut _ as *mut c_void, 0) != 0 {
-                ORIG_ANIM.store(ai.min_animate, Relaxed);
-            }
-            ai.min_animate = 0;
-            spi(SPI_SETANIMATION, ai.size, &mut ai as *mut _ as *mut c_void, 0);
+        if ORIG_ANIM.load(Relaxed) < 0 {
+            // (p621: as it is written in the user's settings: what is set just now may still be off from the last time, when the app
+            // did not get to put it back)
+            let own = crate::winset::windows_move();
+            let now = spi(SPI_GETANIMATION, ai.size, &mut ai as *mut _ as *mut c_void, 0) != 0 && ai.min_animate != 0;
+            ORIG_ANIM.store(i32::from(own.unwrap_or(now)), Relaxed);
+        }
+        ai.min_animate = if on { ORIG_ANIM.load(Relaxed) } else { 0 };
+        spi(SPI_SETANIMATION, ai.size, &mut ai as *mut _ as *mut c_void, 0);
+    }
+}
+
+/// p621: a window is about to be minimized or put back by this app (or may be, in a moment): Windows does not animate that as well.
+/// From any thread; it ends by itself.
+pub fn hush() {
+    let t = WATCH.load(Relaxed);
+    if !ON.load(Relaxed) || !MOTION.load(Relaxed) || t == 0 {
+        return;
+    }
+    // (first the one who ends it)
+    if unsafe { PostThreadMessageW(t, WM_HUSH, WPARAM(0), LPARAM(0)) }.is_ok() && !HUSHED.load(Relaxed) {
+        set_windows_anim(false);
+    }
+}
+
+/// p621: a Windows key went down (Windows+M, D and the arrows minimize and bring back): the same, without waiting for anything.
+pub fn win_key() {
+    let t = WATCH.load(Relaxed);
+    if t != 0 && ON.load(Relaxed) && MOTION.load(Relaxed) {
+        unsafe {
+            let _ = PostThreadMessageW(t, WM_WIN_KEY, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+/// p621: a key or button is still held that may end in a window being minimized.
+fn held_still() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_RBUTTON, VK_RWIN};
+    // (either mouse button: they may be swapped)
+    [VK_LBUTTON, VK_RBUTTON, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
 /// p618: a thread of its own is told when a window starts to be minimized: the app's own may be busy drawing just then. p619: and
@@ -342,7 +382,27 @@ fn watch() {
         // (so that it has a queue before anybody tells it to stop)
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
         let _ = say.send(GetCurrentThreadId());
+        // (p621: the timer that ends the hush, while there is one)
+        let mut loud = 0usize;
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if m.hwnd.is_invalid() && matches!(m.message, WM_HUSH | WM_WIN_KEY) {
+                if m.message == WM_WIN_KEY && !HUSHED.load(Relaxed) {
+                    set_windows_anim(false);
+                }
+                loud = SetTimer(None, loud, HUSH_MS, None);
+                continue;
+            }
+            if m.message == WM_TIMER && m.hwnd.is_invalid() && loud != 0 && m.wParam.0 == loud {
+                if held_still() {
+                    continue;
+                }
+                let _ = KillTimer(None, loud);
+                loud = 0;
+                if ON.load(Relaxed) && MOTION.load(Relaxed) {
+                    set_windows_anim(true);
+                }
+                continue;
+            }
             if m.message == WM_TIMER && m.hwnd.is_invalid() {
                 // (a window that had just come to the front when the button went down: now it is seen whole)
                 let _ = KillTimer(None, m.wParam.0);
@@ -391,7 +451,9 @@ unsafe extern "system" fn on_event(_h: HWINEVENTHOOK, e: u32, hwnd: HWND, obj: i
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == std::process::id() || (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0 {
+    // (p621: but for Siri and Settings, which are apps in the dock)
+    let mine = pid == std::process::id() && crate::dock::own_app(hwnd).is_none();
+    if mine || (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0 {
         return;
     }
     let win = hwnd.0 as isize;
@@ -402,6 +464,10 @@ unsafe extern "system" fn on_event(_h: HWINEVENTHOOK, e: u32, hwnd: HWND, obj: i
                 return;
             }
         }
+    }
+    // (p621: nobody knew that this one would go: Windows animates it, and two at a time would be seen)
+    if !HUSHED.load(Relaxed) {
+        return;
     }
     let tell = HWND(TELL.load(Relaxed) as *mut c_void);
     let _ = PostMessageW(Some(tell), WM_GOES, WPARAM(win as usize), LPARAM(pid as isize));
@@ -421,9 +487,13 @@ fn pressed(hwnd: HWND) {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(top, Some(&mut pid));
-        if pid == std::process::id() || !window_seen(top).is_some_and(|s| by_buttons(&s, (p.x, p.y))) {
+        let mine = pid == std::process::id() && crate::dock::own_app(top).is_none();
+        let Some(seen) = window_seen(top).filter(|s| !mine && by_buttons(s, (p.x, p.y))) else { return };
+        // (p621: on the X: it closes, and Windows shows that)
+        if on_the_x(&seen, (p.x, p.y)) {
             return;
         }
+        hush();
         let (front, since) = FRONT.with(|f| f.get());
         if front == top.0 as isize && since.elapsed().as_millis() >= u128::from(FRONT_MS) {
             look(front);
@@ -441,12 +511,18 @@ fn by_buttons(s: &Seen, p: (i32, i32)) -> bool {
     (0.0..=BUTTONS.0).contains(&left) && (0.0..=BUTTONS.1).contains(&down)
 }
 
+/// p621: on the last of those buttons, the one that closes the window.
+fn on_the_x(s: &Seen, p: (i32, i32)) -> bool {
+    ((s.at.right - p.0) as f32 / s.scale) < BUTTON_W
+}
+
 /// p619: this window is about to be minimized (or may be, in a moment): its picture is taken. Nothing is waited for; from any
 /// thread.
 pub fn look(win: isize) {
     if !ON.load(Relaxed) || crate::anim::still() {
         return;
     }
+    hush();
     if let Some(shot) = early(win) {
         SHOTS.lock().unwrap_or_else(|p| p.into_inner()).push(shot);
         unsafe {
@@ -570,6 +646,7 @@ pub fn send_down(all: &[isize], clear: &[isize]) {
             start(win(h), pid, false, shot);
         }
     }
+    hush();
     // (the lowest first, and the one in front last: else each one that goes would bring the next to the front)
     let front = unsafe { GetForegroundWindow() }.0 as isize;
     for &h in all.iter().rev().filter(|h| **h != front) {
@@ -784,11 +861,8 @@ fn start(hwnd: HWND, pid: u32, reverse: bool, shot: Option<(Shot, Pic)>) -> bool
     let seen = was.filter(|w| w.mon == now.mon).unwrap_or(now);
     // where it goes: its icon in the dock, or the bottom middle of its screen
     let m = seen.mon;
-    let to = crate::dock::spot_for(&crate::dock::exe_of(pid)).unwrap_or((
-        (m.left + m.right) as f32 * 0.5,
-        m.bottom as f32 - 30.0,
-        48.0,
-    ));
+    let to =
+        crate::dock::spot_for(hwnd, pid).unwrap_or(((m.left + m.right) as f32 * 0.5, m.bottom as f32 - 30.0, 48.0));
     let at = seen.at;
     let way =
         Way { from: (at.left as f32, at.top as f32, (at.right - at.left) as f32, (at.bottom - at.top) as f32), to };
@@ -1177,6 +1251,7 @@ fn drop_run(hwnd: HWND) {
 
 /// Puts a minimized window back and brings it to the front.
 fn bring_back(hwnd: HWND) {
+    hush();
     unsafe {
         let _ = ShowWindow(hwnd, SW_RESTORE);
     }
@@ -1259,6 +1334,12 @@ mod tests {
     /// or on the left of its title is not.
     #[test]
     fn only_a_press_near_the_buttons_takes_a_picture() {
+        // (p621: the last button closes the window: that is Windows' to show)
+        let at = RECT { left: 0, top: 0, right: 1500, bottom: 900 };
+        let part = Px { l: 0, t: 0, r: 1500, b: 900 };
+        let s = Seen { at, mon: at, scale: 1.5, whole: (1500, 900), part, round: 0.0 };
+        assert!(on_the_x(&s, (1490, 10)) && on_the_x(&s, (1433, 10)));
+        assert!(!on_the_x(&s, (1430, 10)) && !on_the_x(&s, (1300, 10)));
         let mut s = Seen {
             at: RECT { left: 100, top: 50, right: 1100, bottom: 700 },
             mon: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },

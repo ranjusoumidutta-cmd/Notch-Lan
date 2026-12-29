@@ -2535,6 +2535,10 @@ fn with_sides<T>(mode: u8, f: impl FnOnce() -> T) -> T {
 /// p614: how dark that line is on dark glass and on light glass (0 - 1, before the rim's own strength). p616: on light glass 0.33
 /// before, one hard pencil line: part of it is in the glow now.
 const SIDE_DARK: (f32, f32) = (0.55, 0.20);
+/// p621: where round a corner that line starts to thin out and where it is gone (how far the edge has turned from the side
+/// toward the top: 0 facing sideways, 1 facing up).
+const SIDE_FROM: f32 = 0.10;
+const SIDE_GONE: f32 = 0.52;
 /// p616: the dark line's glow, as the light has one: darkest at the line (this much, on dark and on light glass), gone this far
 /// into the glass (dips). p617: 0.34 / 0.16 and 7 dips before; it could hardly be seen beside the line, least of all over a dark
 /// page. p618: that (0.52 / 0.20 and 11 dips) was too much: a soft breath beside the line.
@@ -5057,7 +5061,9 @@ pub(crate) fn bevel_pixels(
             // which way the edge faces, not by where the light stands: the light follows the pointer, and wherever the pointer
             // was beside a tall list it wiped the line off that side
             let (glow, line_k, shade_k, dusk) = if sides > 0 {
-                let flat = ease((ny.abs() - 0.30) / 0.62);
+                // (p621: on Apple's glass the two never meet: the dark is gone about 30 degrees round from the side (0.92 before,
+                // under the light already), the light about 45 degrees round from the top, and between them the edge is bare)
+                let flat = ease((ny.abs() - SIDE_FROM) / (SIDE_GONE - SIDE_FROM));
                 let (dark, soft) = if pale { (SIDE_DARK.1, SIDE_GLOW.1) } else { (SIDE_DARK.0, SIDE_GLOW.0) };
                 let light = if sides == 2 { 0.0 } else { ease((ny.abs() - 0.72) / 0.24) };
                 // p616: and its glow into the glass, the same way the light has one
@@ -5426,6 +5432,33 @@ mod tests {
             let (s, c) = (deg as f32).to_radians().sin_cos();
             let at = |v: f32| (o as f32 + 24.0 - 23.5 * v) as usize;
             assert!(white(at(s), at(c)) <= 3, "{deg}: {}", white(at(s), at(c)));
+        }
+    }
+
+    /// p621: the light and the dark of a rim never meet, as on Apple's glass: going round a corner the dark side ends, then the edge
+    /// is bare for a while, and only then does the light begin. On dark glass and on light, on small corners and large ones.
+    #[test]
+    fn the_light_and_the_dark_of_a_rim_never_touch() {
+        for (rad, px1) in [(14.0f32, 1.0f32), (24.0, 1.0), (36.0, 1.5), (52.0, 2.0)] {
+            let (n, _, o, px) = dark_sides(|| bevel_pixels(rad, rad, 0.0, 6.0 * px1, px1, 0.0, -1.0, false, 0.0, 0.0));
+            let (mut last_dark, mut first_light) = (0, 90);
+            for deg in 0..=90 {
+                let (s, c) = (deg as f32).to_radians().sin_cos();
+                // (the middle of the line, that far round from the side toward the top)
+                let at = |v: f32| (o as f32 + rad - (rad - 0.5) * v) as usize;
+                let p = px[at(s) * n + at(c)];
+                let light = p & 0xFF;
+                let dark = (p >> 24) as i32 - light as i32;
+                assert!(light < 4 || dark < 6, "{rad}: at {deg} degrees both: {light} and {dark}");
+                if dark >= 6 {
+                    last_dark = deg;
+                }
+                if light >= 4 {
+                    first_light = first_light.min(deg);
+                }
+            }
+            assert!(last_dark >= 20 && first_light <= 62, "{rad}: dark to {last_dark}, light from {first_light}");
+            assert!(first_light - last_dark >= 8, "{rad}: dark to {last_dark}, light from {first_light}");
         }
     }
 

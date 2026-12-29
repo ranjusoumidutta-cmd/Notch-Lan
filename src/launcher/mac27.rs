@@ -3652,6 +3652,7 @@ fn act_minimize_others(i: &str) -> serde_json::Value {
     let mut n = 0;
     for (h, _, _) in app_windows() {
         if Some(h) != keep {
+            crate::genie::look(h.0 as isize);
             unsafe {
                 let _ = ShowWindow(h, SW_MINIMIZE);
             }
@@ -7887,11 +7888,28 @@ fn panel_way(pk: f32, closing: bool) -> f32 {
     }
 }
 
-/// p617: the shape between the button (`chip`, `chip_r`) and the panel (`pr`, `pan_r`), `m` of the way.
+/// p617: the shape between the button (`chip`, `chip_r`) and the panel (`pr`, `pan_r`), `m` of the way. p621: the glass opens out to
+/// the bar's width first and drops from there, and closing it is drawn up first and then together: the results are (nearly) as
+/// large as they will be when they come. (All of it grew at once from the size of the button, the words in it from tiny ones.)
 fn panel_box(chip: Rect, chip_r: f32, pr: Rect, pan_r: f32, m: f32) -> (Rect, f32) {
-    let l = |a: f32, b: f32| a + (b - a) * m.clamp(0.0, 1.0);
-    let r = Rect::new(l(chip.x, pr.x), l(chip.y, pr.y), l(chip.w, pr.w), l(chip.h, pr.h));
-    (r, l(chip_r, pan_r).min(r.h * 0.5))
+    let m = m.clamp(0.0, 1.0);
+    let (wide, down) = (1.0 - (1.0 - m).powf(2.4), m.powf(1.25));
+    let l = |a: f32, b: f32, k: f32| if k >= 1.0 { b } else { a + (b - a) * k };
+    let r = Rect::new(l(chip.x, pr.x, wide), l(chip.y, pr.y, m), l(chip.w, pr.w, wide), l(chip.h, pr.h, down));
+    (r, l(chip_r, pan_r, m).min(r.h * 0.5))
+}
+
+/// p621: the dark of the "Show Results" button, from its top to its foot: with its clear glass on (`glass` 1) the launcher's own look,
+/// dark and clearing downward, enough behind the words to read them over a white page; without it, the even dark one.
+fn chip_dark(glass: f32) -> [(f32, Color); 4] {
+    let g = glass.clamp(0.0, 1.0);
+    [(0.0, 0.80), (0.5, 0.72), (0.8, 0.54), (1.0, 0.26)]
+        .map(|(t, a): (f32, f32)| (t, Color::rgba(0.04, 0.04, 0.045, 0.86 + (a - 0.86) * g)))
+}
+
+thread_local! {
+    /// p621: how wide that button is: as wide as its icons and its words are (136 before, with an uneven rest at its right).
+    static CHIP_W: std::cell::Cell<f32> = const { std::cell::Cell::new(136.0) };
 }
 
 /// p617: how much of the button's words and of the results shows, `m` of the way: the words are gone before the results come.
@@ -7900,7 +7918,8 @@ fn panel_words(m: f32) -> (f32, f32) {
         let t = t.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    (1.0 - ease(m / 0.30), ease((m - 0.22) / 0.60))
+    // (p621: the results from nearly half of the way on, where they are almost at their size; they are the first to go again)
+    (1.0 - ease(m / 0.30), ease((m - 0.44) / 0.50))
 }
 
 /// p618: how much smaller the results are drawn while their glass is on its way (`box_`, `pr` when it is there), and the height
@@ -8139,8 +8158,9 @@ fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32, hole: 
 /// straight down to 0.50 at the bottom, so the bar never turns clear; Siri's card (`card` 1) keeps its own fall.
 fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
     const APPLE: [(f32, f32); 9] = BAR_APPLE;
-    // p561: Siri's card: black over its top, then a long, deep fade (measured on Apple's: still dark at 40%)
-    let soft = black_soft(0.95, 0.34, 0.86, floor);
+    // p561: Siri's card: black over its top, then a long, deep fade. p621: as the bar's now: dark over most of it, half gone at
+    // about 80% (at 60% before), almost clear at its foot
+    let soft = black_soft(0.95, CARD_HOLD, 1.0, floor);
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
         for w in st.windows(2) {
             if u <= w[1].0 {
@@ -8161,6 +8181,9 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
     out
 }
 
+/// p621: how far down Siri's card is all dark, before its fade to clear glass begins.
+const CARD_HOLD: f32 = 0.60;
+
 /// The black of the launcher's shape at `card` (0 the bar - 1 Siri's card) over a background as light as `light` (0 dark
 /// - 1 light). Siri's card fades from black to clear glass; over a light screen the fall sits lower, so the white words stay
 /// on the dark part. p617: its foot, where only the "Ask Siri" row is (that has a dark glass of its own there), ends almost
@@ -8169,7 +8192,7 @@ fn card_fade(card: f32, light: f32) -> [(f32, Color); 18] {
     let (c, l) = (card.clamp(0.0, 1.0), light.clamp(0.0, 1.0));
     let mut out = bar_fade(c, SIRI_FLOOR * c);
     if c * l > 0.001 {
-        let (hold, end, floor) = (0.34 + 0.20 * l, 0.86 + 0.14 * l, SIRI_FLOOR + 0.12 * l);
+        let (hold, end, floor) = (CARD_HOLD + 0.06 * l, 1.0, SIRI_FLOOR + 0.12 * l);
         for (u, col) in out.iter_mut() {
             let t = ((*u - hold) / (end - hold)).clamp(0.0, 1.0);
             let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
@@ -8716,6 +8739,21 @@ const RING_DARK: f32 = 0.16;
 const PANE_DARK: f32 = 0.06;
 /// p553: Apple's bar: how dark it is from its top (0) to its bottom (1).
 const BAR_APPLE: [(f32, f32); 9] = [
+    // p621: as in the user's picture of Apple's: black over most of it, then all the way to almost clear glass over the last
+    // third (it stopped half dark before)
+    (0.0, 0.97),
+    (0.46, 0.96),
+    (0.58, 0.88),
+    (0.68, 0.74),
+    (0.76, 0.56),
+    (0.84, 0.36),
+    (0.91, 0.19),
+    (0.96, 0.09),
+    (1.0, 0.04),
+];
+
+/// p621: the Siri orb keeps the bar's dark as it was before 621 (its look is its own): black at the top to half dark at the foot.
+const ORB_APPLE: [(f32, f32); 9] = [
     (0.0, 0.96),
     (0.02, 0.95),
     (0.16, 0.90),
@@ -8727,16 +8765,16 @@ const BAR_APPLE: [(f32, f32); 9] = [
     (1.0, 0.50),
 ];
 
-/// p598: how dark the launcher's bar is at `u` (0 its top, 1 its bottom).
+/// p598: how dark the Siri orb is at `u` (0 its top, 1 its bottom).
 fn bar_dark(u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
-    for w in BAR_APPLE.windows(2) {
+    for w in ORB_APPLE.windows(2) {
         if u <= w[1].0 {
             let t = ((u - w[0].0) / (w[1].0 - w[0].0).max(1e-4)).clamp(0.0, 1.0);
             return w[0].1 + (w[1].1 - w[0].1) * t;
         }
     }
-    BAR_APPLE[BAR_APPLE.len() - 1].1
+    ORB_APPLE[ORB_APPLE.len() - 1].1
 }
 
 /// p582: the Siri wave's own numbers, from the Siri27SiriAnimation shader by Will Suo (MIT License,
@@ -11356,8 +11394,8 @@ impl Launcher {
                 s.pclose = closing;
             }
             if closing {
-                // closing: it draws back into "Show Results" (p617: 0.30 s; it shrank and faded in 0.18 s)
-                s.pk = (s.pk - dt / 0.30).max(0.0);
+                // closing: it draws back into "Show Results" (p621: 0.34 s; 0.30 before)
+                s.pk = (s.pk - dt / 0.34).max(0.0);
             } else {
                 if s.sh < 6.0 && target > 6.0 {
                     s.sh = target;
@@ -11368,9 +11406,9 @@ impl Launcher {
                     s.list_at = Instant::now();
                     s.bar_at = s.list_at;
                 }
-                // opening: it grows out of "Show Results" (p617: 0.36 s, most of the way in the first half of it; it grew out of
-                // nothing under the bar in 0.28 s)
-                s.pk = (s.pk + dt / 0.36).min(1.0);
+                // opening: it grows out of "Show Results" (p621: 0.44 s, nine tenths of the way in the first 0.25 s, the rest a long
+                // soft landing; 0.36 before)
+                s.pk = (s.pk + dt / 0.44).min(1.0);
             }
             let keep = s.sh;
             let mut left = dt.min(0.05);
@@ -13960,7 +13998,8 @@ impl Launcher {
         // (the same curve both ways, so a panel that opens again while it closes turns round without a jump)
         // p617: it comes out of the "Show Results" button and goes back into it (see `panel_way`): its shape now, and how much of
         // it shows (all of it from the start; with no button under the pill, it comes and goes at its small end)
-        let chip0 = Rect::new(cx - 68.0, shape.bottom() + 8.0, 136.0, 30.0);
+        let chip_w = CHIP_W.with(|c| c.get());
+        let chip0 = Rect::new(cx - chip_w * 0.5, shape.bottom() + 8.0, chip_w, 30.0);
         let has_chip = self.sp.phase == Phase::Find && !self.query.trim().is_empty() && !self.hits.is_empty();
         let pan_m = if self.sp.pk < 1.0 { panel_way(self.sp.pk, self.sp.pclose) } else { 1.0 };
         let (pan_box, pan_box_r) = panel_box(chip0, 15.0, pr, pan_r, pan_m);
@@ -14076,7 +14115,8 @@ impl Launcher {
             let lt1 = self.cfg.glass_light || self.cfg.blur_panel < 0.17;
             let s0 = if lt0 { to_cover(card) | 0x80 } else { card } | 0x40;
             // p617: the strong blur of Siri's card thins out toward its foot, so what shows there is the glass's bend, not a haze
-            let s0 = if self.sp.phase == Phase::Siri { s0 | 0x20 } else { s0 };
+            // (p621: the bar's too, now that its foot is almost clear)
+            let s0 = s0 | 0x20;
             let s1 = if lt1 { to_cover(curve) | 0x80 } else { curve } | fade | 0x40;
             // p570: the orb keeps the launcher's own glass (dark over the top, the blurred screen showing lower down),
             // as in the video: no switch to another kind of glass halfway, which left a faint pill outline behind
@@ -14311,8 +14351,10 @@ impl Launcher {
                 let chip_k = if on_way { panel_words(pan_m).0 } else { 0.0 };
                 let base = base * (1.0 - chip_k);
                 if chip_k > 0.0 {
-                    let dark = if as_chip && calm { 0.30 } else { 0.85 };
-                    p.fill_rounded(pr, box_r, Color::rgba(0.10, 0.10, 0.11, dark * chip_k));
+                    let st = chip_dark(if as_chip && calm { 1.0 } else { 0.0 }).map(|(t, c)| (t, c.alpha(chip_k)));
+                    if let Some(g) = p.path(|b| rr(b, pr, box_r)) {
+                        p.fill_geometry_vgrad(&g, pr.y, pr.bottom(), &st);
+                    }
                 }
                 p.alpha = base;
                 soft_shadow(&mut p, pr, box_r, self.cfg.glass_shadow, light_bg, None);
@@ -14360,6 +14402,9 @@ impl Launcher {
                 }
                 // p598: no rim on the results at all (nor anywhere on the launcher)
                 let opening = pan_m < 1.0 && p.push_round_clip(pr, box_r);
+                // (p621: and they fade where the glass's foot is still on its way over them, instead of being cut by it)
+                let foot = (pr_all.h - pr.h).clamp(0.0, 46.0);
+                let footed = opening && foot > 1.0 && p.push_fade_clip(pr, 0.0, foot);
                 let pr = pr_all;
                 // (p618: the results grow and shrink with their glass; they stood still under it and were cut off at its left)
                 let fit = panel_fit(box_, pr).map(|(s, y)| p.push_scale(s, pr.cx(), y));
@@ -14660,6 +14705,9 @@ impl Launcher {
                 p.pop_clip();
                 if let Some(f) = fit {
                     p.pop_local(f);
+                }
+                if footed {
+                    p.pop_round_clip();
                 }
                 // (a thin, sharp, very dim edge round the results)
                 // (p554: no edge round the results, as in macOS 27)
@@ -15005,7 +15053,9 @@ impl Launcher {
                     let press = p.push_scale(crate::motion::press_scale(c.w, dk), c.cx(), c.cy());
                     let g = if on_way { c } else { grow(c, 0.94 + 0.06 * pop(self.sp.ck)) };
                     if !on_way {
-                        p.fill_rounded(g, 15.0, Color::rgba(0.10, 0.10, 0.11, 0.85 - 0.55 * lk));
+                        if let Some(shape) = p.path(|b| rr(b, g, 15.0)) {
+                            p.fill_geometry_vgrad(&shape, g.y, g.bottom(), &chip_dark(lk));
+                        }
                         if hk > 0.0 {
                             p.fill_rounded(g, 15.0, Color::white(0.05 * hk + 0.07 * dk));
                         }
@@ -15021,7 +15071,14 @@ impl Launcher {
                     let ic = 18.0;
                     let slot = |i: usize| c.x + 9.0 + ic * 0.5 + i as f32 * ic * 0.62;
                     let n = self.sp.chip_now.len().min(2);
-                    let room = if n == 0 { 6.0 } else { 9.0 + ic + (n as f32 - 1.0) * ic * 0.62 };
+                    let room = if n == 0 { 14.0 } else { 9.0 + ic + (n as f32 - 1.0) * ic * 0.62 + 7.0 };
+                    let word = TextStyle::new(13.0, Color::white(0.94)).medium();
+                    // (p621: as wide as what is in it)
+                    let wide = (room + p.measure("Show Results", &word).0 + 14.0).round();
+                    // (from the next picture on: they still come, for the icons change over and the button comes in)
+                    if (wide - chip_w).abs() > 0.6 && !on_way {
+                        CHIP_W.with(|c| c.set(wide));
+                    }
                     let a0 = p.alpha;
                     // the ones leaving (not among the new two) shrink and fade where they were
                     if sw < 1.0 {
@@ -15052,8 +15109,7 @@ impl Launcher {
                         glyph(&mut p, Rect::centered(x, c.cy(), ic * s, ic * s), h, pick_img(&self.icons, h));
                     }
                     p.alpha = a0;
-                    let tr = Rect::new(c.x + room, c.y, c.w - room - 6.0, c.h);
-                    p.text("Show Results", tr, &TextStyle::new(12.5, Color::white(0.74)).center());
+                    p.text("Show Results", Rect::new(c.x + room, c.y, c.w - room - 6.0, c.h), &word);
                     p.pop_local(press);
                     p.alpha = base * a_find;
                     // (p618: on its way back it can be pressed again: the results turn round)
@@ -17455,12 +17511,42 @@ mod panel_tests {
         let (chip, panel) = (Rect::new(300.0, 80.0, 120.0, 32.0), Rect::new(0.0, 82.0, 720.0, 460.0));
         for i in 0..60 {
             let (b, _) = panel_box(chip, 16.0, panel, 26.0, i as f32 / 60.0);
-            let (s, y) = panel_fit(b, panel).unwrap();
+            // (p621: it is as wide as the panel a while before it is there: nothing to fit then)
+            let Some((s, y)) = panel_fit(b, panel) else {
+                assert!(i > 40 && (b.w - panel.w).abs() < 0.5, "{i}: {b:?}");
+                continue;
+            };
             let r = Rect::new(panel.cx() - panel.w * 0.5 * s, y + (panel.y - y) * s, panel.w * s, panel.h * s);
             assert!((r.x - b.x).abs() < 0.01 && (r.right() - b.right()).abs() < 0.01, "{i}: {r:?} {b:?}");
             assert!((r.y - b.y).abs() < 0.05, "{i}: {r:?} {b:?}");
         }
         assert!(panel_fit(panel, panel).is_none());
+    }
+
+    /// p621: the results are nearly as large as they will be when the first of them can be read, and the glass is wide before it is
+    /// down; the button's words are over a dark that white words read on, even over a white page.
+    #[test]
+    fn the_results_come_at_nearly_their_size() {
+        let (chip, panel) = (Rect::new(290.0, 80.0, 140.0, 30.0), Rect::new(0.0, 80.0, 720.0, 460.0));
+        for i in 1..100 {
+            let m = i as f32 / 100.0;
+            let (b, _) = panel_box(chip, 15.0, panel, 26.0, m);
+            let (wide, down) = ((b.w - 140.0) / 580.0, (b.h - 30.0) / 430.0);
+            assert!(wide >= down, "{m}: {wide} {down}");
+            assert!(panel_words(m).1 < 0.05 || b.w / panel.w > 0.82, "{m}: {}", b.w / panel.w);
+        }
+        let at = |t: f32| {
+            let st = chip_dark(1.0);
+            let i = (0..3).find(|i| t <= st[i + 1].0).unwrap_or(2);
+            let k = (t - st[i].0) / (st[i + 1].0 - st[i].0);
+            st[i].1.a + (st[i + 1].1.a - st[i].1.a) * k
+        };
+        // (the words are from about 0.3 to 0.7 of its height; the contrast of white on what a white page gives there)
+        for t in [0.3f32, 0.5, 0.7] {
+            let v = 1.0 - at(t) * 0.96;
+            let lin = ((v + 0.055) / 1.055).powf(2.4);
+            assert!(0.94 * 1.05 / (lin + 0.05) > 4.5, "{t}: {v}");
+        }
     }
 
     /// p618: the glass is made once for each height the panel goes to, never on the way.

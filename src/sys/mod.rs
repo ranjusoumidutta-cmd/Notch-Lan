@@ -141,6 +141,7 @@ pub fn activate_window(hwnd: isize) {
             return;
         }
         if IsIconic(h).as_bool() {
+            crate::genie::hush();
             let _ = ShowWindow(h, SW_RESTORE);
         }
         let _ = SetForegroundWindow(h);
@@ -165,6 +166,7 @@ pub fn switch_to(hwnd: isize) {
         let hung = IsHungAppWindow(h).as_bool();
         if IsIconic(h).as_bool() {
             // (a program that does not answer is not waited for)
+            crate::genie::hush();
             let _ = if hung { ShowWindowAsync(h, SW_RESTORE) } else { ShowWindow(h, SW_RESTORE) };
         }
         let asks = GetLastActivePopup(h);

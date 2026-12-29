@@ -52,22 +52,23 @@ const WM_ICONS: u32 = WM_APP + 0x51;
 const M: f32 = 26.0;
 /// The icons, the space between them, the glass's padding and its corner (dips).
 /// (p620: 84 and 52 before: too small)
-const ICON: f32 = 108.0;
+// (p621: 108 before, and more room round them: too big, as asked)
+const ICON: f32 = 82.0;
 /// The smallest the icons get when there are very many apps (p612: still easy to know and to hit; a row that does not fit
 /// even so scrolls along with the outline).
-const ICON_MIN: f32 = 76.0;
+const ICON_MIN: f32 = 60.0;
 /// The row's size when no app is open: room for the words.
-const EMPTY_W: f32 = 260.0;
-const EMPTY_H: f32 = 76.0;
-const GAP: f32 = 34.0;
-const PADX: f32 = 36.0;
-const PADY: f32 = 36.0;
-const NAME_H: f32 = 28.0;
-const RAD: f32 = 46.0;
+const EMPTY_W: f32 = 220.0;
+const EMPTY_H: f32 = 64.0;
+const GAP: f32 = 22.0;
+const PADX: f32 = 24.0;
+const PADY: f32 = 23.0;
+const NAME_H: f32 = 25.0;
+const RAD: f32 = 34.0;
 /// p620: how far the outline goes round the chosen icon (dips, for an icon of `ICON`), and how it comes and goes (measured from the
 /// video: all but at once, the old one going while the new one comes).
-const PLATE: f32 = 11.0;
-const NAME: f32 = 14.5;
+const PLATE: f32 = 8.0;
+const NAME: f32 = 13.0;
 const LIT: crate::motion::Pace = (0.10, 1.0);
 /// p620: after a quick swipe another one may follow; when none does for this long, the chosen app opens. And with nothing heard
 /// from the touchpad for this long, the switcher goes.

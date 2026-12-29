@@ -5508,7 +5508,7 @@ impl App {
     /// p617: the genie, on or off as the settings say, with what it draws with and the notch, which stays in front of it.
     fn genie_ready(&mut self) {
         let on = self.cfg.dock.enabled && self.cfg.dock.genie;
-        crate::genie::configure(on);
+        crate::genie::configure(on, self.cfg.dock.app_motion);
         if on {
             crate::genie::equip(&self.gfx, &self.host.compositor, self.hwnd);
         }

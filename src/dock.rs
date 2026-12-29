@@ -77,6 +77,8 @@ const CMD_HIDE_OFF: u8 = 15;
 const CMD_BIG_ON: u8 = 16;
 const CMD_BIG_OFF: u8 = 17;
 const CMD_SETTINGS: u8 = 18;
+/// p621: this app's own Settings are opened.
+const CMD_OWN_SETTINGS: u8 = 19;
 const BIGGER: f32 = 1.02;
 static BIG_WAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// p612: after another window came to the front the open apps are looked at again this soon (ms).
@@ -287,13 +289,140 @@ fn unhide_all() {
     let _ = std::fs::remove_file(hidden_file());
 }
 
+/// p621: this app's own windows that are apps of their own in the dock, by their window class: what the dock opens for them, and
+/// their name.
+const OWN_APPS: [(&str, &str, &str); 2] =
+    [("DynamicNotch.SiriChat", "siri:", "Siri"), ("DynamicNotch.Settings", OWN_SETTINGS, "Notch Settings")];
+const OWN_SETTINGS: &str = "notch-settings:";
+
+/// p621: the app one of this app's own windows is (none: only a part of this app).
+pub(crate) fn own_app(h: HWND) -> Option<&'static str> {
+    let mut cls = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut cls) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&cls[..n.min(64)]);
+    OWN_APPS.iter().find(|o| o.0 == class).map(|o| o.1)
+}
+
+/// p621: the name Windows gave a program from the Store (none: it is not from there).
+fn store_id(pid: u32) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetApplicationUserModelId(process: *mut std::ffi::c_void, len: *mut u32, id: *mut u16) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = GetApplicationUserModelId(h.0, &mut len, buf.as_mut_ptr()) == 0;
+        let _ = CloseHandle(h);
+        (ok && len > 1 && len as usize <= buf.len()).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
+    }
+}
+
+/// p621: what an open window's app is: its program's file, or what opens it when it has none of its own (`path`; "" when nothing
+/// can be told yet), and the Store's name for it.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Who {
+    path: String,
+    store: String,
+}
+
+/// The windows of all Store apps belong to one program of Windows': the frame round them.
+const FRAMES: &str = "applicationframehost.exe";
+
+fn file_of(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+thread_local! {
+    /// The apps of the windows seen last, so nothing is asked twice.
+    static WHO: std::cell::RefCell<HashMap<(isize, u32), Who>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// p621: which app window `h` of process `pid` belongs to. (Settings, the Store and other apps from it have no program of their own
+/// that a window tells of; they had no dot in the dock and went to no icon when they were minimized.)
+fn who_is(h: isize, pid: u32) -> Who {
+    if let Some(w) = WHO.with(|c| c.borrow().get(&(h, pid)).cloned()) {
+        return w;
+    }
+    let hwnd = HWND(h as *mut _);
+    let shell = |id: &str| format!(r"shell:AppsFolder\{id}");
+    let who = if pid == std::process::id() {
+        Who { path: own_app(hwnd).unwrap_or("").to_string(), store: String::new() }
+    } else {
+        let exe = EXE_CACHE.with(|c| c.borrow_mut().entry(pid).or_insert_with(|| exe_of(pid)).clone());
+        if file_of(&exe) == FRAMES {
+            let id = crate::closing::app_id(hwnd).unwrap_or_default();
+            Who { path: if id.is_empty() { String::new() } else { shell(&id) }, store: id }
+        } else {
+            let store = if exe.to_ascii_lowercase().contains(r"\windowsapps\") { store_id(pid) } else { None };
+            Who { path: exe, store: store.unwrap_or_default() }
+        }
+    };
+    if !who.path.is_empty() {
+        WHO.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 400 {
+                c.clear();
+            }
+            c.insert((h, pid), who.clone());
+        });
+    }
+    who
+}
+
+/// p621: what a pinned icon opens is that app.
+fn opens(path: &str, exe: &str, who: &Who) -> bool {
+    if (!exe.is_empty() && who.path.eq_ignore_ascii_case(exe)) || who.path.eq_ignore_ascii_case(path) {
+        return true;
+    }
+    if who.store.is_empty() {
+        return false;
+    }
+    let (low, id) = (path.to_ascii_lowercase(), who.store.to_ascii_lowercase());
+    match low.strip_prefix(r"shell:appsfolder\") {
+        Some(p) => p == id,
+        // (the two that are often pinned by the address that opens them)
+        None if low.starts_with("ms-settings:") => id.contains("immersivecontrolpanel"),
+        None if low.starts_with("ms-windows-store:") => id.starts_with("microsoft.windowsstore_"),
+        None => false,
+    }
+}
+
+/// p621: the name of the app `path` opens: the Store's own for it, or its file's.
+fn app_title(path: &str) -> String {
+    if let Some(o) = OWN_APPS.iter().find(|o| o.1.eq_ignore_ascii_case(path)) {
+        return o.2.to_string();
+    }
+    if !path.to_ascii_lowercase().starts_with("shell:") {
+        return nice_name(path);
+    }
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+    let name = unsafe {
+        let wp = wstr(path);
+        SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wp.as_ptr()), None)
+            .and_then(|i| i.GetDisplayName(SIGDN_NORMALDISPLAY))
+            .ok()
+            .and_then(|n| {
+                let s = n.to_string().ok();
+                CoTaskMemFree(Some(n.0 as *const _));
+                s
+            })
+    };
+    name.filter(|n| !n.is_empty()).unwrap_or_else(|| nice_name(path))
+}
+
 /// p561: the app windows of the program that owns window `hwnd` (with the ones Dynamic Notch hid).
 fn app_windows_of(hwnd: isize) -> Vec<isize> {
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
     }
-    if pid == 0 || pid == std::process::id() {
+    if pid == 0 {
+        return Vec::new();
+    }
+    let mine = who_is(hwnd, pid);
+    if pid == std::process::id() && mine.path.is_empty() {
         return Vec::new();
     }
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
@@ -309,6 +438,8 @@ fn app_windows_of(hwnd: isize) -> Vec<isize> {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut st as *mut _ as isize));
     }
+    // (p621: the frames of other Store apps are not its, nor are this app's other windows)
+    st.1.retain(|h| *h == hwnd || who_is(*h, pid) == mine);
     st.1
 }
 
@@ -362,6 +493,9 @@ fn menu_command(hwnd: HWND, cmd: u8, target: Option<MenuTarget>, hide_list: Stri
         }
         (12, _) => {
             crate::window::with_app(|a| a.open_siri_window());
+        }
+        (CMD_OWN_SETTINGS, _) => {
+            crate::window::with_app(|a| a.on_menu(crate::tray::CMD_SETTINGS));
         }
         (CMD_HIDE_ON | CMD_HIDE_OFF, _) => {
             crate::config::set_value("dock", "auto_hide", if cmd == CMD_HIDE_ON { "true" } else { "false" });
@@ -1160,32 +1294,33 @@ impl Dock {
         let mut items: Vec<Item> = Vec::new();
         for p in &self.pinned {
             let mut it = p.clone();
-            if !it.exe.is_empty() {
-                if let Some(k) = run.iter().position(|r| r.0.eq_ignore_ascii_case(&it.exe)) {
-                    it.hwnd = run[k].1;
-                    used[k] = true;
-                }
+            // (p621: known by what they open too: Settings, the Store's apps, Siri)
+            if let Some(k) = run.iter().position(|r| opens(&it.path, &it.exe, &r.0)) {
+                it.hwnd = run[k].1;
+                used[k] = true;
             }
             items.push(it);
         }
         let np = items.len();
         let mut order: Vec<String> = Vec::new();
         for o in &self.run_order {
-            if run.iter().enumerate().any(|(k, r)| !used[k] && r.0.eq_ignore_ascii_case(o)) {
+            if run.iter().enumerate().any(|(k, r)| !used[k] && r.0.path.eq_ignore_ascii_case(o)) {
                 order.push(o.clone());
             }
         }
         for (k, r) in run.iter().enumerate() {
-            if !used[k] && !order.iter().any(|o| o.eq_ignore_ascii_case(&r.0)) {
-                order.push(r.0.clone());
+            if !used[k] && !order.iter().any(|o| o.eq_ignore_ascii_case(&r.0.path)) {
+                order.push(r.0.path.clone());
             }
         }
         for o in &order {
-            if let Some(r) = run.iter().find(|r| r.0.eq_ignore_ascii_case(o)) {
+            if let Some(r) = run.iter().find(|r| r.0.path.eq_ignore_ascii_case(o)) {
+                let path = r.0.path.clone();
+                let was = self.items.iter().find(|i| !i.pinned && i.path == path);
                 items.push(with_key(Item {
-                    label: nice_name(&r.0),
-                    path: r.0.clone(),
-                    exe: r.0.clone(),
+                    label: was.map_or_else(|| app_title(&path), |i| i.label.clone()),
+                    exe: if path.to_ascii_lowercase().ends_with(".exe") { path.clone() } else { String::new() },
+                    path,
                     png: None,
                     pinned: false,
                     hwnd: r.1,
@@ -2119,7 +2254,8 @@ impl Dock {
                     g.push(row(8, '\u{E896}', "Minimize All"));
                 }
                 g.push(row(10, '\u{E7E8}', "Quit"));
-                if !file.eq_ignore_ascii_case("explorer.exe") {
+                // (p621: nor one whose window is only a frame Windows lends it, or this app itself)
+                if !file.eq_ignore_ascii_case("explorer.exe") && ends_alone(*w) {
                     g.push((CMD_FORCE, '\u{E783}', "Force Quit".to_string(), true));
                 }
                 groups.push(g);
@@ -2561,7 +2697,9 @@ impl Dock {
         for exe in self.cfg.hide_apps.iter().filter(|e| !e.trim().is_empty()) {
             // (the app's own name and icon, when an installed one has the program's name)
             let name = nice_name(exe);
-            let (label, path) = match apps.iter().find(|a| a.label.eq_ignore_ascii_case(&name)) {
+            let its =
+                |a: &&Item| a.label.eq_ignore_ascii_case(&name) || file_of(&a.path).eq_ignore_ascii_case(exe.trim());
+            let (label, path) = match apps.iter().find(its) {
                 Some(a) => (a.label.clone(), a.path.clone()),
                 None => (name, exe.clone()),
             };
@@ -3256,11 +3394,13 @@ impl Dock {
         if since(self.wheel.2) < 130 {
             return;
         }
-        let Some((key, exe)) = self.items.get(i).filter(|it| it.hwnd != 0).map(|it| (it.key.clone(), it.exe.clone()))
+        let Some((key, exe, own)) =
+            self.items.get(i).filter(|it| it.hwnd != 0).map(|it| (it.key.clone(), it.exe.clone(), it.hwnd))
         else {
             return;
         };
-        let all = windows_of(&exe);
+        // (p621: an app without a program's file: the windows that are its)
+        let all = if exe.is_empty() { app_windows_of(own) } else { windows_of(&exe) };
         let up: Vec<isize> =
             all.iter().copied().filter(|h| !unsafe { IsIconic(HWND(*h as *mut _)) }.as_bool()).collect();
         let front = unsafe { GetForegroundWindow() }.0 as isize;
@@ -3293,8 +3433,14 @@ impl Dock {
             }
         }
         // p561: Siri's icon opens the Siri window (outside the app's borrow)
-        if it.path.eq_ignore_ascii_case("siri:") {
-            MENU_JOB.with(|j| *j.borrow_mut() = Some((12, None, String::new())));
+        // (p621: one that is open is brought back out of its icon or to the front, as any app; this app's Settings the same)
+        let own = match it.path.to_ascii_lowercase().as_str() {
+            "siri:" => Some(12),
+            OWN_SETTINGS => Some(CMD_OWN_SETTINGS),
+            _ => None,
+        };
+        if let Some(cmd) = own.filter(|_| it.hwnd == 0) {
+            MENU_JOB.with(|j| *j.borrow_mut() = Some((cmd, None, String::new())));
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_DOCK_CMD, WPARAM(0), LPARAM(0));
             }
@@ -3629,19 +3775,18 @@ thread_local! {
 
 /// Where the icon of the app with this exe is on the screen: its middle (pixels) and its size; None when the dock
 /// does not show it.
-pub(crate) fn spot_for(exe: &str) -> Option<(f32, f32, f32)> {
-    if exe.is_empty() {
+/// (p621: `hwnd` a window of it, `pid` its process: Settings, the Store's apps and Siri are known by their own names)
+pub(crate) fn spot_for(hwnd: HWND, pid: u32) -> Option<(f32, f32, f32)> {
+    let who = who_is(hwnd.0 as isize, pid);
+    if who.path.is_empty() {
         return None;
     }
-    let exe = exe.to_ascii_lowercase();
-    fn file(p: &str) -> &str {
-        p.rsplit(['\\', '/']).next().unwrap_or(p)
-    }
+    let file = file_of(&who.path);
     let (x, y, s) = SPOTS.with(|m| {
         let m = m.borrow();
         let find =
             |same: &dyn Fn(&str) -> bool| m.iter().find(|(k, _)| same(k.split('|').next().unwrap_or(""))).map(|e| *e.1);
-        find(&|p| p == exe).or_else(|| find(&|p| file(p) == file(&exe)))
+        find(&|p| opens(p, "", &who)).or_else(|| find(&|p| file_of(p) == file))
     })?;
     let h = DOCK_HWND.load(Ordering::Relaxed);
     if h == 0 {
@@ -4180,8 +4325,11 @@ fn load_icon_named(it: &Item, dir: &Path, extra: &[String]) -> Option<ImageData>
     if it.path.eq_ignore_ascii_case("siri:") {
         return Some(siri_icon());
     }
+    // (p621: this app's own icon for its Settings)
+    let me = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let path = if it.path.eq_ignore_ascii_case(OWN_SETTINGS) { &me } else { &it.path };
     // (no picture of its own: the shell's icon, remembered as plain, so the launcher can show it as clear glass)
-    let img = dragdrop::thumbnail(&it.path, 128);
+    let img = dragdrop::thumbnail(path, 128);
     if let Some(i) = &img {
         mark(&PLAIN, i.id);
     }
@@ -4461,7 +4609,7 @@ thread_local! {
     static EXE_CACHE: std::cell::RefCell<HashMap<u32, String>> = std::cell::RefCell::new(HashMap::new());
 }
 
-fn running_apps(hide: &[String]) -> Vec<(String, isize)> {
+fn running_apps(hide: &[String]) -> Vec<(Who, isize)> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
         let out = &mut *(lp.0 as *mut Vec<(isize, u32)>);
         // (p561: and the windows hidden from the dock's menu, so their app stays in the dock)
@@ -4476,29 +4624,33 @@ fn running_apps(hide: &[String]) -> Vec<(String, isize)> {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut wins as *mut _ as isize));
     }
-    let me = std::process::id();
-    let mut paths: HashMap<u32, String> = EXE_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    paths.retain(|pid, p| !p.is_empty() && wins.iter().any(|w| w.1 == *pid));
-    let mut out: Vec<(String, isize)> = Vec::new();
+    EXE_CACHE.with(|c| c.borrow_mut().retain(|pid, p| !p.is_empty() && wins.iter().any(|w| w.1 == *pid)));
+    WHO.with(|c| c.borrow_mut().retain(|k, _| wins.contains(k)));
+    let mut out: Vec<(Who, isize)> = Vec::new();
     for (h, pid) in wins {
-        if pid == me {
+        let who = who_is(h, pid);
+        if who.path.is_empty() {
             continue;
         }
-        let path = paths.entry(pid).or_insert_with(|| exe_of(pid)).clone();
-        if path.is_empty() {
-            continue;
-        }
-        let file = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+        let file = file_of(&who.path);
         if SKIP_EXE.contains(&file.as_str())
             || hide.iter().any(|h| h.trim().eq_ignore_ascii_case(&file))
-            || out.iter().any(|o| o.0.eq_ignore_ascii_case(&path))
+            || out.iter().any(|o| o.0.path.eq_ignore_ascii_case(&who.path))
         {
             continue;
         }
-        out.push((path, h));
+        out.push((who, h));
     }
-    EXE_CACHE.with(|c| *c.borrow_mut() = paths);
     out
+}
+
+/// p621: the program of this window is the app's own, and only its: ending it ends nothing else.
+fn ends_alone(h: isize) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut pid));
+    }
+    pid != std::process::id() && file_of(&exe_of(pid)) != FRAMES
 }
 
 /// p612: every window of the app with this exe (one that runs several times: of all of them), topmost first.
@@ -4834,6 +4986,27 @@ extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// p621: Settings, the Store's apps and Siri belong to the icons that open them.
+    #[test]
+    fn a_window_finds_the_icon_of_its_app() {
+        const SET: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+        let frame = |id: &str| Who { path: format!(r"shell:AppsFolder\{id}"), store: id.to_string() };
+        let set = frame(SET);
+        assert!(opens(&format!(r"Shell:appsFolder\{SET}"), "", &set) && opens("ms-settings:", "", &set));
+        assert!(!opens(r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App", "", &set));
+        assert!(!opens("ms-windows-store:", "", &set) && !opens(r"C:\a\settings.exe", r"C:\a\settings.exe", &set));
+        assert!(opens("ms-windows-store://home", "", &frame("Microsoft.WindowsStore_8wekyb3d8bbwe!App")));
+        // (one from the Store with a program of its own: its file, or its name there)
+        let own = Who { path: r"C:\Program Files\WindowsApps\N_1\Notepad.exe".into(), store: "N_x!App".into() };
+        assert!(opens(r"shell:AppsFolder\N_x!App", "", &own) && opens("x", &own.path.to_uppercase(), &own));
+        let plain = Who { path: r"C:\b\b.exe".into(), store: String::new() };
+        assert!(opens(r"C:\b\b.exe", r"C:\b\b.exe", &plain) && !opens(r"shell:AppsFolder\", "", &plain));
+        let siri = Who { path: "siri:".into(), store: String::new() };
+        assert!(opens("siri:", "", &siri) && !opens("siri:", "", &plain) && !opens(r"C:\b\b.exe", "", &siri));
+        assert_eq!(app_title("siri:"), "Siri");
+        assert_eq!(app_title(r"C:\b\paint.exe"), "Paint");
+    }
 
     /// p620: only an app gets the dark tile.
     #[test]
