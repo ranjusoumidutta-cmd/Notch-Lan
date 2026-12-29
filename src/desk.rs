@@ -1607,9 +1607,9 @@ impl Wd {
                     if crate::menubar::thick_glass() {
                         crate::gfx::dark_sides_on(0.0, || crate::menubar::cc_rim(&p, r.inset(1.0), corner));
                     } else {
-                        // (p624: from straight above, its light off the corners, as every rim)
+                        // (p624: from straight above, as every rim)
                         let (e, er) = (r.inset(0.75), corner - 0.75);
-                        crate::gfx::light_off_corners(e, er, || {
+                        crate::gfx::round_light(|| {
                             p.stroke_rounded_lit_from(e, er, 1.6, &LIT, e.cx(), e.y - 100_000.0)
                         });
                     }

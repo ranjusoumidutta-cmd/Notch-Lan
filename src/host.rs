@@ -441,6 +441,8 @@ impl Host {
         crate::gfx::set_ink(0.0);
         // (p624: the grey tint is asked for by the windows that have it)
         crate::menubar::grey_off();
+        // (p625: whether this window's glass is over something very dark)
+        crate::gfx::set_deep(crate::glasscap::deep(self.park.hwnd));
         LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
         self.unpark()?;
         unsafe {
@@ -1770,7 +1772,7 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     let below: Visual = base.cast()?;
     base.Parent()?.Children()?.InsertAbove(&v, &below)?;
     // the thin bright rim of Liquid Glass: a hairline round the piece, lit from straight above as every other rim is: bright
-    // along the top and, a little less, along the bottom, faint down the sides (`light_ends` says where the light stops)
+    // along the top and, a little less, along the bottom, faint down the sides (`light_ends` says how it goes round the corners)
     let rg = c.CreateRoundedRectangleGeometry()?;
     let shape = c.CreateSpriteShapeWithGeometry(&rg)?;
     let grad = c.CreateLinearGradientBrush()?;
@@ -1793,15 +1795,14 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     Ok((v, g, b, sv, rg, shape, std::cell::Cell::new([f32::NAN; 5])))
 }
 
-/// The hairline's light, from the top edge down and (below 0) from the bottom edge up: how far from the edge, as a share of
-/// where the light ends, and how bright.
+/// The hairline's light, from the top edge down and (below 0) from the bottom edge up: how far down the corner, in corner radii, and
+/// how bright. p625: Apple's light, as every drawn rim's (`gfx::LIGHT_DOWN`), over the faint line that is all the way round.
 const HAIRLINE: [(f32, u8); 8] =
-    [(0.0, 98), (0.35, 80), (0.7, 45), (1.0, 26), (-1.0, 26), (-0.7, 38), (-0.35, 64), (-0.001, 78)];
+    [(0.0, 98), (0.134, 61), (0.5, 37), (1.0, 26), (-1.0, 26), (-0.5, 34), (-0.134, 52), (-0.001, 78)];
 
-/// The hairline's light ends as the corners begin, where the drawn rim's does (p624: 1.33 corner radii down before, all the way round
-/// them), however tall the glass is.
+/// The hairline's light goes round the corners as the drawn rims' does, however tall the glass is.
 fn light_ends(shape: &CompositionSpriteShape, h: f32, rad: f32) -> Result<()> {
-    let e = ((0.05 * rad).max(3.0) / h.max(1.0)).clamp(0.002, 0.2);
+    let e = (rad.max(3.0) / h.max(1.0)).clamp(0.002, 0.5);
     let stops = shape.StrokeBrush()?.cast::<CompositionLinearGradientBrush>()?.ColorStops()?;
     for (i, (k, _)) in HAIRLINE.iter().enumerate() {
         stops.GetAt(i as u32)?.SetOffset(if *k < 0.0 { 1.0 + e * k } else { e * k })?;
@@ -1886,10 +1887,21 @@ fn bend_piece(
         return;
     }
     let was_on = g.rlast[0].is_finite() && g.rlast[0] != -1.0;
-    g.rlast = now;
+    let was = std::mem::replace(&mut g.rlast, now);
     let Some((v, geo, b, sv, rg, shape, shaped)) = g.cap.as_ref() else {
         return;
     };
+    // p626: a panel that closes takes its glass with it, also glass that came late and is still coming in softly
+    if was_on && (!want || seen < was[5]) && SOFT.with(|s| s.borrow_mut().remove(&(key, idx))) {
+        let _ = v.StopAnimation(&HSTRING::from("Opacity"));
+    }
+    // p626: only fading, in its place, its glass long drawn: nothing of its picture changes, so the glass is not looked through again for
+    // each step of the fade (for every piece of the panel, every time)
+    if fade.is_some() && was_on && want && !restart && only_fades(&was, &now) && crate::glasscap::settled(key, idx) {
+        let _ = v.SetOpacity(seen);
+        let _ = sv.SetOpacity(seen);
+        return;
+    }
     if !want {
         let _ = v.SetIsVisible(false);
         let _ = sv.SetIsVisible(false);
@@ -1969,6 +1981,26 @@ fn bend_piece(
         let _ = sv.SetIsVisible(false);
         cap_wait(key, idx, v, rim_on.then_some(sv));
     }
+}
+
+thread_local! {
+    /// p626: glass that came late and was let in softly (window, piece): its own fade may still be on.
+    static SOFT: std::cell::RefCell<std::collections::HashSet<(usize, usize)>> = std::cell::RefCell::default();
+}
+
+#[test]
+fn a_piece_that_only_fades_is_not_worked_out_again() {
+    let was = [10.0, 20.0, 170.0, 78.0, 39.0, 0.4, 1.0, 8.25];
+    let with = |i: usize, v: f32| std::array::from_fn(|k| if k == i { v } else { was[k] });
+    assert!(only_fades(&was, &with(5, 0.7)));
+    assert!((0..8).filter(|i| *i != 5).all(|i| !only_fades(&was, &with(i, was[i] + 0.5))));
+    // (one that is to be put afresh)
+    assert!(!only_fades(&with(6, f32::NAN), &was));
+}
+
+/// p626: whether a piece is as it was the last time but for how much of it shows (see `bend_piece`).
+fn only_fades(was: &[f32; 8], now: &[f32; 8]) -> bool {
+    was.iter().zip(now).enumerate().all(|(i, (a, b))| i == 5 || a == b)
 }
 
 /// p623: whether all of `r` lies in the rounded shape `s` (its corner radius `rad`).
@@ -2065,8 +2097,8 @@ unsafe fn cap_check() {
             if ready {
                 let _ = v.SetIsVisible(true);
                 // (p624: glass that kept its window waiting comes in softly, never all at once)
-                if t0.elapsed().as_millis() > LATE_MS {
-                    let _ = come_softly(v);
+                if t0.elapsed().as_millis() > LATE_MS && come_softly(v).is_ok() {
+                    SOFT.with(|s| s.borrow_mut().insert((*key, *idx)));
                 }
                 if let Some(s) = sv {
                     let _ = s.SetIsVisible(true);

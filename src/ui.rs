@@ -696,10 +696,8 @@ impl<'p, 'a> Ui<'p, 'a> {
             let s = (age / GLOW_SPREAD).min(1.0);
             let ease = 1.0 - (1.0 - s) * (1.0 - s) * (1.0 - s);
             let reach = (r.h.min(r.w) * 1.1 + r.w.max(r.h) * 0.2).clamp(28.0, 90.0);
-            let white = |k: f32| Color::white(k * a);
-            let stops =
-                [(0.0, white(0.42)), (0.25, white(0.23)), (0.5, white(0.09)), (0.75, white(0.02)), (1.0, white(0.0))];
-            self.p.glow_rounded(r, radius, x, y, reach * (0.3 + 0.7 * ease), &stops);
+            // (p625: added to what it lies on, in its colour, not painted over it)
+            self.p.glow_rounded(r, radius, x, y, reach * (0.3 + 0.7 * ease), 0.36 * a, 0.0);
         }
         if changing {
             self.fx.animate = true;

@@ -493,14 +493,30 @@ struct Touch {
     /// How bright it is now, and how bright it is wanted.
     v: f32,
     to: f32,
-    /// Where the pointer last was on it, and when it was last drawn.
+    /// Where the light is, where the pointer last was on it (the light glides after it), and when it was last drawn.
     spot: (f32, f32),
+    goal: (f32, f32),
     at: Instant,
 }
 static TOUCH: Mutex<Vec<Touch>> = Mutex::new(Vec::new());
 
+/// p625: how far the light under the pointer still is behind it after `dt` seconds, `far` before: it glides after the pointer, a little
+/// late, as light in thick glass, and never goes past it.
+fn trail(far: f32, dt: f32) -> f32 {
+    if STILL.load(Ordering::Relaxed) {
+        return 0.0;
+    }
+    let far = far * (-dt / 0.085).exp();
+    if far.abs() < 0.3 {
+        0.0
+    } else {
+        far
+    }
+}
+
 /// Apple's interactive light, `to` bright now (0: the pointer is not on this glass). It always goes on from what shows, so it can
 /// turn round at any moment; glass without the light costs nothing.
+/// p625: a glow in the glass's own colour, and the edge catches it where it is nearest (see `Painter::glow_rounded`).
 fn touch_light(p: &Painter, r: Rect, rad: f32, spread: f32, to: f32) {
     let Ok(mut g) = TOUCH.lock() else { return };
     let now = Instant::now();
@@ -509,7 +525,8 @@ fn touch_light(p: &Painter, r: Rect, rad: f32, spread: f32, to: f32) {
         None if to > 0.0 => {
             // (lights of panels that closed are not kept)
             g.retain(|e| e.at.elapsed().as_secs_f32() < 1.0);
-            g.push(Touch { r, v: 0.0, to, spot: (r.cx(), r.cy()), at: now });
+            let spot = crate::gfx::pointer().unwrap_or((r.cx(), r.cy()));
+            g.push(Touch { r, v: 0.0, to, spot, goal: spot, at: now });
             g.len() - 1
         }
         None => return,
@@ -522,8 +539,14 @@ fn touch_light(p: &Painter, r: Rect, rad: f32, spread: f32, to: f32) {
     }
     (e.r, e.to, e.at) = (r, to, now);
     if let Some((x, y)) = crate::gfx::pointer().filter(|_| to > 0.0) {
-        e.spot = (x.clamp(r.x, r.right()), y.clamp(r.y, r.bottom()));
+        e.goal = (x.clamp(r.x, r.right()), y.clamp(r.y, r.bottom()));
+        // (it comes up where the pointer is, not where the last light went out)
+        if e.v <= 0.0 {
+            e.spot = e.goal;
+        }
     }
+    let step = dt.min(0.05);
+    e.spot = (e.goal.0 - trail(e.goal.0 - e.spot.0, step), e.goal.1 - trail(e.goal.1 - e.spot.1, step));
     e.v += (to - e.v) * (1.0 - (-dt.min(0.05) / if to > e.v { 0.07 } else { 0.13 }).exp());
     if (to - e.v).abs() < 0.004 {
         e.v = to;
@@ -534,13 +557,20 @@ fn touch_light(p: &Painter, r: Rect, rad: f32, spread: f32, to: f32) {
         return;
     }
     drop(g);
-    let light = [(0.0, Color::white(v)), (0.45, Color::white(v * 0.48)), (1.0, Color::white(0.0))];
-    crate::gfx::raw(|| p.glow_rounded(r, rad, x, y, spread, &light));
+    // (it opens out as it comes up)
+    let open = if to > 0.0 { (v / to).min(1.0) } else { 1.0 };
+    p.glow_rounded(r, rad, x, y, spread * (0.7 + 0.3 * open), v, v * EDGE_CATCH);
 }
+
+/// p625: how much stronger the glass's edge catches the light under the pointer than the glass itself.
+const EDGE_CATCH: f32 = 2.5;
 
 /// A light under the pointer is still coming up or fading out (on glass that is still drawn).
 fn touch_moving() -> bool {
-    TOUCH.lock().map(|g| g.iter().any(|e| e.v != e.to && e.at.elapsed().as_secs_f32() < 0.2)).unwrap_or(false)
+    TOUCH
+        .lock()
+        .map(|g| g.iter().any(|e| (e.v != e.to || e.spot != e.goal) && e.at.elapsed().as_secs_f32() < 0.2))
+        .unwrap_or(false)
 }
 
 fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
@@ -588,8 +618,7 @@ fn thick_edge_raw(p: &Painter, r: Rect, rad: f32) {
 fn thick_light(p: &Painter, r: Rect, rad: f32, k: f32) {
     let (lx, ly) = (r.cx(), r.y - 100_000.0);
     let half: Vec<(f32, Color)> = THICK_TOPBOT.iter().map(|(t, c)| (*t, c.alpha(0.45))).collect();
-    // (p616: on every piece of glass the light ends where the corners turn down)
-    crate::gfx::light_off_corners(r, rad, || {
+    crate::gfx::round_light(|| {
         p.stroke_rounded_lit_from(r.inset(1.9 * k), (rad - 1.9 * k).max(0.0), k, &half, lx, ly);
         p.stroke_rounded_lit_from(r.inset(0.75 * k), (rad - 0.75 * k).max(0.0), 1.5 * k, &THICK_TOPBOT, lx, ly);
     });
@@ -669,16 +698,17 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
 }
 
 /// Settings -> "Glass: grey tint". p624: exactly the grey of the user's dark app icons, measured from their picture (53 of 255 at the
-/// top falling evenly to 17 at the foot), on the Control Center, the menu bar's lists, widgets and pop-ups, and on the dock, over dark
-/// and over light alike. Off: the glass has no colour of its own.
+/// top falling evenly to 17 at the foot), on the Control Center, the menu bar's lists, widgets and pop-ups, and on the dock. p625: as
+/// asked, only over something light (each button for itself, see `glasscap::grey_at`): over anything else the glass has no colour of its
+/// own and takes the colours of what is behind it, as with the tint off.
 static GREY_TINT: AtomicBool = AtomicBool::new(false);
 const GREY: (f32, f32) = (53.0, 17.0);
 /// How solid that grey is: over black it comes out exactly as measured, and over white still dark enough for white words (about 6 to 1).
 const GREY_A: f32 = 0.78;
 
 thread_local! {
-    /// The window that is drawn now has it.
-    static GREY_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The window that is drawn now, if it has it (else 0).
+    static GREY_HERE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn set_grey_tint(on: bool) {
@@ -688,20 +718,26 @@ pub(crate) fn set_grey_tint(on: bool) {
 /// p624: what is drawn next belongs to the Control Center, the menu bar or the dock (`hwnd`): its glass has the grey tint, if it is on.
 pub(crate) fn grey_here(hwnd: isize) {
     let on = GREY_TINT.load(Ordering::Relaxed);
-    GREY_HERE.with(|g| g.set(on));
+    GREY_HERE.with(|g| g.set(if on { hwnd } else { 0 }));
     crate::glasscap::set_greyed(hwnd, on);
 }
 
-fn grey_on() -> bool {
-    GREY_HERE.with(|g| g.get())
+/// p625: how much of the grey tint the glass `r` has now (0 none - 1 all of it).
+fn grey_k(p: &Painter, r: Rect) -> f32 {
+    let hwnd = GREY_HERE.with(|g| g.get());
+    if hwnd == 0 {
+        return 0.0;
+    }
+    let (x, y) = p.in_window(r.cx(), r.cy());
+    crate::glasscap::grey_at(hwnd, x, y)
 }
 
 pub(crate) fn grey_off() {
-    GREY_HERE.with(|g| g.set(false));
+    GREY_HERE.with(|g| g.set(0));
 }
 
-/// The clear glass's own colour: the grey tint where it is on, else nothing at all (p610: it takes the colours of what is behind it;
-/// p624: but a little grey over something black, see `glasscap::DARK_GREY`).
+/// The clear glass's own colour: the grey tint where it is on and something light is behind, else nothing at all (p610: it takes the
+/// colours of what is behind it).
 fn glass_fill(p: &Painter, r: Rect, rad: f32) {
     // (a page growing out of its button: its grey lies under the button's symbol, drawn before it)
     if GROWING.with(|g| g.get()).is_some_and(|g| g.now == r) {
@@ -710,18 +746,18 @@ fn glass_fill(p: &Painter, r: Rect, rad: f32) {
     grey_tile(p, r, rad, GREY_A);
 }
 
-/// p624: the grey tint in `r`, `a` solid (true: it is on for what is drawn now).
-pub(crate) fn grey_tile(p: &Painter, r: Rect, rad: f32, a: f32) -> bool {
-    if !grey_on() {
-        return false;
+/// p624: the grey tint in `r`, `a` solid (p625: as much of it as there is there now).
+pub(crate) fn grey_tile(p: &Painter, r: Rect, rad: f32, a: f32) {
+    let k = grey_k(p, r);
+    if k <= 0.002 {
+        return;
     }
     // (on whole pixels, as the rim round it and the glass under it are)
     let r = crate::modules::widgets::px_snap(r, p.scale);
     if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
-        let at = |v: f32| Color::rgba(v / 255.0 / a, v / 255.0 / a, v / 255.0 / a, a);
+        let at = |v: f32| Color::rgba(v / 255.0 / a, v / 255.0 / a, v / 255.0 / a, a * k);
         crate::gfx::raw(|| p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, at(GREY.0)), (1.0, at(GREY.1))]));
     }
-    true
 }
 
 /// p609: a card on the glass for rows that belong together: a breath of white, more of it on light glass (never grey there).
@@ -995,7 +1031,7 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
     let grow = GROWING.with(|g| g.get());
     let whole = crate::modules::widgets::px_snap(Rect::new(x0, CC_TOP, w, h), p.scale);
     let (panel, rad) = grow.map_or((whole, MENU_R), |g| (g.now, g.rad));
-    tile(p, lay, panel, rad, false);
+    tile(p, lay, panel, rad);
     let (ox, oy) = page_origin(panel, whole);
     let r = Rect::new(ox, oy, w, h);
     let whole_a = p.alpha;
@@ -1519,7 +1555,7 @@ fn gal_window(
     let w = (win_w - 380.0 - 26.0 - 16.0).clamp(520.0, 716.0);
     let h = menu_room(54.0).min(tall);
     let r = Rect::new((win_w - 380.0 - 26.0 - w).max(16.0), 54.0, w, h);
-    tile(p, lay, r, 24.0, false);
+    tile(p, lay, r, 24.0);
     let side = if w > 640.0 { 208.0 } else { 172.0 };
     // the search field, with Apple's blue ring while the keys go there
     let f = Rect::new(r.x + 13.0, r.y + 13.0, side - 22.0, 28.0);
@@ -1740,7 +1776,7 @@ fn draw_gallery(
     let (w, h) = (640.0, 440.0);
     let x = (win_w - 380.0 - w - 36.0).max(16.0);
     let r = Rect::new(x, 110.0, w, h);
-    tile(p, lay, r, 28.0, false);
+    tile(p, lay, r, 28.0);
     // the side bar
     let side = Rect::new(r.x + 10.0, r.y + 10.0, 178.0, r.h - 20.0);
     p.fill_rounded(side, 19.0, Color::white(0.05));
@@ -3155,29 +3191,58 @@ thread_local! {
 /// `OPEN_WAIT`; then 1, the frame after its glass shows, once Windows has put the glass on the screen).
 fn open_hold(pan: Option<Panel>, waiting: bool) -> f32 {
     OPEN_HOLD.with(|h| {
-        let (was, since, seen) = h.get();
+        let (was, since, _) = h.get();
         if pan != was {
             h.set((pan, pan.map(|_| Instant::now()), false));
             return if pan.is_some() { 0.0 } else { 1.0 };
         }
-        let Some(t) = since else { return 1.0 };
-        if t.elapsed().as_millis() > OPEN_WAIT {
+        if open_ready(pan, waiting) {
             h.set((pan, None, false));
             return 1.0;
         }
-        if waiting {
-            h.set((pan, since, false));
-            return 0.0;
-        }
-        if seen {
-            h.set((pan, None, false));
-            1.0
-        } else {
-            h.set((pan, since, true));
-            0.0
-        }
+        h.set((pan, since, !waiting));
+        0.0
     })
 }
+
+/// p626: whether `open_hold` lets this panel show from the next drawing on.
+fn open_ready(pan: Option<Panel>, waiting: bool) -> bool {
+    OPEN_HOLD.with(|h| {
+        let (was, since, seen) = h.get();
+        pan == was && since.map_or(true, |t| t.elapsed().as_millis() > OPEN_WAIT || (!waiting && seen))
+    })
+}
+
+/// p626: a panel's glass, its words and the blur behind it come and go as one.
+/// How much of its glass shows when `all` of the panel does. A panel that is `coming` keeps at least a trace of it, too
+/// little to be seen: at nothing at all its glass counts as gone. That is what happened in the one picture between the waiting for the
+/// glass and the first step of the opening: all the glass that had just been made was thrown away and made again while the words came in
+/// without it, and then it was there all at once. The panel opened in two parts.
+fn glass_part(all: f32, coming: bool) -> f32 {
+    if coming {
+        all.max(0.003)
+    } else {
+        all
+    }
+}
+
+/// p626: the next step of a panel coming or going (0 - 1), `dt` seconds after the last one. `wait`: it waits for its glass (`true`), or
+/// has just got it (`false`): then it begins at once, with one step, and not with all the time it has waited.
+fn pan_step(s: &mut Spring, dt: f32, wait: Option<bool>) -> f32 {
+    if wait.is_some() {
+        s.value = 0.0;
+        s.velocity = 0.0;
+    }
+    if wait != Some(true) {
+        // (a picture that comes late does not make it jump half of the way: it goes on from where it was)
+        s.step(dt.min(if wait.is_some() { 1.0 / 60.0 } else { PAN_STEP }));
+    }
+    s.value = s.value.max(0.0);
+    s.value.min(1.0)
+}
+
+/// The most of its way that a panel goes from one picture to the next (seconds).
+const PAN_STEP: f32 = 0.025;
 
 /// p559: the panel going is the Control Center or the widgets (or the one coming is): it fades out quickly.
 static QUICK_SWAP: AtomicBool = AtomicBool::new(false);
@@ -4592,6 +4657,7 @@ impl MenuBar {
         // the first piece, that one's opacity is the panel's, and each other's its own share of it (see `Host::set_fade`)
         let back = gap_first || grown.is_some();
         let has_blur = !self.blurs.is_empty();
+        let coming = self.pan.is_some() && self.pan_to > 0.5 && self.pan_next.is_none();
         let shapes: Vec<(Rect, f32, f32)> = lay
             .glass
             .iter()
@@ -4614,8 +4680,8 @@ impl MenuBar {
                     rad * sc,
                     match (back, i) {
                         (true, 1..) => op * keep,
-                        _ if gate && grown.is_none() => 0.003,
-                        _ => op * all * keep,
+                        _ if op * keep <= 0.002 => 0.0,
+                        _ => glass_part(op * all * keep, coming),
                     },
                 )
             })
@@ -5034,19 +5100,15 @@ impl MenuBar {
         if self.pan_s.target != self.pan_to {
             self.pan_s.set_target(self.pan_to);
         }
-        self.pan_s.step(dt);
-        if menu && self.pan_next.is_none() && STILL.load(Ordering::Relaxed) {
+        // p561: a panel whose glass is still being drawn waits to open (at most `OPEN_WAIT`); then its glass and its contents
+        // fade in together, from nothing (p626: from this very picture on: there was an empty one first)
+        let held = OPEN_GATE.with(|g| g.get()) && self.pan_to > 0.5 && self.pan_next.is_none();
+        let wait = held.then(|| !open_ready(self.pan, self.host.glass_waiting()));
+        self.pan_t = pan_step(&mut self.pan_s, dt, wait);
+        if menu && wait != Some(true) && self.pan_next.is_none() && STILL.load(Ordering::Relaxed) {
+            self.pan_t = self.pan_to;
             self.pan_s.value = self.pan_to;
             self.pan_s.velocity = 0.0;
-        }
-        self.pan_s.value = self.pan_s.value.max(0.0);
-        self.pan_t = self.pan_s.value.min(1.0);
-        // p561: a panel whose glass is still being drawn waits to open (at most `OPEN_WAIT`); then its glass and its contents
-        // fade in together, from nothing
-        if OPEN_GATE.with(|g| g.get()) && self.pan_to > 0.5 && self.pan_next.is_none() {
-            self.pan_s.value = 0.0;
-            self.pan_s.velocity = 0.0;
-            self.pan_t = 0.0;
         }
         // the old panel has gone: the next one comes in
         if let Some(k) = self.pan_next {
@@ -7542,11 +7604,11 @@ fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
             if thick {
                 crate::gfx::dark_sides(|| thick_rim(p, *r, *rad));
             } else {
-                lit_edge(p, r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
+                lit_edge(p, r.inset(0.75), (rad - 0.75).max(0.0), 1.5, &LIT);
             }
             p.pop_local(prev);
         } else if !thick {
-            lit_edge(p, r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
+            lit_edge(p, r.inset(0.75), (rad - 0.75).max(0.0), 1.5, &LIT);
         }
     }
 }
@@ -7565,8 +7627,8 @@ const LIT: [(f32, Color); 6] = [
 
 /// A glass edge's light: along the top and the foot, in the middle of each (p623: it leaned to the pointer, or sat on two corners).
 fn lit_edge(p: &Painter, r: Rect, rad: f32, w: f32, stops: &[(f32, Color)]) {
-    // (p624: and never over a corner)
-    crate::gfx::light_off_corners(r, rad, || p.stroke_rounded_lit_from(r, rad, w, stops, r.cx(), r.y - 100_000.0));
+    // (p625: and round the corners as Apple's)
+    crate::gfx::round_light(|| p.stroke_rounded_lit_from(r, rad, w, stops, r.cx(), r.y - 100_000.0));
 }
 
 /// The color of the words and icons: dark over something light, white over something dark.
@@ -7589,11 +7651,13 @@ fn glass(lay: &mut Lay, r: Rect, rad: f32) {
 fn own_ink(p: &Painter, r: Rect) {
     let (x, y) = p.in_window(r.cx(), r.cy());
     crate::gfx::set_ink(crate::glasscap::ink_at(x, y));
+    crate::gfx::set_deep(crate::glasscap::deep_at(x, y));
 }
 
 /// What is drawn next is on no button: its words go by the look of all of this window's glass together.
 fn panel_ink() {
     crate::gfx::set_ink(crate::glasscap::words_ink());
+    crate::gfx::set_deep(crate::glasscap::deep_at(f32::MIN, f32::MIN));
 }
 
 /// The blur behind one button or card (strong, so the words on it read on any wallpaper).
@@ -8020,7 +8084,7 @@ fn dropdown(
     }
     // (Apple's interactive light: a soft glow under the pointer across the menu, brighter while it is pressed)
     let on = crate::gfx::pointer().is_some_and(|(x, y)| panel.contains(x, y));
-    let press = if PRESS_DOWN.load(Ordering::Relaxed) { 0.26 } else { 0.12 };
+    let press = if PRESS_DOWN.load(Ordering::Relaxed) { 0.20 } else { 0.11 };
     touch_light(p, panel, menu_r, 150.0, if on { press } else { 0.0 });
     let whole_a = p.alpha;
     let st = row_styles();
@@ -8111,7 +8175,7 @@ fn dropdown_glass(
     let mut panel = Rect::new(x, top, w, 0.0);
     for g in &groups {
         let card = Rect::new(x, y, w, g.len() as f32 * ROW_H + 2.0 * PAD);
-        tile(p, lay, card, 20.0, false);
+        tile(p, lay, card, 20.0);
         let mut ry = y + PAD;
         for &k in g {
             let r = Rect::new(x + 6.0, ry, w - 12.0, ROW_H);
@@ -8169,7 +8233,7 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
 }
 
 /// A glass tile of the control center.
-fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
+fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32) {
     bglass(lay, r, rad);
     own_ink(p, r);
     lay.rims.push((r, rad));
@@ -8178,9 +8242,6 @@ fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32, lit: bool) {
         return;
     }
     milk_clear(p, r, rad);
-    if lit {
-        p.fill_rounded(r, rad, Color::white(0.07));
-    }
 }
 
 fn cc_rect(x0: f32, col: usize, row: usize, w: usize, h: usize) -> Rect {
@@ -8296,7 +8357,8 @@ fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: 
     let v = v.clamp(0.0, 1.0);
     if v > 0.001 {
         // (p624: exactly over the grey tint under it)
-        let r = if grey_on() { crate::modules::widgets::px_snap(r, p.scale) } else { r };
+        let grey = grey_k(p, r);
+        let r = if grey > 0.002 { crate::modules::widgets::px_snap(r, p.scale) } else { r };
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
             let f = 1.0 - v;
             // (p609: on light glass the level is blue: white would not show on it)
@@ -8309,9 +8371,9 @@ fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: 
                 &[(0.0, clear), (f, clear), ((f + 0.002).min(1.0), white), (1.0, white)],
             );
             // (p624: with the grey tint the level is white over something light too: a fine grey line shows where it ends there)
-            if grey_on() {
+            if grey > 0.002 {
                 let px = 1.0 / p.scale.max(0.5);
-                p.stroke_rounded(r.inset(px * 0.5), (rad - px * 0.5).max(0.0), px, Color::black(0.20));
+                p.stroke_rounded(r.inset(px * 0.5), (rad - px * 0.5).max(0.0), px, Color::black(0.20 * grey));
             }
         }
     }
@@ -8493,9 +8555,9 @@ fn draw_ctl(
     } else {
         None
     };
-    tile(p, lay, r, rad, hov);
+    tile(p, lay, r, rad);
     // (Apple's interactive light on a tile under the pointer: it comes and goes softly)
-    touch_light(p, r, rad, r.w.max(r.h) * 0.9, if hov { 0.14 } else { 0.0 });
+    touch_light(p, r, rad, r.w.max(r.h) * 0.9, if hov { 0.13 } else { 0.0 });
     if jk > 1.0 || held {
         // and it glows while it is held
         let jl = crate::glasscap::jelly();
@@ -8508,21 +8570,10 @@ fn draw_ctl(
         };
         // (light from where it is pressed, spreading out over the glass)
         match crate::gfx::pointer() {
-            Some((lx, ly)) => crate::gfx::raw(|| {
-                p.glow_rounded(
-                    r,
-                    rad,
-                    lx.clamp(r.x, r.right()),
-                    ly.clamp(r.y, r.bottom()),
-                    r.w.max(r.h) * 1.15,
-                    &[
-                        (0.0, Color::white(0.62 * k)),
-                        (0.35, Color::white(0.34 * k)),
-                        (0.75, Color::white(0.10 * k)),
-                        (1.0, Color::white(0.0)),
-                    ],
-                )
-            }),
+            Some((lx, ly)) => {
+                let (lx, ly) = (lx.clamp(r.x, r.right()), ly.clamp(r.y, r.bottom()));
+                p.glow_rounded(r, rad, lx, ly, r.w.max(r.h) * 1.15, 0.30 * k, 0.5 * k)
+            }
             None => p.fill_rounded(r, rad, Color::white(k * 0.10)),
         }
     }
@@ -9407,7 +9458,7 @@ fn draw_page(
     let full = crate::modules::widgets::px_snap(full, p.scale);
     let grow = GROWING.with(|g| g.get());
     let (panel, rad) = grow.map_or((full, MENU_R), |g| (g.now, g.rad));
-    tile(p, lay, panel, rad, false);
+    tile(p, lay, panel, rad);
     let whole_a = p.alpha;
     let cut = grow.is_some() && p.push_round_clip(panel, rad);
     p.alpha *= grow.map_or(1.0, |g| g.words);
@@ -9575,7 +9626,7 @@ fn draw_focus(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay) {
     let full = crate::modules::widgets::px_snap(cc_full(win_w), p.scale);
     let grow = GROWING.with(|g| g.get());
     let (panel, rad) = grow.map_or((full, MENU_R), |g| (g.now, g.rad));
-    tile(p, lay, panel, rad, false);
+    tile(p, lay, panel, rad);
     let whole_a = p.alpha;
     let cut = grow.is_some() && p.push_round_clip(panel, rad);
     p.alpha *= grow.map_or(1.0, |g| g.words);
@@ -10719,6 +10770,21 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 mod gal_tests {
     use super::*;
 
+    /// p625: the light under the pointer glides after it: always nearer, never past it, there within half a second, and then nothing
+    /// is left to draw.
+    #[test]
+    fn the_light_glides_after_the_pointer_and_stops() {
+        for far in [180.0f32, -64.0, 3.0] {
+            let (mut d, mut n) = (far, 0);
+            while d != 0.0 {
+                let next = trail(d, 1.0 / 60.0);
+                assert!(next.abs() < d.abs() && next * far >= 0.0, "{far}: {d} to {next}");
+                (d, n) = (next, n + 1);
+            }
+            assert!(n <= 36, "{far}: {n} frames");
+        }
+    }
+
     #[test]
     fn controls_keep_their_places() {
         // (nobody has a place yet: they go in one after the other, as they always did)
@@ -10769,6 +10835,62 @@ mod gal_tests {
         // (a little pull changes nothing)
         let (x, y) = at(Sz::L);
         assert_eq!(size_at(Ctl::Media, Sz::L, (0, 0), x + 30.0, y - 10.0), Sz::L);
+    }
+
+    /// p626: a panel opens and closes in one piece: its glass is made once, and it shows exactly as much as the words do, in every
+    /// picture. (The first step of the opening was an empty picture, and with it all the glass was thrown away and made again: the
+    /// words came first, then the glass, all at once.)
+    #[test]
+    fn a_panel_opens_and_closes_in_one_piece() {
+        // (how often its glass was made, and for each picture: how much of the words and of the glass shows)
+        let run = |hz: f32, slow: usize, trace: bool| {
+            let pan = Some(Panel::Control);
+            OPEN_HOLD.with(|h| h.set((None, None, false)));
+            let mut s = Spring::unit(0.0, PAN_IN, 1.0);
+            let (mut gate, mut made, mut times, mut seen) = (false, None::<usize>, 0, Vec::new());
+            for n in 0..(hz * 1.6) as usize {
+                let to = if (n as f32) < hz * 0.9 { 1.0 } else { 0.0 };
+                s.set_params(if to > 0.5 { PAN_IN } else { PAN_OUT }, 1.0);
+                s.set_target(to);
+                // (what the glass is made on, elsewhere, takes `slow` pictures)
+                let waiting = made.is_some_and(|m| n - m <= slow);
+                // `step`: one picture comes late
+                let dt = if n == slow + 6 { 0.05 } else { 1.0 / hz };
+                let wait = (gate && to > 0.5).then(|| !open_ready(pan, waiting));
+                let e = pan_step(&mut s, dt, wait);
+                // `draw`
+                let hold = open_hold(pan, waiting);
+                gate = hold < 0.5;
+                let glass = glass_part(e * hold, trace && to > 0.5);
+                if glass <= 0.002 {
+                    made = None;
+                } else if made.is_none() {
+                    (made, times) = (Some(n), times + 1);
+                }
+                seen.push((e * hold, if made.is_some_and(|m| n - m > slow) { glass } else { 0.0 }));
+            }
+            (times, seen)
+        };
+        for hz in [60.0f32, 144.0] {
+            for slow in [1usize, 3, 9] {
+                let (times, seen) = run(hz, slow, true);
+                assert_eq!(times, 1, "{hz}, {slow}: its glass is made once");
+                for (n, (words, glass)) in seen.iter().enumerate() {
+                    assert!((words - glass).abs() < 0.0035, "{hz}, {slow}, picture {n}: words {words}, glass {glass}");
+                }
+                // it only ever comes in, then it only ever goes, with no jump: not in the picture that was late either
+                let turn = (hz * 0.9) as usize;
+                assert!(seen[..turn].windows(2).all(|w| w[1].0 >= w[0].0) && seen[turn - 1].0 == 1.0);
+                assert!(seen[turn..].windows(2).all(|w| w[1].0 <= w[0].0) && seen[seen.len() - 1].0 == 0.0);
+                assert!(seen.windows(2).all(|w| (w[1].0 - w[0].0).abs() < 0.32), "{hz}, {slow}: {seen:?}");
+                // (it begins in the picture after its glass is there)
+                let first = seen.iter().position(|s| s.0 > 0.0).unwrap();
+                assert!(first <= slow + 3, "{hz}, {slow}: begins at {first}");
+            }
+        }
+        // (without that trace of it this very test finds the old fault)
+        let (times, seen) = run(60.0, 5, false);
+        assert!(times > 1 || seen.iter().any(|(w, g)| (w - g).abs() > 0.3), "{times}");
     }
 
     #[test]

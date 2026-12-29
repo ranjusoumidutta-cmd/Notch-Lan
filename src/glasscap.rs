@@ -196,7 +196,7 @@ struct Gpu {
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 19], [u32; 6])>>,
+    told: Cell<Option<([f32; 18], [u32; 6])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -427,15 +427,45 @@ struct Ink {
     at: [f32; 4],
     /// How bright it is behind it (0 - 1), as last looked at.
     luma: f32,
-    light: bool,
-    from: f32,
-    since: Option<Instant>,
+    /// Something light is behind it: its words are dark then (p625: or, with the grey tint on, the glass is grey).
+    light: Turn,
+    /// p625: something very dark is behind it: a dark line would not show there, so its rim has a light one (see `gfx::set_deep`).
+    deep: Turn,
     /// Something changed behind it since it was looked at.
     stale: bool,
     /// Its glass showed the last time the glass was drawn (new glass takes its look at once, with no fade).
     shown: bool,
 }
 static INKS: Mutex<Vec<Ink>> = Mutex::new(Vec::new());
+
+/// p625: something that is so or is not, and takes a moment (`INK_TIME`) from one to the other.
+#[derive(Clone, Copy, Default)]
+struct Turn {
+    on: bool,
+    from: f32,
+    since: Option<Instant>,
+}
+
+impl Turn {
+    fn now(&self) -> f32 {
+        let to = f32::from(u8::from(self.on));
+        let Some(t) = self.since else { return to };
+        let t = (t.elapsed().as_secs_f32() / INK_TIME).min(1.0);
+        self.from + (to - self.from) * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// `on` from now on, with no fade when `at_once` (its window is told if it was not so, or if it is to be `told` anyway).
+    fn to(&mut self, on: bool, at_once: bool, told: bool) {
+        let was = self.on;
+        if on != was {
+            (self.from, self.on, self.since) = (self.now(), on, Some(Instant::now()));
+        }
+        if at_once {
+            (self.from, self.since) = (f32::from(u8::from(on)), (on != was || told).then(Instant::now));
+        }
+    }
+}
+
 /// Dark words from this brightness up, white ones again below the other (between the two it stays as it is, so it never
 /// flickers back and forth), and how long the change takes (seconds).
 /// (p610: 0.55 and 0.47 before, when the glass still darkened what was behind it. White and black words are equally easy to read
@@ -443,6 +473,13 @@ static INKS: Mutex<Vec<Ink>> = Mutex::new(Vec::new());
 const INK_ON: f32 = 0.50;
 const INK_OFF: f32 = 0.43;
 const INK_TIME: f32 = 0.30;
+/// p625: with the grey tint on, glass is grey from this brightness behind it up, and clear again below the other: only over something
+/// truly light (a page, a white window). Over anything else it takes the colours of what is behind it, as without the tint.
+const GREY_ON: f32 = 0.70;
+const GREY_OFF: f32 = 0.62;
+/// p625: "something very dark" (a black or dark grey window) from this brightness down, no longer above the other.
+const DEEP_ON: f32 = 0.20;
+const DEEP_OFF: f32 = 0.26;
 /// Told to a window whose words change with what is behind its glass: draw again.
 pub const WM_INK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x3E9;
 
@@ -572,27 +609,13 @@ fn words_tell() {
 }
 
 impl Ink {
-    fn now(&self) -> f32 {
-        let to = f32::from(u8::from(self.light));
-        let Some(t) = self.since else { return to };
-        let t = (t.elapsed().as_secs_f32() / INK_TIME).min(1.0);
-        self.from + (to - self.from) * t * t * (3.0 - 2.0 * t)
-    }
-
     fn see(&mut self, luma: f32) {
-        let was = self.light;
-        let light = luma >= if self.light { INK_OFF } else { INK_ON };
-        if light != self.light {
-            self.from = self.now();
-            self.light = light;
-            self.since = Some(Instant::now());
-        }
         // (new glass takes its look at once, and its window is told so; a button always: until now it went by the window, which
         // may be the other way round)
-        if self.luma < 0.0 || !self.shown {
-            let tell = was != light || self.piece.is_some();
-            (self.from, self.since) = (f32::from(u8::from(light)), tell.then(Instant::now));
-        }
+        let (new, told) = (self.luma < 0.0 || !self.shown, self.piece.is_some());
+        let (on, off) = if greyed(self.hwnd) { (GREY_ON, GREY_OFF) } else { (INK_ON, INK_OFF) };
+        self.light.to(luma >= if self.light.on { off } else { on }, new, told);
+        self.deep.to(luma <= if self.deep.on { DEEP_OFF } else { DEEP_ON }, new, told);
         self.luma = luma;
         self.stale = false;
     }
@@ -601,11 +624,48 @@ impl Ink {
 /// p609: how dark the words on this window's glass are now (0 white, 1 dark). Without the live clear glass always white: nothing
 /// is known of the screen then.
 pub fn ink(hwnd: isize) -> f32 {
-    // (p624: always white on the grey tint)
-    if greyed(hwnd) || !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+    // (p624: always white with the grey tint)
+    if greyed(hwnd) {
         return 0.0;
     }
-    INKS.lock().map(|g| g.iter().find(|i| i.hwnd == hwnd && i.piece.is_none()).map_or(0.0, Ink::now)).unwrap_or(0.0)
+    look(hwnd, None, |i| i.light.now()).unwrap_or(0.0)
+}
+
+/// p625: how grey this window's glass is at (`x`, `y`) (pixels in the window) with the grey tint on: 1 over something light, 0 over
+/// anything else. (Nothing is known of the screen without the live clear glass: all grey then.)
+pub fn grey_at(hwnd: isize, x: f32, y: f32) -> f32 {
+    if !greyed(hwnd) {
+        return 0.0;
+    }
+    if !live() {
+        return 1.0;
+    }
+    look(hwnd, Some((x, y)), |i| i.light.now()).unwrap_or(0.0)
+}
+
+/// p625: how much of the light line down the sides this window's glass has (see `gfx::set_deep`): 1 over something very dark, else 0.
+pub fn deep(hwnd: isize) -> f32 {
+    look(hwnd, None, |i| i.deep.now()).unwrap_or(0.0)
+}
+
+/// p625: the same for the one button or widget of the Control Center's window with (`x`, `y`) in it (see `ink_at`).
+pub fn deep_at(x: f32, y: f32) -> f32 {
+    look(WORDS_IN.load(std::sync::atomic::Ordering::Relaxed), Some((x, y)), |i| i.deep.now()).unwrap_or(0.0)
+}
+
+/// Whether the screen behind the glass is known: the live clear glass is on.
+fn live() -> bool {
+    running() && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `of` what is behind this window's glass: behind the button with `at` in it, or, on none, behind them all.
+fn look(hwnd: isize, at: Option<(f32, f32)>, of: impl Fn(&Ink) -> f32) -> Option<f32> {
+    if !live() {
+        return None;
+    }
+    let g = INKS.lock().ok()?;
+    let one = at.and_then(|(x, y)| nearest_ink(&g, hwnd, x, y));
+    one.or_else(|| g.iter().find(|i| i.hwnd == hwnd && i.piece.is_none())).map(of)
 }
 
 /// p620: one look for all the buttons of the Control Center together: how bright it is behind them all, a big one counting for more
@@ -628,11 +688,10 @@ pub fn words_ink() -> f32 {
 /// window): white where it is dark behind that button, dark where it is light, whatever its neighbours have, as Apple's do.
 pub fn ink_at(x: f32, y: f32) -> f32 {
     let hwnd = WORDS_IN.load(std::sync::atomic::Ordering::Relaxed);
-    if greyed(hwnd) || !running() || !CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) {
+    if greyed(hwnd) {
         return 0.0;
     }
-    let one = INKS.lock().ok().and_then(|g| Some(nearest_ink(&g, hwnd, x, y)?.now()));
-    one.unwrap_or_else(|| ink(hwnd))
+    look(hwnd, Some((x, y)), |i| i.light.now()).unwrap_or(0.0)
 }
 
 /// The button that (`x`, `y`) is in (two lie over each other only while one grows, moves or a menu opens out of it: then the one
@@ -648,12 +707,17 @@ fn nearest_ink(all: &[Ink], hwnd: isize, x: f32, y: f32) -> Option<&Ink> {
 /// How dark the words on this piece are when its range moves for them (p622: its own words, so whatever is behind a button, the
 /// words on it can be read); below 0: it stays as it is.
 fn words_range(p: &Piece, pk: (usize, usize)) -> f32 {
-    if !has_words_of_its_own(p, pk) || greyed(p.hwnd) {
+    // (p625: with the grey tint the words are white, and the glass stays clear over anything but something light: all of that window's
+    // glass keeps dark enough for them, in its own colours)
+    if words_on(p.style) && greyed(p.hwnd) {
+        return 0.0;
+    }
+    if !has_words_of_its_own(p, pk) {
         return -1.0;
     }
     let one = INKS.lock().ok().and_then(|g| {
         let mine = g.iter().find(|i| i.hwnd == p.hwnd && i.piece == Some(pk.1) && i.shown);
-        mine.map(Ink::now)
+        mine.map(|i| i.light.now())
     });
     one.unwrap_or_else(|| ink(p.hwnd))
 }
@@ -664,10 +728,12 @@ fn ink_tell() {
     let mut more = false;
     // (a window is told once, however many of its buttons change)
     let mut told: Vec<isize> = Vec::new();
-    for i in g.iter_mut().filter(|i| i.since.is_some()) {
+    for i in g.iter_mut().filter(|i| i.light.since.is_some() || i.deep.since.is_some()) {
         // (told once more after the last step, so it ends exactly there)
-        if i.since.is_some_and(|t| t.elapsed().as_secs_f32() >= INK_TIME) {
-            i.since = None;
+        for t in [&mut i.light, &mut i.deep] {
+            if t.since.is_some_and(|t| t.elapsed().as_secs_f32() >= INK_TIME) {
+                t.since = None;
+            }
         }
         more = true;
         if told.contains(&i.hwnd) {
@@ -1064,15 +1130,11 @@ fn piece_veil(p: &Piece, pk: (usize, usize)) -> (f32, f32) {
     (s, 0.09 + (0.975 - 0.09) * ink)
 }
 
-/// p624: how light glass is over something black (Apple's comes out at 42 of 255 there, as measured). It had no colour of its own at
-/// all since p610, so over a black window or wallpaper nothing showed where it ended.
-const DARK_GREY: f32 = 0.155;
-
 /// The windows whose glass is drawn with the grey tint (the Control Center's and the dock's, see `menubar::grey_here`).
 static GREYED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
-/// p624: this window's glass has the grey tint now, or has not: its words are white then whatever is behind it, and the glass under it
-/// is left as it is (the tint makes it dark enough for them).
+/// p624: this window's glass has the grey tint now, or has not: its words are white then whatever is behind it (p625: and it is grey
+/// only over something light, see `grey_at`).
 pub fn set_greyed(hwnd: isize, on: bool) {
     let mut g = GREYED.lock().unwrap_or_else(|p| p.into_inner());
     let at = g.iter().position(|h| *h == hwnd);
@@ -1084,22 +1146,16 @@ pub fn set_greyed(hwnd: isize, on: bool) {
         _ => return,
     }
     drop(g);
+    // (what counts as light is another now: looked at afresh)
+    for i in INKS.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().filter(|i| i.hwnd == hwnd) {
+        i.shown = false;
+    }
     redraw_all();
     redo();
 }
 
 fn greyed(hwnd: isize) -> bool {
     GREYED.lock().unwrap_or_else(|p| p.into_inner()).contains(&hwnd)
-}
-
-/// The grey this piece keeps over something dark (none: the launcher and Siri, black at the top on every screen, the blur between the
-/// Control Center's buttons, and glass with the grey tint, which has its own).
-fn dark_grey(p: &Piece) -> f32 {
-    if words_on(p.style) && !greyed(p.hwnd) {
-        DARK_GREY
-    } else {
-        0.0
-    }
 }
 
 fn blur_k() -> f32 {
@@ -1709,6 +1765,13 @@ static PLACED: Mutex<Vec<((usize, usize), [f32; 6], u32, u32)>> = Mutex::new(Vec
 /// p558: each window's count of new panels (`renew`): a piece put since is a new one, wherever it is.
 static EPOCH: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 static NEXT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// p626: piece `idx` of the window `root` is drawn where it is now, and was put there for the panel that shows now.
+pub fn settled(root: usize, idx: usize) -> bool {
+    let ep = EPOCH.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|e| e.0 == root).map_or(0, |e| e.1);
+    let put = PLACED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|e| e.0 == (root, idx) && e.3 == ep);
+    put && shown(root, idx)
+}
+
 /// p558: glass came or jumped: the windows behind it are looked up at once (the glass that screenshots can see).
 static ST_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1956,9 +2019,8 @@ fn ink_due(now: &[InkOf], hit: impl Fn((usize, usize)) -> bool) -> Vec<InkOf> {
                     piece: *piece,
                     at: *at,
                     luma: -1.0,
-                    light: false,
-                    from: 0.0,
-                    since: None,
+                    light: Turn::default(),
+                    deep: Turn::default(),
                     stale: true,
                     shown: false,
                 });
@@ -2960,7 +3022,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 19], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 18], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -3086,7 +3148,7 @@ struct Geo {
     crop: usize,
     /// (what it is drawn with, in the order it is taken apart where it is drawn; then: p623, how much of it is mixed in; p624, the grey
     /// it keeps over something dark, and the part of it that is in the picture: small pixels, a width of 0 for all of it)
-    nums: [f32; 19],
+    nums: [f32; 18],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -3317,7 +3379,6 @@ fn draw_in(
                     veil,
                     tone,
                     p.mix,
-                    dark_grey(p),
                     (wl as f32 + p.cut[0] - gpu.origin.0 as f32) / DOWN,
                     (wt as f32 + p.cut[1] - gpu.origin.1 as f32) / DOWN,
                     p.cut[2] / DOWN,
@@ -3518,7 +3579,7 @@ fn draw_in(
             let single = geo.len() == 1;
             let job = |g: &Geo| {
                 let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone, m_mix, m_grey, cut @ ..] =
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone, m_mix, cut @ ..] =
                     g.nums;
                 let want = m_frost > 0.5;
                 // p615: text behind it: its middle blurs a little more
@@ -3540,8 +3601,6 @@ fn draw_in(
                     if one.is_none() {
                         // (without the one-pass shader the tint is part of the colour)
                         crate::glassfx::veil_plain(&mut look, VEIL * m_veil, m_tone);
-                        // (p624: and the grey over something dark a breath of white, which leaves anything light as it is)
-                        crate::glassfx::veil_plain(&mut look, m_grey * 0.6, 1.0);
                     }
                     if mid.is_some() {
                         let _ = set_f32(&gpu.mid.blur, 0, blur * m_more);
@@ -3555,7 +3614,6 @@ fn draw_in(
                             crate::glassfx::shift_look(&mut look, m_ink);
                         }
                         crate::glassfx::veil_look(&mut look, VEIL * m_veil, m_tone);
-                        crate::glassfx::grey_look(&mut look, m_grey);
                         crate::glassfx::set_look_on(fx, &look);
                         let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
                         crate::glassfx::set_scales_on(fx, reach, lite, want || mid.is_some());
@@ -3873,9 +3931,6 @@ fn map_data(key: [i32; 6]) -> MapData {
         }
         None => 0.5 * k * k + 0.5 * rim(k),
     };
-    // (a piece that fades down is not the same top and bottom)
-    // (p617: the Control Center's blur is, and it is the largest piece there is)
-    let mirror = back.is_some();
     let (w, h) = (key[0].max(1) as f32, key[1].max(1) as f32);
     let rad = (key[2].max(0) as f32).min(w.min(h) * 0.5);
     let amt = key[3].max(0) as f32 / 50.0;
@@ -3977,11 +4032,18 @@ fn map_data(key: [i32; 6]) -> MapData {
     let mut grad = vec![255u8; n];
     let (hx, hy) = (w * 0.5, h * 0.5);
     let enc = |v: f32| -> f32 { (0.5 + v / (2.0 * rng)).clamp(0.0, 1.0) };
-    // the shape is the same in all four quarters: one quarter is worked out and mirrored into the others (the
-    // map is exactly the piece plus the same margin all round, so the mirrored pixels line up)
-    let (rows, cols) = if mirror { (ch.div_ceil(2), cw.div_ceil(2)) } else { (ch, cw) };
     // p593: the piece's corners are Apple's smooth ones, as it is drawn: each reaches `cp` along its edges
     let (cp, cn) = crate::gfx::smooth_corner_shape(rad, hx.min(hy), crate::gfx::SMOOTHING);
+    // (p626: the blur behind a whole panel bends nothing: it is only a soft edge, see `back_look`)
+    let (rows, cols) = if back.is_some() { (0, 0) } else { (ch, cw) };
+    if let Some(b) = back {
+        dispf.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0.5, 0.5, 0.0, 1.0]));
+        let far = |i: u32, j: u32| {
+            let (px, py) = (i as f32 + 0.5 - margin - hx, j as f32 + 0.5 - margin - hy);
+            crate::gfx::smooth_rr_dist(px, py, hx, hy, cp, cn).0
+        };
+        back_look((cw, ch), far, b, &mut mask, &mut grad);
+    }
     for j in 0..rows {
         let py = j as f32 + 0.5 - margin - hy;
         for i in 0..cols {
@@ -4039,9 +4101,7 @@ fn map_data(key: [i32; 6]) -> MapData {
                     band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
                 }
             };
-            let a = if let Some(b) = back {
-                back_fade((0.5 - d) / b).0
-            } else if gap {
+            let a = if gap {
                 // p553: the gaps' blur fades out softly toward its edge (no hard square edge)
                 let f = ((0.5 - d) / (32.0 / DOWN)).clamp(0.0, 1.0);
                 f * f * (3.0 - 2.0 * f)
@@ -4062,9 +4122,7 @@ fn map_data(key: [i32; 6]) -> MapData {
             };
             // fading down: with Notch-Land's own blur the strong blur thins toward the bottom (over a light one); with
             // Windows' blur the light live picture shows more and more toward the bottom
-            let (a, g8) = if let Some(b) = back {
-                (a, (back_fade((0.5 - d) / b).1 * 255.0 + 0.5) as u8)
-            } else if fade > 0 {
+            let (a, g8) = if fade > 0 {
                 let t = ((py + hy) / h).clamp(0.0, 1.0);
                 let s = ((t - 0.1) / 0.9).clamp(0.0, 1.0);
                 let strong = 1.0 - (1.0 - f_end) * s * s * (3.0 - 2.0 * s);
@@ -4163,20 +4221,10 @@ fn map_data(key: [i32; 6]) -> MapData {
             } else {
                 (vx, vy, a8)
             };
-            // (p617: the blur behind the Control Center bends nothing at all)
-            let (vx, vy) = if back.is_some() { (0.0, 0.0) } else { (vx, vy) };
-            let copies = if mirror { 2 } else { 1 };
-            for &(jj, fy) in [(j, 1.0), (ch - 1 - j, -1.0)].iter().take(copies) {
-                for &(ii, fx) in [(i, 1.0), (cw - 1 - i, -1.0)].iter().take(copies) {
-                    let o = ((jj * cw + ii) * 4) as usize;
-                    dispf[o] = enc(fx * vx);
-                    dispf[o + 1] = enc(fy * vy);
-                    dispf[o + 2] = 0.0;
-                    dispf[o + 3] = 1.0;
-                    mask[o..o + 4].copy_from_slice(&[a8; 4]);
-                    grad[o..o + 4].copy_from_slice(&[g8; 4]);
-                }
-            }
+            let o = ((j * cw + i) * 4) as usize;
+            dispf[o..o + 4].copy_from_slice(&[enc(vx), enc(vy), 0.0, 1.0]);
+            mask[o..o + 4].copy_from_slice(&[a8; 4]);
+            grad[o..o + 4].copy_from_slice(&[g8; 4]);
         }
     }
     MapData {
@@ -4207,6 +4255,46 @@ fn map_data(key: [i32; 6]) -> MapData {
             1.0
         },
         band,
+    }
+}
+
+/// p626: the blur behind a whole panel (see `back_fade`; `b`: how far in the panel begins): how much of it shows and how much of that is
+/// the strong one, for each pixel of a picture this large. It is by far the largest piece of a panel, and it was worked out as the glass
+/// of a button is, every pixel for itself: it took 45 to 100 thousandths of a second, nearly all of what a panel had to wait for before
+/// it could open. It is soft all over and the same in all four quarters: how `far` it is to the edge is worked out for every fourth pixel
+/// each way of one quarter, and what lies between is between.
+fn back_look((cw, ch): (u32, u32), far: impl Fn(u32, u32) -> f32, b: f32, mask: &mut [u8], grad: &mut [u8]) {
+    const G: u32 = 4;
+    let (rows, cols) = (ch.div_ceil(2), cw.div_ceil(2));
+    let across = (cols / G + 2) as usize;
+    let grid: Vec<f32> = (0..rows / G + 2)
+        .flat_map(|j| (0..across as u32).map(move |i| (i * G, j * G)))
+        .map(|(i, j)| far(i, j))
+        .collect();
+    let part = |k: u32| (k % G) as f32 / G as f32;
+    let (mut line, wide) = (vec![0f32; across], cw as usize * 4);
+    for j in 0..rows {
+        let (at, fy) = ((j / G) as usize * across, part(j));
+        for (i, l) in line.iter_mut().enumerate() {
+            *l = grid[at + i] + (grid[at + across + i] - grid[at + i]) * fy;
+        }
+        let top = j as usize * wide;
+        for i in 0..cols {
+            let k = (i / G) as usize;
+            let d = line[k] + (line[k + 1] - line[k]) * part(i);
+            let t = (0.5 - d) / b;
+            let (a, g) = if t >= 1.0 { (1.0, 1.0) } else { back_fade(t) };
+            for x in [i, cw - 1 - i] {
+                let o = top + x as usize * 4;
+                mask[o..o + 4].copy_from_slice(&[(a * 255.0 + 0.5) as u8; 4]);
+                grad[o..o + 4].copy_from_slice(&[(g * 255.0 + 0.5) as u8; 4]);
+            }
+        }
+        let foot = (ch - 1 - j) as usize * wide;
+        if foot != top {
+            mask.copy_within(top..top + wide, foot);
+            grad.copy_within(top..top + wide, foot);
+        }
     }
 }
 
@@ -5358,21 +5446,67 @@ mod tests {
         assert!(shapes_of(keys[..1].iter().copied()).is_empty() && shapes_of([].into_iter()).is_empty());
     }
 
-    /// p624: the windows with the grey tint: white words there whatever is behind them, and none of the glass's own grey.
+    /// p624: the windows with the grey tint: white words there whatever is behind them. p625: and grey only over something light: over
+    /// anything else, a mid-tone wallpaper or a dark window, the glass has none, and it does not flicker between the two.
     #[test]
     fn the_grey_tint_keeps_its_words_white() {
         let piece =
             |hwnd| Piece { hwnd, shape: [0.0; 6], style: 8, maps: None, op: 1.0, mix: 1.0, cut: [0.0; 5], gen: 0 };
+        let new = |hwnd| Ink {
+            hwnd,
+            piece: None,
+            at: [0.0; 4],
+            luma: -1.0,
+            light: Turn::default(),
+            deep: Turn::default(),
+            stale: true,
+            shown: false,
+        };
         set_greyed(-624, true);
-        assert!(
-            greyed(-624)
-                && ink(-624) == 0.0
-                && dark_grey(&piece(-624)) == 0.0
-                && words_range(&piece(-624), (624, 1)) < 0.0
-        );
-        assert!(!greyed(-625) && dark_grey(&piece(-625)) == DARK_GREY);
+        assert!(greyed(-624) && ink(-624) == 0.0 && words_range(&piece(-624), (624, 1)) == 0.0);
+        assert!(!greyed(-625) && words_range(&piece(-625), (625, 1)) < 0.0 && grey_at(-625, 0.0, 0.0) == 0.0);
+        // black, a dark blue, a mid brown, a light brown: clear. A page, a white window: grey
+        for (luma, grey) in [(0.0, 0.0), (0.3, 0.0), (0.5, 0.0), (0.65, 0.0), (0.8, 1.0), (0.97, 1.0)] {
+            let mut i = new(-624);
+            i.see(luma);
+            assert_eq!(i.light.now(), grey, "{luma}");
+            // (and without the tint the words turn where they always did)
+            let mut i = new(-625);
+            i.see(luma);
+            assert_eq!(i.light.now(), f32::from(u8::from(luma >= INK_ON)), "{luma}");
+        }
+        let mut i = new(-624);
+        for (luma, on) in [(0.9, true), (0.66, true), (0.6, false), (0.66, false), (0.72, true)] {
+            i.see(luma);
+            i.shown = true;
+            assert_eq!(i.light.on, on, "{luma}");
+        }
         set_greyed(-624, false);
         assert!(!greyed(-624));
+    }
+
+    /// p625: only over something very dark has the rim a light line down its sides; it comes and goes softly, and holds still between.
+    #[test]
+    fn the_sides_turn_light_only_over_something_very_dark() {
+        let mut i = Ink {
+            hwnd: -626,
+            piece: None,
+            at: [0.0; 4],
+            luma: -1.0,
+            light: Turn::default(),
+            deep: Turn::default(),
+            stale: true,
+            shown: false,
+        };
+        for (luma, deep) in
+            [(0.02, true), (0.13, true), (0.24, true), (0.4, false), (0.24, false), (0.6, false), (0.1, true)]
+        {
+            i.see(luma);
+            assert_eq!(i.deep.on, deep, "{luma}");
+            i.shown = true;
+        }
+        // (it turned back and forth within a moment: it goes on from where it was, with no jump)
+        assert!(i.deep.now() > 0.8 && i.deep.since.is_some());
     }
 
     use super::*;
@@ -5525,6 +5659,40 @@ mod tests {
         assert!(far.fold(0.0, f32::max) < 0.1, "it bends nothing");
     }
 
+    /// p626: worked out for every fourth pixel, it is the same as for every one.
+    #[test]
+    fn the_blur_behind_a_panel_is_as_exact_as_before() {
+        for (w, h, reach, rad) in
+            [(822.0, 1061.0, 230.0, 264.0), (1027.5, 910.0, 287.5, 330.0), (1233.0, 1591.5, 345.0, 396.0)]
+        {
+            set_back_reach(reach);
+            let sh = [0.0, 0.0, w, h, rad, 0.002];
+            let key = map_key(&sh, 10 | 0x20);
+            let d = map_data(key);
+            let b = (key[5] % 10_000) as f32 / DOWN;
+            let (kw, kh) = (key[0] as f32, key[1] as f32);
+            let (hx, hy) = (kw * 0.5, kh * 0.5);
+            let (cp, cn) = crate::gfx::smooth_corner_shape(key[2] as f32, hx.min(hy), crate::gfx::SMOOTHING);
+            // (the room round it, as `map_data` has it)
+            let m = (4.5 * BACK_BLUR / DOWN + 2.0).ceil().max(((d.scale * 0.5) * 1.16 + 2.0).ceil());
+            assert_eq!((d.cw, d.ch), ((kw + 2.0 * m).ceil() as u32, (kh + 2.0 * m).ceil() as u32));
+            let (mut off, mut worst) = (0u32, 0i32);
+            for j in 0..d.ch.div_ceil(2) {
+                for i in 0..d.cw.div_ceil(2) {
+                    let (x, y) = (i as f32 + 0.5 - m - hx, j as f32 + 0.5 - m - hy);
+                    let (a, g) = back_fade((0.5 - crate::gfx::smooth_rr_dist(x, y, hx, hy, cp, cn).0) / b);
+                    let o = ((j * d.cw + i) * 4) as usize;
+                    let by = (i32::from(d.mask[o]) - (a * 255.0 + 0.5) as i32)
+                        .abs()
+                        .max((i32::from(d.grad[o]) - (g * 255.0 + 0.5) as i32).abs());
+                    off += u32::from(by > 1);
+                    worst = worst.max(by);
+                }
+            }
+            assert!(worst <= 2 && off * 200 < d.cw * d.ch, "{w} x {h}: {worst} at worst, {off} pixels");
+        }
+    }
+
     #[test]
     fn glass_that_does_not_fade_shows_all_of_the_strong_blur() {
         for (sh, style, name) in SHAPES {
@@ -5632,9 +5800,8 @@ mod tests {
             piece,
             at,
             luma: -1.0,
-            light: false,
-            from: 0.0,
-            since: None,
+            light: Turn::default(),
+            deep: Turn::default(),
             stale: true,
             shown: false,
         };
@@ -5647,18 +5814,18 @@ mod tests {
         ];
         let looked = [of(7, None), of(7, Some(1)), of(7, Some(2)), of(9, Some(1))];
         inks_seen(&mut all, &looked, &[0.5, 0.1, 0.9, 1.0]);
-        let at = |all: &[Ink], x, y| nearest_ink(all, 7, x, y).map(Ink::now);
+        let at = |all: &[Ink], x, y| nearest_ink(all, 7, x, y).map(|i| i.light.now());
         // white words on the dark one, dark words on the light one, at once
         assert_eq!(at(&all, 50.0, 25.0), Some(0.0));
         assert_eq!(at(&all, 50.0, 85.0), Some(1.0));
         // (its window is told, also of the one that stays white)
-        assert!(all[1].since.is_some() && all[2].since.is_some());
+        assert!(all[1].light.since.is_some() && all[2].light.since.is_some());
         // (between two buttons: none of them, so the window's)
         assert_eq!(at(&all, 50.0, 55.0), None);
         assert_eq!(at(&all, -1.0, -1.0), None);
         // something light comes behind the first alone: it turns, with no jump, and the other stays
         inks_seen(&mut all, &[of(7, Some(1))], &[0.8]);
-        assert!(all[1].light && all[1].now() < 0.1 && all[2].light);
+        assert!(all[1].light.on && all[1].light.now() < 0.1 && all[2].light.on);
     }
 
     /// p620: the words on none of the Control Center's buttons go by all of them, and hold still near the line between the two.
@@ -5669,15 +5836,14 @@ mod tests {
             piece,
             at: [0.0, 0.0, w, 50.0],
             luma: -1.0,
-            light: false,
-            from: 0.0,
-            since: None,
+            light: Turn::default(),
+            deep: Turn::default(),
             stale: true,
             shown: false,
         };
         let of = |hwnd, piece| (hwnd, piece, (0, 0), [0.0; 4]);
         let mut all = [ink(7, None, 0.0), ink(7, Some(0), 300.0), ink(7, Some(1), 100.0), ink(9, None, 0.0)];
-        let look = |all: &[Ink], hwnd| all.iter().find(|i| i.hwnd == hwnd && i.piece.is_none()).unwrap().light;
+        let look = |all: &[Ink], hwnd| all.iter().find(|i| i.hwnd == hwnd && i.piece.is_none()).unwrap().light.on;
         // a wide button over something dark and a small one over white: white words on both (the window's own reading, of its
         // biggest piece, is not what counts)
         inks_seen(&mut all, &[of(7, None), of(9, None), of(7, Some(0)), of(7, Some(1))], &[0.9, 1.0, 0.1, 1.0]);
@@ -5685,7 +5851,7 @@ mod tests {
         assert!(!look(&all, 7) && look(&all, 9));
         // the wide one alone is looked at again: light now, so both turn
         inks_seen(&mut all, &[of(7, Some(0))], &[0.8]);
-        assert!(look(&all, 7) && (all[0].now()) < 0.1, "on its way there, no jump");
+        assert!(look(&all, 7) && all[0].light.now() < 0.1, "on its way there, no jump");
         // a little darker again: it stays as it is
         inks_seen(&mut all, &[of(7, Some(0))], &[0.28]);
         assert!(look(&all, 7));

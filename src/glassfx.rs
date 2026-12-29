@@ -75,12 +75,6 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
         float lift = to_b.w * (under - 0.14 * (1.0 - exp(-under / 0.14)));
         o.rgb = lerp(o.rgb * (low / max(y, 0.0001)), o.aaa, lift / max(1.0 - low, 0.0001));
     }
-    [branch] if (veil.z > 0.0)
-    {
-        float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722)) / max(o.a, 0.0001);
-        float u = saturate(1.0 - y * 2.5);
-        o.rgb += o.a * veil.z * u * u;
-    }
     return o * map.b;
 }
 "#;
@@ -104,8 +98,6 @@ fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 20] {
     // (the matrix's last row adds nothing to the glass's colour: it carries the range, see `shift_look`)
     (c[11], c[15]) = (m[16], m[17]);
     (c[16], c[17]) = (m[18], m[19]);
-    // (p624: and what its transparency would add to the red, always nothing: the grey over something dark, see `grey_look`)
-    c[18] = m[12];
     c
 }
 
@@ -127,14 +119,6 @@ pub fn veil_look(look: &mut [u8], amount: f32, tone: f32) {
         if let Some(b) = look.get_mut(at..at + 4) {
             b.copy_from_slice(&v.to_le_bytes());
         }
-    }
-}
-
-/// p624: puts into the glass's colour (its bytes, see `set_look_on`) the grey it keeps over something black (0 - 1), so its edge can
-/// be seen there: less and less of it the lighter what is behind is, none from 40 % light on.
-pub fn grey_look(look: &mut [u8], grey: f32) {
-    if let Some(b) = look.get_mut(48..52) {
-        b.copy_from_slice(&grey.clamp(0.0, 1.0).to_le_bytes());
     }
 }
 
@@ -527,7 +511,8 @@ mod tests {
     /// p620: how bright a spot of the glass is once its range has moved, as the shader works it out (`press`, `lift`: how much of it,
     /// for white words and for dark ones).
     fn shifted(y: f32, press: f32, lift: f32) -> f32 {
-        let over = (y - 0.32).max(0.0);
+        // (p625: 0.40, as in the shader since 621; this said 0.32)
+        let over = (y - 0.40).max(0.0);
         let low = y - press * (over - 0.14 * (1.0 - (-over / 0.14).exp()));
         let under = (0.64 - low).max(0.0);
         low + lift * (under - 0.14 * (1.0 - (-under / 0.14).exp()))
@@ -541,16 +526,14 @@ mod tests {
         let mut last = (0.0, 0.0);
         for i in 0..=1000 {
             let y = i as f32 / 1000.0;
-            // (p624: with the grey the glass keeps over something dark)
-            let grey = |v: f32| v + 0.155 * (1.0 - v * 2.5).max(0.0).powi(2);
-            let (w, d) = (grey(shifted(y, 1.0, 0.0)), grey(shifted(y, 0.0, 1.0)));
+            let (w, d) = (shifted(y, 1.0, 0.0), shifted(y, 0.0, 1.0));
             // (it keeps its order: what was brighter still is)
             assert!(w >= last.0 && d >= last.1, "{y}");
             last = (w, d);
             white = white.min(contrast(1.0, w));
             dark = dark.min(contrast(0.07, d));
             // (where the words can be read as it is, the glass stays as it is)
-            assert!(y > 0.32 || w == grey(y));
+            assert!(y > 0.40 || w == y);
             assert!(y < 0.64 || (d - y).abs() < 1e-6);
             // (never past either end on the way from one to the other)
             for k in 0..=10 {
@@ -558,7 +541,8 @@ mod tests {
                 assert!((0.0..=1.0).contains(&shifted(y, 1.0 - k, k)));
             }
         }
-        assert!(white >= 4.5 && dark >= 4.5, "{white} {dark}");
+        // (white words: 3.4 to 1 by the glass alone, on its very lightest spots, and their own soft shade on top of that)
+        assert!(HLSL.contains("max(y - 0.40, 0.0)") && white >= 3.4 && dark >= 4.5, "{white} {dark}");
     }
 
     #[test]
@@ -584,11 +568,6 @@ mod tests {
         let tinted = constants([1.0, 2.0, 3.0, 2.0], &read(&look));
         assert_eq!((tinted[16], tinted[17]), (0.26, 0.975));
         assert!((0..16).all(|i| tinted[i] == moved[i]));
-        // p624: nor does the grey over something dark, and without it there is none
-        assert_eq!((plain[18], tinted[18]), (0.0, 0.0));
-        grey_look(&mut look, 0.155);
-        let grey = constants([1.0, 2.0, 3.0, 2.0], &read(&look));
-        assert!(grey[18] == 0.155 && (0..18).all(|i| grey[i] == tinted[i]));
     }
 
     /// p622: the tint is the same with Direct2D's own colour matrix as with the one-pass shader.

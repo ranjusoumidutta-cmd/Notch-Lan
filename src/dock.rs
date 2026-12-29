@@ -3651,10 +3651,9 @@ fn draw_name(p: &mut Painter, win_w: f32, at: (f32, f32), wide: (f32, f32), text
     };
     // (dark with white words on any screen)
     crate::gfx::raw(|| {
-        // (p624: with the grey tint its grey; else as grey over something dark as the dock's glass, so its ends show: 0.06 before)
-        if !crate::menubar::grey_tile(p, pill, h * 0.5, 0.92) {
-            p.fill_rounded(pill, h * 0.5, Color::rgba(0.17, 0.17, 0.18, 0.86));
-        }
+        p.fill_rounded(pill, h * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
+        // (p624: with the grey tint its grey, p625: over something light, as the dock's own)
+        crate::menubar::grey_tile(p, pill, h * 0.5, 0.92);
         thin_rims(|| crate::gfx::dark_sides(|| crate::menubar::cc_rim(p, pill, h * 0.5)));
         // (its pill still on the way to the width of a longer name: what is over its end does not show yet)
         let tight = w < wide.0 - 0.5;
