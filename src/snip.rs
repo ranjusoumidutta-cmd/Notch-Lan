@@ -547,7 +547,7 @@ impl Snip {
                         let cy = if r.bottom() + 40.0 < sh { r.bottom() + 12.0 } else { (r.y - 36.0).max(8.0) };
                         let cap = Rect::new(cap.x.clamp(8.0, (sw - cap.w - 8.0).max(8.0)), cy, cap.w, cap.h);
                         p.fill_rounded(cap, 12.0, Color::rgba(0.07, 0.07, 0.09, 0.88));
-                        p.stroke_rounded(cap, 12.0, 0.8, Color::white(0.18));
+                        crate::menubar::cc_rim(&p, cap, 12.0);
                         p.text(&label, cap, &st);
                     }
                     _ => {
@@ -572,7 +572,7 @@ impl Snip {
                         let (tw, _) = p.measure(hint, &st);
                         let cap = Rect::new((sw - tw - 40.0) * 0.5, 36.0, tw + 40.0, 36.0);
                         p.fill_rounded(cap, 18.0, Color::rgba(0.07, 0.07, 0.09, 0.90));
-                        p.stroke_rounded(cap, 18.0, 0.8, Color::white(0.18));
+                        crate::menubar::cc_rim(&p, cap, 18.0);
                         p.text(hint, cap, &st);
                     }
                 }

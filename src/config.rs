@@ -662,6 +662,8 @@ pub struct LauncherCfg {
     pub lg_blur_launcher: f32,
     /// p607: the launcher's results panel alone, times the launcher's blur (0 - 2; 1 = as it is).
     pub lg_blur_results: f32,
+    /// p627: Siri's panel and Siri's window, a slider of their own (0 - 2; 1 = as it is; below 0: not set yet, see `siri_blur`).
+    pub lg_blur_siri: f32,
     /// p614: how much more black the launcher's results panel has (0 = as it is, 1 = almost black).
     pub results_black: f32,
     /// The tint of the live glass: its hue (degrees) and strength (0 = clear glass).
@@ -683,8 +685,11 @@ pub struct LauncherCfg {
     pub orb_y: f32,
     /// Mac 27: "Ask Siri" in Explorer's right-click menu for files.
     pub ask_siri_menu: bool,
-    /// Mac 27: how wide the search bar is (1 = the original width, 2 = twice as wide).
-    pub bar_width: f32,
+    /// Mac 27: how wide the search bar is (1 = Apple's width). p627: a new name, for its measure is another now (it was `bar_width`,
+    /// 1 - 2 times a bar three quarters as wide).
+    pub bar_wide: f32,
+    /// p627: how wide Siri's panel and Siri's window are (1 = Apple's shape), whatever the search bar's width is.
+    pub siri_width: f32,
     /// Mac 27: the lit edge of the bar, the results and the Siri window: thickness, brightness (1 = default) and
     /// how far the light runs from each corner before it fades out.
     pub lit_width: f32,
@@ -744,6 +749,7 @@ impl Default for LauncherCfg {
             lg_blur_desk: 1.0,
             lg_blur_launcher: 1.0,
             lg_blur_results: 1.0,
+            lg_blur_siri: -1.0,
             results_black: 0.0,
             glass_tint_hue: 210.0,
             glass_tint: 0.0,
@@ -758,7 +764,8 @@ impl Default for LauncherCfg {
             orb_size: 1.15,
             orb_y: 0.0,
             ask_siri_menu: false,
-            bar_width: 1.0,
+            bar_wide: 1.0,
+            siri_width: 1.0,
             lit_width: 0.95,
             lit_bright: 1.0,
             lit_fade: 0.26,
@@ -773,6 +780,14 @@ impl Default for LauncherCfg {
 }
 
 impl LauncherCfg {
+    /// p627: how much Siri's panel blurs: its own slider. Until that is moved it is where the launcher's was when this came (`load` writes
+    /// it down once), so nothing looks different the first time.
+    pub fn siri_blur(&self) -> f32 {
+        let own = self.lg_blur_siri;
+        let v = if own.is_finite() && own >= 0.0 { own } else { self.lg_blur_launcher };
+        v.clamp(0.0, 2.0)
+    }
+
     fn clamped(&mut self) {
         self.blur = self.blur.clamp(0.0, 1.0);
         self.dark = self.dark.clamp(0.2, 0.95);
@@ -790,7 +805,8 @@ impl LauncherCfg {
             self.glass_band = 24.0;
             self.glass_pull = 1.0;
         }
-        self.bar_width = if self.bar_width.is_finite() { self.bar_width.clamp(1.0, 2.0) } else { 1.0 };
+        self.bar_wide = if self.bar_wide.is_finite() { self.bar_wide.clamp(0.75, 1.6) } else { 1.0 };
+        self.siri_width = if self.siri_width.is_finite() { self.siri_width.clamp(0.85, 1.6) } else { 1.0 };
         self.lit_width = self.lit_width.clamp(0.4, 2.5);
         self.lit_bright = self.lit_bright.clamp(0.0, 2.0);
         self.lit_fade = self.lit_fade.clamp(0.08, 0.45);
@@ -825,8 +841,8 @@ pub struct MenubarCfg {
     pub mac_hud: bool,
     /// The Control Center, the volume pop-up and the Sound mixer as clear glass (a hairline edge, a gentle blur).
     pub clear_glass: bool,
-    /// The clear glass drawn toward a soft grey, as Apple's Control Center (off: clear and lightly dark, as the widgets
-    /// under the clock), on every piece of glass.
+    /// p627: Apple's own grey tint in the glass of the Control Center, the menu bar's panels and the dock, whatever is behind them (off:
+    /// clear glass, in the colours of what is behind it alone).
     pub grey_tint: bool,
     /// A very faint glow from every glass rim into the glass, where the rim is lit (Apple's Control Center buttons).
     pub rim_glow: bool,
@@ -870,7 +886,8 @@ impl Default for MenubarCfg {
             cc_rims: false,
             mac_hud: true,
             clear_glass: true,
-            grey_tint: false,
+            // (p627: Apple's glass always has it)
+            grey_tint: true,
             rim_glow: false,
             rim_glow_k: 1.15,
             thick_glass: true,
@@ -1397,6 +1414,11 @@ pub fn load() -> LoadResult {
                     c.gemini.model = "gemini-4-hydrogen".into();
                     set_value("gemini", "model", "\"gemini-4-hydrogen\"");
                 }
+                // (p627: Siri's blur has its own slider now: it starts where the launcher's, which it went by, is, and stays there)
+                if c.launcher.lg_blur_siri < 0.0 {
+                    c.launcher.lg_blur_siri = c.launcher.siri_blur();
+                    set_value("launcher", "lg_blur_siri", &format!("{:.3}", c.launcher.lg_blur_siri));
+                }
                 LoadResult::Ok(c.sanitized())
             }
             Err(e) => LoadResult::Invalid(e.message().to_string()),
@@ -1850,8 +1872,10 @@ orb_size = 1.15
 orb_y = 0.0
 # Mac 27: "Ask Siri" in Explorer's right-click menu for files
 ask_siri_menu = false
-# Mac 27: how wide the search bar is, 1 - 2 (1 = the original width)
-bar_width = 1.0
+# Mac 27: how wide the search bar is, 0.75 - 1.6 (1 = Apple's width)
+bar_wide = 1.0
+# Mac 27: how wide Siri's panel and window are, 0.85 - 1.6 (1 = Apple's shape); not tied to the search bar
+siri_width = 1.0
 # Mac 27: the lit edge of the bar, the results and the Siri window: thickness (0.4 - 2.5), brightness
 # (0 - 2, 1 = default) and how far the light runs from each corner (0.08 - 0.45)
 lit_width = 0.95
@@ -1983,6 +2007,22 @@ mod tests {
         assert_eq!(c.greeting.name, d.greeting.name);
         assert_eq!(c.notch.widgets, d.notch.widgets);
         assert_eq!(c.tabs.order, d.tabs.order);
+    }
+
+    /// p627: Siri's blur is its own: it starts where the launcher's is, and does not follow it from there; its width has nothing to do
+    /// with the bar's.
+    #[test]
+    fn siri_has_its_own_sliders() {
+        let of = |t: &str| toml::from_str::<Config>(t).unwrap().sanitized().launcher;
+        let l = of("[launcher]\nlg_blur_launcher = 0.24\nbar_wide = 1.4\n");
+        assert_eq!((l.siri_blur(), l.siri_width, l.bar_wide), (0.24, 1.0, 1.4));
+        let l = of("[launcher]\nlg_blur_launcher = 0.9\nlg_blur_siri = 0.24\nsiri_width = 9.0\n");
+        assert_eq!((l.siri_blur(), l.lg_blur_launcher, l.siri_width), (0.24, 0.9, 1.6));
+        assert_eq!(of("[launcher]\nlg_blur_siri = 0.0\n").siri_blur(), 0.0);
+        assert_eq!(LauncherCfg::default().siri_blur(), 1.0);
+        // (Apple's grey is there unless it was turned off)
+        assert!(Config::default().menubar.grey_tint);
+        assert!(!toml::from_str::<Config>("[menubar]\ngrey_tint = false\n").unwrap().menubar.grey_tint);
     }
 
     #[test]

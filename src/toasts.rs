@@ -292,7 +292,7 @@ fn draw_hud(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f32
         crate::menubar::glass_skin(p, r, rad);
     } else if crate::menubar::thick_glass() {
         // (the thick look's rim with the clear look off too)
-        crate::menubar::thick_rim(p, r, rad);
+        crate::menubar::cc_rim(p, r, rad);
     }
     // the icon on the left: its waves (or the sun's rays) follow the level
     let cy = r.cy();
@@ -811,7 +811,7 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
         p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, 0.22));
         // (the thick look's rim with the clear look off too)
         if crate::menubar::thick_glass() {
-            crate::menubar::thick_rim(p, r, rad);
+            crate::menubar::cc_rim(p, r, rad);
         }
     }
     let x = r.x + 14.0 * s;

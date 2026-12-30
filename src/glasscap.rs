@@ -123,6 +123,8 @@ struct Maps {
     /// p615: how much of the middle's stronger blur shows (made the first time there is text behind the piece), and how wide the
     /// edge is in which the glass bends (small pixels).
     mid: RefCell<Option<ID2D1Image>>,
+    /// p627: only the room for the picture under a piece of lens glass (see `LENS`): all else is worked out as it is drawn
+    lens: bool,
     band: f32,
     /// p613: the part of the picture where any glass shows (whole small pixels: left, top, right, bottom); the room round it is
     /// only there for the blur to look into, and is no longer drawn.
@@ -190,13 +192,15 @@ struct Gpu {
     out: ID2D1Image,
     /// The one-pass shader and its picture (None when this PC cannot make it: Direct2D's own effects are used).
     one: Option<(ID2D1Effect, ID2D1Image)>,
+    /// p627: the launcher's lens glass (None when this PC cannot make it)
+    lens: Option<LensFx>,
     /// p613: the strong blur alone (glass that does not fade shows nothing of the light one: it is not made then), the two laid
     /// together, and which of them the rest is set up for now.
     blur_img: ID2D1Image,
     mixed_img: ID2D1Image,
     fades: Cell<bool>,
     /// p613: what the effects were last told for a piece, so they are only told again what is new.
-    told: Cell<Option<([f32; 18], [u32; 6])>>,
+    told: Cell<Option<([f32; 19], [u32; 6])>>,
     /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
     frost_img: ID2D1Image,
     no_frost: ID2D1Image,
@@ -431,6 +435,10 @@ struct Ink {
     light: Turn,
     /// p625: something very dark is behind it: a dark line would not show there, so its rim has a light one (see `gfx::set_deep`).
     deep: Turn,
+    /// p627: the colours behind it: all over, by its left side and by its right one (0 - 1): its rims take a little of them.
+    over: [[f32; 3]; 3],
+    /// They changed so much that its window has to be told.
+    recolour: bool,
     /// Something changed behind it since it was looked at.
     stale: bool,
     /// Its glass showed the last time the glass was drawn (new glass takes its look at once, with no fade).
@@ -473,10 +481,6 @@ impl Turn {
 const INK_ON: f32 = 0.50;
 const INK_OFF: f32 = 0.43;
 const INK_TIME: f32 = 0.30;
-/// p625: with the grey tint on, glass is grey from this brightness behind it up, and clear again below the other: only over something
-/// truly light (a page, a white window). Over anything else it takes the colours of what is behind it, as without the tint.
-const GREY_ON: f32 = 0.70;
-const GREY_OFF: f32 = 0.62;
 /// p625: "something very dark" (a black or dark grey window) from this brightness down, no longer above the other.
 const DEEP_ON: f32 = 0.20;
 const DEEP_OFF: f32 = 0.26;
@@ -613,8 +617,7 @@ impl Ink {
         // (new glass takes its look at once, and its window is told so; a button always: until now it went by the window, which
         // may be the other way round)
         let (new, told) = (self.luma < 0.0 || !self.shown, self.piece.is_some());
-        let (on, off) = if greyed(self.hwnd) { (GREY_ON, GREY_OFF) } else { (INK_ON, INK_OFF) };
-        self.light.to(luma >= if self.light.on { off } else { on }, new, told);
+        self.light.to(luma >= if self.light.on { INK_OFF } else { INK_ON }, new, told);
         self.deep.to(luma <= if self.deep.on { DEEP_OFF } else { DEEP_ON }, new, told);
         self.luma = luma;
         self.stale = false;
@@ -631,26 +634,44 @@ pub fn ink(hwnd: isize) -> f32 {
     look(hwnd, None, |i| i.light.now()).unwrap_or(0.0)
 }
 
-/// p625: how grey this window's glass is at (`x`, `y`) (pixels in the window) with the grey tint on: 1 over something light, 0 over
-/// anything else. (Nothing is known of the screen without the live clear glass: all grey then.)
-pub fn grey_at(hwnd: isize, x: f32, y: f32) -> f32 {
-    if !greyed(hwnd) {
-        return 0.0;
-    }
-    if !live() {
-        return 1.0;
-    }
-    look(hwnd, Some((x, y)), |i| i.light.now()).unwrap_or(0.0)
+/// p627: whether this window's grey tint has to be painted by the window itself: the live glass has it in its own picture, whatever is
+/// behind it; without that (Windows' plain blur) nothing else would.
+pub fn grey_painted(hwnd: isize) -> bool {
+    greyed(hwnd) && !live()
 }
 
 /// p625: how much of the light line down the sides this window's glass has (see `gfx::set_deep`): 1 over something very dark, else 0.
+/// (p627: none with the grey tint: over black the glass is grey, as Apple's, and ends where its grey does.)
 pub fn deep(hwnd: isize) -> f32 {
+    if greyed(hwnd) {
+        return 0.0;
+    }
     look(hwnd, None, |i| i.deep.now()).unwrap_or(0.0)
 }
 
 /// p625: the same for the one button or widget of the Control Center's window with (`x`, `y`) in it (see `ink_at`).
 pub fn deep_at(x: f32, y: f32) -> f32 {
-    look(WORDS_IN.load(std::sync::atomic::Ordering::Relaxed), Some((x, y)), |i| i.deep.now()).unwrap_or(0.0)
+    let hwnd = WORDS_IN.load(std::sync::atomic::Ordering::Relaxed);
+    if greyed(hwnd) {
+        return 0.0;
+    }
+    look(hwnd, Some((x, y)), |i| i.deep.now()).unwrap_or(0.0)
+}
+
+/// p627: the colour of this window's glass, all over, by its left side and by its right one, for its rims (see `gfx::set_over`); none
+/// while it is not known.
+pub fn over(hwnd: isize) -> Option<[[f32; 3]; 3]> {
+    over_of(hwnd, None)
+}
+
+/// p627: the same for the one button or widget of the Control Center's window with (`x`, `y`) in it (see `ink_at`).
+pub fn over_at(x: f32, y: f32) -> Option<[[f32; 3]; 3]> {
+    over_of(WORDS_IN.load(std::sync::atomic::Ordering::Relaxed), Some((x, y)))
+}
+
+fn over_of(hwnd: isize, at: Option<(f32, f32)>) -> Option<[[f32; 3]; 3]> {
+    let grey = greyed(hwnd);
+    look(hwnd, at, |i| (i.luma >= 0.0).then(|| i.over.map(|c| crate::glassfx::seen(c, grey)))).flatten()
 }
 
 /// Whether the screen behind the glass is known: the live clear glass is on.
@@ -659,7 +680,7 @@ fn live() -> bool {
 }
 
 /// `of` what is behind this window's glass: behind the button with `at` in it, or, on none, behind them all.
-fn look(hwnd: isize, at: Option<(f32, f32)>, of: impl Fn(&Ink) -> f32) -> Option<f32> {
+fn look<T>(hwnd: isize, at: Option<(f32, f32)>, of: impl Fn(&Ink) -> T) -> Option<T> {
     if !live() {
         return None;
     }
@@ -707,9 +728,8 @@ fn nearest_ink(all: &[Ink], hwnd: isize, x: f32, y: f32) -> Option<&Ink> {
 /// How dark the words on this piece are when its range moves for them (p622: its own words, so whatever is behind a button, the
 /// words on it can be read); below 0: it stays as it is.
 fn words_range(p: &Piece, pk: (usize, usize)) -> f32 {
-    // (p625: with the grey tint the words are white, and the glass stays clear over anything but something light: all of that window's
-    // glass keeps dark enough for them, in its own colours)
-    if words_on(p.style) && greyed(p.hwnd) {
+    // (p625: with the grey tint the words are white whatever is behind: all of that window's glass keeps dark enough for them)
+    if is_grey(p) {
         return 0.0;
     }
     if !has_words_of_its_own(p, pk) {
@@ -728,14 +748,17 @@ fn ink_tell() {
     let mut more = false;
     // (a window is told once, however many of its buttons change)
     let mut told: Vec<isize> = Vec::new();
-    for i in g.iter_mut().filter(|i| i.light.since.is_some() || i.deep.since.is_some()) {
+    for i in g.iter_mut().filter(|i| i.light.since.is_some() || i.deep.since.is_some() || i.recolour) {
+        // (p627: another colour for its rims: told once, and nothing more to draw for the glass)
+        let turning = i.light.since.is_some() || i.deep.since.is_some();
+        i.recolour = false;
         // (told once more after the last step, so it ends exactly there)
         for t in [&mut i.light, &mut i.deep] {
             if t.since.is_some_and(|t| t.elapsed().as_secs_f32() >= INK_TIME) {
                 t.since = None;
             }
         }
-        more = true;
+        more |= turning;
         if told.contains(&i.hwnd) {
             continue;
         }
@@ -986,6 +1009,77 @@ fn stretch_q() -> i32 {
 /// How strong the clear look's rainbow is, as a share of the settings' (Apple's Control Center shows only a faint one).
 const CLEAR_RAINBOW: f32 = 0.15;
 
+/// p627: the launcher's glass (its bar, its results, the Applications and "Show Results"): a lens worked out in the shader itself for the
+/// shape the piece has in each picture (see `glassfx::Lens`), with 0x30 the bar, 0x10 or 0x20 the results (0x20: their blur gets lighter
+/// all the way down, a setting) and 0x80 the light glass. A PC that cannot make it has the launcher's glass as it was (7).
+pub const LENS: u8 = 12;
+
+/// How thick that glass is (points, for a piece at least as large): its bent edge is 0.27 of it wide and looks 0.8 of it in, both read off
+/// Apple's launcher. (A smaller piece is as thick as it is tall.)
+const LENS_DEEP: f32 = 54.0;
+const LENS_BAND: f32 = 0.27;
+const LENS_REACH: f32 = 0.8;
+/// How far from a corner the bend begins to turn round it (points).
+const LENS_TURN: f32 = 92.0;
+/// The heavy blur of its middle (points; how far a sharp edge spreads), the light one of its edge as a share of it, and from where to where
+/// the one goes over into the other (points in from the edge, and at most this share of half the piece).
+const LENS_BLUR: f32 = 8.2;
+const LENS_EDGE_BLUR: f32 = 0.27;
+const LENS_SOFT: ((f32, f32), (f32, f32)) = ((5.0, 0.2), (36.0, 0.8));
+/// How much richer its colours are than those behind it.
+const LENS_SAT: f32 = 1.4;
+
+/// How many pixels a point of the launcher has.
+static LENS_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// This PC can make the lens (known once the glass has started).
+static LENS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The launcher is drawn with this many pixels to a point.
+pub fn set_lens_scale(scale: f32) {
+    let k = if scale.is_finite() { scale.clamp(0.5, 6.0) } else { 1.0 };
+    if LENS_SCALE.swap(k.to_bits(), std::sync::atomic::Ordering::Relaxed) != k.to_bits() {
+        moved();
+    }
+}
+
+fn lens_scale() -> f32 {
+    f32::from_bits(LENS_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether pieces of this style are drawn by the lens now.
+fn is_lens(style: u8) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    style & 15 == LENS && LENS_OK.load(Relaxed) && ONE_PASS.load(Relaxed) && CLEAR_BEND.load(Relaxed)
+}
+
+/// The kind of glass a piece has where the lens cannot be made.
+fn without_lens(style: u8) -> u8 {
+    if style & 15 == LENS {
+        style & 0xB0 | 0x40 | 7
+    } else {
+        style
+    }
+}
+
+/// The lens of a piece `half` its size and `rad` round (small pixels) with its middle at `mid`, and how far its edge looks in.
+fn lens_of(mid: (f32, f32), half: (f32, f32), rad: f32, style: u8) -> (crate::glassfx::Lens, f32) {
+    let pt = lens_scale() / DOWN;
+    let short = half.0.min(half.1);
+    let deep = (short * 2.0).min(LENS_DEEP * pt);
+    let from = |v: (f32, f32)| (v.0 * pt).min(v.1 * short);
+    let lens = crate::glassfx::Lens {
+        mid,
+        half,
+        rad,
+        turn: LENS_TURN * pt,
+        band: deep * LENS_BAND,
+        blur: (from(LENS_SOFT.0), from(LENS_SOFT.1)),
+        foot: f32::from_bits(STRETCH_K.load(std::sync::atomic::Ordering::Relaxed)),
+        thin: if style & 0x30 == 0x20 { 1.0 } else { 0.0 },
+    };
+    (lens, deep * LENS_REACH)
+}
+
 /// How far apart the three colours bend (0.08 at the strongest setting).
 fn split() -> f32 {
     let f = f32::from_bits(FRINGE_K.load(std::sync::atomic::Ordering::Relaxed));
@@ -1133,8 +1227,8 @@ fn piece_veil(p: &Piece, pk: (usize, usize)) -> (f32, f32) {
 /// The windows whose glass is drawn with the grey tint (the Control Center's and the dock's, see `menubar::grey_here`).
 static GREYED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
-/// p624: this window's glass has the grey tint now, or has not: its words are white then whatever is behind it (p625: and it is grey
-/// only over something light, see `grey_at`).
+/// p624: this window's glass has the grey tint now, or has not: its words are white then whatever is behind it. (p627: and so is the
+/// grey: as asked, always there, as Apple's; 625 had it only over something light.)
 pub fn set_greyed(hwnd: isize, on: bool) {
     let mut g = GREYED.lock().unwrap_or_else(|p| p.into_inner());
     let at = g.iter().position(|h| *h == hwnd);
@@ -1158,20 +1252,28 @@ fn greyed(hwnd: isize) -> bool {
     GREYED.lock().unwrap_or_else(|p| p.into_inner()).contains(&hwnd)
 }
 
+/// p627: Apple's grey tint is in this piece's glass: a button, a card, a menu, a widget or the dock itself. Not the blur behind a panel,
+/// the lenses on buttons or the menu bar's own strip.
+fn is_grey(p: &Piece) -> bool {
+    words_on(p.style) && greyed(p.hwnd)
+}
+
 fn blur_k() -> f32 {
     f32::from_bits(BLUR_K.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// p562: four blur sliders: how much the live glass blurs in the dock, the menu bar (Control Center, its menus, the
-/// widgets panel), the desktop widgets and the launcher (with Siri), each times the blur of all glass (1 = as it is).
-static GROUP_BLUR: [std::sync::atomic::AtomicU32; 4] = [
+/// widgets panel), the desktop widgets and the launcher, each times the blur of all glass (1 = as it is). p627: and a fifth, Siri's: its
+/// panel (a piece of the launcher's window) and its own window.
+static GROUP_BLUR: [std::sync::atomic::AtomicU32; 5] = [
+    std::sync::atomic::AtomicU32::new(0x3F80_0000),
     std::sync::atomic::AtomicU32::new(0x3F80_0000),
     std::sync::atomic::AtomicU32::new(0x3F80_0000),
     std::sync::atomic::AtomicU32::new(0x3F80_0000),
     std::sync::atomic::AtomicU32::new(0x3F80_0000),
 ];
 
-/// Which of the four sliders each window of glass follows (looked up once per window, by its class).
+/// Which of the five sliders each window of glass follows (looked up once per window, by its class).
 static GROUP_OF: Mutex<Vec<(isize, u8)>> = Mutex::new(Vec::new());
 
 /// Settings -> the four blur sliders (0 - 2 each). The glass is drawn again when one changed.
@@ -1184,6 +1286,21 @@ pub fn set_group_blur(dock: f32, bar: f32, desk: f32, launcher: f32) {
     if changed {
         moved();
     }
+}
+
+/// p627: Settings -> Siri's own blur slider (0 - 2; before, Siri went by the launcher's).
+pub fn set_siri_blur(v: f32) {
+    let v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+    if GROUP_BLUR[SIRI_GROUP].swap(v.to_bits(), std::sync::atomic::Ordering::Relaxed) != v.to_bits() {
+        moved();
+    }
+}
+
+/// Siri's place among the sliders.
+const SIRI_GROUP: usize = 4;
+
+fn slider(i: usize) -> f32 {
+    GROUP_BLUR.get(i).map_or(1.0, |g| f32::from_bits(g.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// p607: the blur of the launcher's results panel (Settings; 0 - 2, 1 = as it is). p616: its own slider alone: it was
@@ -1199,16 +1316,28 @@ pub fn set_results_blur(v: f32) {
 }
 
 /// How much a piece of glass of `hwnd` blurs, times the blur of all glass: its window's slider, or, for the results panel
-/// (the piece whose blur fades down), the results' own.
-fn piece_blur(hwnd: isize, style: u8) -> f32 {
+/// (the piece whose blur fades down), the results' own. p627: Siri's panel (the launcher window's first piece, `first`) goes by Siri's; the
+/// Applications, which have the same kind of glass, by the launcher's as before.
+fn piece_blur(hwnd: isize, style: u8, first: bool) -> f32 {
     // (p617: the blur behind the Control Center fades out too, but goes by its own window's slider)
     // (p622: and so does the launcher's bar, 0x30)
-    if matches!(style & 0x30, 0x10 | 0x20) && style & 15 != 10 {
+    if style & 15 == LENS {
+        // p627: the launcher's bar by the launcher's slider, its results by their own: the same setting, the same blur; a low one still
+        // blurs heavily, and "Launcher blur" adds to both
+        let v = if style & 0x30 == 0x30 {
+            GROUP_BLUR[3].load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let own = f32::from_bits(LAUNCHER_BLUR.load(std::sync::atomic::Ordering::Relaxed)).clamp(0.0, 1.0);
+        let light = if style & 0x80 != 0 { 0.5 } else { 1.0 };
+        most_blur(card_blur(f32::from_bits(v)) * (1.0 + 0.35 * own) * light)
+    } else if matches!(style & 0x30, 0x10 | 0x20) && style & 15 != 10 {
         most_blur(f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)))
     } else if siri_card(style) {
-        most_blur(card_blur(group_blur(hwnd)))
+        most_blur(card_blur(if first { slider(SIRI_GROUP) } else { group_blur(hwnd) }))
     } else {
-        group_blur(hwnd) * more_blur(style)
+        group_blur(hwnd) * more_blur(style) * as_apples(group_of(hwnd), style)
     }
 }
 
@@ -1260,19 +1389,53 @@ fn more_blur(style: u8) -> f32 {
     }
 }
 
-/// The four sliders in one number, so a change to any of them draws all the glass again.
+/// The sliders in one number, so a change to any of them draws all the glass again.
 fn group_sig() -> u32 {
     GROUP_BLUR.iter().enumerate().fold(
-        RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed).rotate_left(29)
+        RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed).rotate_left(12)
             ^ TINTED.load(std::sync::atomic::Ordering::Relaxed).rotate_left(3),
         |s, (i, g)| s ^ g.load(std::sync::atomic::Ordering::Relaxed).rotate_left(i as u32 * 7 + 1),
     )
 }
 
+/// p627: how much Apple's Control Center blurs, in points (how far a sharp edge spreads, measured in its pictures: inside the buttons over a
+/// forest and over a brown wallpaper, and in the gaps between them). Ours were blurred by 5.5 and 6.5 screen pixels, more than twice that on
+/// most screens.
+const APPLE_BLUR: f32 = 2.2;
+const APPLE_BACK: f32 = 1.5;
+/// How many pixels a point has where the menu bar is.
+static BAR_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// p627: the menu bar's glass blurs by Apple's measure on a screen of this scale.
+pub fn set_bar_blur(scale: f32) {
+    let k = if scale.is_finite() { scale.clamp(0.5, 5.0) } else { 1.0 };
+    if BAR_SCALE.swap(k.to_bits(), std::sync::atomic::Ordering::Relaxed) != k.to_bits() {
+        moved();
+    }
+}
+
+/// p627: what brings a piece's own blur to Apple's, with the slider at 100 %: the Control Center's buttons, the menu bar's widgets and
+/// pop-ups, and the blur behind a whole panel. (Not its menus: those are to hide the words behind them, see `more_blur`.)
+fn as_apples(kind: u8, style: u8) -> f32 {
+    let px = f32::from_bits(BAR_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+    match (kind, style & 15) {
+        (1, 8) => APPLE_BLUR * px / f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed)),
+        (1, 10) if style & 0x20 != 0 => APPLE_BACK * px / BACK_BLUR,
+        _ => 1.0,
+    }
+}
+
 /// How much the glass of `hwnd` blurs, times the blur of all glass: its slider (the dock, the menu bar, the desktop
 /// widgets or the launcher), never past three times the usual blur in all.
 fn group_blur(hwnd: isize) -> f32 {
-    let kind = {
+    GROUP_BLUR
+        .get(group_of(hwnd) as usize)
+        .map_or(1.0, |g| most_blur(f32::from_bits(g.load(std::sync::atomic::Ordering::Relaxed))))
+}
+
+/// Which slider's window it is (9: none's).
+fn group_of(hwnd: isize) -> u8 {
+    {
         let mut g = GROUP_OF.lock().unwrap_or_else(|p| p.into_inner());
         match g.iter().find(|e| e.0 == hwnd) {
             Some(e) => e.1,
@@ -1281,7 +1444,8 @@ fn group_blur(hwnd: isize) -> f32 {
                     "DynamicNotch.Dock" => 0,
                     "DynamicNotch.MenuBar" => 1,
                     "DynamicNotch.Desk" => 2,
-                    "DynamicNotch.Launcher" | "DynamicNotch.SiriChat" => 3,
+                    "DynamicNotch.Launcher" => 3,
+                    "DynamicNotch.SiriChat" => SIRI_GROUP as u8,
                     _ => 9,
                 };
                 if g.len() >= 64 {
@@ -1291,11 +1455,7 @@ fn group_blur(hwnd: isize) -> f32 {
                 k
             }
         }
-    };
-    let Some(slot) = GROUP_BLUR.get(kind as usize) else {
-        return 1.0;
-    };
-    most_blur(f32::from_bits(slot.load(std::sync::atomic::Ordering::Relaxed)))
+    }
 }
 
 /// How much of the refraction shows for a piece that is `op` of the way in (materialize: it grows in as the glass appears).
@@ -1800,6 +1960,10 @@ fn placed_gen(pk: (usize, usize), shape: Option<[f32; 6]>, style: u8) -> u32 {
         if style & 15 == 6 {
             return false;
         }
+        // (p627: the lens is drawn for the shape it has in each picture: it stays through every change of it)
+        if is_lens(style) {
+            return false;
+        }
         // (p618: the results grow and shrink under their upper edge: the glass that is there stays until it is drawn anew)
         if style & 0x40 != 0 && (o[0] - sh[0]).abs() + (o[1] - sh[1]).abs() + (o[2] - sh[2]).abs() < 3.0 && sh[3] > 60.0
         {
@@ -2021,6 +2185,8 @@ fn ink_due(now: &[InkOf], hit: impl Fn((usize, usize)) -> bool) -> Vec<InkOf> {
                     luma: -1.0,
                     light: Turn::default(),
                     deep: Turn::default(),
+                    over: [[0.0; 3]; 3],
+                    recolour: false,
                     stale: true,
                     shown: false,
                 });
@@ -2143,29 +2309,56 @@ fn inks_seen(all: &mut [Ink], looked: &[InkOf], lumas: &[f32]) {
     }
 }
 
-/// Reads how bright it is behind each of those windows.
+/// p627: how much another colour behind a piece has to be before its rims take it: a button's, and a whole window's (the dock and the menu
+/// bar always show, so what plays behind them seldom draws them again).
+const RECOLOUR: (f32, f32) = (0.06, 0.12);
+
+/// p627: these are the colours behind each of those (see `Ink::over`).
+fn overs_seen(all: &mut [Ink], looked: &[InkOf], overs: &[[[f32; 3]; 3]]) {
+    for ((hwnd, piece, ..), o) in looked.iter().zip(overs) {
+        let Some(i) = all.iter_mut().find(|i| (i.hwnd, i.piece) == (*hwnd, *piece)) else { continue };
+        let far = i.over.iter().flatten().zip(o.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        if far >= if piece.is_some() { RECOLOUR.0 } else { RECOLOUR.1 } {
+            (i.over, i.recolour) = (*o, true);
+        }
+    }
+}
+
+/// p627: a cell of 4 x 4 (blue, green, red, whatever: rows of `pitch` bytes) as those three colours.
+fn cell_colours(row: impl Fn(usize) -> [[u8; 4]; 4]) -> [[f32; 3]; 3] {
+    let mut sum = [[0.0f32; 3]; 4];
+    for y in 0..4 {
+        for (x, px) in row(y).iter().enumerate() {
+            for c in 0..3 {
+                sum[x][c] += f32::from(px[2 - c]) / (4.0 * 255.0);
+            }
+        }
+    }
+    let all = [0, 1, 2].map(|c| sum.iter().map(|s| s[c]).sum::<f32>() / 4.0);
+    [all, sum[0], sum[3]]
+}
+
+/// Reads how bright it is behind each of those windows (p627: and of which colour).
 fn read_inks(strip: &ID2D1Bitmap1, looked: &[InkOf]) {
     let Some(cpu) = INK_PIC.with(|p| p.borrow().as_ref().map(|x| x.2.clone())) else { return };
     let mut lumas = [0.0f32; INK_CELLS];
+    let mut overs = [[[0.0f32; 3]; 3]; INK_CELLS];
     unsafe {
         if cpu.CopyFromBitmap(None, strip, None).is_err() {
             return;
         }
         let Ok(map) = cpu.Map(D2D1_MAP_OPTIONS_READ) else { return };
-        for (n, l) in lumas.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for y in 0..4usize {
+        for (n, (l, o)) in lumas.iter_mut().zip(&mut overs).enumerate().take(looked.len()) {
+            *o = cell_colours(|y| {
                 let row = map.bits.add((n * 4 + y) * map.pitch as usize);
-                for x in 0..4usize {
-                    let px = row.add(x * 4);
-                    sum += 0.0722 * f32::from(*px) + 0.7152 * f32::from(*px.add(1)) + 0.2126 * f32::from(*px.add(2));
-                }
-            }
-            *l = (sum / (16.0 * 255.0)).clamp(0.0, 1.0);
+                [0, 1, 2, 3].map(|x| [0, 1, 2, 3].map(|c| *row.add(x * 4 + c)))
+            });
+            *l = (0.2126 * o[0][0] + 0.7152 * o[0][1] + 0.0722 * o[0][2]).clamp(0.0, 1.0);
         }
         let _ = cpu.Unmap();
     }
     if let Ok(mut g) = INKS.lock() {
+        overs_seen(&mut g, looked, &overs);
         inks_seen(&mut g, looked, &lumas);
     }
 }
@@ -2402,6 +2595,8 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
             fx.SetInput(2, &frost_img, true);
             output(&fx).ok().map(|o| (fx, o))
         });
+        let lens = one.is_some().then(|| LensFx::new(&d2d, &dc)).flatten();
+        LENS_OK.store(lens.is_some(), std::sync::atomic::Ordering::Relaxed);
         // p560: an empty picture, for glass without the frost (its whole making is skipped)
         let no_frost: ID2D1Image = dc
             .CreateBitmap(
@@ -2446,6 +2641,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 hp_b,
                 out,
                 one,
+                lens,
                 frost_img,
                 no_frost,
                 frost_in: Cell::new((true, false)),
@@ -2804,6 +3000,7 @@ fn back_fade(t: f32) -> (f32, f32) {
 /// The size a shape's maps are made for (small pixels, and the strength in 50ths), so a growing piece only makes
 /// new ones each time it grows by a whole small pixel.
 fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
+    let style = without_lens(style);
     // (the Glass edge setting: off = only what is under the glass, stretched out to its edges; on = Apple's way, what lies
     // just past the edge, drawn in)
     let out = i32::from(OUTWARD.load(std::sync::atomic::Ordering::Relaxed));
@@ -3022,7 +3219,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 18], u32)>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 19], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -3148,7 +3345,7 @@ struct Geo {
     crop: usize,
     /// (what it is drawn with, in the order it is taken apart where it is drawn; then: p623, how much of it is mixed in; p624, the grey
     /// it keeps over something dark, and the part of it that is in the picture: small pixels, a width of 0 for all of it)
-    nums: [f32; 18],
+    nums: [f32; 19],
     /// p558: which time it was put where it is
     gen: u32,
     /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
@@ -3186,6 +3383,50 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         redraw_all();
     }
     r
+}
+
+/// p627: draws a piece of lens glass into the live picture, for the shape it has right now.
+fn draw_lens(dc: &ID2D1DeviceContext, l: &LensFx, g: &Geo, m: &Maps, lite: bool) {
+    let [blur, sat, _, _, _, hue, k, rainbow, _, _, veil, tone, _, mix, x, y, w, h, r] = g.nums;
+    if l.measure(dc, m.size).is_err() {
+        return;
+    }
+    let half = (w * 0.5, h * 0.5);
+    // (0x20 is all of its style that counts here)
+    let (lens, reach) = lens_of((x + half.0, y + half.1), half, r, if g.strong { 0x20 } else { 0x10 });
+    let heavy = with_tint(blur * blur_k(), veil);
+    let _ = set_f32(&l.heavy, 0, heavy);
+    let _ = set_f32(&l.light, 0, heavy * LENS_EDGE_BLUR);
+    let mut look = look_bytes(sat, hue, k);
+    crate::glassfx::veil_look(&mut look, VEIL * veil, tone);
+    crate::glassfx::set_look_on(&l.fx, &look);
+    let s = |k: f32| reach * (1.0 + split() * rainbow * k);
+    crate::glassfx::set_scales_on(&l.fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite, false);
+    crate::glassfx::set_lens_on(&l.fx, &lens);
+    let part = D2D_RECT_F { left: g.inner[0], top: g.inner[1], right: g.inner[2], bottom: g.inner[3] };
+    let at = Vector2 { X: g.at[0], Y: g.at[1] };
+    unsafe {
+        l.heavy.SetInput(0, &m.crop_img, true);
+        l.light.SetInput(0, &m.crop_img, true);
+        let faint = mix < 0.996;
+        if faint {
+            let far = 1.0e6;
+            let all = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: -far, top: -far, right: far, bottom: far },
+                geometricMask: ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows_numerics::Matrix3x2::identity(),
+                opacity: mix.clamp(0.0, 1.0),
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            dc.PushLayer(&all, None::<&ID2D1Layer>);
+        }
+        dc.DrawImage(&l.out, Some(&at), Some(&part), D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        if faint {
+            dc.PopLayer();
+        }
+    }
 }
 
 /// Draws the glass. Only the pieces with something new behind them (or that moved, changed or came) are worked out again;
@@ -3234,7 +3475,7 @@ fn draw_in(
         // p624: the shapes of the pieces that have just come, all at once (not of those whose window is hidden: they are left out below,
         // and would be worked out again for every picture)
         let mut newly: Vec<[i32; 6]> = Vec::new();
-        for p in pieces.values().filter(|p| p.maps.is_none()) {
+        for p in pieces.values().filter(|p| p.maps.is_none() && !is_lens(p.style)) {
             let known = wins.iter().find(|w| w.0 == p.hwnd).map(|w| w.1);
             let at = known.unwrap_or_else(|| {
                 let a = win_pos(p.hwnd);
@@ -3258,6 +3499,99 @@ fn draw_in(
             };
             // (its window is hidden: left out)
             let Some((wl, wt)) = at else { continue };
+            // p627: the lens glass: only the room for the picture under it, a little larger than it is now (or than it grows to)
+            if let (true, Some(_)) = (is_lens(p.style), gpu.lens.as_ref()) {
+                let real =
+                    if p.cut[2] > 0.0 { p.cut } else { [p.shape[0], p.shape[1], p.shape[2], p.shape[3], p.shape[4]] };
+                let blur = LENS_BLUR * lens_scale() / DOWN * piece_blur(p.hwnd, p.style, pk.1 == 0);
+                let (veil, tone) = piece_veil(p, *pk);
+                let room = (3.0 * with_tint(blur * blur_k(), veil)).ceil() + 3.0;
+                let need = |i: usize| p.shape[i].max(real[i]) / DOWN + 2.0 * room + 2.0;
+                let (nw, nh) = (need(2).min(RULER), need(3).min(RULER));
+                let fits = p.maps.as_ref().is_some_and(|m| {
+                    let ok = |has: f32, need: f32| has >= need && has <= need + LENS_SPARE;
+                    m.lens && ok(m.size.0, nw) && ok(m.size.1, nh)
+                });
+                if !fits {
+                    p.maps = None;
+                    p.maps = Some(lens_room(dc, nw, nh)?);
+                }
+                let Some(m) = p.maps.as_ref() else { continue };
+                // (its picture begins on a whole small pixel, so nothing is blurred between two of them)
+                let l = (wl as f32 + real[0] - gpu.origin.0 as f32) / DOWN;
+                let t = (wt as f32 + real[1] - gpu.origin.1 as f32) / DOWN;
+                let (w, h) = (real[2] / DOWN, real[3] / DOWN);
+                let (x, y) = ((l - room).floor(), (t - room).floor());
+                let (r, b) = ((l + w + room).ceil().min(x + m.size.0), (t + h + room).ceil().min(y + m.size.1));
+                let s0 = (x * DOWN, y * DOWN, r * DOWN, b * DOWN);
+                let s1 = (s0.0.max(0.0), s0.1.max(0.0), s0.2.min(fw), s0.3.min(fh));
+                if s1.2 <= s1.0 || s1.3 <= s1.1 || w < 1.0 || h < 1.0 {
+                    continue;
+                }
+                areas.push(s1);
+                let inner = [
+                    (l - x - 2.0).floor().max(0.0),
+                    (t - y - 2.0).floor().max(0.0),
+                    (l + w - x + 2.0).ceil().min(m.size.0),
+                    (t + h - y + 2.0).ceil().min(m.size.1),
+                ];
+                let from = D2D_RECT_F { left: s1.0, top: s1.1, right: s1.2, bottom: s1.3 };
+                if p.hwnd == probe_hwnd {
+                    let area = (s1.2 - s1.0) * (s1.3 - s1.1);
+                    if probe_from.map_or(true, |f| area > f.0) {
+                        probe_from = Some((area, from));
+                    }
+                }
+                let (t_hue, t_k, t_sat) = match looks.iter().find(|e| e.0 == p.hwnd) {
+                    Some(e) => (e.1[0], e.1[1], e.1[2]),
+                    None => (tint.0, tint.1, m.sat),
+                };
+                geo.push(Geo {
+                    pk: *pk,
+                    strong: p.style & 0x30 == 0x20,
+                    s0,
+                    s1,
+                    from,
+                    to: D2D_RECT_F {
+                        left: (s1.0 - s0.0) / DOWN,
+                        top: (s1.1 - s0.1) / DOWN,
+                        right: (s1.2 - s0.0) / DOWN,
+                        bottom: (s1.3 - s0.1) / DOWN,
+                    },
+                    at: [x + inner[0], y + inner[1], x + inner[2], y + inner[3]],
+                    d: DOWN,
+                    z: (1.0, 1.0),
+                    inner,
+                    crop: m.id,
+                    // (the last five: the shape itself, in its picture)
+                    nums: [
+                        blur,
+                        t_sat,
+                        0.0,
+                        1.0,
+                        0.0,
+                        t_hue,
+                        t_k,
+                        m.rainbow,
+                        1.0,
+                        -1.0,
+                        veil,
+                        tone,
+                        0.0,
+                        p.mix,
+                        l - x,
+                        t - y,
+                        w,
+                        h,
+                        real[4] / DOWN,
+                    ],
+                    gen: p.gen,
+                    widget: false,
+                    own: [l, t, l + w, t + h],
+                    round: real[4] / DOWN,
+                });
+                continue;
+            }
             let key = map_key(&p.shape, p.style);
             // p601: only zooming: the shape it has, stretched (the exact one is made once it holds still)
             let zoom = p.maps.as_ref().and_then(|m| zoom_of(m, &key, &p.shape, p.style));
@@ -3274,7 +3608,7 @@ fn draw_in(
                 redo();
             }
             // (p613: and when the way the glass is drawn changed: each needs its own maps)
-            if !recent && p.maps.as_ref().map_or(true, |m| m.key != key || m.map.is_some() != one_on) {
+            if !recent && p.maps.as_ref().map_or(true, |m| m.key != key || m.map.is_some() != one_on || m.lens) {
                 p.maps = None;
                 diag(format_args!("a shape was made for {} (style {})", win_kind(p.hwnd), key[4] % 16));
                 p.maps = Some(build_maps(dc, key, one_on, &fresh)?);
@@ -3366,7 +3700,7 @@ fn draw_in(
                 inner: n,
                 crop: m.id,
                 nums: [
-                    m.blur * piece_blur(p.hwnd, p.style),
+                    m.blur * piece_blur(p.hwnd, p.style, pk.1 == 0),
                     t_sat,
                     m.scale,
                     p.op,
@@ -3378,6 +3712,7 @@ fn draw_in(
                     words_range(p, *pk),
                     veil,
                     tone,
+                    f32::from(u8::from(is_grey(p))),
                     p.mix,
                     (wl as f32 + p.cut[0] - gpu.origin.0 as f32) / DOWN,
                     (wt as f32 + p.cut[1] - gpu.origin.1 as f32) / DOWN,
@@ -3397,6 +3732,9 @@ fn draw_in(
             });
         }
         *AREAS.lock().unwrap_or_else(|p| p.into_inner()) = areas;
+        if let Some(l) = gpu.lens.as_ref().filter(|_| !pieces.values().any(|p| p.style & 15 == LENS)) {
+            l.rest();
+        }
         let mut drawn = DRAWN.lock().unwrap_or_else(|p| p.into_inner());
         if geo.is_empty() {
             // (no glass shows: all of it is drawn again when some comes back)
@@ -3579,7 +3917,11 @@ fn draw_in(
             let single = geo.len() == 1;
             let job = |g: &Geo| {
                 let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
-                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone, m_mix, cut @ ..] =
+                if let (true, Some(l)) = (m.lens, gpu.lens.as_ref()) {
+                    draw_lens(dc, l, g, m, lite);
+                    return;
+                }
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow, m_more, m_ink, m_veil, m_tone, m_grey, m_mix, cut @ ..] =
                     g.nums;
                 let want = m_frost > 0.5;
                 // p615: text behind it: its middle blurs a little more
@@ -3598,9 +3940,15 @@ fn draw_in(
                     // (the blur a fading piece ends with at its foot)
                     let _ = set_f32(&gpu.blur_light, 0, foot_blur(blur, g.strong));
                     let mut look = look_bytes(m_sat, m_hue, m_k);
+                    // p627: Apple's grey first, then the slider's tint over it
+                    let grey = m_grey > 0.5;
+                    let tint = |g: (f32, f32)| {
+                        crate::glassfx::both_tints(if grey { g } else { (0.0, 0.0) }, (VEIL * m_veil, m_tone))
+                    };
                     if one.is_none() {
                         // (without the one-pass shader the tint is part of the colour)
-                        crate::glassfx::veil_plain(&mut look, VEIL * m_veil, m_tone);
+                        let (a, t) = tint(crate::glassfx::GREY_SAFE);
+                        crate::glassfx::veil_plain(&mut look, a, t);
                     }
                     if mid.is_some() {
                         let _ = set_f32(&gpu.mid.blur, 0, blur * m_more);
@@ -3613,7 +3961,12 @@ fn draw_in(
                         if m_ink >= 0.0 {
                             crate::glassfx::shift_look(&mut look, m_ink);
                         }
-                        crate::glassfx::veil_look(&mut look, VEIL * m_veil, m_tone);
+                        let (a, t) = tint(crate::glassfx::GREY);
+                        if grey {
+                            crate::glassfx::grey_look(&mut look, a, t);
+                        } else {
+                            crate::glassfx::veil_look(&mut look, a, t);
+                        }
                         crate::glassfx::set_look_on(fx, &look);
                         let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
                         crate::glassfx::set_scales_on(fx, reach, lite, want || mid.is_some());
@@ -4336,6 +4689,10 @@ static READY_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 
 /// p618: whether the glass for this shape can be made at once. If not, it is worked out now, on a thread of its own.
 pub fn make_ready(shape: [f32; 6], style: u8) -> bool {
+    // (p627: nothing of the lens is made beforehand)
+    if is_lens(style) {
+        return true;
+    }
     let key = map_key(&shape, style);
     if !running() || ready_data(&key).is_some() {
         return true;
@@ -4488,6 +4845,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool, fresh: &[Shape]
             apart,
             grad,
             mid: RefCell::new(None),
+            lens: false,
             band: d.band,
             inner: d.inner(),
             scale: d.scale,
@@ -4498,6 +4856,106 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool, fresh: &[Shape]
         })
     }
 }
+
+/// p627: the room for the picture under a piece of lens glass `w` x `h` large (small pixels, with what lies round it): a little more, in
+/// steps, so that a piece that grows seldom needs another.
+fn lens_room(dc: &ID2D1DeviceContext, w: f32, h: f32) -> Result<Maps> {
+    let up = |v: f32| (v / LENS_STEP).ceil() * LENS_STEP;
+    let (w, h) = (up(w), up(h));
+    let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
+    let crop =
+        unsafe { dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET))? };
+    // (no shape has such a key)
+    let key = [w as i32, h as i32, 0, -1, -1, -1];
+    Ok(Maps {
+        id: NEXT_MAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        key,
+        made: Instant::now(),
+        size: (w, h),
+        crop_img: crop.cast()?,
+        down: DOWN,
+        blur: 0.0,
+        sat: LENS_SAT,
+        crop,
+        map: None,
+        apart: None,
+        grad: None,
+        mid: RefCell::new(None),
+        lens: true,
+        band: 0.0,
+        inner: [0.0, 0.0, w, h],
+        scale: 0.0,
+        rainbow: CLEAR_RAINBOW,
+        wall_at: Cell::new([f32::NAN; 4]),
+        zoom: Cell::new((1.0, 1.0)),
+        seen: Cell::new((key, Instant::now())),
+    })
+}
+
+/// The steps that room comes in, and how much too large it may be (small pixels).
+const LENS_STEP: f32 = 32.0;
+const LENS_SPARE: f32 = 160.0;
+
+/// p627: the lens glass' effects: the heavy and the light blur of the picture under a piece, the shader, and the ruler it knows each pixel's
+/// place by (as large as the largest piece so far; gone when no such glass shows).
+struct LensFx {
+    heavy: ID2D1Effect,
+    light: ID2D1Effect,
+    fx: ID2D1Effect,
+    out: ID2D1Image,
+    ruler: RefCell<Option<(f32, f32)>>,
+}
+
+impl LensFx {
+    fn new(d2d: &ID2D1Factory1, dc: &ID2D1DeviceContext) -> Option<Self> {
+        let fx = crate::glassfx::make_lens(d2d, dc)?;
+        let blur = || unsafe { dc.CreateEffect(&CLSID_D2D1GaussianBlur) }.ok();
+        let (heavy, light) = (blur()?, blur()?);
+        unsafe {
+            fx.SetInput(0, &output(&heavy).ok()?, true);
+            fx.SetInput(1, &output(&light).ok()?, true);
+        }
+        let out = output(&fx).ok()?;
+        Some(Self { heavy, light, fx, out, ruler: RefCell::new(None) })
+    }
+
+    /// The ruler for a picture this large.
+    fn measure(&self, dc: &ID2D1DeviceContext, (w, h): (f32, f32)) -> Result<()> {
+        let mut had = self.ruler.borrow_mut();
+        let old = had.unwrap_or((0.0, 0.0));
+        if old.0 >= w && old.1 >= h {
+            return Ok(());
+        }
+        let (w, h) = (old.0.max(w).min(RULER), old.1.max(h).min(RULER));
+        let (cw, ch) = (w as usize, h as usize);
+        let at = |i: usize| ((i as f32 + 0.5) / RULER * 65535.0).round() as u16;
+        let row: Vec<[u16; 4]> = (0..cw).map(|x| [at(x), 0, 0, 65535]).collect();
+        let px: Vec<[u16; 4]> = (0..ch).flat_map(|y| row.iter().map(move |p| [p[0], at(y), 0, 65535])).collect();
+        let mut p = props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);
+        p.pixelFormat.format = DXGI_FORMAT_R16G16B16A16_UNORM;
+        unsafe {
+            let size = D2D_SIZE_U { width: cw as u32, height: ch as u32 };
+            let b = dc.CreateBitmap(size, Some(px.as_ptr() as *const _), cw as u32 * 8, &p)?;
+            self.fx.SetInput(2, &b, true);
+        }
+        *had = Some((w, h));
+        Ok(())
+    }
+
+    /// No such glass shows: the ruler is let go.
+    fn rest(&self) {
+        if self.ruler.borrow_mut().take().is_some() {
+            unsafe {
+                self.fx.SetInput(2, None, true);
+                self.heavy.SetInput(0, None, true);
+                self.light.SetInput(0, None, true);
+            }
+        }
+    }
+}
+
+/// How many pixels the ruler can tell apart (the shader has the same number).
+const RULER: f32 = 2048.0;
 
 /// p604: the glass wave orb's ball: how far it looks at most (in its radius), its blur (in screen pixels, less
 /// than one) and how much its colours part at the edge.
@@ -5446,8 +5904,8 @@ mod tests {
         assert!(shapes_of(keys[..1].iter().copied()).is_empty() && shapes_of([].into_iter()).is_empty());
     }
 
-    /// p624: the windows with the grey tint: white words there whatever is behind them. p625: and grey only over something light: over
-    /// anything else, a mid-tone wallpaper or a dark window, the glass has none, and it does not flicker between the two.
+    /// p624: the windows with the grey tint: white words there whatever is behind them. p627: and the grey too, on every button, menu and
+    /// widget of theirs, but not on the blur behind them, their lenses or the menu bar's strip.
     #[test]
     fn the_grey_tint_keeps_its_words_white() {
         let piece =
@@ -5459,30 +5917,31 @@ mod tests {
             luma: -1.0,
             light: Turn::default(),
             deep: Turn::default(),
+            over: [[0.0; 3]; 3],
+            recolour: false,
             stale: true,
             shown: false,
         };
         set_greyed(-624, true);
         assert!(greyed(-624) && ink(-624) == 0.0 && words_range(&piece(-624), (624, 1)) == 0.0);
-        assert!(!greyed(-625) && words_range(&piece(-625), (625, 1)) < 0.0 && grey_at(-625, 0.0, 0.0) == 0.0);
-        // black, a dark blue, a mid brown, a light brown: clear. A page, a white window: grey
-        for (luma, grey) in [(0.0, 0.0), (0.3, 0.0), (0.5, 0.0), (0.65, 0.0), (0.8, 1.0), (0.97, 1.0)] {
-            let mut i = new(-624);
-            i.see(luma);
-            assert_eq!(i.light.now(), grey, "{luma}");
-            // (and without the tint the words turn where they always did)
+        assert!(!greyed(-625) && words_range(&piece(-625), (625, 1)) < 0.0 && !is_grey(&piece(-625)));
+        for style in 0..16u8 {
+            let of = |hwnd| Piece { style, ..piece(hwnd) };
+            assert_eq!(is_grey(&of(-624)), matches!(style, 8 | 9), "{style}");
+            assert!(!is_grey(&of(-625)));
+        }
+        // (and over black its sides are not a line of light: its grey shows where it ends)
+        assert_eq!(deep(-624), 0.0);
+        // (without the tint the words turn where they always did)
+        for luma in [0.0, 0.3, 0.5, 0.65, 0.8, 0.97] {
             let mut i = new(-625);
             i.see(luma);
             assert_eq!(i.light.now(), f32::from(u8::from(luma >= INK_ON)), "{luma}");
         }
-        let mut i = new(-624);
-        for (luma, on) in [(0.9, true), (0.66, true), (0.6, false), (0.66, false), (0.72, true)] {
-            i.see(luma);
-            i.shown = true;
-            assert_eq!(i.light.on, on, "{luma}");
-        }
+        // (no live glass in this test: the window paints its grey itself)
+        assert!(grey_painted(-624) && !grey_painted(-625));
         set_greyed(-624, false);
-        assert!(!greyed(-624));
+        assert!(!greyed(-624) && !is_grey(&piece(-624)));
     }
 
     /// p625: only over something very dark has the rim a light line down its sides; it comes and goes softly, and holds still between.
@@ -5495,6 +5954,8 @@ mod tests {
             luma: -1.0,
             light: Turn::default(),
             deep: Turn::default(),
+            over: [[0.0; 3]; 3],
+            recolour: false,
             stale: true,
             shown: false,
         };
@@ -5749,8 +6210,13 @@ mod tests {
     #[test]
     fn the_results_blur_as_much_as_the_bar_at_the_same_setting() {
         let was = RESULTS_BLUR.swap(0.24f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        let own = piece_blur(0, 7 | 0x10 | 0x40);
+        let own = piece_blur(0, 7 | 0x10 | 0x40, false);
+        // p627: and with the lens (which both have) it is one and the same blur, half of all of it at 24 %
+        let one = GROUP_BLUR[3].swap(0.24f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let (bar, results) = (piece_blur(0, LENS | 0x30, true), piece_blur(0, LENS | 0x10, false));
+        GROUP_BLUR[3].store(one, std::sync::atomic::Ordering::Relaxed);
         RESULTS_BLUR.store(was, std::sync::atomic::Ordering::Relaxed);
+        assert!(bar == results && (0.45..0.55).contains(&results), "{bar} {results}");
         assert!((own - 0.24).abs() < 1e-4, "{own}");
         // (the bar 8 to 15 px, the results 14 to 24 px, by how much blur the launcher has)
         for lb in [0.0f32, 0.3, 0.6, 1.0] {
@@ -5777,9 +6243,44 @@ mod tests {
             assert!((map_data(key).blur * DOWN) > 21.9, "{way}");
         }
         let was = RESULTS_BLUR.swap(0.24f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        let bar = piece_blur(0, 4 | 0x40 | 0x30);
+        let bar = piece_blur(0, 4 | 0x40 | 0x30, true);
         RESULTS_BLUR.store(was, std::sync::atomic::Ordering::Relaxed);
         assert!((bar - 0.24).abs() > 0.01, "{bar}");
+        // p627: and Siri's panel by a slider of its own: neither the launcher's nor the bar or the Applications follow it
+        let rest =
+            || (piece_blur(0, 4 | 0x40 | 0x30, true), piece_blur(0, 7 | 0x40, false), piece_blur(0, 7 | 0x50, false));
+        let before = rest();
+        let was = GROUP_BLUR[SIRI_GROUP].swap(0.36f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let (siri, sig) = (piece_blur(0, 7 | 0x40, true), group_sig());
+        GROUP_BLUR[SIRI_GROUP].store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        assert!(piece_blur(0, 7 | 0x40, true) == 0.0 && group_sig() != sig && rest() == before);
+        GROUP_BLUR[SIRI_GROUP].store(was, std::sync::atomic::Ordering::Relaxed);
+        assert!((siri - 0.6).abs() < 1e-4, "{siri}");
+    }
+
+    /// p627: the launcher's lens, at Apple's own size: its edge looks 43 points in and the bent part is 14.6 wide, the button's less, as it is
+    /// thinner; hardly blurred at the edge, all of the heavy blur 36 points in; and where it cannot be made there is the glass from before.
+    #[test]
+    fn the_launchers_lens_is_as_thick_as_apples() {
+        let pt = lens_scale() / DOWN;
+        let of = |w: f32, h: f32, r: f32| lens_of((0.0, 0.0), (w * 0.5 * pt, h * 0.5 * pt), r * pt, LENS | 0x10);
+        for (w, h, r) in [(518.0, 92.0, 46.0), (518.0, 400.0, 33.0), (840.0, 536.0, 33.0)] {
+            let (l, reach) = of(w, h, r);
+            assert!((reach / pt - 43.2).abs() < 0.1 && (l.band / pt - 14.6).abs() < 0.1, "{w} x {h}");
+            assert!((l.blur.0 / pt - 5.0).abs() < 0.1 && l.blur.1 / pt <= 36.1 && l.blur.1 < h * 0.5 * pt);
+        }
+        let (b, reach) = of(147.0, 44.5, 22.25);
+        assert!((reach / pt - 35.6).abs() < 0.1 && b.band / pt < 12.1 && b.blur.1 < 22.25 * pt);
+        for (has, was) in
+            [(LENS | 0x30, 0x77), (LENS | 0x10, 0x57), (LENS | 0x20 | 0x80, 0xE7), (8, 8), (7 | 0x40, 7 | 0x40)]
+        {
+            assert_eq!(without_lens(has), was);
+            let sh = [0.0, 0.0, 720.0, 420.0, 26.0, 0.9];
+            assert_eq!(map_key(&sh, has), map_key(&sh, was));
+        }
+        assert!(!siri_card(LENS | 0x30) && !words_on(LENS) && !frost_on(LENS));
+        // (one ruler is enough for the largest piece on a screen three times as dense)
+        assert!(840.0 * 1.165 * 3.0 / DOWN + 2.0 * 3.0 * LENS_BLUR * 3.0 / DOWN < RULER);
     }
 
     /// p622: the glass bends right up to its edge, the most there, and never turns back.
@@ -5802,6 +6303,8 @@ mod tests {
             luma: -1.0,
             light: Turn::default(),
             deep: Turn::default(),
+            over: [[0.0; 3]; 3],
+            recolour: false,
             stale: true,
             shown: false,
         };
@@ -5838,6 +6341,8 @@ mod tests {
             luma: -1.0,
             light: Turn::default(),
             deep: Turn::default(),
+            over: [[0.0; 3]; 3],
+            recolour: false,
             stale: true,
             shown: false,
         };

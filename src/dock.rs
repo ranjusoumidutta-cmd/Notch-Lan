@@ -1519,7 +1519,7 @@ impl Dock {
             if clear {
                 // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
                 // (p616: with the Control Center's dark sides)
-                thin_rims(|| crate::gfx::dark_sides(|| crate::menubar::glass_skin(&p, bar, radius)));
+                crate::gfx::dark_sides(|| crate::menubar::glass_skin(&p, bar, radius));
             } else if self.cfg.glass {
                 // cheap liquid glass: Windows' own blur behind, a black wash (the slider), a soft light along the
                 // top and a thin highlight just inside the edge (no screen copy, so it costs next to nothing)
@@ -1554,7 +1554,7 @@ impl Dock {
                     }
                 } else {
                     // p595: the Control Center's rim
-                    thin_rims(|| crate::gfx::dark_sides(|| crate::menubar::cc_rim(&p, bar, radius)));
+                    crate::menubar::cc_rim(&p, bar, radius);
                 }
             }
             let icon_bottom = bar.bottom() - pad;
@@ -1681,13 +1681,13 @@ impl Dock {
                 p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
                 p.alpha = menu_a;
                 let was = p.push_scale(look::SMALL + (1.0 - look::SMALL) * menu_a, menu_at.0, menu_at.1);
-                thin_rims(|| look::glass(&p, mr, clear, !self.cfg.glass));
+                look::glass(&p, mr, clear, !self.cfg.glass);
                 let glow = m.glow.value.clamp(0.0, 1.0);
                 let mut y = mr.y + MENU_PAD;
                 for g in &m.groups {
                     let gh = g.len() as f32 * MENU_ROW + 2.0 * MENU_IN;
                     let gr = Rect::new(mr.x + MENU_PAD, y, mr.w - 2.0 * MENU_PAD, gh);
-                    thin_rims(|| look::group(&p, gr));
+                    look::group(&p, gr);
                     for (k, (cmd, ic, words, red)) in g.iter().enumerate() {
                         let row = Rect::new(gr.x + 4.0, gr.y + MENU_IN + k as f32 * MENU_ROW, gr.w - 8.0, MENU_ROW);
                         if m.lit == *cmd && glow > 0.0 {
@@ -1707,7 +1707,7 @@ impl Dock {
                 p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
                 p.alpha = list_a;
                 let was = p.push_scale(look::SMALL + (1.0 - look::SMALL) * list_a, list_at.0, list_at.1);
-                thin_rims(|| look::glass(&p, pw, clear, !self.cfg.glass));
+                look::glass(&p, pw, clear, !self.cfg.glass);
                 draw_list(&mut p, pw, l, &self.icons, &self.pinned);
                 p.pop_local(was);
                 p.alpha = 1.0;
@@ -3651,10 +3651,9 @@ fn draw_name(p: &mut Painter, win_w: f32, at: (f32, f32), wide: (f32, f32), text
     };
     // (dark with white words on any screen)
     crate::gfx::raw(|| {
-        p.fill_rounded(pill, h * 0.5, Color::rgba(0.06, 0.06, 0.08, 0.80));
-        // (p624: with the grey tint its grey, p625: over something light, as the dock's own)
-        crate::menubar::grey_tile(p, pill, h * 0.5, 0.92);
-        thin_rims(|| crate::gfx::dark_sides(|| crate::menubar::cc_rim(p, pill, h * 0.5)));
+        // (p627: with the grey tint a grey like the dock's own, always)
+        p.fill_rounded(pill, h * 0.5, crate::menubar::plate());
+        crate::menubar::cc_rim(p, pill, h * 0.5);
         // (its pill still on the way to the width of a longer name: what is over its end does not show yet)
         let tight = w < wide.0 - 0.5;
         if tight {
@@ -4539,18 +4538,6 @@ pub fn icon_for(label: &str, path: &str) -> Option<ImageData> {
         key: String::new(),
     });
     load_icon(&it, &icons_dir())
-}
-
-/// p597: the dock's rims a little thinner than the Control Center's: their lines this share as wide, every other value
-/// the same.
-const DOCK_RIM: f32 = 0.75;
-
-/// p597: draw with the dock's thinner rims, then put the width back as it was.
-fn thin_rims(draw: impl FnOnce()) {
-    let old = crate::menubar::rim_scale();
-    crate::menubar::set_rim_scale(old * DOCK_RIM);
-    draw();
-    crate::menubar::set_rim_scale(old);
 }
 
 /// The white rim of the melted dock as one filled outline: round top corners, straight sides and

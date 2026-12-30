@@ -1106,6 +1106,7 @@ impl App {
             self.cfg.launcher.glass_materialize,
         );
         crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
+        crate::glasscap::set_siri_blur(self.cfg.launcher.siri_blur());
         crate::glasscap::set_tinted(self.cfg.launcher.glass_tinted);
         crate::menubar::set_grey_tint(self.cfg.menubar.grey_tint);
         crate::glasscap::set_group_blur(
@@ -1116,7 +1117,8 @@ impl App {
         );
         crate::glasscap::set_snell(self.cfg.glass.snell_ior, self.cfg.glass.snell_thick, self.cfg.glass.snell_round);
         crate::pacer::set_full_power(self.cfg.appearance.full_power);
-        crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
+        crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_wide);
+        crate::launcher::mac27::set_siri_width(self.cfg.launcher.siri_width);
         crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
         crate::launcher::mac27::set_edge(
             self.cfg.launcher.lit_width,
@@ -2831,6 +2833,7 @@ impl App {
                     self.cfg.launcher.glass_materialize,
                 );
                 crate::glasscap::set_results_blur(self.cfg.launcher.lg_blur_results);
+                crate::glasscap::set_siri_blur(self.cfg.launcher.siri_blur());
                 crate::glasscap::set_tinted(self.cfg.launcher.glass_tinted);
                 crate::menubar::set_grey_tint(self.cfg.menubar.grey_tint);
                 crate::glasscap::set_group_blur(
@@ -2845,7 +2848,8 @@ impl App {
                     self.cfg.glass.snell_round,
                 );
                 crate::pacer::set_full_power(self.cfg.appearance.full_power);
-                crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
+                crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_wide);
+                crate::launcher::mac27::set_siri_width(self.cfg.launcher.siri_width);
                 crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
                 crate::launcher::mac27::set_edge(
                     self.cfg.launcher.lit_width,

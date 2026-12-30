@@ -18,6 +18,9 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 /// The effect's class, and its shader's.
 const CLSID_GLASSFX: GUID = GUID::from_u128(0x6b1f0c52_4a7e_4f0e_9d2b_7c1e5a3d9f41);
 const SHADER_ID: GUID = GUID::from_u128(0x2e9d7a10_83c4_4b6f_a51e_0f4c6b2d8e73);
+/// p627: and the lens glass' (see `HLSL_LENS`).
+const CLSID_LENSFX: GUID = GUID::from_u128(0x51c7e3a4_9b02_4d1c_8f36_d20a7b94c6e5);
+const LENS_SHADER_ID: GUID = GUID::from_u128(0xa84f1d67_35be_47c9_b0d2_6e13f85a7c29);
 
 /// The shader: input 0 the blurred picture (sampled where the bend says), 1 the map (how far each pixel looks: red across, green
 /// down, the middle = not at all; blue: how much of the glass shows, its shape), 2 the frost. `scales`: how far the red, green
@@ -33,6 +36,8 @@ const SHADER_ID: GUID = GUID::from_u128(0x2e9d7a10_83c4_4b6f_a51e_0f4c6b2d8e73);
 ///
 /// p620: the range of the glass moves for the words on it, only where they could not be read (`to_g`'s and `to_b`'s last places:
 /// how much of it, for white words and for dark ones; see `shifted`).
+/// p627: on Apple's grey glass (`veil`'s third place) it starts later and gently: that glass is as light as Apple's until its white
+/// words need more.
 const HLSL: &str = r#"
 Texture2D InputTexture0 : register(t0);
 SamplerState InputSampler0 : register(s0);
@@ -69,8 +74,9 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     [branch] if (to_g.w + to_b.w > 0.0)
     {
         float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722)) / max(o.a, 0.0001);
-        float over = max(y - 0.40, 0.0);
-        float low = y - to_g.w * (over - 0.14 * (1.0 - exp(-over / 0.14)));
+        float2 knee = veil.z > 0.0 ? float2(0.50, 0.08) : float2(0.40, 0.14);
+        float over = max(y - knee.x, 0.0);
+        float low = y - to_g.w * (over - knee.y * (1.0 - exp(-over / knee.y)));
         float under = max(0.64 - low, 0.0);
         float lift = to_b.w * (under - 0.14 * (1.0 - exp(-under / 0.14)));
         o.rgb = lerp(o.rgb * (low / max(y, 0.0001)), o.aaa, lift / max(1.0 - low, 0.0001));
@@ -78,6 +84,148 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     return o * map.b;
 }
 "#;
+
+/// p627: the same glass with its lens worked out here, from the piece's shape as it is in this very picture, instead of read from a map made
+/// for one size: the bent edge goes along with a piece that grows. Input 0 its heavy blur, 1 its light one, 2 a ruler (each pixel's own
+/// place). What `area`, `edge`, `soft` and `pill` are: see `Lens::numbers`. As lean as it goes: the flat middle of a piece, most of it,
+/// takes one look and none of the lens' sums; a round corner takes no powers; and at the edge only the light blur is split into its
+/// colours (in the heavy one it could not be seen).
+///
+/// Apple's launcher, measured: right at its edge it hardly blurs, so what the edge bends can be seen, and that is what makes it look like a
+/// thick piece of glass; the heavy blur its words lie on is only in the middle.
+/// (Its colour is the other shader's own last lines: see `lens_code`.)
+const HLSL_LENS: &str = r#"
+Texture2D InputTexture0 : register(t0);
+SamplerState InputSampler0 : register(s0);
+Texture2D InputTexture1 : register(t1);
+SamplerState InputSampler1 : register(s1);
+Texture2D InputTexture2 : register(t2);
+SamplerState InputSampler2 : register(s2);
+cbuffer constants : register(b0)
+{
+    float4 scales; float4 to_r; float4 to_g; float4 to_b; float4 veil; float4 area; float4 edge; float4 soft; float4 pill;
+};
+
+float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 : TEXCOORD0, float4 uv1 : TEXCOORD1,
+            float4 uv2 : TEXCOORD2) : SV_Target
+{
+    float2 q = InputTexture2.SampleLevel(InputSampler2, uv2.xy, 0).rg * 2048.0 - area.xy;
+    float2 a = abs(q) - area.zw;
+    float m = max(a.x, a.y);
+    float3 map = float3(0.0, 0.0, 1.0);
+    float2 off = float2(0.0, 0.0);
+    float heavy = 1.0;
+    [branch] if (m > pill.z || min(a.x, a.y) > 0.0)
+    {
+        float deep = edge.x - m;
+        float2 v = a.x > a.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
+        [branch] if (min(a.x, a.y) > 0.0)
+        {
+            float far = length(a);
+            v = a;
+            deep = edge.x - far;
+            [branch] if (edge.y > 2.001)
+            {
+                float2 u = max(a / edge.x, 0.0001);
+                v = pow(u, edge.y - 1.0);
+                deep = far * (pow(dot(v, u), -1.0 / edge.y) - 1.0);
+            }
+        }
+        [branch] if (pill.x != 0.0)
+        {
+            float2 w = pill.x > 0.0 ? float2(a.x, v.y) : float2(a.y, v.x);
+            float g = exp2(min((edge.x - w.x) * pill.y - 11.96136, 30.0));
+            deep -= abs(pill.x) * g / ((g + 1.0) * (g + 1.0)) * w.y / length(v);
+        }
+        map.b = saturate(1.5 + deep);
+        [branch] if (map.b <= 0.0) { return float4(0.0, 0.0, 0.0, 0.0); }
+        deep = max(deep, 0.0);
+        heavy = saturate((deep - soft.x) * soft.y);
+        heavy *= heavy * (3.0 - 2.0 * heavy);
+        [branch] if (soft.w > 0.0) { heavy *= 1.0 - soft.w * saturate(0.5 + 0.5 * q.y / (area.w + edge.x)); }
+        float pull = 1.0 - deep * edge.w;
+        [branch] if (pull > 0.0)
+        {
+            float2 r = max(a + edge.z, 0.0);
+            off = (q < 0.0 ? r : -r) * rsqrt(max(dot(r, r), 0.00000001));
+            off *= pull * pull * (1.0 - soft.z * max(-off.y, 0.0));
+        }
+    }
+    float bent = dot(off, off);
+    float4 p = float4(0.0, 0.0, 0.0, 0.0);
+    [branch] if (heavy > 0.0) { p = InputTexture0.SampleLevel(InputSampler0, uv0.xy + off * scales.y * uv0.zw, 0) * heavy; }
+    float4 g = p;
+    float4 b = p;
+    [branch] if (heavy < 1.0)
+    {
+        float light = 1.0 - heavy;
+        float4 mid = InputTexture1.SampleLevel(InputSampler1, uv1.xy + off * scales.y * uv1.zw, 0) * light;
+        g += mid;
+        [branch] if (scales.w * bent > 0.0)
+        {
+            p += InputTexture1.SampleLevel(InputSampler1, uv1.xy + off * scales.x * uv1.zw, 0) * light;
+            b += InputTexture1.SampleLevel(InputSampler1, uv1.xy + off * scales.z * uv1.zw, 0) * light;
+        }
+        else { p = g; b = g; }
+    }
+    float3 c = float3(dot(p.rgb, to_r.rgb), dot(g.rgb, to_g.rgb), dot(b.rgb, to_b.rgb));
+    float4 o = float4(clamp(c, 0.0, float3(p.a, g.a, b.a)), g.a);
+"#;
+
+/// p627: the lens' whole program: its own part, then the tint and the range as the other shader has them, word for word.
+fn lens_code() -> String {
+    let from = HLSL.find("    [branch] if (veil.x > 0.0)").unwrap_or(HLSL.len());
+    format!("{HLSL_LENS}{}", &HLSL[from..])
+}
+
+/// p627: a piece of lens glass, all in the pixels of its picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lens {
+    /// where its middle is, half its size, and its corner's radius
+    pub mid: (f32, f32),
+    pub half: (f32, f32),
+    pub rad: f32,
+    /// how far from a corner its bend begins to turn round it, and how wide the bent edge is
+    pub turn: f32,
+    pub band: f32,
+    /// how deep in the heavy blur begins and is all there is, how much of the bend the foot has, and how much lighter its blur is there
+    pub blur: (f32, f32),
+    pub foot: f32,
+    pub thin: f32,
+}
+
+impl Lens {
+    /// What the shader is told of it (`area`, `edge`, `soft`, `pill`).
+    pub fn numbers(&self) -> [f32; 16] {
+        let (hx, hy) = (self.half.0.max(0.5), self.half.1.max(0.5));
+        let (short, long) = (hx.min(hy), hx.max(hy));
+        let (p, n) = crate::gfx::smooth_corner_shape(self.rad, short, crate::gfx::SMOOTHING);
+        let (k, rad) = crate::gfx::pill_part(short, long, p, n);
+        // (everything that is the same for every pixel is worked out here, once)
+        let (band, turn, thin) = (self.band.max(0.5), self.turn.clamp(1.0, short), self.thin.clamp(0.0, 1.0));
+        let (from, full) = (self.blur.0, self.blur.1.max(self.blur.0 + 0.5));
+        [
+            self.mid.0,
+            self.mid.1,
+            hx - p,
+            hy - p,
+            p,
+            n,
+            turn - p,
+            1.0 / band,
+            from,
+            1.0 / (full - from),
+            1.0 - self.foot.clamp(0.0, 1.0),
+            thin,
+            // (the bump of `gfx::pill_edge`; its sign says which way the shape is long)
+            4.0 * 0.0173 * k * rad * if hx > hy { 1.0 } else { -1.0 },
+            2.0 * std::f32::consts::LOG2_E / (0.213 * rad),
+            // (from here in nothing bends and the heavy blur is all there is: one look and done. With a clear foot: nowhere)
+            if thin > 0.0 { -1.0e6 } else { p - band.max(full) },
+            0.0,
+        ]
+    }
+}
 
 /// What the shader is given: how far the colours reach (and whether they part at all), then what each colour is made of, from the
 /// colour matrix as Direct2D has it (a row for each colour that comes in). `scales`' last place: 1 a single bend, + 2 frost.
@@ -97,8 +245,52 @@ fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 20] {
     c[7] = f32::from(u8::from(frost));
     // (the matrix's last row adds nothing to the glass's colour: it carries the range, see `shift_look`)
     (c[11], c[15]) = (m[16], m[17]);
-    (c[16], c[17]) = (m[18], m[19]);
+    // (p627: a tone past 1 says that the glass is Apple's grey one, see `grey_look`)
+    let grey = m[19] >= GREY_MARK;
+    (c[16], c[17], c[18]) = (m[18], if grey { m[19] - GREY_MARK } else { m[19] }, f32::from(u8::from(grey)));
     c
+}
+
+/// p627: what `grey_look` adds to the tint's tone to say so.
+const GREY_MARK: f32 = 2.0;
+
+/// p627: Apple's grey tint, always there, whatever is behind: how much of the glass it covers and how light it is. Read off seven pictures
+/// of its Control Center (over a blue, a brown and a forest wallpaper, a bright sky, black): every one of them is 65 % of what is behind,
+/// its colours 1.8 times as rich, and 35 % of this one grey, within 5 or so of 255 wherever it was measured.
+pub const GREY: (f32, f32) = (0.35, 96.0 / 255.0);
+
+/// p627: the grey tint where the glass cannot be kept dark enough for its white words by itself (no one-pass shader, no live glass): more
+/// of a darker grey. The same as Apple's over black, and never lighter than white words can be read on.
+pub const GREY_SAFE: (f32, f32) = (0.55, 0.236);
+
+/// p627: the colour of the clear glass over something of this colour (0 - 1), near enough for its rims (see `gfx::set_over`): as the shader
+/// has it, for white words.
+pub fn seen(behind: [f32; 3], grey: bool) -> [f32; 3] {
+    let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+    let l = luma(behind);
+    let (k, tone, knee) = if grey { (GREY.0, GREY.1, (0.50, 0.08)) } else { (0.0, 0.0, (0.40, 0.14)) };
+    let c = behind.map(|v| (l + (v - l) * 1.8).clamp(0.0, 1.0) * (1.0 - k) + k * tone);
+    let y = luma(c);
+    let over = (y - knee.0).max(0.0);
+    let low = y - (over - knee.1 * (1.0 - (-over / knee.1).exp()));
+    c.map(|v| v * low / y.max(0.0001))
+}
+
+/// p627: two tints over each other as one: first `a`, then `b` on top of it (each: how much, how light).
+pub fn both_tints(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let all = 1.0 - (1.0 - a.0) * (1.0 - b.0);
+    if all <= 0.0 {
+        return (0.0, 0.0);
+    }
+    (all, ((1.0 - b.0) * a.0 * a.1 + b.0 * b.1) / all)
+}
+
+/// p627: `veil_look` for Apple's grey glass (with whatever tint lies on it): its range moves its own way for the white words.
+pub fn grey_look(look: &mut [u8], amount: f32, tone: f32) {
+    veil_look(look, amount, tone);
+    if let Some(b) = look.get_mut(76..80) {
+        b.copy_from_slice(&(tone.clamp(0.0, 1.0) + GREY_MARK).to_le_bytes());
+    }
 }
 
 /// p620: puts into the glass's colour (its bytes, see `set_look_on`) how far its range moves for the words on it: `ink` 0 for white
@@ -165,12 +357,22 @@ const XML: &str = "<?xml version='1.0'?>\
 /// The compiled shader (None when this PC cannot compile it).
 fn bytecode() -> Option<&'static [u8]> {
     static CODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    CODE.get_or_init(|| unsafe {
+    CODE.get_or_init(|| compile(HLSL)).as_deref()
+}
+
+/// p627: the lens'.
+fn lens_bytecode() -> Option<&'static [u8]> {
+    static CODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    CODE.get_or_init(|| compile(&lens_code())).as_deref()
+}
+
+fn compile(program: &str) -> Option<Vec<u8>> {
+    unsafe {
         let mut code: Option<ID3DBlob> = None;
         let mut errs: Option<ID3DBlob> = None;
         let r = D3DCompile(
-            HLSL.as_ptr() as *const _,
-            HLSL.len(),
+            program.as_ptr() as *const _,
+            program.len(),
             PCSTR(c"glassfx".as_ptr() as *const u8),
             None,
             None,
@@ -194,8 +396,7 @@ fn bytecode() -> Option<&'static [u8]> {
         }
         let b = code?;
         Some(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
-    })
-    .as_deref()
+    }
 }
 
 #[implement(ID2D1EffectImpl, ID2D1DrawTransform)]
@@ -204,33 +405,43 @@ struct GlassFx {
     scales: Cell<[f32; 4]>,
     /// p560: the glass's colour (Direct2D's colour matrix: 5 rows of 4)
     look: Cell<[f32; 20]>,
+    /// p627: the lens it works out itself (see `Lens::numbers`; none: it reads its bend from a map)
+    lens: Cell<Option<[f32; 16]>>,
 }
 
 impl GlassFx {
+    /// Its shader, and that one's program.
+    fn shader(&self) -> (&'static GUID, Option<&'static [u8]>) {
+        match self.lens.get() {
+            Some(_) => (&LENS_SHADER_ID, lens_bytecode()),
+            None => (&SHADER_ID, bytecode()),
+        }
+    }
     /// How far the bends reach at most (pixels), with a little to spare: the blurred picture is asked for that much further
     /// round each side.
     fn reach(&self) -> i32 {
         let s = self.scales.get();
         let m = s[0].abs().max(s[1].abs()).max(s[2].abs());
-        (m * 0.5).ceil() as i32 + 2
+        // (the map holds up to half of it each way; the lens all of it)
+        let k = if self.lens.get().is_some() { 1.0 } else { 0.5 };
+        (m * k).ceil() as i32 + 2
     }
 }
 
 impl ID2D1EffectImpl_Impl for GlassFx_Impl {
     fn Initialize(&self, ctx: Ref<ID2D1EffectContext>, graph: Ref<ID2D1TransformGraph>) -> Result<()> {
-        let code = bytecode().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let (id, code) = self.shader();
+        let code = code.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
         let ctx = ctx.ok()?;
-        unsafe { ctx.LoadPixelShader(&SHADER_ID, code)? };
+        unsafe { ctx.LoadPixelShader(id, code)? };
         let me: ID2D1DrawTransform = ComObjectInterface::<ID2D1DrawTransform>::as_interface_ref(self).to_owned();
         let node: ID2D1TransformNode = me.cast()?;
         unsafe { graph.ok()?.SetSingleTransformNode(&node) }
     }
     fn PrepareForRender(&self, _change: D2D1_CHANGE_TYPE) -> Result<()> {
         let c = constants(self.scales.get(), &self.look.get());
-        let mut bytes = [0u8; 80];
-        for (b, v) in bytes.chunks_exact_mut(4).zip(c) {
-            b.copy_from_slice(&v.to_le_bytes());
-        }
+        let lens = self.lens.get();
+        let bytes: Vec<u8> = c.iter().chain(lens.iter().flatten()).flat_map(|v| v.to_le_bytes()).collect();
         match self.info.borrow().as_ref() {
             Some(i) => unsafe { i.SetPixelShaderConstantBuffer(&bytes) },
             None => Ok(()),
@@ -256,14 +467,16 @@ impl ID2D1Transform_Impl for GlassFx_Impl {
             let o = *out;
             let k = self.reach();
             // (the blurred picture further round, as far as the bends reach; the others just where the output is)
-            *inputs = RECT {
+            let far = RECT {
                 left: o.left.saturating_sub(k),
                 top: o.top.saturating_sub(k),
                 right: o.right.saturating_add(k),
                 bottom: o.bottom.saturating_add(k),
             };
-            for i in 1..3 {
-                *inputs.add(i) = o;
+            // (p627: the lens has two blurred pictures)
+            let blurred = if self.lens.get().is_some() { 2 } else { 1 };
+            for i in 0..3 {
+                *inputs.add(i) = if i < blurred { far } else { o };
             }
         }
         Ok(())
@@ -281,13 +494,13 @@ impl ID2D1Transform_Impl for GlassFx_Impl {
         }
         unsafe {
             // (the glass is as big as its bend map; nothing of it is known to be opaque)
-            *out = *inputs.add(1);
+            *out = *inputs.add(if self.lens.get().is_some() { 2 } else { 1 });
             *out_opaque = RECT::default();
         }
         Ok(())
     }
     fn MapInvalidRect(&self, index: u32, rect: &RECT) -> Result<RECT> {
-        let k = if index == 0 { self.reach() } else { 0 };
+        let k = if index == 0 || (index == 1 && self.lens.get().is_some()) { self.reach() } else { 0 };
         Ok(RECT {
             left: rect.left.saturating_sub(k),
             top: rect.top.saturating_sub(k),
@@ -301,13 +514,13 @@ impl ID2D1DrawTransform_Impl for GlassFx_Impl {
     fn SetDrawInfo(&self, info: Ref<ID2D1DrawInfo>) -> Result<()> {
         let info = info.ok()?.clone();
         unsafe {
-            info.SetPixelShader(&SHADER_ID, D2D1_PIXEL_OPTIONS_NONE)?;
+            info.SetPixelShader(self.shader().0, D2D1_PIXEL_OPTIONS_NONE)?;
             // (the blurred picture is sampled between pixels, so the bend is smooth)
+            // (p627: but not the lens' ruler: each pixel reads just its own place there)
+            let ruler = if self.lens.get().is_some() { 2 } else { 3 };
             for i in 0..3 {
-                info.SetInputDescription(
-                    i,
-                    D2D1_INPUT_DESCRIPTION { filter: D2D1_FILTER_MIN_MAG_MIP_LINEAR, levelOfDetailCount: 0 },
-                )?;
+                let filter = if i == ruler { D2D1_FILTER_MIN_MAG_MIP_POINT } else { D2D1_FILTER_MIN_MAG_MIP_LINEAR };
+                info.SetInputDescription(i, D2D1_INPUT_DESCRIPTION { filter, levelOfDetailCount: 0 })?;
             }
         }
         *self.info.borrow_mut() = Some(info);
@@ -315,11 +528,53 @@ impl ID2D1DrawTransform_Impl for GlassFx_Impl {
     }
 }
 
+fn blank(lens: Option<[f32; 16]>) -> IUnknown {
+    let (scales, look, lens) = (Cell::new([0.0, 0.0, 0.0, 1.0]), Cell::new(LOOK_PLAIN), Cell::new(lens));
+    GlassFx { info: RefCell::new(None), scales, look, lens }.into()
+}
+
 unsafe extern "system" fn create(out: windows::core::OutRef<IUnknown>) -> HRESULT {
-    let fx: IUnknown =
-        GlassFx { info: RefCell::new(None), scales: Cell::new([0.0, 0.0, 0.0, 1.0]), look: Cell::new(LOOK_PLAIN) }
-            .into();
-    out.write(Some(fx)).into()
+    out.write(Some(blank(None))).into()
+}
+
+unsafe extern "system" fn create_lens(out: windows::core::OutRef<IUnknown>) -> HRESULT {
+    out.write(Some(blank(Some([1.0; 16])))).into()
+}
+
+unsafe extern "system" fn set_lens(effect: Ref<IUnknown>, data: *const u8, size: u32) -> HRESULT {
+    if data.is_null() || size != 64 {
+        return E_INVALIDARG;
+    }
+    let Ok(fx) = effect.ok() else { return E_INVALIDARG };
+    let Ok(imp) = fx.cast::<ID2D1EffectImpl>() else { return E_INVALIDARG };
+    let this: &GlassFx = unsafe { windows::core::AsImpl::<GlassFx>::as_impl(&imp) };
+    let mut v = [0f32; 16];
+    for (i, c) in v.iter_mut().enumerate() {
+        let b = unsafe { std::slice::from_raw_parts(data.add(i * 4), 4) };
+        *c = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+    this.lens.set(Some(v));
+    HRESULT(0)
+}
+
+unsafe extern "system" fn get_lens(effect: Ref<IUnknown>, data: *mut u8, size: u32, actual: *mut u32) -> HRESULT {
+    if !actual.is_null() {
+        unsafe { *actual = 64 };
+    }
+    if data.is_null() {
+        return HRESULT(0);
+    }
+    if size < 64 {
+        return E_INVALIDARG;
+    }
+    let Ok(fx) = effect.ok() else { return E_INVALIDARG };
+    let Ok(imp) = fx.cast::<ID2D1EffectImpl>() else { return E_INVALIDARG };
+    let this: &GlassFx = unsafe { windows::core::AsImpl::<GlassFx>::as_impl(&imp) };
+    for (i, c) in this.lens.get().unwrap_or([1.0; 16]).iter().enumerate() {
+        let b = c.to_le_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), data.add(i * 4), 4) };
+    }
+    HRESULT(0)
 }
 
 /// p560: the colour as it comes (no change).
@@ -438,6 +693,54 @@ pub fn make(factory: &ID2D1Factory1, dc: &ID2D1DeviceContext) -> Option<ID2D1Eff
     }
 }
 
+/// p627: the lens glass on this device context, or None when this PC cannot make it (the glass is then bent by a map, as before).
+pub fn make_lens(factory: &ID2D1Factory1, dc: &ID2D1DeviceContext) -> Option<ID2D1Effect> {
+    lens_bytecode()?;
+    let ones = ["1.0"; 16].join(", ");
+    let more = format!(
+        "<Property name='Lens' type='matrix4x4'><Property name='DisplayName' type='string' value='Lens'/>\
+         <Property name='Default' type='matrix4x4' value='({ones})'/></Property></Effect>"
+    );
+    let xml: Vec<u16> = XML.replace("</Effect>", &more).encode_utf16().chain(std::iter::once(0)).collect();
+    let bindings = [
+        D2D1_PROPERTY_BINDING {
+            propertyName: w!("Scales"),
+            setFunction: Some(set_scales),
+            getFunction: Some(get_scales),
+        },
+        D2D1_PROPERTY_BINDING { propertyName: w!("Look"), setFunction: Some(set_look), getFunction: Some(get_look) },
+        D2D1_PROPERTY_BINDING { propertyName: w!("Lens"), setFunction: Some(set_lens), getFunction: Some(get_lens) },
+    ];
+    let made = unsafe {
+        factory
+            .RegisterEffectFromString(
+                &CLSID_LENSFX,
+                windows::core::PCWSTR(xml.as_ptr()),
+                Some(&bindings),
+                Some(create_lens),
+            )
+            .and_then(|_| dc.CreateEffect(&CLSID_LENSFX))
+    };
+    match made {
+        Ok(e) => {
+            crate::log!("glass shader: the launcher's lens is ready");
+            Some(e)
+        }
+        Err(e) => {
+            crate::log!("glass shader: the launcher's lens could not be made ({e})");
+            None
+        }
+    }
+}
+
+/// p627: the piece the lens is worked out for.
+pub fn set_lens_on(fx: &ID2D1Effect, lens: &Lens) {
+    let bytes: Vec<u8> = lens.numbers().iter().flat_map(|v| v.to_le_bytes()).collect();
+    unsafe {
+        let _ = fx.SetValue(2, D2D1_PROPERTY_TYPE_MATRIX_4X4, &bytes);
+    }
+}
+
 /// p560: sets the glass's colour (the 20 numbers of Direct2D's colour matrix, as bytes).
 pub fn set_look_on(fx: &ID2D1Effect, look: &[u8]) {
     if look.len() == 80 {
@@ -482,6 +785,64 @@ mod tests {
         [d(4), d(8), d(12), p[3]]
     }
 
+    /// p627: the lens' shape is the outline everything else is drawn with, to a hundredth of a pixel, and its colour the other shader's.
+    #[test]
+    fn the_lens_has_the_shape_the_glass_is_drawn_with() {
+        // (`HLSL_LENS`, line by line)
+        let shape = |c: &[f32; 16], x: f32, y: f32| {
+            let (ax, ay) = (x.abs() - c[2], y.abs() - c[3]);
+            let mut deep = c[4] - ax.max(ay);
+            let mut v = if ax > ay { (1.0, 0.0) } else { (0.0, 1.0) };
+            if ax.min(ay) > 0.0 {
+                let far = ax.hypot(ay);
+                (v, deep) = ((ax, ay), c[4] - far);
+                if c[5] > 2.001 {
+                    let (ux, uy) = ((ax / c[4]).max(1e-4), (ay / c[4]).max(1e-4));
+                    v = (ux.powf(c[5] - 1.0), uy.powf(c[5] - 1.0));
+                    deep = far * ((v.0 * ux + v.1 * uy).powf(-1.0 / c[5]) - 1.0);
+                }
+            }
+            if c[12] != 0.0 {
+                let w = if c[12] > 0.0 { (ax, v.1) } else { (ay, v.0) };
+                let g = ((c[4] - w.0) * c[13] - 11.961_36).min(30.0).exp2();
+                deep -= c[12].abs() * g / ((g + 1.0) * (g + 1.0)) * w.1 / v.0.hypot(v.1);
+            }
+            // (and where the shader takes its short way, the glass is as deep as it takes it to be)
+            assert!(
+                ax.max(ay) > c[14] || ax.min(ay) > 0.0 || (1.0 - deep * c[7] <= 0.0 && (deep - c[8]) * c[9] >= 1.0)
+            );
+            -deep
+        };
+        for (w, h, rad) in
+            [(389.0, 69.0, 34.5), (389.0, 400.0, 25.0), (110.0, 33.4, 16.7), (60.0, 60.0, 30.0), (200.0, 80.0, 30.0)]
+        {
+            let of = Lens {
+                mid: (0.0, 0.0),
+                half: (w * 0.5, h * 0.5),
+                rad,
+                turn: 60.0,
+                band: 11.0,
+                blur: (4.0, 27.0),
+                foot: 1.0,
+                thin: 0.0,
+            };
+            let c = of.numbers();
+            assert!(c.iter().all(|v| v.is_finite()) && c[6] + c[4] <= w.min(h) * 0.5 && c[9] > 0.0);
+            let (p, n) = crate::gfx::smooth_corner_shape(rad, w.min(h) * 0.5, crate::gfx::SMOOTHING);
+            for i in 0..=60 {
+                for j in 0..=60 {
+                    let (x, y) = ((i as f32 / 60.0 - 0.5) * w * 1.02, (j as f32 / 60.0 - 0.5) * h * 1.02);
+                    let want = crate::gfx::smooth_rr_dist(x, y, w * 0.5, h * 0.5, p, n).0;
+                    let got = shape(&c, x, y);
+                    assert!((got - want).abs() < 0.01, "{w} x {h}, {x} {y}: {got} {want}");
+                }
+            }
+        }
+        let code = lens_code();
+        assert!(code.contains("float heavy") && code.trim_end().ends_with("return o * map.b;\n}"));
+        assert_eq!(code.matches("knee").count(), HLSL.matches("knee").count());
+    }
+
     #[test]
     fn the_shorter_sum_gives_the_same_colour() {
         let mut seed = 7u32;
@@ -512,8 +873,12 @@ mod tests {
     /// for white words and for dark ones).
     fn shifted(y: f32, press: f32, lift: f32) -> f32 {
         // (p625: 0.40, as in the shader since 621; this said 0.32)
-        let over = (y - 0.40).max(0.0);
-        let low = y - press * (over - 0.14 * (1.0 - (-over / 0.14).exp()));
+        shifted_from(y, press, lift, (0.40, 0.14))
+    }
+
+    fn shifted_from(y: f32, press: f32, lift: f32, knee: (f32, f32)) -> f32 {
+        let over = (y - knee.0).max(0.0);
+        let low = y - press * (over - knee.1 * (1.0 - (-over / knee.1).exp()));
         let under = (0.64 - low).max(0.0);
         low + lift * (under - 0.14 * (1.0 - (-under / 0.14).exp()))
     }
@@ -542,7 +907,72 @@ mod tests {
             }
         }
         // (white words: 3.4 to 1 by the glass alone, on its very lightest spots, and their own soft shade on top of that)
-        assert!(HLSL.contains("max(y - 0.40, 0.0)") && white >= 3.4 && dark >= 4.5, "{white} {dark}");
+        assert!(HLSL.contains(": float2(0.40, 0.14)") && white >= 3.4 && dark >= 4.5, "{white} {dark}");
+    }
+
+    /// p627: what the grey glass is over `behind` (0 - 255), as the shader works it out.
+    fn grey_over(behind: [f32; 3]) -> [f32; 3] {
+        let mut look = crate::glasscap::look_bytes(1.8, 0.0, 0.0);
+        shift_look(&mut look, 0.0);
+        grey_look(&mut look, GREY.0, GREY.1);
+        let mut m = [0f32; 20];
+        for (v, b) in m.iter_mut().zip(look.chunks_exact(4)) {
+            *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        let c = constants([1.0, 2.0, 3.0, 0.0], &m);
+        assert_eq!(c[18], 1.0);
+        let o = now([behind[0] / 255.0, behind[1] / 255.0, behind[2] / 255.0, 1.0], &c);
+        let o = [o[0], o[1], o[2]].map(|v| v + (c[17] - v) * c[16]);
+        let y = o[0] * 0.2126 + o[1] * 0.7152 + o[2] * 0.0722;
+        let low = shifted_from(y, c[11], c[15], (0.50, 0.08));
+        o.map(|v| v * low / y.max(0.0001) * 255.0)
+    }
+
+    /// p627: Apple's grey tint, against its own pictures: what was behind the glass, and what the glass came out as there.
+    #[test]
+    fn the_grey_tint_is_apples() {
+        let pictures = [
+            // a dark blue and a mid blue wallpaper, a brown one, black
+            ([36.0, 86.0, 134.0], [33.0, 93.0, 151.0], 7.0),
+            ([57.0, 109.0, 158.0], [53.0, 111.0, 165.0], 7.0),
+            ([115.0, 102.0, 96.0], [113.0, 97.0, 89.0], 5.0),
+            ([13.0, 13.0, 13.0], [42.0, 42.0, 42.0], 2.0),
+            // (a bright sky: a little darker than Apple's, for the words)
+            ([160.0, 185.0, 190.0], [122.0, 157.0, 170.0], 18.0),
+        ];
+        for (behind, apple, near) in pictures {
+            let ours = grey_over(behind);
+            assert!(ours.iter().zip(apple).all(|(a, b)| (a - b).abs() <= near), "{behind:?}: {ours:?}, not {apple:?}");
+            // (and what the rims take their colour from is the same)
+            let seen = seen(behind.map(|v| v / 255.0), true);
+            assert!(ours.iter().zip(seen).all(|(a, b)| (a - b * 255.0).abs() <= 1.5), "{behind:?}: {ours:?}, {seen:?}");
+        }
+        // always there: over black it is a grey of its own, and over nothing at all does it leave the colours as they were
+        assert!(grey_over([0.0; 3])[1] > 32.0 && grey_over([255.0; 3])[1] < 150.0);
+        // (white words can be read on it over a page of plain white: 3 to 1 by the glass alone, and their own soft shade on top)
+        let lin = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let mut last = 0.0;
+        for i in 0..=255 {
+            let y = grey_over([i as f32; 3])[1] / 255.0;
+            assert!(y >= last && 1.05 / (lin(y) + 0.05) >= 3.0, "{i}: {y}");
+            last = y;
+            let safe = i as f32 / 255.0 * (1.0 - GREY_SAFE.0) + GREY_SAFE.0 * GREY_SAFE.1;
+            assert!(1.05 / (lin(safe) + 0.05) >= 3.0, "{i}: {safe}");
+        }
+    }
+
+    /// p627: the Liquid Glass slider's tint on top of the grey one is the same as the two one after the other.
+    #[test]
+    fn two_tints_are_one() {
+        for (a, b) in [((0.35, 0.376), (0.0, 0.0)), ((0.35, 0.376), (0.52, 0.09)), ((0.0, 0.0), (0.26, 0.9))] {
+            let (k, t) = both_tints(a, b);
+            for v in [0.0f32, 0.3, 1.0] {
+                let one = v + (a.1 - v) * a.0;
+                let two = one + (b.1 - one) * b.0;
+                assert!((v + (t - v) * k - two).abs() < 1e-5, "{a:?} {b:?} {v}");
+            }
+        }
+        assert_eq!(both_tints((0.0, 0.5), (0.0, 0.5)), (0.0, 0.0));
     }
 
     #[test]

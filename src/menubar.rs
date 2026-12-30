@@ -463,24 +463,6 @@ pub(crate) fn thick_glass() -> bool {
     THICK_GLASS.load(Ordering::Relaxed)
 }
 
-/// The video's rim, top to bottom: bright along the top, gone down the sides, bright again along the bottom.
-const THICK_TOPBOT: [(f32, Color); 6] = [
-    (0.00, Color::rgba(1.0, 1.0, 1.0, 0.50)),
-    (0.14, Color::rgba(1.0, 1.0, 1.0, 0.30)),
-    (0.34, Color::rgba(1.0, 1.0, 1.0, 0.0)),
-    (0.66, Color::rgba(1.0, 1.0, 1.0, 0.0)),
-    (0.86, Color::rgba(1.0, 1.0, 1.0, 0.32)),
-    (1.00, Color::rgba(1.0, 1.0, 1.0, 0.52)),
-];
-
-/// Settings -> "Glass: macOS 26 look": a brighter double rim with a touch of rainbow, and a lighter, milkier body.
-static TAHOE_GLASS: AtomicBool = AtomicBool::new(true);
-
-/// The macOS 26 look is on.
-pub(crate) fn tahoe_glass() -> bool {
-    TAHOE_GLASS.load(Ordering::Relaxed)
-}
-
 /// How strong the glass's rims are.
 const RIM_BRIGHT: f32 = 0.85;
 /// p623: where the rims' light comes from: straight above, whatever the pointer does, so it sits in the middle of the top and the foot.
@@ -585,64 +567,15 @@ fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
     p.glass_rim(r, rad, 0.8, UP);
 }
 
-/// The thick look's edge, as in the video: lit from above, so a bright line along the top and the bottom fading down
-/// the sides, a thin dark line along the sides, and only a breath of shadow outside.
-pub(crate) fn thick_rim(p: &Painter, r: Rect, rad: f32) {
-    // (p622: the Control Center has Apple's rim whichever look is set)
-    if tahoe_glass() || crate::gfx::cc_lit() {
-        tahoe_rim(p, r, rad);
-        return;
-    }
-    thick_edge(p, r, rad);
-}
-
-/// p594: that edge whichever look is set (the launcher's "Show Results" button has it: a real rim, not a hairline).
-pub(crate) fn thick_edge(p: &Painter, r: Rect, rad: f32) {
-    crate::gfx::raw(|| thick_edge_raw(p, r, rad));
-    // (p611: no dark line down the sides; p614: but on the Control Center, the menu bar's lists and widgets. p616: by itself,
-    // after the rest: with it, it never knew that the glass is light, and drew the line for dark glass there, far too hard)
-    p.side_lines(r, rad, RIM_BRIGHT);
-}
-
-fn thick_edge_raw(p: &Painter, r: Rect, rad: f32) {
-    for (d, a) in [(1.0f32, 0.06f32), (2.2, 0.03)] {
-        p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
-    }
-    // p597: the whole band of lines `k` as wide (the dock's a little thinner): each line's width and its place from the
-    // edge shrink together, so the lines still touch and no gap opens between them (1: exactly as always)
-    let k = rim_scale();
-    thick_light(p, r, rad, k);
-}
-
-/// p597: the band of light along the top and the bottom edge of `thick_edge`, its two lines touching, `k` as wide.
-fn thick_light(p: &Painter, r: Rect, rad: f32, k: f32) {
-    let (lx, ly) = (r.cx(), r.y - 100_000.0);
-    let half: Vec<(f32, Color)> = THICK_TOPBOT.iter().map(|(t, c)| (*t, c.alpha(0.45))).collect();
-    crate::gfx::round_light(|| {
-        p.stroke_rounded_lit_from(r.inset(1.9 * k), (rad - 1.9 * k).max(0.0), k, &half, lx, ly);
-        p.stroke_rounded_lit_from(r.inset(0.75 * k), (rad - 0.75 * k).max(0.0), 1.5 * k, &THICK_TOPBOT, lx, ly);
-    });
-}
-
-thread_local! {
-    /// p597: how wide the Control Center's rim is drawn now, as a share of its own width (1: as it is).
-    static RIM_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
-}
-
-/// p597: the Control Center's rim drawn from now on `k` as wide, all its lines in step (1: as it always was).
-pub(crate) fn set_rim_scale(k: f32) {
-    RIM_SCALE.with(|c| c.set(if k.is_finite() { k.clamp(0.1, 1.0) } else { 1.0 }));
-}
-
-/// p597: how wide the Control Center's rim is drawn now (see `set_rim_scale`).
-pub(crate) fn rim_scale() -> f32 {
-    RIM_SCALE.with(|c| c.get())
+/// The thick look's edge. p627: as asked, the Control Center's new rim, Apple's own, on every piece of glass in the app, whichever look
+/// is set: its light along the top and the foot, and always its dark line down the sides.
+fn thick_rim(p: &Painter, r: Rect, rad: f32) {
+    crate::gfx::dark_sides(|| tahoe_rim(p, r, rad));
 }
 
 /// p595: the Control Center's own rim, for every piece of glass in the app. It is the very code the Control Center's
-/// tiles draw with (`thick_rim`: with the macOS 26 look off, `thick_edge`), drawn full width as the Control Center draws
-/// it (its "full rims", p568) instead of the thinner rim everything else had since 564. With the thick look off, the
-/// clear glass's thin dim edge, as the tiles have then.
+/// tiles draw with (`thick_rim`), drawn full width as the Control Center draws it (its "full rims", p568). With the thick look off,
+/// the clear glass's thin dim edge, as the tiles have then.
 pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
     // (a contrast theme: one plain, even, clearly visible edge)
     if crate::host::contrast() {
@@ -656,20 +589,19 @@ pub(crate) fn cc_rim(p: &Painter, r: Rect, rad: f32) {
         thick_rim(p, r, rad);
     } else {
         p.stroke_rounded(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, Color::white(0.07));
-        p.side_lines(r, rad, RIM_BRIGHT);
+        crate::gfx::dark_sides(|| p.side_lines(r, rad, RIM_BRIGHT));
     }
     crate::gfx::set_full_rims(was);
 }
 
-/// p617: Siri's rims (the panel's, the window's and "Show Results"): one soft line a pixel wide, where they had the Control
-/// Center's double one.
-pub(crate) fn fine_rim(p: &Painter, r: Rect, rad: f32, light: bool) {
-    // (a contrast theme: one plain, even, clearly visible edge)
-    if crate::host::contrast() {
-        p.stroke_rounded(r.inset(0.75), (rad - 0.75).max(0.0), 1.5, Color::white(0.85));
-        return;
+/// `cc_rim` for glass that is `light` or dark whatever its words are (Siri's windows): on light glass, the light one's thin grey line.
+/// (p627: as asked, the Control Center's rim here too; 617 had given Siri and the clipboard one quiet line.)
+pub(crate) fn cc_rim_on(p: &Painter, r: Rect, rad: f32, light: bool) {
+    if light && !crate::host::contrast() {
+        p.pale_rim(r, rad);
+    } else {
+        cc_rim(p, r, rad);
     }
-    p.fine_rim(r, rad, 0.80, light);
 }
 
 /// A Control Center tile being held swells: its rim is drawn swollen with it (by the rims), not here.
@@ -697,14 +629,11 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
     crate::gfx::dark_sides(|| skin(p, r, rad, false));
 }
 
-/// Settings -> "Glass: grey tint". p624: exactly the grey of the user's dark app icons, measured from their picture (53 of 255 at the
-/// top falling evenly to 17 at the foot), on the Control Center, the menu bar's lists, widgets and pop-ups, and on the dock. p625: as
-/// asked, only over something light (each button for itself, see `glasscap::grey_at`): over anything else the glass has no colour of its
-/// own and takes the colours of what is behind it, as with the tint off.
-static GREY_TINT: AtomicBool = AtomicBool::new(false);
-const GREY: (f32, f32) = (53.0, 17.0);
-/// How solid that grey is: over black it comes out exactly as measured, and over white still dark enough for white words (about 6 to 1).
-const GREY_A: f32 = 0.78;
+/// Settings -> "Glass: grey tint": on the Control Center, the menu bar's lists, widgets and pop-ups, and on the dock. p627: Apple's own
+/// grey, measured again as asked, and always there, whatever is behind the glass. It is part of the live glass now
+/// (`glassfx::GREY`), so what is behind still shows through it bent and in its own colours; painted here only where there is no live glass.
+/// (Before: the grey of the user's dark app icons, over the glass; 625: only over something light.)
+static GREY_TINT: AtomicBool = AtomicBool::new(true);
 
 thread_local! {
     /// The window that is drawn now, if it has it (else 0).
@@ -722,41 +651,39 @@ pub(crate) fn grey_here(hwnd: isize) {
     crate::glasscap::set_greyed(hwnd, on);
 }
 
-/// p625: how much of the grey tint the glass `r` has now (0 none - 1 all of it).
-fn grey_k(p: &Painter, r: Rect) -> f32 {
-    let hwnd = GREY_HERE.with(|g| g.get());
-    if hwnd == 0 {
-        return 0.0;
-    }
-    let (x, y) = p.in_window(r.cx(), r.cy());
-    crate::glasscap::grey_at(hwnd, x, y)
-}
-
 pub(crate) fn grey_off() {
     GREY_HERE.with(|g| g.set(0));
 }
 
-/// The clear glass's own colour: the grey tint where it is on and something light is behind, else nothing at all (p610: it takes the
-/// colours of what is behind it).
+/// The clear glass's own colour, where the live glass does not have it: the grey tint, if it is on (p610: else nothing at all, it takes
+/// the colours of what is behind it).
 fn glass_fill(p: &Painter, r: Rect, rad: f32) {
     // (a page growing out of its button: its grey lies under the button's symbol, drawn before it)
     if GROWING.with(|g| g.get()).is_some_and(|g| g.now == r) {
         return;
     }
-    grey_tile(p, r, rad, GREY_A);
+    grey_tile(p, r, rad);
 }
 
-/// p624: the grey tint in `r`, `a` solid (p625: as much of it as there is there now).
-pub(crate) fn grey_tile(p: &Painter, r: Rect, rad: f32, a: f32) {
-    let k = grey_k(p, r);
-    if k <= 0.002 {
+/// p624: the grey tint in `r`. p627: nothing over live glass: it is in the glass itself there.
+fn grey_tile(p: &Painter, r: Rect, rad: f32) {
+    let hwnd = GREY_HERE.with(|g| g.get());
+    if hwnd == 0 || !crate::glasscap::grey_painted(hwnd) {
         return;
     }
     // (on whole pixels, as the rim round it and the glass under it are)
     let r = crate::modules::widgets::px_snap(r, p.scale);
-    if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
-        let at = |v: f32| Color::rgba(v / 255.0 / a, v / 255.0 / a, v / 255.0 / a, a * k);
-        crate::gfx::raw(|| p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, at(GREY.0)), (1.0, at(GREY.1))]));
+    let (a, v) = crate::glassfx::GREY_SAFE;
+    crate::gfx::raw(|| p.fill_rounded(r, rad, Color::rgba(v, v, v, a)));
+}
+
+/// p627: the colour of a small plate with no glass of its own under it (an app's name over the dock): with the grey tint a grey like the
+/// glass beside it, else almost black. White words can be read on both, whatever is behind.
+pub(crate) fn plate() -> Color {
+    if GREY_HERE.with(|g| g.get()) == 0 {
+        Color::rgba(0.06, 0.06, 0.08, 0.80)
+    } else {
+        Color::rgba(0.22, 0.22, 0.22, 0.84)
     }
 }
 
@@ -1397,7 +1324,7 @@ fn gal_soft(a: f32) -> Color {
 fn gal_piece(p: &mut Painter, face: GalFace, r: Rect, battery: Option<(u8, bool)>, lit: bool) {
     let rad = if r.h > 90.0 { 24.0 } else { r.h * 0.5 };
     group_fill(p, r, rad, if lit { 0.13 } else { 0.06 });
-    crate::gfx::dark_sides(|| thick_rim(p, r, rad));
+    thick_rim(p, r, rad);
     match face {
         GalFace::Ctl(c) => gal_face(p, c, r, battery),
         GalFace::Wid(w) => p.icon(wid_icon(w), r.center_square(r.h * 0.40), Color::white(0.96)),
@@ -1735,7 +1662,7 @@ fn draw_size_menu(p: &mut Painter, lay: &mut Lay, tr: Rect, c: Ctl, cur: Sz, hot
     let (w, h) = (132.0, 32.0 + row_h * n + 6.0);
     let r = Rect::new(tr.cx() - w * 0.5, tr.cy() - 6.0, w, h);
     p.fill_rounded(r, 12.0, Color::rgba(0.16, 0.16, 0.18, 0.97));
-    p.stroke_rounded(r.inset(0.5), 11.5, 1.0, Color::white(0.14));
+    cc_rim(p, r, 12.0);
     p.text(
         "Size",
         Rect::new(r.x + 14.0, r.y + 7.0, r.w - 20.0, 20.0),
@@ -4203,7 +4130,6 @@ impl MenuBar {
         THICK_GLASS.store(self.cfg.thick_glass, Ordering::Relaxed);
         crate::glasscap::set_glass_all(self.cfg.liquid_glass);
         crate::glasscap::set_thick_glass(self.cfg.thick_glass);
-        TAHOE_GLASS.store(self.cfg.tahoe_glass, Ordering::Relaxed);
         set_grey_tint(self.cfg.grey_tint);
         crate::glasscap::set_tahoe(self.cfg.tahoe_glass);
         crate::glasscap::set_one_pass(self.cfg.glass_shader);
@@ -4482,7 +4408,6 @@ impl MenuBar {
                 // p568: the Control Center's rims as they were before 564 (everything else keeps its thin rims)
                 let family = matches!(pn, Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_));
                 crate::gfx::set_full_rims(family);
-                crate::gfx::set_cc_lit(family);
                 let capr = lay.items.iter().find(|(_, b)| *b == pn.bar()).map(|(r, _)| *r).unwrap_or_default();
                 // (small words on the tiles get a soft shade behind them; a menu has its own dark)
                 let menu = pn.is_dropdown() && !matches!(pn, Panel::AddCtl | Panel::ClockEdit);
@@ -4496,7 +4421,7 @@ impl MenuBar {
                 if let Some(g) = GROWING.with(|g| g.get()).filter(|_| clear_glass()) {
                     p.set_local(1.0, 0.0, 0.0, 0.0, dy);
                     p.alpha = fa;
-                    grey_tile(&p, g.now, g.rad, GREY_A);
+                    grey_tile(&p, g.now, g.rad);
                 }
                 if under_a > 0.002 {
                     p.set_local(1.0, 0.0, 0.0, 0.0, dy);
@@ -4597,7 +4522,6 @@ impl MenuBar {
                     }
                 }
                 crate::gfx::set_full_rims(false);
-                crate::gfx::set_cc_lit(false);
                 p.shade = 0.0;
             }
             // the pop-ups under the bar: over everything, and still while the bar slides away
@@ -4616,6 +4540,7 @@ impl MenuBar {
         // p617: behind the Control Center everything is blurred, under the panel and past it, less and less until it is gone
         // (p618: behind the menu bar's widgets too)
         crate::glasscap::set_back_reach(BACK_REACH * sc);
+        crate::glasscap::set_bar_blur(sc);
         let back_piece = |r: Rect| (r.expand(BACK_REACH), MENU_R + BACK_REACH);
         if gap_first {
             thread_local! {
@@ -7602,7 +7527,7 @@ fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
         if (k - 1.0).abs() > 0.0005 {
             let prev = p.push_scale(k, r.cx(), r.cy());
             if thick {
-                crate::gfx::dark_sides(|| thick_rim(p, *r, *rad));
+                thick_rim(p, *r, *rad);
             } else {
                 lit_edge(p, r.inset(0.75), (rad - 0.75).max(0.0), 1.5, &LIT);
             }
@@ -7652,12 +7577,14 @@ fn own_ink(p: &Painter, r: Rect) {
     let (x, y) = p.in_window(r.cx(), r.cy());
     crate::gfx::set_ink(crate::glasscap::ink_at(x, y));
     crate::gfx::set_deep(crate::glasscap::deep_at(x, y));
+    crate::gfx::set_over(crate::glasscap::over_at(x, y));
 }
 
 /// What is drawn next is on no button: its words go by the look of all of this window's glass together.
 fn panel_ink() {
     crate::gfx::set_ink(crate::glasscap::words_ink());
     crate::gfx::set_deep(crate::glasscap::deep_at(f32::MIN, f32::MIN));
+    crate::gfx::set_over(crate::glasscap::over_at(f32::MIN, f32::MIN));
 }
 
 /// The blur behind one button or card (strong, so the words on it read on any wallpaper).
@@ -8225,9 +8152,9 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
     match cover {
         Some(img) => p.image(&img, r, rad, 1.0),
         None => {
-            // p569: a plain light squircle
+            // p569: a plain light squircle (p627: as faint as Apple's in its Control Center: a tenth of white, the same all over)
             let _ = note;
-            p.light_squircle(r, rad);
+            p.fill_rounded(r, rad, Color::white(0.095));
         }
     }
 }
@@ -8356,9 +8283,8 @@ fn pill(p: &mut Painter, lay: &mut Lay, r: Rect, label: &str, lit: bool, h: Hit)
 fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: bool, h: Hit, edit: bool) {
     let v = v.clamp(0.0, 1.0);
     if v > 0.001 {
-        // (p624: exactly over the grey tint under it)
-        let grey = grey_k(p, r);
-        let r = if grey > 0.002 { crate::modules::widgets::px_snap(r, p.scale) } else { r };
+        // (p624: exactly over the grey glass under it)
+        let r = if GREY_HERE.with(|g| g.get()) != 0 { crate::modules::widgets::px_snap(r, p.scale) } else { r };
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
             let f = 1.0 - v;
             // (p609: on light glass the level is blue: white would not show on it)
@@ -8370,11 +8296,6 @@ fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: 
                 r.bottom(),
                 &[(0.0, clear), (f, clear), ((f + 0.002).min(1.0), white), (1.0, white)],
             );
-            // (p624: with the grey tint the level is white over something light too: a fine grey line shows where it ends there)
-            if grey > 0.002 {
-                let px = 1.0 / p.scale.max(0.5);
-                p.stroke_rounded(r.inset(px * 0.5), (rad - px * 0.5).max(0.0), px, Color::black(0.20 * grey));
-            }
         }
     }
     let ic = Rect::centered(r.cx(), r.bottom() - 30.0, 26.0, 26.0);

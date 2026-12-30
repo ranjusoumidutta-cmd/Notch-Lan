@@ -878,6 +878,8 @@ impl Radial {
                 p.image_disc(img, c, c, disc, 0.0);
             }
             p.fill_circle(c, c, disc, pl.tint.alpha(content.max(0.5)));
+            // (p627: the Control Center's rim, as all of the app's glass)
+            crate::menubar::cc_rim(&p, Rect::centered(c, c, disc * 2.0, disc * 2.0), disc);
 
             // the slice that follows the pointer
             if hl.alpha > 0.01 {

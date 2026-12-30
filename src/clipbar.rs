@@ -1388,8 +1388,8 @@ fn paint(p: &mut Painter, v: &View) {
         }
         p.fill_geometry_vgrad(&g, panel.y, panel.bottom(), &st);
     }
-    // p617: one soft pixel (p595: the Control Center's double line)
-    crate::menubar::fine_rim(p, panel, PANEL_R, false);
+    // p595: the Control Center's rim (p617: one quiet line; p627: the Control Center's again, as asked)
+    crate::menubar::cc_rim(p, panel, PANEL_R);
     paint_head(p, v);
 
     // the cards, cut off at both ends of the panel
@@ -1646,7 +1646,7 @@ fn kind_info(k: Kind) -> (&'static str, Color, Icon) {
 /// A small round dark button on a card.
 fn dark_pill(p: &mut Painter, b: Rect) {
     p.fill_rounded(b, 9.5, Color::black(0.78));
-    crate::menubar::fine_rim(p, b, 9.5, false);
+    crate::menubar::cc_rim(p, b, 9.5);
 }
 
 /// A badge that grows in when it is switched on and shrinks away when it is off.
@@ -1824,7 +1824,7 @@ fn paint_menu(p: &mut Painter, m: &Menu, still: bool) {
     p.alpha = keep * a;
     p.shadow(m.rect, 10.0, 0.6);
     p.fill_rounded(m.rect, 10.0, Color::hex(0x000000));
-    crate::menubar::fine_rim(p, m.rect, 10.0, false);
+    crate::menubar::cc_rim(p, m.rect, 10.0);
     for (i, (label, act)) in m.items.iter().enumerate() {
         let (y, glow) = (m.row_y(i), m.glow.get(i).copied().unwrap_or(0.0));
         if glow > 0.01 {

@@ -443,6 +443,8 @@ impl Host {
         crate::menubar::grey_off();
         // (p625: whether this window's glass is over something very dark)
         crate::gfx::set_deep(crate::glasscap::deep(self.park.hwnd));
+        // (p627: and of which colour its glass is, for its rims)
+        crate::gfx::set_over(crate::glasscap::over(self.park.hwnd));
         LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
         self.unpark()?;
         unsafe {
@@ -1058,7 +1060,7 @@ impl Host {
             // the live glass covers Windows' blur under it. While a piece fades, both let through what is behind, and together
             // they were far more solid than the words on them (at half way 75 %, not 50): so Windows' blur holds back until
             // the end, and the glass and what is drawn on it come and go as one
-            let covers = matches!(style & 15, 4..=9) || style & 0x80 != 0;
+            let covers = matches!(style & 15, 4..=9 | crate::glasscap::LENS) || style & 0x80 != 0;
             let live = op < 0.996 && covers && g.cap.is_some() && !solid() && crate::glasscap::shown(key, i);
             // (p623: a panel that only fades: none of it until then, so all of it fades by the same amount)
             let base_op = match live {
@@ -1796,9 +1798,20 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
 }
 
 /// The hairline's light, from the top edge down and (below 0) from the bottom edge up: how far down the corner, in corner radii, and
-/// how bright. p625: Apple's light, as every drawn rim's (`gfx::LIGHT_DOWN`), over the faint line that is all the way round.
-const HAIRLINE: [(f32, u8); 8] =
-    [(0.0, 98), (0.134, 61), (0.5, 37), (1.0, 26), (-1.0, 26), (-0.5, 34), (-0.134, 52), (-0.001, 78)];
+/// how bright. p625: Apple's light, as every drawn rim's (`gfx::LIGHT_DOWN`), over the faint line that is all the way round
+/// (p627: the foot as the top).
+const HAIRLINE: [(f32, u8); 10] = [
+    (0.0, 98),
+    (0.034, 74),
+    (0.134, 61),
+    (0.5, 40),
+    (1.0, 26),
+    (-1.0, 26),
+    (-0.5, 40),
+    (-0.134, 61),
+    (-0.034, 74),
+    (-0.001, 98),
+];
 
 /// The hairline's light goes round the corners as the drawn rims' does, however tall the glass is.
 fn light_ends(shape: &CompositionSpriteShape, h: f32, rad: f32) -> Result<()> {
@@ -1950,7 +1963,9 @@ fn bend_piece(
     match GROWN.with(|g| g.get()).filter(|g| g.0 == key && g.1 == idx) {
         Some((_, _, f, frad)) => {
             // (p624: in front of the blur behind the Control Center, only as far as it has grown)
-            let cut = if fade.is_some() { [r.x, r.y, r.w, r.h, rad] } else { [0.0; 5] };
+            // (p627: and the launcher's lens is worked out for the shape it has now)
+            let real = fade.is_some() || style & 15 == crate::glasscap::LENS;
+            let cut = if real { [r.x, r.y, r.w, r.h, rad] } else { [0.0; 5] };
             crate::glasscap::place_mixed(key, idx, Some([f.x, f.y, f.w, f.h, frad, amt]), style, 1.0, mix, cut);
         }
         None if fade.is_some() => {
@@ -1964,7 +1979,7 @@ fn bend_piece(
     // came out thick along the top and with a gap between its dark and its light line)
     let rim_on = !matches!(style & 15, 10 | 11)
         && !(matches!(style & 15, 8 | 9) && crate::menubar::thick_glass())
-        && !(matches!(style & 15, 0 | 2 | 4 | 5 | 7)
+        && !(matches!(style & 15, 0 | 2 | 4 | 5 | 7 | crate::glasscap::LENS)
             && NO_RIM.lock().unwrap_or_else(|p| p.into_inner()).contains(&key));
     if !rim_on {
         let _ = sv.SetIsVisible(false);
@@ -2021,7 +2036,7 @@ fn bend_of(style: u8, amt: f32) -> f32 {
         // the Siri orb is a glass ball whatever the edge-bend slider says
         3 | 11 => amt.max(0.6),
         // the launcher's own blur shows even with the edge bend off (it then bends nothing)
-        4 | 7 | 8 => amt.max(0.002),
+        4 | 7 | 8 | crate::glasscap::LENS => amt.max(0.002),
         // the launcher's buttons are lenses: they always bend a little
         6 => amt.max(0.45),
         // p552: the gaps' blur: blurred, never bent

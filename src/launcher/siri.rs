@@ -53,8 +53,8 @@ const EASY: u32 = 33;
 /// How long the window takes to grow out of the card, and to fade as it closes.
 const GROW_S: f32 = 0.50;
 const SHUT_S: f32 = 0.15;
-/// The window, in dips.
-const WIN_W: f32 = 560.0;
+/// The window, in dips. (p627: Apple's shape, as Siri's panel: 504 wide, times the setting; 560 before.)
+const WIN_W: f32 = super::mac27::SIRI_SHAPE * WIN_H;
 const WIN_H: f32 = 720.0;
 // (p608: 38 before)
 const RADIUS: f32 = 26.0;
@@ -76,9 +76,10 @@ const BIN_S: f32 = 8.0;
 const CHIPS: f32 = 44.0;
 /// The height of the pictures that go with an answer.
 const PIC_H: f32 = 104.0;
-/// p561: the side list: the window's width with it, and the list's own width (in dips).
-const SPLIT_W: f32 = 940.0;
-const SIDE_W: f32 = 372.0;
+/// p561: the side list: how wide a screen it needs, and the list's own width (in dips). (p627: the window with it is the chat's width and
+/// the list's: 784 in all, 940 before.)
+const SPLIT_FROM: f32 = 1000.0;
+const SIDE_W: f32 = 280.0;
 /// p563: the side list's narrowest and widest (dragged by its edge), and how it slides in and out: the pace
 /// of a spring with no bounce (p612: it keeps its speed when it is turned round half way, and goes quicker than it comes).
 const SIDE_MIN: f32 = 250.0;
@@ -416,8 +417,9 @@ pub fn open(
     let sc = scale.max(0.5);
     let (ax, ay, aw, ah) = work_area();
     // p561: the side list: a screen wide enough gets the wide window, conversations at the left
-    let split = aw as f32 / sc >= SPLIT_W + 60.0;
-    let w_dips = if split { SPLIT_W } else { WIN_W };
+    let split = aw as f32 / sc >= SPLIT_FROM;
+    let chat = WIN_W * super::mac27::siri_k();
+    let w_dips = (if split { chat + SIDE_W } else { chat }).max(MIN_W).min(aw as f32 / sc - 16.0);
     let h_dips = WIN_H.min((ah as f32 / sc) * 0.92);
     // p576: the size it was last given, as far as the screen allows
     let (w_dips, h_dips) = match SIZE_PREF.with(|c| c.get()) {
@@ -4099,8 +4101,8 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
     p.fill_rounded(r, rad, if light { Color::black(0.03) } else { Color::white(0.075) });
-    // p617: the window's boxes are glass too: one soft pixel of a rim (p602: they had none)
-    crate::menubar::fine_rim(p, r, rad, light);
+    // p617: the window's boxes are glass too, with a rim (p602: they had none; p627: the Control Center's)
+    crate::menubar::cc_rim_on(p, r, rad, light);
     crate::gfx::set_grey_flip(light);
 }
 
@@ -4109,8 +4111,7 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
 fn chat_rim(p: &Painter, r: Rect, rad: f32) {
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
-    // (p617: one soft pixel; it had the Control Center's double line)
-    crate::menubar::fine_rim(p, r, rad, light);
+    crate::menubar::cc_rim_on(p, r, rad, light);
     crate::gfx::set_grey_flip(light);
 }
 
@@ -4159,8 +4160,8 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     if dk > 0.001 {
         p.fill_circle(cx, cy, rad, if light { Color::black(0.07 * dk) } else { Color::white(0.10 * dk) });
     }
-    // p617: the fine rim again, one soft pixel (p602: none)
-    crate::menubar::fine_rim(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad, light);
+    // p617: a rim again (p602: none; p627: the Control Center's)
+    crate::menubar::cc_rim_on(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad, light);
     super::glass_shadow(p, cx, cy, rad, if light { 0.04 } else { 0.16 });
     crate::gfx::set_grey_flip(light);
 }

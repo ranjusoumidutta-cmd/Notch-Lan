@@ -664,7 +664,7 @@ fn tab_rows(tab: usize) -> f32 {
         10 => 14.0,
         11 => 22.0,
         12 => 28.0,
-        13 => 25.5,
+        13 => 27.5,
         14 => dock_rows(2).max(5.5),
         15 => 5.5,
         _ => 25.0,
@@ -692,7 +692,7 @@ fn row_rect(body: Rect, i: impl RowIndex) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 78] = [
+const DOCK_MAP: [(u8, u8); 80] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -724,21 +724,21 @@ const DOCK_MAP: [(u8, u8); 78] = [
     (1, 12),
     (3, 0),
     (1, 13),
-    (1, 14),
-    (1, 15),
     (1, 16),
-    (3, 1),
-    (3, 2),
     (1, 17),
     (1, 18),
+    (3, 1),
+    (3, 2),
     (1, 19),
+    (1, 20),
+    (1, 21),
     (3, 3),
     (3, 4),
-    (1, 20),
+    (1, 22),
     (0, 13),
     (2, 1),
-    (1, 21),
-    (1, 22),
+    (1, 23),
+    (1, 24),
     (3, 5),
     (3, 6),
     (4, 3),
@@ -759,8 +759,8 @@ const DOCK_MAP: [(u8, u8); 78] = [
     (3, 14),
     (3, 15),
     (2, 4),
-    (1, 23),
-    (1, 24),
+    (1, 25),
+    (1, 26),
     (2, 5),
     (2, 6),
     (2, 7),
@@ -776,6 +776,9 @@ const DOCK_MAP: [(u8, u8); 78] = [
     (2, 13),
     // p614: the results panel's black, right under its blur (the rows after it one further down)
     (1, 10),
+    // p627: Siri's width and blur, right under the search bar's width (the rows after them two further down)
+    (1, 14),
+    (1, 15),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2512,12 +2515,33 @@ impl Settings {
         slider_row(
             ui,
             dock_row(body, 30, page),
-            "Mac 27: search bar width",
-            l.bar_width,
-            (1.0, 2.0),
-            format!("{:.0}%", l.bar_width * 100.0),
+            "Mac 27: search bar width (100% = Apple's)",
+            l.bar_wide,
+            (0.75, 1.6),
+            format!("{:.0}%", l.bar_wide * 100.0),
             "launcher",
-            "bar_width",
+            "bar_wide",
+        );
+        // p627: Siri's own two, not the launcher's
+        slider_row(
+            ui,
+            dock_row(body, 78, page),
+            "Siri panel: width (its own; 100% = Apple's shape)",
+            l.siri_width,
+            (0.85, 1.6),
+            format!("{:.0}%", l.siri_width * 100.0),
+            "launcher",
+            "siri_width",
+        );
+        slider_row(
+            ui,
+            dock_row(body, 79, page),
+            "Siri panel: blur (its own; times the blur of all glass)",
+            l.siri_blur(),
+            (0.0, 2.0),
+            format!("{:.0}%", l.siri_blur() * 100.0),
+            "launcher",
+            "lg_blur_siri",
         );
         slider_row(
             ui,
@@ -2688,7 +2712,7 @@ impl Settings {
         toggle_row(
             ui,
             dock_row(body, 67, page),
-            "Glass: grey tint over light backgrounds (Control Center, the menu bar's panels, the dock)",
+            "Glass: Apple's grey tint (always there: Control Center, the menu bar's panels, the dock)",
             self.cfg.menubar.grey_tint,
             "menubar",
             "grey_tint",
@@ -2754,7 +2778,7 @@ impl Settings {
         slider_row(
             ui,
             dock_row(body, 75, page),
-            "Blur: launcher and Siri (times the blur above)",
+            "Blur: launcher (times the blur above; Siri has its own, on the Launcher page)",
             self.cfg.launcher.lg_blur_launcher,
             (0.0, 2.0),
             format!("{:.0}%", self.cfg.launcher.lg_blur_launcher * 100.0),
@@ -2799,7 +2823,7 @@ impl Settings {
         toggle_row(
             ui,
             dock_row(body, 61, page),
-            "Glass: macOS 26 look (rainbow edges, bright double rim, lighter body; off: the look before)",
+            "Glass: macOS 26 look (a lighter body; off: the look before)",
             self.cfg.menubar.tahoe_glass,
             "menubar",
             "tahoe_glass",

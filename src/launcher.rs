@@ -1210,6 +1210,7 @@ impl Launcher {
                 mac27::screen_snap(x + w / 2, y + h / 2);
             }
             self.anim = 0.0;
+            mac27::open_fresh();
             self.lh = 0.0;
             self.focus_t = 0.0;
             self.sel_y = 0.0;
@@ -1452,12 +1453,10 @@ impl Launcher {
         self.last_tick = now;
         let snap = !self.cfg.animate;
         let open_to = if self.open { 1.0 } else { 0.0 };
-        // p566: the Mac 27 look comes and goes as quickly as Apple's (0.10 s in, 0.065 s out, measured frame by frame);
-        // its shape and its grow-in stay as they were
-        // p568: calmer than Apple's (as asked): 0.22 s in and 0.16 s out, the same curves
+        // p627: the Mac 27 look comes and goes exactly as Apple's (568 had it calmer, as asked then)
         let dur = match (self.mac27_on(), self.open) {
-            (true, true) => 0.22,
-            (true, false) => 0.16,
+            (true, true) => mac27::OPEN_T,
+            (true, false) => mac27::CLOSE_T,
             (false, true) => 0.22,
             (false, false) => 0.17,
         };
@@ -1514,16 +1513,23 @@ impl Launcher {
             mac27::note_ui(ui_scale);
             let scale = dx as f32 / 96.0 * ui_scale * mac27::mini_k() * mac27::siri_zoom_now();
             let work = mi.rcWork;
-            let (wpx, hpx) = (((W3 + 2.0 * mac27::wide_extra()) * scale).ceil() as i32, (FULL_H * scale).ceil() as i32);
+            // (p627: Apple's results are taller: the bar goes up a little for them on a small screen, and no further: what is
+            // left of the room is what they get)
+            let tall = if self.mac27_on() { mac27::full_h() } else { FULL_H };
+            let (wpx, hpx) = (((W3 + 2.0 * mac27::wide_extra()) * scale).ceil() as i32, (tall * scale).ceil() as i32);
             // (p622: its foot, only shadow, may go past the lower edge: the bar stays where it was)
             let foot = (mac27::foot_extra() * scale).ceil() as i32;
             let x = (work.left + work.right) / 2 - wpx / 2;
             // the two boxes sit in the middle of the screen (a bit above the exact middle); the list drops below them
-            let mid = work.top + ((work.bottom - work.top) as f32 * 0.40) as i32;
-            let mut y = mid - (FRAME_H * scale * 0.5) as i32;
+            let at = |k: f32| work.top + ((work.bottom - work.top) as f32 * k) as i32 - (FRAME_H * scale * 0.5) as i32;
+            let mut y = at(0.40);
             if y + hpx > work.bottom - 8 {
-                y = (work.bottom - 8 - hpx).max(work.top + 8);
+                let least = at(mac27::HIGHEST).min(work.bottom - 8 - (FULL_H * scale).ceil() as i32);
+                let least = if self.mac27_on() { least } else { i32::MIN };
+                y = (work.bottom - 8 - hpx).max(least).max(work.top + 8);
             }
+            let hpx = hpx.min(work.bottom - 8 - y).max((FULL_H * scale * 0.6) as i32);
+            mac27::set_room(hpx as f32 / scale);
             let (x, y) = mac27::anchored_origin(work.left, work.right, wpx, scale).unwrap_or((x, y));
             // p576: where Siri's card was dragged to
             let (sx, sy) = mac27::siri_shift_now();
