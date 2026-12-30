@@ -560,11 +560,11 @@ impl Desk {
                 held: None,
                 heat: [Spring::unit(0.0, 0.24, 1.0); BUTTONS],
                 push: [Spring::unit(0.0, 0.18, 1.0); BUTTONS],
-                month: Spring::unit(0.0, 0.42, 1.0),
+                month: Spring::unit(0.0, 0.34, 1.0),
                 turned: None,
                 song: None,
                 song_was: None,
-                song_in: Spring::unit(1.0, 0.50, 1.0),
+                song_in: Spring::unit(1.0, 0.38, 1.0),
                 song_on: Spring::unit(0.0, 0.26, 1.0),
                 pressed: None,
                 beat_at: None,
@@ -1690,10 +1690,11 @@ const PITCH: f32 = 158.0 + GAP;
 
 /// How long the movements take (each a spring's response in seconds; none of them bounces): coming, going, gliding into a
 /// spot and changing size; and the time between two frames while something moves.
-const SHOW_S: f32 = 0.42;
-const LEAVE_S: f32 = 0.28;
-const GLIDE_S: f32 = 0.40;
-const SIZE_S: f32 = 0.46;
+/// (p629: about a fifth quicker, at the pace of the rest of the app; a widget still takes its time to change its size)
+const SHOW_S: f32 = 0.34;
+const LEAVE_S: f32 = 0.22;
+const GLIDE_S: f32 = 0.32;
+const SIZE_S: f32 = 0.37;
 
 /// Windows' "Animation effects" are on (off: everything goes straight to where it belongs).
 fn animations_on() -> bool {

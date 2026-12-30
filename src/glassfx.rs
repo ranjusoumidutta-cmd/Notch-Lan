@@ -36,8 +36,7 @@ const LENS_SHADER_ID: GUID = GUID::from_u128(0xa84f1d67_35be_47c9_b0d2_6e13f85a7
 ///
 /// p620: the range of the glass moves for the words on it, only where they could not be read (`to_g`'s and `to_b`'s last places:
 /// how much of it, for white words and for dark ones; see `shifted`).
-/// p627: on Apple's grey glass (`veil`'s third place) it starts later and gently: that glass is as light as Apple's until its white
-/// words need more.
+/// p629: Apple's grey glass (`veil`'s third place) never does that: see `GREY`.
 /// p628: and its colours are held in range after the grey is over them, not before: over yellow, no blue at all, richer yellow is less than
 /// none, and cut off at none first the grey put a flat 34 back in, so it came out olive. Apple's over yellow is a golden brown.
 const HLSL: &str = r#"
@@ -76,9 +75,8 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     [branch] if (to_g.w + to_b.w > 0.0)
     {
         float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722)) / max(o.a, 0.0001);
-        float2 knee = veil.z > 0.0 ? float2(0.50, 0.08) : float2(0.40, 0.14);
-        float over = max(y - knee.x, 0.0);
-        float low = y - to_g.w * (over - knee.y * (1.0 - exp(-over / knee.y)));
+        float over = max(y - 0.40, 0.0);
+        float low = y - to_g.w * (over - 0.14 * (1.0 - exp(-over / 0.14)));
         float under = max(0.64 - low, 0.0);
         float lift = to_b.w * (under - 0.14 * (1.0 - exp(-under / 0.14)));
         o.rgb = lerp(o.rgb * (low / max(y, 0.0001)), o.aaa, lift / max(1.0 - low, 0.0001));
@@ -256,10 +254,16 @@ fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 20] {
 /// p627: what `grey_look` adds to the tint's tone to say so.
 const GREY_MARK: f32 = 2.0;
 
-/// p627: Apple's grey tint, always there, whatever is behind: how much of the glass it covers and how light it is. Read off seven pictures
-/// of its Control Center (over a blue, a brown and a forest wallpaper, a bright sky, black): every one of them is 65 % of what is behind,
-/// its colours 1.8 times as rich, and 35 % of this one grey, within 5 or so of 255 wherever it was measured.
-pub const GREY: (f32, f32) = (0.35, 96.0 / 255.0);
+/// p627: Apple's grey tint, always there, whatever is behind: how much of the glass it covers and how light it is.
+/// p629: measured again in 7,500 places of a screenshot of macOS 27's Control Center against one of the bare desktop behind it, pixel for
+/// pixel: 61 % of what is behind, its colours 1.8 times as rich, and 39 % of this one grey, within 1.3 of 255 on average, from nearly black
+/// to nearly white. One straight line: light glass over something light. (Until 628 ours stopped at a middling tone there, for its white
+/// words, and everything light came out as the same mud: mustard over yellow, a flat grey over white.)
+pub const GREY: (f32, f32) = (0.39, 81.0 / 255.0);
+
+/// p629: how much of it lists of small words have (a menu, a control's page): light glass is for a button with a word or two on it, but a whole
+/// list in white could hardly be read there. Over white as dark as before; every colour still comes through.
+pub const GREY_LIST: f32 = 0.60;
 
 /// p628: how much of that same grey the dock has.
 pub const GREY_DOCK: f32 = 0.12;
@@ -273,11 +277,13 @@ pub const GREY_SAFE: (f32, f32) = (0.55, 0.236);
 pub fn seen(behind: [f32; 3], grey: f32) -> [f32; 3] {
     let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
     let l = luma(behind);
-    let knee = if grey >= GREY.0 { (0.50, 0.08) } else { (0.40, 0.14) };
     let c = behind.map(|v| ((l + (v - l) * 1.8) * (1.0 - grey) + grey * GREY.1).clamp(0.0, 1.0));
+    if grey >= GREY.0 {
+        return c;
+    }
     let y = luma(c);
-    let over = (y - knee.0).max(0.0);
-    let low = y - (over - knee.1 * (1.0 - (-over / knee.1).exp()));
+    let over = (y - 0.40).max(0.0);
+    let low = y - (over - 0.14 * (1.0 - (-over / 0.14).exp()));
     c.map(|v| v * low / y.max(0.0001))
 }
 
@@ -290,9 +296,13 @@ pub fn both_tints(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     (all, ((1.0 - b.0) * a.0 * a.1 + b.0 * b.1) / all)
 }
 
-/// p627: `veil_look` for Apple's grey glass (with whatever tint lies on it): its range moves its own way for the white words.
+/// p627: `veil_look` for Apple's grey glass (with whatever tint lies on it). p629: its range is never moved: it is as light as what is
+/// behind it makes it, as Apple's (and the shader has less to do).
 pub fn grey_look(look: &mut [u8], amount: f32, tone: f32) {
     veil_look(look, amount, tone);
+    if let Some(b) = look.get_mut(64..72) {
+        b.fill(0);
+    }
     if let Some(b) = look.get_mut(76..80) {
         b.copy_from_slice(&(tone.clamp(0.0, 1.0) + GREY_MARK).to_le_bytes());
     }
@@ -880,12 +890,8 @@ mod tests {
     /// for white words and for dark ones).
     fn shifted(y: f32, press: f32, lift: f32) -> f32 {
         // (p625: 0.40, as in the shader since 621; this said 0.32)
-        shifted_from(y, press, lift, (0.40, 0.14))
-    }
-
-    fn shifted_from(y: f32, press: f32, lift: f32, knee: (f32, f32)) -> f32 {
-        let over = (y - knee.0).max(0.0);
-        let low = y - press * (over - knee.1 * (1.0 - (-over / knee.1).exp()));
+        let over = (y - 0.40).max(0.0);
+        let low = y - press * (over - 0.14 * (1.0 - (-over / 0.14).exp()));
         let under = (0.64 - low).max(0.0);
         low + lift * (under - 0.14 * (1.0 - (-under / 0.14).exp()))
     }
@@ -914,7 +920,7 @@ mod tests {
             }
         }
         // (white words: 3.4 to 1 by the glass alone, on its very lightest spots, and their own soft shade on top of that)
-        assert!(HLSL.contains(": float2(0.40, 0.14)") && white >= 3.4 && dark >= 4.5, "{white} {dark}");
+        assert!(HLSL.contains("max(y - 0.40, 0.0)") && white >= 3.4 && dark >= 4.5, "{white} {dark}");
     }
 
     /// p627: what the grey glass is over `behind` (0 - 255), as the shader works it out.
@@ -931,7 +937,7 @@ mod tests {
         let o = now([behind[0] / 255.0, behind[1] / 255.0, behind[2] / 255.0, 1.0], &c);
         let o = [o[0], o[1], o[2]].map(|v| (v + (c[17] - v) * c[16]).clamp(0.0, 1.0));
         let y = o[0] * 0.2126 + o[1] * 0.7152 + o[2] * 0.0722;
-        let low = shifted_from(y, c[11], c[15], (0.50, 0.08));
+        let low = shifted(y, c[11], c[15]);
         o.map(|v| v * low / y.max(0.0001) * 255.0)
     }
 
@@ -939,15 +945,19 @@ mod tests {
     #[test]
     fn the_grey_tint_is_apples() {
         let pictures = [
-            // a dark blue and a mid blue wallpaper, a brown one, black
-            ([36.0, 86.0, 134.0], [33.0, 93.0, 151.0], 7.0),
-            ([57.0, 109.0, 158.0], [53.0, 111.0, 165.0], 7.0),
-            ([115.0, 102.0, 96.0], [113.0, 97.0, 89.0], 5.0),
-            ([13.0, 13.0, 13.0], [42.0, 42.0, 42.0], 2.0),
-            // p628: a yellow desktop: golden brown, hardly any blue in it (it was olive: 34 of blue)
-            ([187.0, 165.0, 62.0], [157.0, 127.0, 20.0], 13.0),
-            // (a bright sky: a little darker than Apple's, for the words)
-            ([160.0, 185.0, 190.0], [122.0, 157.0, 170.0], 18.0),
+            // p629: its own screenshots of macOS 27, pixel for pixel: from a dark brown to a nearly white wallpaper
+            ([93.0, 81.0, 76.0], [94.0, 80.0, 75.0], 4.0),
+            ([156.0, 147.0, 145.0], [130.0, 120.0, 118.0], 4.0),
+            ([181.0, 172.0, 164.0], [146.0, 138.0, 130.0], 4.0),
+            ([203.0, 195.0, 192.0], [160.0, 151.0, 147.0], 4.0),
+            ([228.0, 228.0, 231.0], [172.0, 172.0, 175.0], 4.0),
+            ([241.0, 233.0, 227.0], [182.0, 173.0, 166.0], 4.0),
+            // a dark blue and a mid blue wallpaper, black (photographs and other people's pictures of macOS 26)
+            ([36.0, 86.0, 134.0], [33.0, 93.0, 151.0], 13.0),
+            ([57.0, 109.0, 158.0], [53.0, 111.0, 165.0], 11.0),
+            ([13.0, 13.0, 13.0], [42.0, 42.0, 42.0], 3.0),
+            // p628: a yellow desktop, photographed: a golden brown there
+            ([187.0, 165.0, 62.0], [157.0, 127.0, 20.0], 15.0),
         ];
         for (behind, apple, near) in pictures {
             let ours = grey_over(behind);
@@ -956,18 +966,23 @@ mod tests {
             let seen = seen(behind.map(|v| v / 255.0), GREY.0);
             assert!(ours.iter().zip(seen).all(|(a, b)| (a - b * 255.0).abs() <= 1.5), "{behind:?}: {ours:?}, {seen:?}");
         }
-        // p628: over a screen of plain yellow there is no blue left, and it is a warmer yellow than the one behind it
+        // p629: over a screen of plain yellow a light gold (it was mustard), over white a light grey (it was a middling one)
         let gold = grey_over([255.0, 220.0, 0.0]);
-        assert!(gold[2] < 1.0 && gold[1] / gold[0] < 220.0 / 255.0 && gold[0] > 170.0, "{gold:?}");
-        // always there: over black it is a grey of its own, and over nothing at all does it leave the colours as they were
-        assert!(grey_over([0.0; 3])[1] > 32.0 && grey_over([255.0; 3])[1] < 150.0);
-        // (white words can be read on it over a page of plain white: 3 to 1 by the glass alone, and their own soft shade on top)
+        assert!(gold[2] < 1.0 && gold[1] / gold[0] < 220.0 / 255.0 && gold[0] > 200.0, "{gold:?}");
+        assert!(grey_over([255.0; 3])[1] > 180.0);
+        // always there: over black it is a grey of its own
+        assert!(grey_over([0.0; 3])[1] > 30.0);
+        // one straight line: what is a step lighter behind it is three fifths of a step lighter in the glass, however light it is
+        for i in 1..=255 {
+            let step = grey_over([i as f32; 3])[1] - grey_over([i as f32 - 1.0; 3])[1];
+            assert!((step - (1.0 - GREY.0)).abs() < 0.01, "{i}: {step}");
+        }
+        // (where there is no live glass at all, white words are read on a plain dark grey)
         let lin = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-        let mut last = 0.0;
+        // (a list of small words over a page of plain white can still be read: 2.9 to 1)
+        let list = seen([1.0; 3], GREY_LIST)[1];
+        assert!(1.05 / (lin(list) + 0.05) > 2.9 && list < seen([1.0; 3], GREY.0)[1], "{list}");
         for i in 0..=255 {
-            let y = grey_over([i as f32; 3])[1] / 255.0;
-            assert!(y >= last && 1.05 / (lin(y) + 0.05) >= 3.0, "{i}: {y}");
-            last = y;
             let safe = i as f32 / 255.0 * (1.0 - GREY_SAFE.0) + GREY_SAFE.0 * GREY_SAFE.1;
             assert!(1.05 / (lin(safe) + 0.05) >= 3.0, "{i}: {safe}");
         }

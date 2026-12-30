@@ -44,7 +44,7 @@ const ROOM: f32 = 22.0;
 const OPEN_AFTER: f32 = 0.09;
 const WAIT_FOR: f32 = 0.35;
 /// The blink of a chosen row: dark, then lit again (seconds each).
-const BLINK: f32 = 0.055;
+pub const BLINK: f32 = 0.055;
 
 /// A row of a menu, or (`sep`) the gap between two groups.
 #[derive(Clone, Default)]

@@ -759,8 +759,12 @@ pub fn chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool) -> 
     let st = TextStyle::new(12.5, fg).semibold();
     let mut x = r.x + 13.0;
     if let Some(i) = icon {
-        ui.p.icon(i, Rect::new(x, r.cy() - 7.0, 14.0, 14.0), fg);
+        ui.icon_turning(crate::ui::rect_key(r, "alcove-chip"), i, Rect::new(x, r.cy() - 7.0, 14.0, 14.0), fg);
         x += 20.0;
+        let at = Rect::new(x, r.y, (r.right() - x).max(0.0), r.h);
+        ui.text_turning(crate::ui::rect_key(r, "alcove-chip"), label, at, &st);
+        ui.press_end(was);
+        return ui.clicked(r);
     } else {
         // no icon: the label sits in the middle
         let (tw, _) = ui.p.measure(label, &st);
@@ -780,7 +784,7 @@ pub fn round_button(ui: &mut Ui, r: Rect, icon: Icon, filled: bool) -> bool {
     ui.p.fill_circle(r.cx(), r.cy(), d * 0.5, bg);
     ui.glow(r.center_square(d), d * 0.5);
     let fg = if filled { palette::INK } else { Color::white(0.92) };
-    ui.p.icon(icon, r.center_square(d * 0.5), fg);
+    ui.icon_turning(crate::ui::rect_key(r, "alcove-round"), icon, r.center_square(d * 0.5), fg);
     ui.press_end(was);
     ui.clicked(r)
 }

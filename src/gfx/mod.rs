@@ -1950,10 +1950,12 @@ impl<'a> Painter<'a> {
             {
                 self.text_shade(&l, r, style);
             }
-            if self.drop > 0.01 && style.color.r.min(style.color.g).min(style.color.b) > 0.6 {
+            // (p629: white words on light glass have it too, the more the lighter the glass is)
+            let drop = self.drop.max(light_edge());
+            if drop > 0.01 && style.color.r.min(style.color.g).min(style.color.b) > 0.6 {
                 // (the words themselves twice, close under them: an edge, not a dark patch round them)
                 for (dy, a) in [(1.5, 0.16), (0.7, 0.30)] {
-                    self.draw_layout(&l, r.x, r.y + dy, Color::black(a * self.drop * style.color.a));
+                    self.draw_layout(&l, r.x, r.y + dy, Color::black(a * drop * style.color.a));
                 }
             }
             self.draw_layout(&l, r.x, r.y, style.color);
@@ -2073,6 +2075,34 @@ impl<'a> Painter<'a> {
     /// An icon in exactly the colour given, even in the monochrome look.
     pub fn icon_keep(&mut self, icon: Icon, r: Rect, c: Color) {
         icons::draw_keep(self, icon, r, c);
+    }
+
+    /// p629: the symbol `now`, which was `was` until a moment ago (`k` 0 - 1: how far the change is; see `motion::symbol`): the old one goes,
+    /// smaller and fainter, and the new one comes up in its place, as Apple's do (its "Replace").
+    pub fn icon_to(&mut self, was: Option<Icon>, now: Icon, k: f32, r: Rect, c: Color) {
+        let Some(was) = was.filter(|_| k < 1.0) else { return self.icon(now, r, c) };
+        let a = self.alpha;
+        for (icon, t) in [(was, 1.0 - k / 0.65), (now, (k - 0.20) / 0.80)] {
+            let t = t.clamp(0.0, 1.0);
+            if t > 0.004 {
+                self.alpha = a * t;
+                let prev = self.push_scale(0.62 + 0.38 * t, r.cx(), r.cy());
+                self.icon(icon, r, c);
+                self.pop_local(prev);
+            }
+        }
+        self.alpha = a;
+    }
+
+    /// p629: words that were `was` until a moment ago (see `motion::words`): the old ones go first, then the new ones come.
+    pub fn text_to(&mut self, was: Option<&str>, now: &str, k: f32, r: Rect, style: &TextStyle) {
+        let Some(was) = was.filter(|_| k < 1.0) else { return self.text(now, r, style) };
+        let a = self.alpha;
+        for (s, t) in [(was, 1.0 - k / 0.50), (now, (k - 0.35) / 0.65)] {
+            self.alpha = a * t.clamp(0.0, 1.0);
+            self.text(s, r, style);
+        }
+        self.alpha = a;
     }
 
     // -- notch shadow -------------------------------------------------------
@@ -2647,7 +2677,9 @@ thread_local! {
 const RIM_LINE: f32 = 0.37 / 0.85;
 /// (points)
 const RIM_WIDE: f32 = 1.5;
-const RIM_HALO: [(f32, f32); 2] = [(0.050 / 0.85, 1.2), (0.030 / 0.85, 3.5)];
+/// p630: the glow as Apple's by depth, from its Control Center against the bare desktop behind it (25, 19, 14, 11, 8, 5, 3 and 1 of 255 from 1.4 to
+/// 7.3 points in, the same over a dark page): half as strong again as it was. It is a good part of what makes its buttons look thick.
+const RIM_HALO: [(f32, f32); 2] = [(0.090 / 0.85, 1.9), (0.012 / 0.85, 5.0)];
 const RIM_SHADE: f32 = 0.44 / 0.85;
 /// How much of the light is left at the very side, beside the dark line.
 const RIM_LAST: f32 = 0.07;
@@ -2801,7 +2833,9 @@ fn pale_line(v: f32) -> f32 {
 
 /// p627: the rim's glow, `t` points into the glass from the light's line, by how squarely the edge faces the light.
 fn rim_halo(t: f32, u: f32) -> f32 {
-    RIM_HALO.iter().map(|(k, far)| k * (-t / far).exp()).sum::<f32>() * (0.5 + 0.5 * u)
+    // (p630: and gone sooner round a corner than the line is: a tenth of it is left half way round Apple's)
+    let k = ((u - 0.58) / 0.36).clamp(0.0, 1.0);
+    RIM_HALO.iter().map(|(k, far)| k * (-t / far).exp()).sum::<f32>() * k * k * (3.0 - 2.0 * k)
 }
 
 /// p568: the Control Center's rims as they were before 564: on while it draws, off again once it is drawn.
@@ -4490,6 +4524,18 @@ fn shade_need() -> f32 {
         let t = ((o[0][0] * 0.2126 + o[0][1] * 0.7152 + o[0][2] * 0.0722 - 0.43) / 0.07).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     })
+}
+
+/// p629: how light the glass is that the next things are drawn on (none: not known).
+pub fn glass_light() -> Option<f32> {
+    OVER.with(|c| c.get()).map(|o| o[0][0] * 0.2126 + o[0][1] * 0.7152 + o[0][2] * 0.0722)
+}
+
+/// p629: how much of the fine dark edge white words get on the glass they are on: none on dark and middling glass, as Apple's; all of it where
+/// the glass is nearly as light as they are.
+fn light_edge() -> f32 {
+    let t = ((glass_light().unwrap_or(0.0) - 0.48) / 0.22).clamp(0.0, 1.0);
+    0.62 * t * t * (3.0 - 2.0 * t) * (1.0 - ink())
 }
 
 /// The largest words that get it (points); larger ones stand out enough by their size.
@@ -6295,6 +6341,24 @@ mod tests {
         assert!(side[0].0 < 1.0 && side[1..].iter().all(|s| s.0 < top[0].0 * 0.09), "{side:?}");
     }
 
+    /// p630: the glow inside the edge is as strong as Apple's at every depth (of 255, in points from the edge; a button's top and foot, the mean
+    /// of twenty places), and next to nothing of it goes round a corner.
+    #[test]
+    fn the_glow_in_the_edge_is_as_strong_as_apples() {
+        for (depth, apple) in [(1.97, 19.0), (2.5, 14.5), (3.1, 11.5), (3.9, 8.0), (5.1, 5.0), (6.2, 3.0), (7.3, 1.5)] {
+            // (the light starts at the edge and its line is 1.5 wide; as strong as it is drawn along a button's top)
+            let ours = rim_halo(depth - 1.5, 1.0) * rim_lit(1.0) * 0.85 * 255.0;
+            assert!((ours - apple).abs() < 2.5, "{ours} at {depth}, Apple's {apple}");
+        }
+        let round = |deg: f32| {
+            let u = deg.to_radians().cos();
+            rim_halo(1.0, u) * rim_lit(u) / (rim_halo(1.0, 1.0) * rim_lit(1.0))
+        };
+        assert!((0.4..=0.7).contains(&round(25.0)), "{}", round(25.0));
+        assert!((0.05..0.15).contains(&round(45.0)) && round(60.0) < 0.001, "{} {}", round(45.0), round(60.0));
+        assert!((0..90).all(|d| round(d as f32 + 1.0) <= round(d as f32)));
+    }
+
     /// p627: how much light and how much dark there is in the whole width of the rim, in points of plain white and plain black: Apple's, on
     /// every screen (100 to 200 %), the foot as the top; and no light at all past the edge.
     #[test]
@@ -6321,7 +6385,8 @@ mod tests {
             };
             let (top, foot) = (sum(&|i| px[i * n + mid], false), sum(&|i| px[(n - 1 - i) * n + mid], false));
             let side = sum(&|i| px[mid * n + i], true);
-            assert!((0.60..=0.70).contains(&top) && (top - foot).abs() < 0.005, "{px1}: {top} {foot}");
+            // (p630: 0.65 before, with the glow too weak)
+            assert!((0.66..=0.76).contains(&top) && (top - foot).abs() < 0.005, "{px1}: {top} {foot}");
             assert!((0.34..=0.41).contains(&side), "{px1}: {side}");
             // (nothing outside, and the line is where it is brightest)
             assert!((0..o).all(|i| px[i * n + mid] == 0 && px[mid * n + i] == 0), "{px1}");

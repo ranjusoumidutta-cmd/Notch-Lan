@@ -128,6 +128,8 @@ pub struct Menu {
     glow: Spring,
     last_ptr: (i32, i32),
     closing: bool,
+    /// p629: when a row was picked: it blinks before the menu goes.
+    picked: Option<Instant>,
     /// The window that had the keyboard before it.
     back: HWND,
     beat_at: Option<Instant>,
@@ -179,6 +181,7 @@ impl Menu {
             glow: Spring::unit(0.0, GLOW, 1.0),
             last_ptr: (x, y),
             closing: false,
+            picked: None,
             back: unsafe { GetForegroundWindow() },
             beat_at: None,
             still: false,
@@ -288,6 +291,7 @@ impl Menu {
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let cmd = self.row_at(at.0, at.1).map(|i| ROWS[i].0);
                 if cmd.is_some() {
+                    self.picked = Some(Instant::now());
                     self.close();
                 }
                 (done, cmd)
@@ -306,6 +310,7 @@ impl Menu {
                     self.close();
                 } else if k == VK_RETURN.0 || k == VK_SPACE.0 {
                     if let Some(i) = self.sel {
+                        self.picked = Some(Instant::now());
                         self.close();
                         return (done, Some(ROWS[i].0));
                     }
@@ -345,7 +350,9 @@ impl Menu {
             self.show.snap(self.show.target);
             self.glow.snap(self.glow.target);
         }
-        let moving = self.show.step(dt) | self.glow.step(dt);
+        // (p629: the row that was picked blinks once, then the menu goes, as the other menus)
+        self.picked = self.picked.filter(|t| !self.still && t.elapsed().as_secs_f32() < 2.0 * crate::popmenu::BLINK);
+        let moving = self.picked.is_some() || self.show.step(dt) | self.glow.step(dt);
         // (drawn once more as it comes to rest: a row just chosen is there at once, with no movement of its own)
         self.draw(gfx);
         if !moving {
@@ -382,7 +389,8 @@ impl Menu {
                 let g = Rect::new(card.x + PAD, top, card.w - 2.0 * PAD, n as f32 * ROW + 2.0 * IN);
                 group(&p, g);
             }
-            let glow = self.glow.value.clamp(0.0, 1.0);
+            let dark = self.picked.is_some_and(|t| t.elapsed().as_secs_f32() < crate::popmenu::BLINK);
+            let glow = if dark { 0.0 } else { self.glow.value.clamp(0.0, 1.0) };
             for (i, (cmd, name)) in ROWS.iter().enumerate() {
                 let row = row_rect(i).translate(card.x, card.y);
                 if i == self.lit && glow > 0.0 {

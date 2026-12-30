@@ -253,8 +253,6 @@ thread_local! {
     static SPRING: RefCell<HashMap<u64, (f32, f32, Instant, f32)>> = RefCell::new(HashMap::new());
 }
 
-/// How quickly gauges and numbers settle on a new value (seconds).
-const GLIDE_TAU: f32 = 0.16;
 /// p612: a light under the pointer, and a press: there at once, gone softly.
 const LIGHT_UP: f32 = 0.035;
 const LIGHT_OUT: f32 = 0.11;
@@ -487,6 +485,7 @@ thread_local! {
 
 /// p612: the notch opened, or another page came: the lists on it start as they are (see `widgets::Rows`).
 pub fn page_shown() {
+    motion::forget(motion::Who::Notch);
     SHOWING.with(|s| s.set(s.get().wrapping_add(1)));
 }
 
@@ -864,6 +863,26 @@ impl<'p, 'a> Ui<'p, 'a> {
         self.input.hwheel
     }
 
+    /// p629: a symbol at `r` under a key of its own: play turns into pause and back (they changed from one picture to the next).
+    pub fn icon_turning(&mut self, key: u64, icon: Icon, r: Rect, c: Color) {
+        if second_drawing() {
+            return self.p.icon(icon, r, c);
+        }
+        let (was, k) = motion::symbol_pair(motion::Who::Notch, ("icon", key as usize), icon);
+        self.fx.animate |= was.is_some();
+        self.p.icon_to(was, icon, k, r, c);
+    }
+
+    /// p629: words at `r` under a key of their own: another state's come up as the last one's go.
+    pub fn text_turning(&mut self, key: u64, s: &str, r: Rect, st: &TextStyle) {
+        if second_drawing() {
+            return self.p.text(s, r, st);
+        }
+        let (was, k) = motion::words(motion::Who::Notch, ("words", key as usize), s);
+        self.fx.animate |= was.is_some();
+        self.p.text_to(was.as_deref(), s, k, r, st);
+    }
+
     /// Round icon button. Returns true when clicked.
     pub fn icon_button(&mut self, r: Rect, icon: Icon, style: ButtonStyle) -> bool {
         let (h, p) = self.touch(r, "icon-button");
@@ -873,7 +892,7 @@ impl<'p, 'a> Ui<'p, 'a> {
         self.p.fill_rounded(r, style.radius, bg);
         self.glow(r, style.radius);
         let s = r.w.min(r.h) * style.icon_scale;
-        self.p.icon(icon, r.center_square(s), style.fg);
+        self.icon_turning(rect_key(r, "icon-button"), icon, r.center_square(s), style.fg);
         self.press_end(was);
         stop(r, style.radius.min(r.h * 0.5), StopKind::Press);
         self.clicked(r)
@@ -893,10 +912,12 @@ impl<'p, 'a> Ui<'p, 'a> {
                 let (tw, _) = self.p.measure(label, &ts);
                 let is = r.h * 0.5;
                 let total = is + 6.0 + tw;
-                let x = r.cx() - total * 0.5;
-                self.p.icon(ic, Rect::new(x, r.cy() - is * 0.5, is, is), style.fg);
-                let tr = Rect::new(x + is + 6.0, r.y, tw + 2.0, r.h);
-                self.p.text(label, tr, &TextStyle { align: crate::gfx::Align::Start, ..ts });
+                // (p629: "Pause" and "Resume" are not as wide: it glides to its new middle)
+                let key = rect_key(r, "pill-words");
+                let x = r.cx() - self.glide_in(key, total, 0.07) * 0.5;
+                self.icon_turning(key, ic, Rect::new(x, r.cy() - is * 0.5, is, is), style.fg);
+                let tr = Rect::new(x + is + 6.0, r.y, r.right() - x - is - 6.0, r.h);
+                self.text_turning(key, label, tr, &TextStyle { align: crate::gfx::Align::Start, ..ts });
             }
             None => self.p.text(label, r, &ts),
         }
@@ -911,13 +932,20 @@ impl<'p, 'a> Ui<'p, 'a> {
         GLIDE.with(|m| {
             m.borrow_mut().insert(key, (value, now, value));
         });
+        SPRING.with(|m| {
+            if let Some(e) = m.borrow_mut().get_mut(&key) {
+                *e = (value, 0.0, now, value);
+            }
+        });
     }
 
     /// Eases a value towards `target` instead of jumping: call it every frame
     /// with the same key and show the result. Keeps frames coming until it has
     /// arrived, then costs nothing.
+    /// p629: at Apple's pace: it starts softly, is there in a third of a second and never runs past. (It leapt off at full speed and then
+    /// crept up to its place for half a second.)
     pub fn glide(&mut self, key: u64, target: f32) -> f32 {
-        self.glide_in(key, target, GLIDE_TAU)
+        self.spring(key, target, motion::SMOOTH.0, motion::SMOOTH.1)
     }
 
     /// p612: `glide` with a pace of its own (`tau`: seconds until about two thirds of the way are done).
@@ -962,7 +990,7 @@ impl<'p, 'a> Ui<'p, 'a> {
         let w = std::f32::consts::TAU / response.max(0.05);
         let (v, moving) = SPRING.with(|m| {
             let mut m = m.borrow_mut();
-            if m.len() > 256 {
+            if m.len() > 512 {
                 m.retain(|_, e| now.saturating_duration_since(e.2).as_secs() < 10);
             }
             let e = m.entry(key).or_insert((target, 0.0, now, target));

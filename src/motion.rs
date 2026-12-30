@@ -136,9 +136,240 @@ impl Scroll {
     }
 }
 
+// ---- p629: what changes in place: a symbol that turns into another, a control that goes on, a name that is another one now. It used to be
+// simply something else in the next picture; now the old one makes way and the new one comes up, as in Apple's own panels. Each window
+// asks with its own name (`Who`), so only the window with the change draws; a window at rest keeps nothing running.
+
+/// Whose changes they are: the window that draws them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Who {
+    Bar,
+    Notch,
+}
+
+/// Which one of its things: what it is and its number (a tile, a row).
+pub type Which = (&'static str, usize);
+
+/// Something with two looks at most at a time: what it is, what it was, and how far it is from the one to the other (0 - 1).
+struct Turning<T> {
+    who: Who,
+    of: Which,
+    is: T,
+    was: Option<T>,
+    k: Spring,
+    at: std::time::Instant,
+}
+
+/// How far one step goes after a picture at `was`: a window that stood still begins calmly, not with a jump.
+fn step_from(was: std::time::Instant) -> (std::time::Instant, f32) {
+    let now = crate::pacer::now();
+    let dt = now.saturating_duration_since(was).as_secs_f32();
+    (now, if dt > 0.1 { 1.0 / 120.0 } else { dt })
+}
+
+impl<T: Clone + PartialEq> Turning<T> {
+    fn to(&mut self, is: &T, pace: Pace) {
+        if self.is != *is {
+            if self.was.as_ref() == Some(is) {
+                // (back again before it was there: from where it is, the other way)
+                let old = std::mem::replace(&mut self.is, is.clone());
+                self.was = Some(old);
+                (self.k.value, self.k.velocity) = (1.0 - self.k.value, -self.k.velocity);
+            } else {
+                self.was = Some(std::mem::replace(&mut self.is, is.clone()));
+                self.k.snap(0.0);
+            }
+            self.k.set_params(pace.0, pace.1);
+            self.k.set_target(1.0);
+        }
+        let (now, dt) = step_from(self.at);
+        self.at = now;
+        if still() {
+            self.k.finish();
+        } else {
+            self.k.step(dt);
+        }
+        if self.k.value >= 1.0 {
+            self.was = None;
+        }
+    }
+}
+
+/// All of one kind that a thread draws.
+type Turnings<T> = std::cell::RefCell<Vec<Turning<T>>>;
+
+thread_local! {
+    static SYMBOLS: Turnings<crate::gfx::Icon> = const { std::cell::RefCell::new(Vec::new()) };
+    static WORDS: Turnings<String> = const { std::cell::RefCell::new(Vec::new()) };
+    static VALUES: std::cell::RefCell<Vec<(Who, Which, Spring, std::time::Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn turn<T: Clone + PartialEq, R>(
+    all: &mut Vec<Turning<T>>,
+    who: Who,
+    of: Which,
+    is: impl FnOnce(Option<&T>) -> Option<T>,
+    pace: Pace,
+    out: impl FnOnce(&Turning<T>) -> R,
+) -> R {
+    let i = match all.iter().position(|e| e.who == who && e.of == of) {
+        Some(i) => i,
+        None => {
+            // (`is` always makes one when there is none yet)
+            let first = is(None).expect("a first look");
+            all.push(Turning {
+                who,
+                of,
+                is: first,
+                was: None,
+                k: Spring::unit(1.0, pace.0, pace.1),
+                at: crate::pacer::now(),
+            });
+            return out(&all[all.len() - 1]);
+        }
+    };
+    let next = is(Some(&all[i].is)).unwrap_or_else(|| all[i].is.clone());
+    all[i].to(&next, pace);
+    out(&all[i])
+}
+
+/// The symbol that `of` shows is `is` now: what it was (while the two change places) and how far that is (1: done). See
+/// `Painter::icon_to`.
+pub fn symbol(who: Who, of: Which, is: crate::gfx::Icon) -> (Option<crate::gfx::Icon>, f32) {
+    SYMBOLS.with(|s| turn(&mut s.borrow_mut(), who, of, |_| Some(is), SMOOTH, |e| (e.was, e.k.value)))
+}
+
+/// The same, for a symbol that is in a list or on a page that others share its place with: only two looks of one thing turn into each
+/// other (play and pause); anything else there is simply another thing.
+pub fn symbol_pair(who: Who, of: Which, is: crate::gfx::Icon) -> (Option<crate::gfx::Icon>, f32) {
+    SYMBOLS.with(|s| {
+        let mut s = s.borrow_mut();
+        // (a page that scrolls has them in ever new places)
+        if s.len() > 256 {
+            s.retain(|e| e.at.elapsed().as_secs_f32() < 0.25);
+        }
+        if let Some(e) = s.iter_mut().find(|e| e.who == who && e.of == of && !one_thing(e.is, is)) {
+            (e.is, e.was) = (is, None);
+            e.k.finish();
+        }
+        turn(&mut s, who, of, |_| Some(is), SMOOTH, |e| (e.was, e.k.value))
+    })
+}
+
+/// Whether two symbols are two looks of one thing.
+fn one_thing(a: crate::gfx::Icon, b: crate::gfx::Icon) -> bool {
+    use crate::gfx::Icon::*;
+    let pair = |x, y| (a, b) == (x, y) || (a, b) == (y, x);
+    a == b
+        || pair(Play, Pause)
+        || pair(Play, Stop)
+        || pair(Mic, Stop)
+        || pair(Copy, Check)
+        || pair(Volume, Mute)
+        || pair(Lock, Unlock)
+        || pair(Plus, Check)
+}
+
+/// The words that `of` shows are `is` now: the ones before (while they change places) and how far that is. See `Painter::text_to`.
+pub fn words(who: Who, of: Which, is: &str) -> (Option<String>, f32) {
+    WORDS.with(|s| {
+        let next = |old: Option<&String>| (old.map(String::as_str) != Some(is)).then(|| is.to_string());
+        turn(&mut s.borrow_mut(), who, of, next, SMOOTH, |e| (e.was.clone(), e.k.value))
+    })
+}
+
+/// `to`, softly: where `of` is on its way there (a control going on, a line that fills). The first time it is simply there.
+pub fn soft(who: Who, of: Which, to: f32, pace: Pace) -> f32 {
+    VALUES.with(|s| {
+        let mut all = s.borrow_mut();
+        let Some(e) = all.iter_mut().find(|e| (e.0, e.1) == (who, of)) else {
+            all.push((who, of, Spring::unit(to, pace.0, pace.1), crate::pacer::now()));
+            return to;
+        };
+        let (now, dt) = step_from(e.3);
+        e.3 = now;
+        if e.2.target != to {
+            e.2.set_params(pace.0, pace.1);
+            e.2.set_target(to);
+        }
+        if still() {
+            e.2.finish();
+        } else {
+            e.2.step(dt);
+        }
+        e.2.value
+    })
+}
+
+/// `of` is at `to`, with no way there (it is held and goes with the pointer).
+pub fn put(who: Who, of: Which, to: f32) -> f32 {
+    VALUES.with(|s| {
+        if let Some(e) = s.borrow_mut().iter_mut().find(|e| (e.0, e.1) == (who, of)) {
+            e.2.snap(to);
+            e.3 = crate::pacer::now();
+        }
+    });
+    soft(who, of, to, SNAPPY)
+}
+
+/// Something of this window is still changing: it draws again.
+pub fn turning(who: Who) -> bool {
+    // (one that is not drawn any more does not count)
+    let new = |at: &std::time::Instant| at.elapsed().as_secs_f32() < 0.25;
+    SYMBOLS.with(|s| s.borrow().iter().any(|e| e.who == who && e.k.value != e.k.target && new(&e.at)))
+        || WORDS.with(|s| s.borrow().iter().any(|e| e.who == who && e.k.value != e.k.target && new(&e.at)))
+        || VALUES.with(|s| s.borrow().iter().any(|e| e.0 == who && e.2.value != e.2.target && new(&e.3)))
+}
+
+/// Another panel opens (or none is left): whatever it shows is simply there.
+pub fn forget(who: Who) {
+    SYMBOLS.with(|s| s.borrow_mut().retain(|e| e.who != who));
+    WORDS.with(|s| s.borrow_mut().retain(|e| e.who != who));
+    VALUES.with(|s| s.borrow_mut().retain(|e| e.0 != who));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// p629: a symbol that turns into another is there at first, goes there without running past, and can turn back half way; at rest
+    /// nothing asks for another picture.
+    #[test]
+    fn what_changes_in_place_makes_way_softly() {
+        use crate::gfx::Icon;
+        let of = ("test", 1);
+        assert!(symbol(Who::Notch, of, Icon::Play) == (None, 1.0) && !turning(Who::Notch));
+        let (was, k) = symbol(Who::Notch, of, Icon::Pause);
+        assert!(was == Some(Icon::Play) && k < 0.2 && turning(Who::Notch) && !turning(Who::Bar));
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(8));
+        let mut last = k;
+        for _ in 0..6 {
+            wait();
+            let k = symbol(Who::Notch, of, Icon::Pause).1;
+            assert!(k >= last && k <= 1.0);
+            last = k;
+        }
+        // (turned round: as far from the other one as it was near this one)
+        let (was, k) = symbol(Who::Notch, of, Icon::Play);
+        assert!(was == Some(Icon::Pause) && (k - (1.0 - last)).abs() < 0.12, "{last} {k}");
+        for _ in 0..90 {
+            wait();
+            symbol(Who::Notch, of, Icon::Play);
+        }
+        assert!(symbol(Who::Notch, of, Icon::Play) == (None, 1.0) && !turning(Who::Notch));
+        // the same for a value and for words
+        assert_eq!(soft(Who::Notch, of, 0.0, QUICK), 0.0);
+        let k = soft(Who::Notch, of, 1.0, QUICK);
+        assert!(k < 0.3 && turning(Who::Notch));
+        assert_eq!(put(Who::Notch, of, 0.5), 0.5);
+        assert!(!turning(Who::Notch));
+        assert_eq!(words(Who::Notch, of, "Off").0, None);
+        assert_eq!(words(Who::Notch, of, "On").0.as_deref(), Some("Off"));
+        forget(Who::Notch);
+        assert!(!turning(Who::Notch) && words(Who::Notch, of, "Off") == (None, 1.0));
+        // (with Windows' "Animation effects" off it is simply the other one)
+        forget(Who::Notch);
+    }
 
     fn settle(s: &mut Scroll) -> f32 {
         let mut far = 0.0f32;

@@ -723,7 +723,10 @@ impl Settings {
         };
         let st = TextStyle::new(15.0, palette::TEXT).semibold();
         let tr = Rect::new(hb.right() + 14.0, main.y, main.right() - hb.right() - 22.0, HEAD_H);
-        ui.p.text(&title, tr, &st);
+        // p629: another page: its name takes the place of the last one's, and it comes up softly (it was simply another picture)
+        let (was, new) = crate::motion::words(crate::motion::Who::Notch, ("settings-page", 0), &title);
+        ui.fx.animate |= was.is_some();
+        ui.p.text_to(was.as_deref(), &title, new, tr, &st);
         let tw = ui.p.measure(&title, &st).0.min(tr.w);
         let told = self.status.as_ref().map(|s| s.1);
         self.message(ui, Rect::new(tr.x + tw + 20.0, tr.y, (tr.w - tw - 20.0).max(0.0), HEAD_H));
@@ -762,6 +765,10 @@ impl Settings {
         let body = Rect::new(page.x, page.y - shown + 2.0, page.w, content_h.max(page.h));
         ORIGIN.with(|o| o.set((body.x, body.y)));
         VIEW.with(|v| v.set((page.y, page.bottom())));
+        let whole_a = ui.p.alpha;
+        if was.is_some() {
+            ui.p.alpha = whole_a * (0.2 + 0.8 * (new / 0.7).min(1.0));
+        }
         draw_groups(ui, body.x, body.y);
         ROWS_NOW.with(|v| v.borrow_mut().clear());
         if self.tab >= 100 {
@@ -773,6 +780,7 @@ impl Settings {
         } else {
             self.old_page(ui, body);
         }
+        ui.p.alpha = whole_a;
         // the controls, in reading order, and the ring round the one the keyboard is on
         let first = self.stops.len();
         for st in crate::ui::stops_take(true) {
@@ -830,7 +838,7 @@ impl Settings {
         }
         const FADE: f32 = 0.25;
         let still = crate::ui::still();
-        let a = if still { 1.0 } else { (left / FADE).min(1.0) };
+        let a = if still { 1.0 } else { (left / FADE).min(at.elapsed().as_secs_f32() / 0.15).min(1.0) };
         if a < 1.0 {
             ui.animate();
         } else {

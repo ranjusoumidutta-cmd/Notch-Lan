@@ -437,6 +437,8 @@ struct Ink {
     deep: Turn,
     /// p627: the colours behind it: all over, by its left side and by its right one (0 - 1): its rims take a little of them.
     over: [[f32; 3]; 3],
+    /// p629: how much of the grey tint its glass has (see `grey_in`).
+    grey: f32,
     /// They changed so much that its window has to be told.
     recolour: bool,
     /// Something changed behind it since it was looked at.
@@ -670,8 +672,7 @@ pub fn over_at(x: f32, y: f32) -> Option<[[f32; 3]; 3]> {
 }
 
 fn over_of(hwnd: isize, at: Option<(f32, f32)>) -> Option<[[f32; 3]; 3]> {
-    let grey = grey_of(hwnd);
-    look(hwnd, at, |i| (i.luma >= 0.0).then(|| i.over.map(|c| crate::glassfx::seen(c, grey)))).flatten()
+    look(hwnd, at, |i| (i.luma >= 0.0).then(|| i.over.map(|c| crate::glassfx::seen(c, i.grey)))).flatten()
 }
 
 /// Whether the screen behind the glass is known: the live clear glass is on.
@@ -859,35 +860,25 @@ const CLEAR_SPREAD: f32 = 0.0;
 const CLEAR_REACH: f32 = 0.8;
 
 /// ...over a band this share of the shorter side...
-const CLEAR_DEPTH: f32 = 0.3;
+// p630: Apple's own lens, measured on its Control Center: as thick round a curve as along a straight edge.
+/// (p630: 0.23, and `CLEAR_CURVE` 2.35, both measured on Apple's real Control Center against the bare desktop behind it, on round buttons,
+/// pills, wide sliders and the music tile alike: one lens for all of them. It was 0.3 and 2: a wider, flatter edge.)
+const CLEAR_DEPTH: f32 = 0.23;
+
+/// p630: lists, banners and the launcher's plain glass keep the edge they had: Apple's lists and banners are thin sheets, not thick
+/// buttons, and bend next to nothing.
+const SHEET_EDGE: (f32, f32) = (0.3, 2.0);
 
 /// How far in the glass looks at depth `s` (0 at its edge), as a share of the most: all of it right at the edge, easing to nothing
 /// where the band ends. (p622: up to the very edge again, as asked: 621 left a thin strip along it that did not bend.)
-fn clear_pull(s: f32, band: f32) -> f32 {
-    (1.0 - (s / band.max(0.5)).clamp(0.0, 1.0)).powf(CLEAR_CURVE)
+fn clear_pull(s: f32, band: f32, curve: f32) -> f32 {
+    (1.0 - (s / band.max(0.5)).clamp(0.0, 1.0)).powf(curve)
 }
 
 /// ...easing to nothing as (1 - depth)^this, so the middle shows what is behind exactly.
-const CLEAR_CURVE: f32 = 2.0;
-/// p617: on a Control Center button the bend round a curve looks at most this share of the curve's radius in. Looking past the
-/// curve's own middle, every point of a round button's edge shows the same bit of the page: a word behind the Lock button came
-/// out as a white ring all the way round it. (The straight edges keep the whole bend.)
-const CURVE_REACH: f32 = 0.42;
-
-/// p617: how far in the glass looks at its edge, where that edge faces (`nx`, `ny`): `full` along the straight parts, a share of
-/// the corner's radius `rr` round a curve, the one easing into the other over the whole turn of the corner. `hx`, `hy`: half
-/// the piece's size.
-fn curve_reach(full: f32, nx: f32, ny: f32, hx: f32, hy: f32, rr: f32) -> f32 {
-    let ease = |t: f32| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    // (an edge that has no straight part, as a capsule's end and all of a circle, is a curve all the way)
-    let long = |v: f32| ease(v / (rr * 0.5).max(1.0));
-    let straight = (ease(ny * ny) * long(hx - rr) + ease(nx * nx) * long(hy - rr)).min(1.0);
-    let least = full.min(CURVE_REACH * rr);
-    least + (full - least) * straight
-}
+/// (p630: the same round a curve as along a straight edge, as Apple's: 617 let a round button bend a third as far as a pill's long side,
+/// against a ring that a word right behind it can make, and that left every round button and round end flat.)
+const CLEAR_CURVE: f32 = 2.35;
 
 /// A big piece's edge is as thick as a Control Center button's (this many times the widest band), so a menu's rim does
 /// not show the whole menu.
@@ -1273,6 +1264,28 @@ fn grey_of(hwnd: isize) -> f32 {
         crate::glassfx::GREY_DOCK
     } else {
         0.0
+    }
+}
+
+/// p629: which piece of the Control Center's window is a list of small words (a control's page: which one it is; `usize::MAX`: none).
+static LIST_PIECE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// p629: this piece of the Control Center's window is a list of small words (see `glassfx::GREY_LIST`); a menu is one anyway.
+pub fn set_list_piece(at: Option<usize>) {
+    LIST_PIECE.store(at.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// p629: how much grey there is in this piece's glass (see `grey_of`): more in a list of small words.
+fn grey_in(p: &Piece, pk: (usize, usize)) -> f32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !words_on(p.style) {
+        return 0.0;
+    }
+    let list = p.style & 15 == 9 || (p.hwnd == WORDS_IN.load(Relaxed) && pk.1 == LIST_PIECE.load(Relaxed));
+    if list && greyed(p.hwnd) {
+        crate::glassfx::GREY_LIST
+    } else {
+        grey_of(p.hwnd)
     }
 }
 
@@ -2190,7 +2203,7 @@ fn ink_target(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
 
 /// Which windows' glass is looked at in this picture (`now`: each window's biggest piece of clear glass, and each button of the
 /// Control Center; `hit`: whether what is behind a piece changed).
-fn ink_due(now: &[InkOf], hit: impl Fn((usize, usize)) -> bool) -> Vec<InkOf> {
+fn ink_due(now: &[InkOf], hit: impl Fn((usize, usize)) -> bool, grey: impl Fn((usize, usize)) -> f32) -> Vec<InkOf> {
     thread_local! {
         static AT: Cell<Option<Instant>> = const { Cell::new(None) };
     }
@@ -2220,6 +2233,7 @@ fn ink_due(now: &[InkOf], hit: impl Fn((usize, usize)) -> bool) -> Vec<InkOf> {
                     light: Turn::default(),
                     deep: Turn::default(),
                     over: [[0.0; 3]; 3],
+                    grey: 0.0,
                     recolour: false,
                     stale: true,
                     shown: false,
@@ -2234,6 +2248,7 @@ fn ink_due(now: &[InkOf], hit: impl Fn((usize, usize)) -> bool) -> Vec<InkOf> {
             i.shown = false;
         }
         i.at = *at;
+        i.grey = grey(*pk);
         i.stale |= hit(*pk);
         if out.len() < INK_CELLS && (!i.shown || (due && i.stale)) {
             // (asked for once: a look that fails is not asked for over and over)
@@ -3746,7 +3761,7 @@ fn draw_in(
                     words_range(p, *pk),
                     veil,
                     tone,
-                    if words_on(p.style) { grey_of(p.hwnd) } else { 0.0 },
+                    grey_in(p, *pk),
                     p.mix,
                     (wl as f32 + p.cut[0] - gpu.origin.0 as f32) / DOWN,
                     (wt as f32 + p.cut[1] - gpu.origin.1 as f32) / DOWN,
@@ -3854,7 +3869,11 @@ fn draw_in(
         // p609: which windows' glass is looked at now: new glass at once, else twice a second and only if something changed
         // behind it (so a screen that stands still costs nothing)
         let now: Vec<InkOf> = inky.iter().map(|i| (i.0, None, i.2, [0.0; 4])).chain(tiles).collect();
-        let looked = ink_due(&now, |pk| geo.iter().zip(&hit).any(|(g, h)| *h && g.pk == pk));
+        let looked = ink_due(
+            &now,
+            |pk| geo.iter().zip(&hit).any(|(g, h)| *h && g.pk == pk),
+            |pk| geo.iter().find(|g| g.pk == pk).map_or(0.0, |g| g.nums[12]),
+        );
         // p614: which pieces are looked at for text (from the pictures they are made of, once those are drawn)
         let reading = words_due(|pk| geo.iter().zip(&hit).find(|(g, _)| g.pk == pk).map(|(_, h)| *h));
         if gpu.read.borrow().is_some() && WORDS.lock().unwrap_or_else(|p| p.into_inner()).1.is_empty() {
@@ -3982,8 +4001,8 @@ fn draw_in(
                         crate::glassfx::both_tints(own, (VEIL * m_veil, m_tone))
                     };
                     if one.is_none() {
-                        // (without the one-pass shader the tint is part of the colour)
-                        let (a, t) = tint(crate::glassfx::GREY_SAFE);
+                        // (without the one-pass shader the tint is part of the colour; p629: the same one)
+                        let (a, t) = tint(crate::glassfx::GREY);
                         crate::glassfx::veil_plain(&mut look, a, t);
                     }
                     if mid.is_some() {
@@ -4337,8 +4356,10 @@ fn map_data(key: [i32; 6]) -> MapData {
     let deep =
         (w.min(h)).min(f32::from_bits(CLEAR_BAND.load(std::sync::atomic::Ordering::Relaxed)) / DOWN * CLEAR_THICK);
     // (a menu: Apple's thin edge, the same on a long list as on a short one)
-    let deep = if clear && cc && (key[4] / 64) % 64 == 1 { deep.min(MENU_DEEP / DOWN) } else { deep };
-    let band = if clear { (deep * CLEAR_DEPTH).max(1.0) } else { band };
+    let sheet = clear && cc && (key[4] / 64) % 64 == 1;
+    let deep = if sheet { deep.min(MENU_DEEP / DOWN) } else { deep };
+    let (edge, curve) = if cc && !sheet { (CLEAR_DEPTH, CLEAR_CURVE) } else { SHEET_EDGE };
+    let band = if clear { (deep * edge).max(1.0) } else { band };
     // how much the inside bend stretches (1 = none); the rim then shows what lies (1 - 1/q) of the band inside
     let q = 1.0 + 3.0 * amt * (pull_k / 1.6);
     let q = if bottom || cc { 1.0 + (q - 1.0) * 1.1 } else { q };
@@ -4482,8 +4503,6 @@ fn map_data(key: [i32; 6]) -> MapData {
                 (nx, ny)
             };
             let full = deep * CLEAR_REACH;
-            let full =
-                if clear && cc { curve_reach(full, nx, ny, hx, hy, rad.max(band * 1.5).min(hx.min(hy))) } else { full };
             // 1 at the rim, 0 where the band ends
             let k = 1.0 - (-d / band).clamp(0.0, 1.0);
             // half a quarter circle (the rim's rounding, steep at the edge), half a gentle curve (so the bend
@@ -4499,7 +4518,7 @@ fn map_data(key: [i32; 6]) -> MapData {
                 if clear {
                     // (the clear look: how far in each pixel looks, the most at the rim; the pull is made 1.6 times
                     // stronger further on, hence / gain)
-                    full * clear_pull(-d, band) / gain
+                    full * clear_pull(-d, band, curve) / gain
                 } else {
                     band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
                 }
@@ -6009,6 +6028,7 @@ mod tests {
             light: Turn::default(),
             deep: Turn::default(),
             over: [[0.0; 3]; 3],
+            grey: 0.0,
             recolour: false,
             stale: true,
             shown: false,
@@ -6052,6 +6072,7 @@ mod tests {
             light: Turn::default(),
             deep: Turn::default(),
             over: [[0.0; 3]; 3],
+            grey: 0.0,
             recolour: false,
             stale: true,
             shown: false,
@@ -6164,31 +6185,42 @@ mod tests {
 
     /// p617: the blur behind the Control Center: all there under the panel, then less and less, and nothing at its outer edge (no
     /// line anywhere), the same on all four sides, never bent.
-    /// p617: no point of a round button's edge looks past the button's middle (then all of them show the same bit of the page,
-    /// a ring), a capsule's ends neither, and the straight edges look as far in as they did.
+    /// p630: Apple's lens, as measured on its Control Center: 0.8 of a button's height in at the edge, over a band 0.23 of it wide, the
+    /// same on a round button, a pill's round end and its long side, and no deeper on a big tile than on a button; straight through
+    /// further in; and it never turns back on the way. A list stays a thin sheet.
     #[test]
-    fn a_word_behind_a_round_button_is_not_a_ring() {
-        let full = 45.0 / DOWN;
-        let r = 35.0 / DOWN;
-        for deg in 0..360 {
-            let (s, c) = (deg as f32).to_radians().sin_cos();
-            let at = curve_reach(full, c, s, r, r, r);
-            assert!((at - CURVE_REACH * r).abs() < 0.01, "a circle at {deg}: {at}");
+    fn a_button_is_as_thick_a_lens_round_a_curve_as_along_a_straight_edge() {
+        // how far in the glass looks at each depth, going in from the middle of the left side or of the top (screen pixels)
+        let looks = |sh: [f32; 6], style: u8, down: bool| -> Vec<(f32, f32)> {
+            let d = map_data(map_key(&sh, style));
+            let (len, size) = if down { (d.ch, sh[3]) } else { (d.cw, sh[2]) };
+            let m = (len as f32 - size / DOWN) * 0.5;
+            (m.ceil() as u32..len / 2)
+                .map(|i| {
+                    let (x, y) = if down { (d.cw / 2, i) } else { (i, d.ch / 2) };
+                    let v = d.dispf[((y * d.cw + x) * 4 + u32::from(down)) as usize] - 0.5;
+                    ((i as f32 + 0.5 - m) * DOWN, v * d.scale * DOWN)
+                })
+                .collect()
+        };
+        // (the tallest a button may be before it counts as a big tile, unless the app says otherwise)
+        let apple = |depth: f32| 0.8 * 56.0 * (1.0 - (depth / (0.23 * 56.0)).min(1.0)).powf(2.35);
+        for (sh, down, name) in [
+            ([0.0, 0.0, 56.0, 56.0, 28.0, 0.9], false, "round"),
+            ([0.0, 0.0, 56.0, 56.0, 28.0, 0.9], true, "round, top"),
+            ([0.0, 0.0, 156.0, 56.0, 28.0, 0.9], false, "a pill's end"),
+            ([0.0, 0.0, 156.0, 56.0, 28.0, 0.9], true, "a pill's side"),
+        ] {
+            let all = looks(sh, 8, down);
+            for (depth, look) in &all {
+                assert!((look - apple(*depth)).abs() < 1.5, "{name}: {look} at {depth}, Apple's {}", apple(*depth));
+            }
+            assert!(all.windows(2).all(|w| w[1].1 <= w[0].1 + 0.01), "{name}: {all:?}");
         }
-        // (a capsule: its round ends, then its long sides; and nothing jumps on the way from one to the other)
-        let cap = |deg: f32| curve_reach(full, deg.to_radians().cos(), deg.to_radians().sin(), 79.0 / DOWN, r, r);
-        assert!((cap(0.0) - CURVE_REACH * r).abs() < 0.01 && (cap(90.0) - full).abs() < 0.01);
-        assert!((0..90).all(|d| (cap(d as f32 + 1.0) - cap(d as f32)).abs() < full * 0.03));
-        // (shallow glass bends as it did)
-        assert_eq!(curve_reach(3.0, 1.0, 0.0, r, r, r), 3.0);
-        // the map itself, with the clear look: it never folds over on the way in from the edge
-        let d = map_data(map_key(&[0.0, 0.0, 70.0, 70.0, 35.0, 0.9], 8));
-        let mid = d.ch / 2;
-        let m = (d.cw as f32 - 70.0 / DOWN) * 0.5;
-        let looks: Vec<f32> = (m.ceil() as u32..d.cw / 2)
-            .map(|x| x as f32 + (d.dispf[((mid * d.cw + x) * 4) as usize] - 0.5) * d.scale)
-            .collect();
-        assert!(looks.iter().all(|x| *x < d.cw as f32 * 0.5 + 0.6), "past the middle: {looks:?}");
+        let most = |sh, style| looks(sh, style, true).iter().map(|l| l.1).fold(0.0, f32::max);
+        let (tile, list) = ([0.0, 0.0, 156.0, 156.0, 40.0, 0.9], [0.0, 0.0, 240.0, 300.0, 14.0, 0.9]);
+        assert!(most(tile, 8) < 0.8 * 56.5 && most(tile, 8) > 30.0, "{}", most(tile, 8));
+        assert!(most(list, 9) < 16.0, "{}", most(list, 9));
     }
 
     #[test]
@@ -6389,11 +6421,13 @@ mod tests {
     /// p622: the glass bends right up to its edge, the most there, and never turns back.
     #[test]
     fn the_bend_goes_up_to_the_edge() {
-        assert_eq!(clear_pull(0.0, 12.0), 1.0);
-        assert_eq!(clear_pull(-3.0, 12.0), 1.0);
-        assert_eq!(clear_pull(12.0, 12.0), 0.0);
-        let all: Vec<f32> = (0..=48).map(|i| clear_pull(i as f32 * 0.25, 12.0)).collect();
-        assert!(all.windows(2).all(|w| w[1] < w[0]), "{all:?}");
+        for curve in [CLEAR_CURVE, SHEET_EDGE.1] {
+            assert_eq!(clear_pull(0.0, 12.0, curve), 1.0);
+            assert_eq!(clear_pull(-3.0, 12.0, curve), 1.0);
+            assert_eq!(clear_pull(12.0, 12.0, curve), 0.0);
+            let all: Vec<f32> = (0..=48).map(|i| clear_pull(i as f32 * 0.25, 12.0, curve)).collect();
+            assert!(all.windows(2).all(|w| w[1] < w[0]), "{all:?}");
+        }
     }
 
     /// p622: each button of the Control Center has its own words' colour: the one the point is in, never another window's.
@@ -6407,6 +6441,7 @@ mod tests {
             light: Turn::default(),
             deep: Turn::default(),
             over: [[0.0; 3]; 3],
+            grey: 0.0,
             recolour: false,
             stale: true,
             shown: false,
@@ -6445,6 +6480,7 @@ mod tests {
             light: Turn::default(),
             deep: Turn::default(),
             over: [[0.0; 3]; 3],
+            grey: 0.0,
             recolour: false,
             stale: true,
             shown: false,

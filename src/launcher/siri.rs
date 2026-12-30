@@ -1863,7 +1863,7 @@ impl Win {
             || self.menu.as_ref().is_some_and(|m| m.moving())
             // p567: and the hover lights easing, or the tick of a copy popping in and going
             || S_HOV.with(|h| h.borrow().moving())
-            || self.copied.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 1.5)
+            || self.copied.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < COPIED_S + COPY_TURN_S + 0.1)
             || !self.dying.is_empty()
             || self.foot_h != self.foot_to()
     }
@@ -4070,7 +4070,7 @@ thread_local! {
 fn s_lens_step(settled: bool) -> (f32, bool) {
     S_LENS_K.with(|c| {
         let (v, last) = c.get();
-        let now = Instant::now();
+        let now = crate::pacer::now();
         let dt = last.map_or(0.0, |l: Instant| now.duration_since(l).as_secs_f32()).min(0.1);
         let v = if settled { (v + dt / 0.28).min(1.0) } else { 0.0 };
         c.set((v, Some(now)));
@@ -4200,6 +4200,10 @@ fn code_tag(turn: usize, item: usize) -> usize {
     (turn + 1) * 100_000 + item
 }
 
+/// p629: how long the tick stays, and how long the copy sign takes to turn into it (seconds).
+const COPIED_S: f32 = 1.4;
+const COPY_TURN_S: f32 = 0.26;
+
 /// A copy button in a faint capsule (`rest`: how faint): lit while the pointer is on it, and a tick that pops in for a
 /// moment once it has copied.
 fn copy_btn(p: &mut Painter, r: Rect, rest: f32, copied: Option<(usize, Instant)>, tag: usize) {
@@ -4212,10 +4216,12 @@ fn copy_btn(p: &mut Painter, r: Rect, rest: f32, copied: Option<(usize, Instant)
         p.fill_rounded(r, r.h * 0.5, Color::white(0.06 * ck + 0.07 * dk));
     }
     let age = copied.filter(|(c, _)| *c == tag).map_or(9.0, |(_, at)| at.elapsed().as_secs_f32());
-    let done = age < 1.4;
-    let (ic, ia) = if done { (Icon::Check, 0.85) } else { (Icon::Copy, 0.62 + 0.3 * ck) };
-    let pk = if done && !calm() { 0.6 + 0.4 * super::pop((age / 0.2).min(1.0)) } else { 1.0 };
-    p.icon(ic, grow_r(Rect::centered(r.cx(), r.cy(), 18.0, 18.0), pk), Color::white(ia));
+    // (p629: one turns into the other, and back again: the copy sign was gone and back from one picture to the next)
+    let done = age < COPIED_S;
+    let (was, ic) = if done { (Icon::Copy, Icon::Check) } else { (Icon::Check, Icon::Copy) };
+    let t = if calm() { 1.0 } else { ((age - if done { 0.0 } else { COPIED_S }) / COPY_TURN_S).min(1.0) };
+    let ia = if done { 0.85 } else { 0.62 + 0.3 * ck };
+    p.icon_to(Some(was), ic, t * t * (3.0 - 2.0 * t), Rect::centered(r.cx(), r.cy(), 18.0, 18.0), Color::white(ia));
     p.pop_local(dip);
 }
 
@@ -4258,11 +4264,6 @@ fn apps_light() -> bool {
         c.set((v, Some(Instant::now())));
         v
     })
-}
-
-/// `r` grown (or shrunk) by `k` about its middle.
-fn grow_r(r: Rect, k: f32) -> Rect {
-    Rect::centered(r.cx(), r.cy(), r.w * k, r.h * k)
 }
 
 /// "<": the back arrow.

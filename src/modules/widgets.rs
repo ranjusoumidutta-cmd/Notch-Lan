@@ -395,7 +395,7 @@ pub fn glass_slider(
     let a0 = p.alpha;
     p.alpha = a0 * s;
     let base = (base.0 * (0.6 + 0.4 * s), base.1 * (0.6 + 0.4 * s));
-    // (stretched out and a little lower while it moves, and softly back into its shape after)
+    // (stretched out while it moves forward, squeezed while it moves back, and softly back into its shape after)
     let pull = jelly(track, track.x + track.w * f, lift);
     knob_at(p, track.x + track.w * f, track.cy(), base, lift, pull, &SLIDER_GLASS, behind, &scene);
     p.alpha = a0;
@@ -416,24 +416,26 @@ pub fn jelly_moving() -> bool {
     })
 }
 
-/// How far a knob being dragged stretches (1 = twice as wide). p628: a sixth, and the same whichever way it goes, as in Apple's own video
-/// of it (it was half as wide again forward, and squeezed to half going back).
-const JELLY_MOST: f32 = 0.18;
+/// How far a knob being dragged forward stretches (1 = twice as wide), and how far one dragged back squeezes. (p629: as it was before 628, as
+/// asked: that one's stretch, a sixth whichever way it went, was Apple's own and looked dull here.)
+const JELLY_FWD: f32 = 0.5;
+const JELLY_BACK: f32 = 0.5;
 /// How long after the knob last moved it still counts as being dragged that way (the pointer's moves come in steps).
 const JELLY_HOLD: f32 = 0.11;
 /// The pace of its spring: nearly in its new shape after a quarter of a second.
 const JELLY_W: f32 = 20.5;
 
 /// How much the knob of the slider on `track` is stretched (across, down) now that it is at `x`, `lift` showing whether
-/// it is held. While it is dragged it stays stretched out, more the faster it goes; once it stops, or is let go, it flows back into its
-/// shape (p612: and no further: it wobbled like jelly).
+/// it is held. While it is dragged forward it stays stretched out (up to half as wide again, more the faster it goes), while
+/// it is dragged back it stays squeezed (down to half as wide); once it stops, or is let go, it flows back into its shape
+/// (p612: and no further: it wobbled like jelly).
 fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
     if crate::anim::still() {
         return (1.0, 1.0);
     }
     let key = ((track.y * 4.0).round() as i64) * 1_000_000 + (track.x * 4.0).round() as i64;
     let now = std::time::Instant::now();
-    let shape = pulled;
+    let shape = |d: f32| (1.0 + d, 1.0 / (1.0 + d).max(0.4).sqrt());
     JELLY.with(|j| {
         let mut j = j.borrow_mut();
         j.retain(|e| e.4.elapsed().as_secs_f32() < 5.0);
@@ -471,7 +473,7 @@ fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
         }
         // (held stretched while it is dragged: most of the stretch at once, the rest as it goes faster)
         let amount = if going { (0.55 + 0.45 * (e.5 / 900.0).min(1.0)).min(1.0) } else { 0.0 };
-        let target = JELLY_MOST * amount;
+        let target = if e.6 >= 0.0 { JELLY_FWD * amount } else { -JELLY_BACK * amount };
         // (a soft spring, in small steps so it stays steady: quick to stretch, and it never runs past its mark)
         let steps = (dt / 0.004).ceil().max(1.0) as i32;
         let h = dt / steps as f32;
@@ -484,7 +486,7 @@ fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
                 (e.2, e.3) = (target, 0.0);
             }
         }
-        e.2 = e.2.clamp(0.0, JELLY_MOST);
+        e.2 = e.2.clamp(-0.6, 1.3);
         shape(e.2)
     })
 }
@@ -516,22 +518,24 @@ fn rr_sdf(x: f32, y: f32, r: Rect, rr: f32) -> f32 {
     crate::gfx::smooth_rr_dist(x - r.cx(), y - r.cy(), hx, hy, p, n).0
 }
 
-/// How a knob turns into glass (p628: all of it measured in Apple's own video of its glass controls): how much it grows, how wide it is
-/// then (in heights), how thick the edge is that shows the line under the knob (in heights: along the straight sides, and how much more at
-/// the rounded ends), and how far out the glass inside that edge looks (in heights).
+/// How a knob turns into glass (p628: the switches' measured in Apple's own video of its glass controls): how much it grows, how wide it is
+/// then (in heights; 0: it keeps its proportions), how thick the edge is that shows the line under the knob (in heights: along the straight
+/// sides, and how much more at the rounded ends), and how far out the glass inside that edge looks (in heights).
 struct GlassLook {
     grow: f32,
     wide: f32,
     rim: f32,
     cap: f32,
     push: f32,
+    /// p629: the sliders' clear glass, as it was before 628: see `clear_lens`.
+    clear: bool,
 }
 
 /// The switches' knob: a wide, clear lens a third taller than its track, which shows as a smaller pill inside it.
-const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.63, wide: 1.52, rim: 0.03, cap: 0.05, push: 0.8 };
+const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.63, wide: 1.52, rim: 0.03, cap: 0.05, push: 0.8, clear: false };
 /// The sliders' knob: it swells by a quarter (p606: as Apple's kit has it held); the line runs straight through its clear
-/// middle, and climbs up its rounded end.
-const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.26, wide: 1.55, rim: 0.035, cap: 0.20, push: 0.0 };
+/// middle.
+const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.26, wide: 0.0, rim: 0.0, cap: 0.0, push: 0.0, clear: true };
 
 /// A knob centred at (`cx`, `cy`), `base` big at rest: a white capsule that grows (more so across) and turns into
 /// glass as `lift` goes up, over what `scene` says lies under it (premultiplied colour at a point) on `behind`.
@@ -551,7 +555,11 @@ fn knob_at(
     let l = lift.clamp(0.0, 1.0);
     let e = l * l * (3.0 - 2.0 * l);
     let h = base.1 * (1.0 + look.grow * e);
-    let w = base.0 + (base.1 * (1.0 + look.grow) * look.wide - base.0) * e;
+    let w = if look.wide > 0.0 {
+        base.0 + (base.1 * (1.0 + look.grow) * look.wide - base.0) * e
+    } else {
+        base.0 * (1.0 + look.grow * e)
+    };
     let k = Rect::centered(cx, cy, w * pull.0, h * pull.1);
     // p576: at rest its top and bottom edges sit on whole screen pixels (so the white capsule's outline is smooth all
     // the way round; it moves freely across, and while it lifts)
@@ -569,8 +577,8 @@ fn knob_at(
         p.fill_rounded(k.translate(0.0, 0.5).inset(-0.5), rad + 0.5, Color::black(0.06 * a));
     }
     if e > 0.01 {
-        // (p628: a soft shadow under the lifted glass, as Apple's; the track's colour glowed round it)
-        for i in 1..=4 {
+        // (p628: a soft shadow under a switch's lifted glass, as Apple's; the track's colour glowed round it)
+        for i in 1..=if look.clear { 0 } else { 4 } {
             let s = 1.5 * i as f32;
             p.fill_rounded(k.translate(0.0, 2.0).inset(-s), rad + s, crate::gfx::keep(Color::black(0.022 * e)));
         }
@@ -585,9 +593,9 @@ fn knob_at(
 
 /// p606: the held knob, worked out per pixel as Apple's kit shows it: clear glass. The glass is a breath lighter than what is behind, more
 /// so toward its foot, and has the rim every piece of glass has (see `bevel_pixels`): a line of light along the top and the bottom, a dark
-/// one down the sides. p628: and it bends what is under it as in Apple's video: its very edge looks in to the middle, so the line under it
-/// climbs up its rounded end and runs on, thin, along its top and its foot; inside that a switch's looks outward (`push`), so its track
-/// shows as a smaller pill with clear glass all round. The switches have it too now (they had a stronger lens of their own).
+/// one down the sides. A slider's line runs straight through it at its own size and only flares a little right where it goes in and out at the
+/// sides (p629: that again, as asked). p628: a switch's bends what is under it as in Apple's video: its very edge looks in to the middle;
+/// inside that it looks outward (`push`), so its track shows as a smaller pill with clear glass all round.
 /// Returns the place of the picture, its size and its pixels.
 fn clear_lens(
     k: Rect,
@@ -636,13 +644,17 @@ fn clear_lens(
                 // (how far past that edge: the two ways of looking melt into each other over a pixel or so)
                 let past = ((d - band) * sc + 0.5).clamp(0.0, 1.0);
                 let mut q = [0f32; 4];
-                if past < 1.0 {
+                if look.clear {
+                    // (at the sides' very edge it looks a little further in toward the line: the line flares there)
+                    let bend = 0.35 * nx.abs() * (1.0 - d / 2.5).clamp(0.0, 1.0);
+                    q = scene(x, cy + (y - cy) * (1.0 - bend));
+                } else if past < 1.0 {
                     let a = scene(x, cy + (y - cy) * (d / band).min(1.0).powf(1.3));
                     for n in 0..4 {
                         q[n] = a[n] * (1.0 - past);
                     }
                 }
-                if past > 0.0 {
+                if past > 0.0 && !look.clear {
                     let t = (1.0 - d / (k.h * 0.25)).max(0.0);
                     let out = look.push * k.h * t * t;
                     let a = scene(x + nx * out, y + ny * out);
@@ -669,8 +681,8 @@ fn clear_lens(
             }
             // p609: the thin dark line down the sides, in the light one's place and as wide (one pixel)
             let side = 1.0 - ease((ny.abs() - 0.57) / 0.35);
-            // (p628: a faint one: Apple's knobs have next to none)
-            let shade = part(0.0, 1.0) * 0.28 * side * cover;
+            // (p628: a faint one on a switch's: Apple's have next to none)
+            let shade = part(0.0, 1.0) * if look.clear { 0.70 } else { 0.28 } * side * cover;
             for v in c.iter_mut().take(3) {
                 *v *= 1.0 - shade;
             }
@@ -731,7 +743,8 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
     let w = r.w / n;
     // the blue highlight glides to the chosen option
     let pos = selected.map(|i| i as f32);
-    let slide = ui.glide(rect_key(r, "segmented"), pos.unwrap_or(0.0));
+    let slide =
+        ui.spring(rect_key(r, "segmented"), pos.unwrap_or(0.0), crate::motion::SNAPPY.0, crate::motion::SNAPPY.1);
     let flip = crate::gfx::grey_flip();
     for i in 1..labels.len() {
         // (a line fades away as the blue comes up to it)

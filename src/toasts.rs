@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::gfx::image::{decode, ImageData};
 
 use crate::gfx::{Icon, Painter, TextStyle};
+use crate::motion;
 use crate::util::{Color, Rect};
 
 /// Posted to the top bar when a pop-up starts or its time is up: it draws again (and animates while needed).
@@ -24,7 +25,7 @@ pub const WM_TOAST: u32 = WM_APP + 0x3C2;
 
 /// Slide or fade in, and out (seconds).
 const IN: f32 = 0.30;
-const OUT: f32 = 0.30;
+const OUT: f32 = 0.24;
 /// How long the thumbnail stays (seconds).
 const SHOT_HOLD: f32 = 5.0;
 
@@ -45,14 +46,16 @@ impl Life {
     }
     /// 0 - 1: how much it is there (eased in and out); None once it is gone.
     fn k(&self) -> Option<f32> {
-        let now = Instant::now();
+        // (p629: by the screen's refresh, so its steps are even)
+        let now = crate::pacer::now();
         let t_in = now.duration_since(self.born).as_secs_f32() / IN;
         let t_out = if now > self.leave { now.duration_since(self.leave).as_secs_f32() / OUT } else { 0.0 };
         if t_out >= 1.0 {
             return None;
         }
         let a = ease(t_in.min(1.0));
-        let b = 1.0 - ease(t_out);
+        // (p629: it goes softly: it lost half of itself in the first two pictures)
+        let b = 1.0 - smooth(0.0, 1.0, t_out);
         Some(a.min(b))
     }
     /// It stays until `leave`; one already on its way out comes back from where it is, without a jump.
@@ -267,8 +270,9 @@ fn draw_hud(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f32
         return Rect::default();
     };
     // the bar fills along, the knob grows in and out, and the slash fades, all smoothly
-    let dt = now.duration_since(h.tick).as_secs_f32().min(0.05);
-    h.tick = now;
+    let beat = crate::pacer::now();
+    let dt = beat.duration_since(h.tick).as_secs_f32().min(0.05);
+    h.tick = beat;
     h.shown += (h.target - h.shown) * (1.0 - (-dt / 0.07).exp());
     if (h.target - h.shown).abs() < 0.002 || crate::anim::still() {
         h.shown = h.target;
@@ -790,8 +794,9 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
             kick_at(now + Duration::from_secs_f32(OUT + 0.02));
         }
     }
-    let dt = now.duration_since(m.tick).as_secs_f32().min(0.05);
-    m.tick = now;
+    let beat = crate::pacer::now();
+    let dt = beat.duration_since(m.tick).as_secs_f32().min(0.05);
+    m.tick = beat;
     let drag = MIX_DRAG.load(Relaxed);
     // (a pill that went, its app closed, leaves no light behind)
     for i in (apps_n..5).chain(5 + devs_n..10) {
@@ -906,16 +911,20 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
         p.text(name, Rect::new(ir.right() + 12.0 * s, t.y, t.w - 170.0 * s, t.h), &name_st);
         let use_r = Rect::centered(t.right() - 26.0 * s, t.cy(), 24.0 * s, 24.0 * s);
         p.text(&format!("{:.0}%", level * 100.0), Rect::new(use_r.x - 78.0 * s, t.y, 70.0 * s, t.h), &pct_st);
-        if *on {
-            p.fill_circle(use_r.cx(), use_r.cy(), 11.0 * s, Color::white(0.95));
-            p.icon(Icon::Check, use_r.inset(6.0 * s), Color::black(0.85));
-        } else {
-            p.stroke_circle(
-                use_r.cx(),
-                use_r.cy(),
-                10.0 * s,
-                1.5 * s,
-                Color::white(if hot(use_r) { 0.85 } else { 0.5 }),
+        // (p629: another output chosen: its circle fills as the last one's empties)
+        let of = ("output", crate::menubar::name_key(name));
+        let used = motion::soft(motion::Who::Bar, of, f32::from(u8::from(*on)), motion::SNAPPY);
+        if used < 1.0 {
+            let c = Color::white((if hot(use_r) { 0.85 } else { 0.5 }) * (1.0 - used));
+            p.stroke_circle(use_r.cx(), use_r.cy(), 10.0 * s, 1.5 * s, c);
+        }
+        if used > 0.004 {
+            let d = 0.7 + 0.3 * used;
+            p.fill_circle(use_r.cx(), use_r.cy(), 11.0 * s * d, Color::white(0.95 * used));
+            p.icon(
+                Icon::Check,
+                Rect::centered(use_r.cx(), use_r.cy(), 12.0 * s * d, 12.0 * s * d),
+                Color::black(0.85 * used),
             );
         }
         name_rows.push(use_r.expand(4.0 * s));

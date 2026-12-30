@@ -9,7 +9,7 @@
 //! The bar can slide away until the pointer touches the top edge. The middle of the bar (where the notch is)
 //! lets the pointer through to the notch. Frames are drawn only when something changes.
 //!
-//! The logo is a plain mark. To show your own, put a `menubar-logo.png` in `%APPDATA%\DynamicNotch`.
+//! The logo is the user's own drawing (p630), white on a dark bar and dark on a light one. To show another, put a `menubar-logo.png` in `%APPDATA%\DynamicNotch`.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -53,6 +53,7 @@ use crate::gfx::image::decode;
 use crate::gfx::{Gfx, Icon, ImageData, Painter, Res, RimPic, TextStyle};
 use crate::host::Host;
 use crate::menu_fit::Scroll;
+use crate::motion::{self, Who};
 use crate::procs::Proc;
 use crate::util::{app_dir, Color, Rect, SendHwnd};
 
@@ -218,7 +219,7 @@ fn cc_lift(h: Hit) -> f32 {
     let held = CC_DRAG.load(Ordering::Relaxed) == id;
     let Ok(mut g) = CC_LIFT.lock() else { return 0.0 };
     let (v, at) = &mut g[i];
-    let now = Instant::now();
+    let now = crate::pacer::now();
     let dt = at.map_or(0.0, |a| now.saturating_duration_since(a).as_secs_f32()).min(0.05);
     *at = Some(now);
     let to = if held { 1.0 } else { 0.0 };
@@ -241,7 +242,7 @@ fn cc_show(h: Hit, on: bool) -> f32 {
     };
     let Ok(mut g) = CC_SHOW.lock() else { return 1.0 };
     let (v, at) = &mut g[i];
-    let now = Instant::now();
+    let now = crate::pacer::now();
     let dt = at.map_or(0.0, |a| now.saturating_duration_since(a).as_secs_f32()).min(0.05);
     *at = Some(now);
     let to = if on { 1.0 } else { 0.0 };
@@ -356,7 +357,7 @@ fn cc_jelly(i: usize, goal: f32) -> (f32, f32) {
     // (the jelly setting: how much it swells)
     let goal = 1.0 + (goal - 1.0) * crate::glasscap::jelly();
     let Ok(mut g) = CC_JELLY.lock() else { return (1.0, 0.0) };
-    let now = Instant::now();
+    let now = crate::pacer::now();
     let k = match g.iter().position(|e| e.0 == i) {
         Some(k) => k,
         None if goal > 1.0 => {
@@ -414,7 +415,13 @@ const CC_WORDS_LIT: f32 = 0.82;
 fn cc_shade() -> f32 {
     // (p609: none behind dark words; p610: never more than that breath: the words turn dark before it is needed; p616: the
     // drawing itself leaves it out behind dark words, as each button has its own)
-    crate::gfx::TEXT_SHADE
+    // p629: none at all on Apple's grey glass: on light glass it was a dark smudge round every name, and Apple has none
+    let grey = GREY_HERE.with(|g| g.get());
+    if grey != 0 && !crate::glasscap::grey_painted(grey) {
+        0.0
+    } else {
+        crate::gfx::TEXT_SHADE
+    }
 }
 
 /// White for the Control Center's fainter words: `a` strong over a dark screen, stronger the lighter it is behind them.
@@ -505,7 +512,7 @@ fn trail(far: f32, dt: f32) -> f32 {
 /// p625: a glow in the glass's own colour, and the edge catches it where it is nearest (see `Painter::glow_rounded`).
 fn touch_light(p: &Painter, r: Rect, rad: f32, spread: f32, to: f32) {
     let Ok(mut g) = TOUCH.lock() else { return };
-    let now = Instant::now();
+    let now = crate::pacer::now();
     let i = match g.iter().position(|e| (e.r.x - r.x).abs() + (e.r.y - r.y).abs() < 1.0) {
         Some(i) => i,
         None if to > 0.0 => {
@@ -842,7 +849,7 @@ fn list_move(key: Panel, items: &[It], full: f32) -> (f32, usize, usize, f32) {
     let name = |m: &It| if m.style == 6 { "" } else { m.label.as_str() }.to_string();
     let same = |a: &(u8, String), m: &It| a.0 == kind(m) && (m.style == 6 || a.1 == m.label);
     let read = || items.iter().map(|m| (kind(m), name(m))).collect::<Vec<_>>();
-    let now = Instant::now();
+    let now = crate::pacer::now();
     let still = STILL.load(Ordering::Relaxed);
     match g.as_mut() {
         Some(l) if l.key == key && !still => {
@@ -954,6 +961,40 @@ fn menus_moving() -> bool {
         || PLAYER_ON.load(Ordering::Relaxed)
         || cc_light_moving()
         || edit_moving()
+        || motion::turning(Who::Bar)
+}
+
+thread_local! {
+    // p629: what changes in place turns softly into what comes next, and light glass over a light colour stays light, as asked.
+    /// p629: the row that was picked in a menu of the bar, and when: it blinks once, then the menu fades away, as on a Mac (and as the
+    /// app's other menus have done since they came).
+    static PICKED: std::cell::Cell<Option<(usize, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The picked row blinks right now: its menu waits with going.
+fn picked_blinks() -> bool {
+    PICKED.with(|c| c.get()).is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 2.0 * crate::popmenu::BLINK)
+}
+
+/// Row `k` is dark for a moment, in its blink.
+fn picked_dark(k: usize) -> bool {
+    PICKED.with(|c| c.get()).is_some_and(|(p, t)| p == k && t.elapsed().as_secs_f32() < crate::popmenu::BLINK)
+}
+
+/// p629: a number for a row by its name (for what changes in place on it).
+pub(crate) fn name_key(name: &str) -> usize {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)) as usize
+}
+
+/// p629: how loud or how bright it is, for the sliders: with the hand while it is dragged, else gliding there (a key, a click on the
+/// line, another app).
+fn level_now(v: f32, sound: bool) -> f32 {
+    let (of, v) = (("level", usize::from(sound)), v.clamp(0.0, 1.0));
+    if CC_DRAG.load(Ordering::Relaxed) == if sound { 1 } else { 2 } {
+        motion::put(Who::Bar, of, v)
+    } else {
+        motion::soft(Who::Bar, of, v, motion::SNAPPY)
+    }
 }
 /// The song's place and length for the big player: (seconds played, length in seconds, when that was read).
 static MEDIA_TL: Mutex<(f32, f32, Option<Instant>)> = Mutex::new((0.0, 0.0, None));
@@ -990,7 +1031,7 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
     // the cover, as big as the panel allows
     let a = (w - 56.0).min(h - 236.0).max(120.0);
     let art = Rect::new(r.cx() - a * 0.5, r.y + 28.0, a, a);
-    art_box(p, art, 22.0, a * 0.3);
+    art_box(p, art, 22.0);
     // back to the Control Center: a small glass circle on the cover's corner
     let back = Rect::centered(art.x + 24.0, art.y + 24.0, 32.0, 32.0);
     // (it lies on the cover: white on dark, whatever the glass is)
@@ -1008,8 +1049,11 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
     lay.hits.push((back.expand(4.0), Hit::CcBack));
     let name = if mt.is_empty() { "Not Playing".to_string() } else { mt };
     let ty = art.bottom() + 18.0;
-    p.text(&name, Rect::new(r.x + 28.0, ty, r.w - 56.0, 26.0), &TextStyle::new(19.0, white).semibold());
-    p.text(&ma, Rect::new(r.x + 28.0, ty + 26.0, r.w - 56.0, 22.0), &TextStyle::new(15.0, cc_soft(0.6)).medium());
+    song_words(
+        p,
+        (&name, Rect::new(r.x + 28.0, ty, r.w - 56.0, 26.0), &TextStyle::new(19.0, white).semibold()),
+        (&ma, Rect::new(r.x + 28.0, ty + 26.0, r.w - 56.0, 22.0), &TextStyle::new(15.0, cc_soft(0.6)).medium()),
+    );
     // how far it has played: a Liquid Glass slider (drag it to go to another part of the song)
     let tr = Rect::new(r.x + 28.0, ty + 64.0, r.w - 56.0, 6.0);
     let f = if dur > 0.5 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
@@ -1054,10 +1098,12 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
         (r.cx() + 92.0, Icon::Next, 34.0, Hit::Next),
     ] {
         let b = Rect::centered(bx, by, size + 22.0, size + 16.0);
-        if hot == Some(hh) {
-            p.fill_rounded(b, b.h * 0.5, Color::white(0.10));
+        let to = f32::from(u8::from(hot == Some(hh)));
+        let light = motion::soft(Who::Bar, ("key", bx as usize), to, motion::QUICK);
+        if light > 0.004 {
+            p.fill_rounded(b, b.h * 0.5, Color::white(0.10 * light));
         }
-        p.icon(icon, Rect::centered(bx, by, size, size), white);
+        play_key(p, hh, icon, Rect::centered(bx, by, size, size), white);
         lay.hits.push((b, hh));
     }
     if cut {
@@ -1131,7 +1177,7 @@ fn gal_face(p: &mut Painter, c: Ctl, r: Rect, battery: Option<(u8, bool)>) {
     } else if r.h <= 110.0 && name.is_empty() {
         // (p621: a slider: its symbol and its line)
         draw_icon(p, Rect::centered(r.x + r.h * 0.46, r.cy(), r.h * 0.34, r.h * 0.34));
-        thin_slider(p, Rect::new(r.x + r.h * 0.80, r.cy() - 2.0, r.w - r.h * 1.15, 4.0), 0.6, false);
+        thin_slider(p, Rect::new(r.x + r.h * 0.80, r.cy() - 2.0, r.w - r.h * 1.15, 4.0), 0.6, 0.0);
     } else if r.h <= 110.0 {
         // a capsule: the symbol in a soft circle, the name beside it
         let d = r.h * 0.70;
@@ -1559,10 +1605,11 @@ fn gal_window(
     let card = if news { GAL_NEWS + 13.0 } else { 0.0 };
     let full = card + parts.iter().map(|g| gal_place(g, area.w).1).sum::<f32>() + 8.0;
     let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
-        let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
+        let now = crate::pacer::now();
+        let dt = g.1.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.05));
         g.0.fit(full, view.h);
         g.0.step(dt, STILL.load(Ordering::Relaxed));
-        g.1 = Some(Instant::now());
+        g.1 = Some(now);
         g.0
     });
     p.push_scroll_clip(view, scroll.at, scroll.max - scroll.at);
@@ -1633,8 +1680,9 @@ fn gal_glass(lay: &mut Lay, kept: bool, a: f32) {
 
 /// The thin slider of macOS 26's Control Center: a slim track, filled with white up to the value, no knob (a little
 /// thicker while it is dragged).
-fn thin_slider(p: &mut Painter, track: Rect, v: f32, dragged: bool) {
-    let h = if dragged { 9.0 } else { 4.0 };
+/// (p629: `held` 0 - 1: it swells under the hand and goes softly back; it was thick at once)
+fn thin_slider(p: &mut Painter, track: Rect, v: f32, held: f32) {
+    let h = 4.0 + 5.0 * held * held * (3.0 - 2.0 * held);
     let t = Rect::new(track.x, track.cy() - h * 0.5, track.w, h);
     p.fill_rounded(t, h * 0.5, slider_ink(Color::white(0.17)).1);
     let fw = (t.w * v.clamp(0.0, 1.0)).max(h);
@@ -1645,6 +1693,13 @@ fn thin_slider(p: &mut Painter, track: Rect, v: f32, dragged: bool) {
 fn slider_ink(c: Color) -> (Color, Color) {
     use crate::gfx::either;
     (either(c, crate::modules::widgets::GLASS_BLUE), either(c, Color::black(0.13)))
+}
+
+/// p629: the empty part of the Control Center's sliders: the dark groove they had. On light glass there is less of it: over yellow or white
+/// it was a black bar.
+fn groove() -> Color {
+    let t = ((crate::gfx::glass_light().unwrap_or(0.0) - 0.35) / 0.30).clamp(0.0, 1.0);
+    Color::rgba(0.05, 0.05, 0.06, 0.65 - 0.40 * t * t * (3.0 - 2.0 * t))
 }
 
 /// The kind of control the gallery shows (its side bar).
@@ -1906,6 +1961,58 @@ const BAR_H: f32 = 38.0;
 const CAP_H: f32 = 33.0;
 const CAP_Y: f32 = 2.5;
 const FONT: f32 = 17.9;
+
+/// p630: the logo at the left of the bar: the user's own drawing, as asked, as smooth curves (traced from their 512 x 512 picture, to within a
+/// tenth of a percent of it), so that it is sharp at every size: each part's start, then its curves.
+#[rustfmt::skip]
+const LOGO: [((f32, f32), &[[f32; 6]]); 2] = [
+    ((260.5, 124.7), &[
+        [247.5, 125.1, 250.5, 114.5, 251.0, 103.6],
+        [253.1, 57.3, 297.1, 9.4, 342.5, 1.9],
+        [358.3, -0.7, 360.8, -3.9, 360.9, 14.0],
+        [361.5, 67.6, 315.9, 123.1, 260.5, 124.7],
+    ]),
+    ((182.3, 512.0), &[
+        [141.6, 512.3, 105.8, 457.4, 87.7, 425.7],
+        [44.4, 349.9, 21.6, 226.1, 91.7, 158.6],
+        [111.2, 139.9, 133.4, 129.0, 160.0, 124.3],
+        [188.6, 119.2, 211.8, 129.3, 237.7, 139.1],
+        [243.9, 141.5, 252.5, 144.9, 259.3, 144.9],
+        [269.7, 144.9, 290.6, 134.8, 301.0, 131.2],
+        [311.9, 127.5, 324.0, 123.8, 335.5, 122.2],
+        [364.6, 118.1, 399.7, 128.1, 423.2, 144.8],
+        [429.4, 149.2, 449.9, 167.9, 451.7, 174.4],
+        [451.9, 175.0, 452.2, 176.9, 451.7, 177.5],
+        [447.8, 181.2, 438.4, 188.1, 433.0, 192.8],
+        [428.6, 196.6, 423.3, 202.6, 419.5, 207.3],
+        [399.4, 232.1, 394.8, 261.9, 399.8, 292.5],
+        [404.0, 317.6, 419.9, 342.1, 440.6, 356.9],
+        [446.5, 361.1, 462.1, 369.3, 464.8, 372.0],
+        [466.8, 373.9, 455.4, 400.7, 453.7, 404.7],
+        [440.5, 435.3, 401.5, 497.0, 368.8, 507.7],
+        [354.6, 512.4, 342.0, 512.0, 327.6, 508.7],
+        [321.5, 507.4, 313.7, 503.7, 307.9, 501.3],
+        [293.5, 495.2, 281.3, 491.4, 265.4, 491.3],
+        [233.2, 491.0, 211.7, 511.8, 182.3, 512.0],
+    ]),
+];
+
+/// p630: draws it `h` tall, centred on (`cx`, `cy`), in one colour: white on a dark bar, dark on a light one, as the words beside it.
+fn draw_logo(p: &Painter, cx: f32, cy: f32, h: f32, c: Color) {
+    let k = h / 512.0;
+    p.fill_cached((90, (h * 64.0) as i32, 0, 0, 0), cx - 256.0 * k, cy - 256.0 * k, c, |b| {
+        for ((x, y), curves) in LOGO {
+            b.move_to(x * k, y * k);
+            for q in curves {
+                b.cubic_to(q[0] * k, q[1] * k, q[2] * k, q[3] * k, q[4] * k, q[5] * k);
+            }
+            b.close();
+        }
+    });
+}
+
+/// How tall it is: 1.19 times the size of the words, as in Apple's bar.
+const LOGO_H: f32 = FONT * 1.19;
 /// Space between the capsule edge and a title.
 const CAP_PAD: f32 = 12.5;
 /// Space between two titles (text edge to text edge).
@@ -4355,13 +4462,10 @@ impl MenuBar {
                 }
             }
             p.alpha = bar_a;
-            // logo: your own picture, or a plain mark
+            // logo: a picture of your own from the app's folder, or the user's drawing (p630)
             match &self.logo {
                 Some(img) => p.image(img, Rect::centered(31.0, cy, 15.0, 17.0), 0.0, 1.0),
-                None => {
-                    p.stroke_circle(31.0, cy, 5.6, 2.0, ink_l);
-                    p.fill_circle(31.0, cy, 2.3, ink_l);
-                }
+                None => draw_logo(&p, logo_cap.cx(), cy, LOGO_H, bold_l.color),
             }
             for (k, label) in titles.iter().enumerate() {
                 let (tx, tw) = title_x[k];
@@ -4450,7 +4554,7 @@ impl MenuBar {
                     // (p608: a menu's words have that shade too, now that the menu has no dark of its own)
                     _ if menu => cc_shade(),
                     Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_) => cc_shade(),
-                    _ => crate::gfx::TEXT_SHADE,
+                    _ => cc_shade(),
                 };
                 // p624: (it covered the symbol of the button it grows out of from its first frame on)
                 if let Some(g) = GROWING.with(|g| g.get()).filter(|_| clear_glass()) {
@@ -4700,11 +4804,18 @@ impl MenuBar {
         // (the pop-ups' glass: the volume and brightness pop-up has the Control Center's frosted glass)
         let styles: Vec<u8> = styles.into_iter().chain(crate::toasts::glass_styles()).collect();
         self.host.set_glass_styles(&styles);
+        // (p629: a control's page is a list of small words)
+        let page = grown.map(|g| g.idx).or(matches!(self.pan, Some(Panel::Focus | Panel::Ctl(_))).then_some(0));
+        crate::glasscap::set_list_piece(page);
         // p558: another panel: its glass is all new (never the last panel's picture for a moment)
         thread_local! {
             static GLASS_PAN: std::cell::Cell<Option<Panel>> = const { std::cell::Cell::new(None) };
         }
         let was_pan = GLASS_PAN.with(|c| c.replace(self.pan));
+        // (p629: another panel: what it shows is simply there, nothing on it turns into something else)
+        if was_pan != self.pan {
+            motion::forget(Who::Bar);
+        }
         // p559: (Windows' plain blur waits with it)
         self.host.hold_base(hold < 0.5 && grown.is_none());
         if was_pan.is_some() && self.pan.is_some() && was_pan != self.pan && !swapped {
@@ -4826,6 +4937,7 @@ impl MenuBar {
         self.open = pn;
         self.hot = None;
         self.armed = None;
+        PICKED.with(|c| c.set(None));
         if pn.is_some() {
             STILL.store(animations_off(), Ordering::Relaxed);
             // (p608: a page going back into its control stays scrolled where it is)
@@ -5064,7 +5176,10 @@ impl MenuBar {
         // fade in together, from nothing (p626: from this very picture on: there was an empty one first)
         let held = OPEN_GATE.with(|g| g.get()) && self.pan_to > 0.5 && self.pan_next.is_none();
         let wait = held.then(|| !open_ready(self.pan, self.host.glass_waiting()));
-        self.pan_t = pan_step(&mut self.pan_s, dt, wait);
+        // (p629: a row that was picked blinks first)
+        if self.pan_to > 0.5 || !picked_blinks() {
+            self.pan_t = pan_step(&mut self.pan_s, dt, wait);
+        }
         if menu && wait != Some(true) && self.pan_next.is_none() && STILL.load(Ordering::Relaxed) {
             self.pan_t = self.pan_to;
             self.pan_s.value = self.pan_to;
@@ -6696,6 +6811,7 @@ impl MenuBar {
         self.open_panel(None);
         // (the row picked keeps its highlight while the menu fades away)
         self.hot = Some(Hit::Row(k));
+        PICKED.with(|c| c.set((pn.is_menu() && !STILL.load(Ordering::Relaxed)).then(|| (k, Instant::now()))));
         self.perform(&act);
     }
 
@@ -8010,10 +8126,11 @@ fn dropdown(
     // (a list longer than the screen stops above its lower edge, and its rows scroll)
     let room = menu_room(top);
     let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
-        let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
+        let now = crate::pacer::now();
+        let dt = g.1.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.05));
         g.0.fit(full, room);
         g.0.step(dt, STILL.load(Ordering::Relaxed));
-        g.1 = Some(Instant::now());
+        g.1 = Some(now);
         g.0
     });
     let h = h.min(room);
@@ -8086,7 +8203,7 @@ fn dropdown(
             continue;
         }
         let r = Rect::new(x + PANEL_PAD, ry, w - 2.0 * PANEL_PAD, rh);
-        let on = hot == Some(Hit::Row(k));
+        let on = hot == Some(Hit::Row(k)) && !picked_dark(k);
         menu_row(p, &st, x, r, m, k, on, armed, Color::rgba(0.0, 0.533, 1.0, 1.0), ROW_R, checks);
         if !m.dim {
             // (only the part in view can be clicked)
@@ -8183,16 +8300,56 @@ fn menu_list(
 
 /// The square for the cover of the music playing: the picture when there is one (as on the notch), otherwise a
 /// note on a grey square.
-fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
-    let cover = ART.lock().ok().and_then(|g| g.1.clone());
-    match cover {
-        Some(img) => p.image(&img, r, rad, 1.0),
-        None => {
-            // p569: a plain light squircle (p627: as faint as Apple's in its Control Center: a tenth of white, the same all over)
-            let _ = note;
-            p.fill_rounded(r, rad, Color::white(0.095));
-        }
+/// p629: another song's cover comes up over the last one.
+fn art_box(p: &mut Painter, r: Rect, rad: f32) {
+    thread_local! {
+        /// The song whose cover shows, that cover, and the one before it while they change places.
+        static COVER: std::cell::RefCell<(String, Option<ImageData>, Option<ImageData>)> =
+            const { std::cell::RefCell::new((String::new(), None, None)) };
     }
+    let (song, cover) = ART.lock().map(|g| (g.0.clone(), g.1.clone())).unwrap_or_default();
+    let (was, k) = motion::words(Who::Bar, ("cover", 0), &song);
+    let old = COVER.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != song {
+            c.2 = c.1.take();
+            c.0 = song;
+        }
+        c.1.clone_from(&cover);
+        if was.is_none() {
+            c.2 = None;
+        }
+        c.2.clone()
+    });
+    let mut one = |img: Option<&ImageData>, a: f32| match img {
+        Some(img) => p.image(img, r, rad, a),
+        // p569: a plain light squircle (p627: as faint as Apple's in its Control Center: a tenth of white, the same all over)
+        None => p.fill_rounded(r, rad, Color::white(0.095 * a)),
+    };
+    if was.is_some() {
+        // (the old one stays under the new one until that covers it, so what is behind never shows through)
+        one(old.as_ref(), if old.is_some() && cover.is_some() { 1.0 } else { 1.0 - k });
+    }
+    one(cover.as_ref(), if was.is_some() { k } else { 1.0 });
+}
+
+/// p629: the name of the song and who plays it: another song's come up as the last one's go.
+fn song_words(p: &mut Painter, name: (&str, Rect, &TextStyle), by: (&str, Rect, &TextStyle)) {
+    for (n, (s, r, st)) in [name, by].into_iter().enumerate() {
+        let (was, k) = motion::words(Who::Bar, ("song", n), s);
+        p.text_to(was.as_deref(), s, k, r, st);
+    }
+}
+
+/// p629: back, play or pause, next: play turns into pause and back, and each gives a little while it is held down.
+fn play_key(p: &mut Painter, h: Hit, icon: Icon, r: Rect, c: Color) {
+    let n = match h {
+        Hit::Prev => 0,
+        Hit::Play => 1,
+        _ => 2,
+    };
+    let (was, k) = motion::symbol(Who::Bar, ("play", n), icon);
+    p.icon_to(was, icon, k, r, c);
 }
 
 /// A glass tile of the control center.
@@ -8344,7 +8501,12 @@ fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: 
     // (p622: with icons in one colour the symbol was white on the white level: nothing to be seen. It is dark there.)
     let on = if crate::ui::mono_icons() { Color::rgba(0.17, 0.17, 0.18, 0.92) } else { on };
     let c = if covered { crate::gfx::either(on, Color::white(0.97)) } else { Color::white(0.85) };
-    p.icon_keep(icon, ic, c);
+    let (was, k) = motion::symbol(Who::Bar, ("tall", usize::from(sound)), icon);
+    if was.is_some() {
+        p.icon_to(was, icon, k, ic, c);
+    } else {
+        p.icon_keep(icon, ic, c);
+    }
     if !edit {
         lay.tracks.push((r, h));
         lay.hits.push((r, h));
@@ -8400,7 +8562,7 @@ fn player_at(sz: Sz, r: Rect) -> Player {
 }
 
 /// p622: where the things on a button are in one of its sizes: the circle behind the symbol (its middle, how wide, how much of it
-/// shows), the symbol, and the words.
+/// shows while the control is off), the symbol, and the words.
 #[derive(Clone, Copy)]
 struct Button {
     c: (f32, f32),
@@ -8413,7 +8575,7 @@ struct Button {
     words: f32,
 }
 
-fn button_at(sz: Sz, r: Rect, on: bool, alone: bool) -> Button {
+fn button_at(sz: Sz, r: Rect, alone: bool) -> Button {
     let line = |x: f32, y: f32, w: f32| Rect::new(x, y, w.max(20.0), 30.0);
     match sz {
         Sz::S => {
@@ -8421,8 +8583,7 @@ fn button_at(sz: Sz, r: Rect, on: bool, alone: bool) -> Button {
             let (w, h) = (r.w.min(CC_COLW + 0.5), r.h.min(CC_ROWH));
             let m = if r.w - w < 1.0 && r.h - h < 1.0 { (r.cx(), r.cy()) } else { (r.x + w * 0.5, r.y + h * 0.5) };
             let (name, sub) = (line(r.x + 69.5, m.1 - 25.0, r.w - 75.5), line(r.x + 69.5, m.1 - 4.0, r.w - 75.5));
-            let ring = f32::from(u8::from(on));
-            Button { c: m, d: r.w.min(w), ring, icon: 28.0, glyph: 1.0, name, sub, words: 0.0 }
+            Button { c: m, d: r.w.min(w), ring: 0.0, icon: 28.0, glyph: 1.0, name, sub, words: 0.0 }
         }
         Sz::M => {
             let tw = r.w - 75.5;
@@ -8551,6 +8712,7 @@ fn draw_ctl(
         Ctl::Display | Ctl::Sound => {
             let (name, v, h) =
                 if c == Ctl::Display { ("Display", brightness, Hit::Display) } else { ("Sound", volume, Hit::Sound) };
+            let v = level_now(v, c == Ctl::Sound);
             // (how much of the tall one shows, and how much of the wide one's own button)
             let tall = mix(f32::from(u8::from(was == Sz::L)), f32::from(u8::from(sz == Sz::L)));
             let wide = |s: Sz| f32::from(u8::from(s == Sz::M && c == Ctl::Sound));
@@ -8565,15 +8727,15 @@ fn draw_ctl(
                 p.text(name, Rect::new(r.x + 19.0, r.y + 7.5, (r.w - 34.0).clamp(20.0, 200.0), 30.0), &title);
                 let left = 44.0;
                 let right = 47.5 + 45.0 * own;
-                // (p628: thinner, and what is not filled a little lighter than the glass, not a dark groove: as Apple's)
-                let track = Rect::new(r.x + left, r.y + 48.0, (r.w - left - right).max(8.0), 6.0);
+                // (p629: the line and its groove as they were before 628, as asked)
+                let track = Rect::new(r.x + left, r.y + 47.0, (r.w - left - right).max(8.0), 8.0);
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = slider_ink(crate::modules::widgets::GLASS_GREY).0;
                 crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
                 if cc26() {
-                    thin_slider(p, track, v, drag);
+                    thin_slider(p, track, v, cc_lift(h));
                 } else {
-                    let track_bg = slider_ink(Color::white(0.17)).1;
+                    let track_bg = slider_ink(groove()).1;
                     crate::modules::widgets::glass_slider(
                         p,
                         track,
@@ -8613,13 +8775,12 @@ fn draw_ctl(
             let art_a = mix(a.art_a, b.art_a);
             if art_a > 0.004 {
                 p.alpha = a0 * art_a;
-                art_box(p, mix_rect(a.art, b.art, k), 11.0, 28.0);
+                art_box(p, mix_rect(a.art, b.art, k), 11.0);
             }
             let words = mix(a.words, b.words);
             if words > 0.004 {
                 p.alpha = a0 * words * words;
-                p.text(&name, mix_rect(a.name, b.name, k), &title);
-                p.text(&ma, mix_rect(a.by, b.by, k), &subst);
+                song_words(p, (&name, mix_rect(a.name, b.name, k), &title), (&ma, mix_rect(a.by, b.by, k), &subst));
             }
             let keys = [(Icon::Prev, Hit::Prev), (play_icon, Hit::Play), (Icon::Next, Hit::Next)];
             for ((icon, h), (u, v)) in keys.into_iter().zip(a.keys.into_iter().zip(b.keys)) {
@@ -8630,7 +8791,7 @@ fn draw_ctl(
                 p.alpha = a0 * show;
                 let (x, y, d) = (mix(u.0, v.0), mix(u.1, v.1), mix(u.2, v.2));
                 let ink = if hot == Some(h) { Color::white(1.0) } else { white };
-                p.icon(icon, Rect::centered(x, y, d, d), ink);
+                play_key(p, h, icon, Rect::centered(x, y, d, d), ink);
                 if !edit && v.3 > 0.5 && sz != Sz::S {
                     lay.hits.push((Rect::centered(x, y, 34.0, 28.0), h));
                 }
@@ -8640,24 +8801,38 @@ fn draw_ctl(
             let (icon, name, subtitle, on) = ctl_info(c, battery);
             let blue_ink = matches!(c, Ctl::Wifi | Ctl::Bluetooth) || (cc26() && c == Ctl::AirDrop);
             let alone = subtitle.is_empty();
-            let (a, b) = (button_at(was, r, on, alone), button_at(sz, r, on, alone));
+            let (a, b) = (button_at(was, r, alone), button_at(sz, r, alone));
+            // (p629: it goes on and off softly: the white circle comes up as its symbol takes its colour, and turns round half way if it is
+            // pressed again)
+            let of = c as usize;
+            let lit = motion::soft(Who::Bar, ("on", of), f32::from(u8::from(on)), motion::SNAPPY);
             let c = (mix(a.c.0, b.c.0), mix(a.c.1, b.c.1));
             let (d, ring) = (mix(a.d, b.d), mix(a.ring, b.ring));
             // (as in the screenshot: on is a white circle with the symbol in colour; off a lighter glass circle behind the
             // symbol, as Apple's Focus; a small one has none)
-            let (fill, ink) = if on { on_inks(blue_ink) } else { (soft_circle(0.22), white) };
-            if ring > 0.004 {
-                p.alpha = a0 * ring;
-                p.fill_circle(c.0, c.1, d * 0.5, fill);
-                p.alpha = a0;
+            let (fill, ink) = on_inks(blue_ink);
+            for (circle, much) in [(soft_circle(0.22), ring * (1.0 - lit)), (fill, lit)] {
+                if much > 0.004 {
+                    p.alpha = a0 * much;
+                    p.fill_circle(c.0, c.1, d * 0.5, circle);
+                }
             }
             let ir = Rect::centered(c.0, c.1, mix(a.icon, b.icon), mix(a.icon, b.icon));
-            match icon {
-                // (the blue symbol keeps its blue, even in the monochrome look)
-                Some(ic) if on && blue_ink => p.icon_keep(ic, ir, ink),
-                Some(ic) => p.icon(ic, ir, ink),
-                None => dark_glyph(p, c.0, c.1, mix(a.glyph, b.glyph), ink),
+            let turn = icon.map(|ic| motion::symbol(Who::Bar, ("sign", of), ic));
+            for (ink, lit, much) in [(white, false, 1.0 - lit), (ink, true, lit)] {
+                if much <= 0.004 {
+                    continue;
+                }
+                p.alpha = a0 * much;
+                match icon.zip(turn) {
+                    Some((ic, (was, t))) if was.is_some() => p.icon_to(was, ic, t, ir, ink),
+                    // (the blue symbol keeps its blue, even in the monochrome look)
+                    Some((ic, _)) if lit && blue_ink => p.icon_keep(ic, ir, ink),
+                    Some((ic, _)) => p.icon(ic, ir, ink),
+                    None => dark_glyph(p, c.0, c.1, mix(a.glyph, b.glyph), ink),
+                }
             }
+            p.alpha = a0;
             // (words that go somewhere else are gone on the way there)
             let far = a.words > 0.5 && b.words > 0.5;
             let words = if far { (2.0 * k - 1.0).abs() } else { mix(a.words, b.words).powi(2) };
@@ -8666,7 +8841,8 @@ fn draw_ctl(
                 p.alpha = a0 * words;
                 p.text(name, at.name, &title);
                 if !alone {
-                    p.text(&subtitle, at.sub, &subst);
+                    let (was, t) = motion::words(Who::Bar, ("under", of), &subtitle);
+                    p.text_to(was.as_deref(), &subtitle, t, at.sub, &subst);
                 }
             }
             if let (false, Some(h), true) = (edit, own, sz != Sz::S) {
@@ -9274,9 +9450,17 @@ fn list_row(p: &mut Painter, r: Rect, icon: Icon, name: &str, under: &str, lit: 
         p.fill_rounded(light, round, row_lit(1.0));
     }
     let c = Color::white(if dim { 0.40 } else { 0.97 });
-    let (ring, glyph) = if end == End::Check { on_inks(false) } else { (soft_circle(0.16), c) };
-    p.fill_circle(cx, cy, d * 0.5, ring);
-    p.icon(icon, sym, glyph);
+    // (p629: another one chosen: its circle fills as the last one's empties)
+    let pick = motion::soft(Who::Bar, ("pick", name_key(name)), f32::from(u8::from(end == End::Check)), motion::SNAPPY);
+    let a0 = p.alpha;
+    for ((ring, glyph), a) in [((soft_circle(0.16), c), 1.0 - pick), (on_inks(false), pick)] {
+        if a > 0.004 {
+            p.alpha = a0 * a;
+            p.fill_circle(cx, cy, d * 0.5, ring);
+            p.icon(icon, sym, glyph);
+        }
+    }
+    p.alpha = a0;
     let words = Rect::new(r.x + LIST_IN, r.y, r.w - LIST_IN - 44.0, r.h);
     let st = TextStyle::new(17.0, c).medium();
     if under.is_empty() {
@@ -9286,8 +9470,15 @@ fn list_row(p: &mut Painter, r: Rect, icon: Icon, name: &str, under: &str, lit: 
         p.text(under, Rect::new(words.x, cy + 1.0, words.w, 19.0), &TextStyle::new(14.0, cc_soft(0.66)).medium());
     }
     let (x, y) = (r.right() - PAGE_IN - 6.0, cy);
+    if pick > 0.004 {
+        // (the check comes up in its place)
+        p.alpha = a0 * pick;
+        let s = 16.0 * (0.62 + 0.38 * pick);
+        p.icon(Icon::Check, Rect::centered(x, y, s, s), c);
+        p.alpha = a0;
+    }
     match end {
-        End::Check => p.icon(Icon::Check, Rect::centered(x, y, 16.0, 16.0), c),
+        End::Check => {}
         End::More => {
             let c = Color::white(0.45);
             p.line(x - 2.0, y - 5.0, x + 3.0, y, 2.0, c);
@@ -9308,7 +9499,7 @@ enum End {
 /// p610: Sound's and Display's slider across the page, straight on the sheet: a small and a large symbol at the ends of its line.
 /// How much it is stands beside the page's name, and the levels to jump to are written under it.
 fn page_level(p: &mut Painter, lay: &mut Lay, r: Rect, v: f32, sound: bool) {
-    let v = v.clamp(0.0, 1.0);
+    let v = level_now(v, sound);
     let h = if sound { Hit::Sound } else { Hit::Display };
     let track = Rect::new(r.x + TRACK_IN, r.bottom() - 26.0, r.w - 2.0 * TRACK_IN, 8.0);
     let c = Color::white(0.90);
@@ -9349,10 +9540,12 @@ fn look(p: &mut Painter, r: Rect, name: &str, dark: bool, on: bool, lit: bool) {
             p.fill_rounded(Rect::new(win.x + 8.0, y, (win.w - 16.0) * w, 4.0), 2.0, of(0.16, 0.66));
         }
     });
-    if on {
-        p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, BLUE);
-    } else if lit {
+    let pick = motion::soft(Who::Bar, ("look", usize::from(dark)), f32::from(u8::from(on)), motion::SNAPPY);
+    if lit && !on {
         p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, row_lit(2.0));
+    }
+    if pick > 0.004 {
+        p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, BLUE.with_a(pick));
     }
     let st = TextStyle::new(15.0, Color::white(0.97)).center();
     let words = Rect::new(r.x, r.bottom() - 26.0, r.w, 24.0);
@@ -9372,8 +9565,20 @@ fn round_btn(p: &mut Painter, r: Rect, icon: Icon, name: &str, on: bool, lit: bo
     } else {
         (row_lit(if lit { 2.4 } else { 1.35 }), c)
     };
-    p.fill_circle(cx, cy, d * 0.5, ring);
-    p.icon(icon, Rect::centered(cx, cy, d * 0.44, d * 0.44), glyph);
+    // (p629: as softly as the Control Center's own buttons)
+    let pick = motion::soft(Who::Bar, ("round", name_key(name)), f32::from(u8::from(on)), motion::SNAPPY);
+    if pick > 0.0 && pick < 1.0 && !sure {
+        let a0 = p.alpha;
+        for (ring, glyph, a) in [(row_lit(1.35), c, 1.0 - pick), (BLUE, crate::gfx::keep(Color::white(1.0)), pick)] {
+            p.alpha = a0 * a;
+            p.fill_circle(cx, cy, d * 0.5, ring);
+            p.icon(icon, Rect::centered(cx, cy, d * 0.44, d * 0.44), glyph);
+        }
+        p.alpha = a0;
+    } else {
+        p.fill_circle(cx, cy, d * 0.5, ring);
+        p.icon(icon, Rect::centered(cx, cy, d * 0.44, d * 0.44), glyph);
+    }
     let words = Rect::new(r.x, cy + d * 0.5 + 7.0, r.w, 20.0);
     let name = if sure { "Click to Confirm" } else { name };
     let st = TextStyle::new(if r.w < 130.0 { 13.0 } else { 14.0 }, c).center();
@@ -9436,8 +9641,9 @@ fn draw_page(
     let sound = c != Ctl::Display;
     let v = if sound { levels.0 } else { levels.1 };
     let (name, much) = match c {
-        Ctl::Sound | Ctl::Audio => ("Sound", format!("{:.0}%", v * 100.0)),
-        Ctl::Display => ("Display", format!("{:.0}%", v * 100.0)),
+        // (p629: it counts along with the slider)
+        Ctl::Sound | Ctl::Audio => ("Sound", format!("{:.0}%", level_now(v, true) * 100.0)),
+        Ctl::Display => ("Display", format!("{:.0}%", level_now(v, false) * 100.0)),
         Ctl::Battery => (name, battery.map_or(String::new(), |(b, _)| format!("{b}%"))),
         _ => (name, String::new()),
     };
@@ -9454,10 +9660,11 @@ fn draw_page(
     page.tick =
         items.iter().filter_map(|m| if let Act::Level(_, l) = m.act { Some(l as f32 / 100.0) } else { None }).collect();
     let scroll = MENU_SCROLL.lock().map_or(Scroll::default(), |mut g| {
-        let dt = g.1.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
+        let now = crate::pacer::now();
+        let dt = g.1.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.05));
         g.0.fit(page.full, page.room);
         g.0.step(dt, STILL.load(Ordering::Relaxed));
-        g.1 = Some(Instant::now());
+        g.1 = Some(now);
         g.0
     });
     let view = Rect::new(area.x, area.y, area.w, page.room);
@@ -9483,10 +9690,12 @@ fn draw_page(
             (_, true) => "Running",
             _ => "Stopped",
         };
-        let st = TextStyle::new(64.0, Color::white(if on { 0.97 } else { 0.80 })).weight(300).center();
+        let runs = motion::soft(Who::Bar, ("clock", c as usize), f32::from(u8::from(on)), motion::SMOOTH);
+        let st = TextStyle::new(64.0, Color::white(0.80 + 0.17 * runs)).weight(300).center();
         p.text(&big, Rect::new(h.x, h.cy() - 50.0, h.w, 72.0), &st);
         let under = TextStyle::new(15.0, cc_soft(0.72)).medium().center();
-        p.text(note, Rect::new(h.x, h.cy() + 25.0, h.w, 22.0), &under);
+        let (was, k) = motion::words(Who::Bar, ("clock", c as usize), note);
+        p.text_to(was.as_deref(), note, k, Rect::new(h.x, h.cy() + 25.0, h.w, 22.0), &under);
     }
     // -- the groups
     let st = row_styles();
@@ -9901,47 +10110,56 @@ fn draw_wid(
                 Sz::M => Rect::new(r.x + 24.0, r.cy() - art_s * 0.5, art_s, art_s),
                 Sz::L => Rect::new(r.cx() - art_s * 0.5, r.y + 28.0, art_s, art_s),
             };
-            art_box(p, art, art_s * 0.18, art_s * 0.45);
+            art_box(p, art, art_s * 0.18);
             let icon = if playing { Icon::Pause } else { Icon::Play };
             match sz {
                 Sz::S => {
-                    p.icon(icon, Rect::centered(r.right() - 44.0, art.cy(), 30.0, 30.0), white);
-                    p.text(
-                        &name,
-                        Rect::new(r.x + 19.3, r.y + 104.0, r.w - 30.0, 34.0),
-                        &TextStyle::new(17.0, white).semibold(),
-                    );
-                    p.text(
-                        &ma,
-                        Rect::new(r.x + 19.3, r.y + 136.0, r.w - 30.0, 30.0),
-                        &TextStyle::new(15.0, sub).medium(),
+                    play_key(p, Hit::Play, icon, Rect::centered(r.right() - 44.0, art.cy(), 30.0, 30.0), white);
+                    song_words(
+                        p,
+                        (
+                            &name,
+                            Rect::new(r.x + 19.3, r.y + 104.0, r.w - 30.0, 34.0),
+                            &TextStyle::new(17.0, white).semibold(),
+                        ),
+                        (
+                            &ma,
+                            Rect::new(r.x + 19.3, r.y + 136.0, r.w - 30.0, 30.0),
+                            &TextStyle::new(15.0, sub).medium(),
+                        ),
                     );
                 }
                 Sz::M => {
-                    p.text(
-                        &name,
-                        Rect::new(r.x + 156.0, r.cy() - 38.0, r.w - 176.0, 34.0),
-                        &TextStyle::new(20.0, white).semibold(),
+                    song_words(
+                        p,
+                        (
+                            &name,
+                            Rect::new(r.x + 156.0, r.cy() - 38.0, r.w - 176.0, 34.0),
+                            &TextStyle::new(20.0, white).semibold(),
+                        ),
+                        (
+                            &ma,
+                            Rect::new(r.x + 156.0, r.cy() - 8.0, r.w - 176.0, 30.0),
+                            &TextStyle::new(16.0, sub).medium(),
+                        ),
                     );
-                    p.text(
-                        &ma,
-                        Rect::new(r.x + 156.0, r.cy() - 8.0, r.w - 176.0, 30.0),
-                        &TextStyle::new(16.0, sub).medium(),
-                    );
-                    p.icon(icon, Rect::centered(r.x + 170.0, r.cy() + 40.0, 28.0, 28.0), white);
+                    play_key(p, Hit::Play, icon, Rect::centered(r.x + 170.0, r.cy() + 40.0, 28.0, 28.0), white);
                 }
                 Sz::L => {
-                    p.text(
-                        &name,
-                        Rect::new(r.x + 24.0, r.y + 266.0, r.w - 48.0, 40.0),
-                        &TextStyle::new(24.0, white).semibold().center(),
+                    song_words(
+                        p,
+                        (
+                            &name,
+                            Rect::new(r.x + 24.0, r.y + 266.0, r.w - 48.0, 40.0),
+                            &TextStyle::new(24.0, white).semibold().center(),
+                        ),
+                        (
+                            &ma,
+                            Rect::new(r.x + 24.0, r.y + 304.0, r.w - 48.0, 32.0),
+                            &TextStyle::new(18.0, sub).medium().center(),
+                        ),
                     );
-                    p.text(
-                        &ma,
-                        Rect::new(r.x + 24.0, r.y + 304.0, r.w - 48.0, 32.0),
-                        &TextStyle::new(18.0, sub).medium().center(),
-                    );
-                    p.icon(icon, Rect::centered(r.cx(), r.y + 372.0, 40.0, 40.0), white);
+                    play_key(p, Hit::Play, icon, Rect::centered(r.cx(), r.y + 372.0, 40.0, 40.0), white);
                 }
             }
         }
@@ -10736,6 +10954,35 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod gal_tests {
     use super::*;
+
+    /// p629: a row picked in a menu is dark for a moment, lit again, and then its menu goes; the rows beside it do nothing.
+    #[test]
+    fn a_picked_row_blinks_once() {
+        let blink = Duration::from_secs_f32(crate::popmenu::BLINK);
+        assert!(!picked_blinks() && !picked_dark(3));
+        let at = |ago: f32| PICKED.with(|c| c.set(Some((3, Instant::now() - blink.mul_f32(ago)))));
+        at(0.2);
+        assert!(picked_dark(3) && !picked_dark(2) && picked_blinks());
+        at(1.3);
+        assert!(!picked_dark(3) && picked_blinks());
+        at(2.1);
+        assert!(!picked_blinks());
+        PICKED.with(|c| c.set(None));
+    }
+
+    /// p629: a level goes with the hand while it is dragged and glides there otherwise; it is simply there when a panel opens.
+    #[test]
+    fn a_level_glides_unless_it_is_held() {
+        motion::forget(Who::Bar);
+        assert_eq!(level_now(0.3, true), 0.3);
+        CC_DRAG.store(1, Ordering::Relaxed);
+        assert_eq!(level_now(0.6, true), 0.6);
+        CC_DRAG.store(0, Ordering::Relaxed);
+        let v = level_now(1.0, true);
+        assert!((0.6..0.8).contains(&v) && motion::turning(Who::Bar), "{v}");
+        motion::forget(Who::Bar);
+        assert!(level_now(1.0, true) == 1.0 && !motion::turning(Who::Bar));
+    }
 
     /// p625: the light under the pointer glides after it: always nearer, never past it, there within half a second, and then nothing
     /// is left to draw.
