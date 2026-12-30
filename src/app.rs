@@ -903,6 +903,8 @@ pub struct App {
     clock_min: u16,
     /// Virtual key of the dictation hotkey (its release ends push-to-talk).
     dictate_vk: u16,
+    /// p628: a hotkey could not be had the last time they were taken.
+    hotkeys_short: bool,
     /// Watched keys currently held (raw input repeats are dropped).
     raw_down: Vec<u16>,
     /// Files are being dragged over the notch (keeps it open).
@@ -1068,6 +1070,7 @@ impl App {
             indicators: Vec::new(),
             clock_min: 99,
             dictate_vk: 0,
+            hotkeys_short: false,
             raw_down: Vec::new(),
             drag_hover: false,
             pending_drag: None,
@@ -2805,7 +2808,13 @@ impl App {
         match config::load() {
             LoadResult::Ok(c) => {
                 let autostart_changed = c.general.start_with_windows != self.cfg.general.start_with_windows;
+                // p628: every step of a slider in Settings comes through here: the hotkeys are taken anew only when they changed (or
+                // one was not to be had), and the bar and the dock are placed and drawn once, not twice
+                let keys = |c: &config::Config| format!("{:?}{:?}", c.hotkeys, c.combos);
+                let keys_changed = keys(&c) != keys(&self.cfg) || self.hotkeys_short;
                 self.cfg = c;
+                let (mon, free) = (self.monitor, self.free_area());
+                self.monitor = self.pick_monitor();
                 crate::alerts::set_on(self.cfg.general.mac_alerts);
                 if !self.cfg.general.mac_alerts {
                     crate::alerts::close_all();
@@ -2867,10 +2876,17 @@ impl App {
                 if autostart_changed {
                     sys::set_autostart(self.cfg.general.start_with_windows);
                 }
-                self.register_hotkeys();
+                if keys_changed {
+                    self.register_hotkeys();
+                }
                 self.sync_modules();
                 self.desk_sync();
-                self.place();
+                // (another screen, or another part of it free now that the bar or the taskbar came or went: all of it once more)
+                if self.monitor == mon && self.free_area() == free {
+                    self.place_notch();
+                } else {
+                    self.place();
+                }
                 self.broadcast(SystemEvent::ConfigReloaded);
                 log!("config reloaded");
                 self.settings_refresh();
@@ -2911,6 +2927,7 @@ impl App {
             use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
             let _ = RegisterHotKey(Some(self.hwnd), 0x7A11, HOT_KEY_MODIFIERS(0x0001 | 0x0002 | 0x4000), 0x47);
         }
+        self.hotkeys_short = !errors.is_empty();
         if !errors.is_empty() {
             log!("hotkey problems: {errors:?}");
             self.push_peek(
@@ -2925,7 +2942,20 @@ impl App {
     // Placement (multi-monitor + per-monitor DPI)
     // -----------------------------------------------------------------------
 
+    /// p628: the part of the notch's screen that is free of bars.
+    fn free_area(&self) -> Option<(i32, i32, i32, i32)> {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let w = unsafe { GetMonitorInfoW(self.monitor, &mut mi) }.as_bool().then_some(mi.rcWork)?;
+        Some((w.left, w.top, w.right, w.bottom))
+    }
+
     fn place(&mut self) {
+        self.place_notch();
+        self.dock_relocate();
+    }
+
+    /// The notch's own window alone (see `place`).
+    fn place_notch(&mut self) {
         let mon = self.pick_monitor();
         unsafe {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -2964,7 +2994,6 @@ impl App {
                 self.region_anim = None;
             }
         }
-        self.dock_relocate();
         self.check_fullscreen();
         self.request_frame();
     }

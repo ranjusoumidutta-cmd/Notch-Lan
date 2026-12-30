@@ -1451,6 +1451,9 @@ impl Launcher {
         let now = crate::pacer::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
+        // p628: a picture that comes late (an app is being started, the results are laid out for the first time) moves things on by two
+        // of the screen's at most: it does not take a third of a movement with it
+        let dt = if self.mac27_on() { dt.min(0.034) } else { dt };
         let snap = !self.cfg.animate;
         let open_to = if self.open { 1.0 } else { 0.0 };
         // p627: the Mac 27 look comes and goes exactly as Apple's (568 had it calmer, as asked then)
@@ -2817,7 +2820,9 @@ impl Launcher {
         let x = (lp.0 & 0xFFFF) as u16 as i16 as f32;
         let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
         // the card sits `E` in from the left edge of the window
-        (x / self.scale - E - mac27::wide_extra(), y / self.scale)
+        // (p628: and the launcher may be drawn smaller than its window's own dips)
+        let (sc, x0, y0) = self.view();
+        (x / sc - x0, (y - y0) / sc)
     }
 
     fn row_at(&self, x: f32, y: f32) -> Option<usize> {

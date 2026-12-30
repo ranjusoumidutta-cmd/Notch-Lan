@@ -65,6 +65,10 @@ const T_WATCH: usize = 5;
 /// An icon held down this long (ms) opens its menu, as a right-click does.
 const T_HOLD: usize = 6;
 const HOLD_MS: u32 = 500;
+/// p628: the name over an icon comes once the pointer has been on that icon for so long (ms), as asked: going along the row, name after
+/// name flew by.
+const T_NAME: usize = 7;
+const NAME_MS: u32 = 500;
 /// The menu's rows from here on are the app's open windows; at most so many are listed.
 const CMD_WIN: u8 = 20;
 const MENU_WINS: usize = 5;
@@ -817,6 +821,8 @@ pub struct Dock {
     tip_x: Spring,
     tip_w: Spring,
     tip_words: Option<String>,
+    /// p628: the icon the pointer is on, and whether it has been there long enough for its name (see `NAME_MS`).
+    tip_wait: (String, bool),
     /// p612: the wheel over an icon: how far it was turned (notches), when, and when it last went to another window.
     wheel: (f32, Option<Instant>, Option<Instant>),
     mon: HMONITOR,
@@ -944,6 +950,7 @@ impl Dock {
             tip_x: Spring::new(0.0, motion::QUICK.0, motion::QUICK.1),
             tip_w: Spring::new(0.0, motion::QUICK.0, motion::QUICK.1),
             tip_words: None,
+            tip_wait: (String::new(), false),
             wheel: (0.0, None, None),
             mon: HMONITOR::default(),
             ui_scale: 1.0,
@@ -1468,10 +1475,22 @@ impl Dock {
         } else {
             None
         };
-        // the name is there at once over the icon under the pointer, moves along to the next one, and fades out
-        // (p612: it slides over to the next icon, its pill growing or drawing in to the new name on the way)
+        // the name over the icon under the pointer, once that has rested there for a moment (p628: it was there at once, and slid along
+        // from icon to icon with the pointer); it fades out as soon as the pointer goes on
         let fresh = self.tip_s.value < 0.3;
-        match hover.and_then(|i| self.items.get(i)).filter(|it| !starting(&it.key)) {
+        let on = hover.and_then(|i| self.items.get(i)).filter(|it| !starting(&it.key));
+        let key = on.map_or("", |it| it.key.as_str());
+        if self.tip_wait.0 != key {
+            self.tip_wait = (key.to_string(), false);
+            unsafe {
+                if key.is_empty() {
+                    let _ = KillTimer(Some(self.hwnd), T_NAME);
+                } else {
+                    SetTimer(Some(self.hwnd), T_NAME, NAME_MS, None);
+                }
+            }
+        }
+        match on.filter(|_| self.tip_wait.1) {
             Some(it) => {
                 if self.tip_key != it.key {
                     self.tip_from = (!fresh && self.motion).then_some(self.tip_cx);
@@ -1513,8 +1532,8 @@ impl Dock {
                 p.fill_rounded(bar, radius, Color::rgba(0.06, 0.06, 0.08, 0.94));
             }
             // p609: over something light its lines, dots and words are dark
-            // (p624: or white, on the grey tint)
-            crate::menubar::grey_here(self.hwnd.0 as isize);
+            // (p628: also with its grey tint, which is a light one of its own)
+            crate::menubar::dock_here(self.hwnd.0 as isize);
             crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
             if clear {
                 // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
@@ -1966,6 +1985,14 @@ impl Dock {
                         SetTimer(Some(self.hwnd), T_HIDE, 700, None);
                     }
                 }
+                self.start_anim();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_NAME => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_NAME);
+                }
+                self.tip_wait.1 = !self.tip_wait.0.is_empty();
                 self.start_anim();
                 Some(LRESULT(0))
             }
@@ -3416,7 +3443,12 @@ impl Dock {
             sys::activate_window(to);
         }
         let words = title_of(to);
-        if self.tip_key == key && !words.is_empty() {
+        // (p628: the wheel wants the name now: it says which window came)
+        if self.tip_wait.0 == key {
+            self.tip_wait.1 = true;
+        }
+        if !words.is_empty() {
+            self.tip_key.clone_from(&key);
             self.tip_words = Some(words);
         }
         self.start_anim();

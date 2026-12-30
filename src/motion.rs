@@ -15,9 +15,10 @@ pub type Pace = (f32, f32);
 /// A row lighting up, a button under the pointer, a press: there before the hand has left.
 pub const QUICK: Pace = (0.18, 1.0);
 /// Something let go or set by hand (a switch, a dragged card finding its place).
-pub const SNAPPY: Pace = (0.32, 1.0);
+/// (p628: an eighth quicker, and the next one, as asked: the app's movements took too long.)
+pub const SNAPPY: Pace = (0.28, 1.0);
 /// Menus, panels and cards coming, and things finding a new place.
-pub const SMOOTH: Pace = (0.34, 1.0);
+pub const SMOOTH: Pace = (0.30, 1.0);
 /// Whatever goes: quicker than it came.
 pub const LEAVE: Pace = (0.22, 1.0);
 

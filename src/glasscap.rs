@@ -670,7 +670,7 @@ pub fn over_at(x: f32, y: f32) -> Option<[[f32; 3]; 3]> {
 }
 
 fn over_of(hwnd: isize, at: Option<(f32, f32)>) -> Option<[[f32; 3]; 3]> {
-    let grey = greyed(hwnd);
+    let grey = grey_of(hwnd);
     look(hwnd, at, |i| (i.luma >= 0.0).then(|| i.over.map(|c| crate::glassfx::seen(c, grey)))).flatten()
 }
 
@@ -1252,6 +1252,30 @@ fn greyed(hwnd: isize) -> bool {
     GREYED.lock().unwrap_or_else(|p| p.into_inner()).contains(&hwnd)
 }
 
+/// The dock's window, if it has its own light grey tint (else 0).
+static DOCK_GREY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// p628: the dock's grey is its own now, as asked, and only a breath of it (`glassfx::GREY_DOCK`): with the Control Center's it was a grey
+/// bar. Nothing else of the Control Center's goes with it: over something light the dock stays light, and its lines and dots turn dark.
+pub fn set_dock_grey(hwnd: isize, on: bool) {
+    let v = if on { hwnd } else { 0 };
+    if DOCK_GREY.swap(v, std::sync::atomic::Ordering::Relaxed) != v {
+        redraw_all();
+        redo();
+    }
+}
+
+/// How much grey there is in this window's glass (0: none).
+fn grey_of(hwnd: isize) -> f32 {
+    if greyed(hwnd) {
+        crate::glassfx::GREY.0
+    } else if hwnd != 0 && hwnd == DOCK_GREY.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::glassfx::GREY_DOCK
+    } else {
+        0.0
+    }
+}
+
 /// p627: Apple's grey tint is in this piece's glass: a button, a card, a menu, a widget or the dock itself. Not the blur behind a panel,
 /// the lenses on buttons or the menu bar's own strip.
 fn is_grey(p: &Piece) -> bool {
@@ -1335,7 +1359,7 @@ fn piece_blur(hwnd: isize, style: u8, first: bool) -> f32 {
     } else if matches!(style & 0x30, 0x10 | 0x20) && style & 15 != 10 {
         most_blur(f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)))
     } else if siri_card(style) {
-        most_blur(card_blur(if first { slider(SIRI_GROUP) } else { group_blur(hwnd) }))
+        most_blur(if first { siri_blur(slider(SIRI_GROUP)) } else { card_blur(group_blur(hwnd)) })
     } else {
         group_blur(hwnd) * more_blur(style) * as_apples(group_of(hwnd), style)
     }
@@ -1353,6 +1377,16 @@ fn siri_card(style: u8) -> bool {
 /// p622: how much of that blur the slider at `v` gives: a low setting still blurs heavily (24 %: half), none is none.
 fn card_blur(v: f32) -> f32 {
     v.max(0.0).sqrt().min(1.2)
+}
+
+/// p628: the same for Siri's own slider, which goes on past 100 %: at 200 % 2.6 times the blur (1.2 before, reached at 144 %, and still too
+/// easy to see through).
+fn siri_blur(v: f32) -> f32 {
+    if v <= 1.0 {
+        card_blur(v)
+    } else {
+        1.0 + 1.6 * (v.min(2.0) - 1.0)
+    }
 }
 
 /// Never past three times the usual blur in all.
@@ -3712,7 +3746,7 @@ fn draw_in(
                     words_range(p, *pk),
                     veil,
                     tone,
-                    f32::from(u8::from(is_grey(p))),
+                    if words_on(p.style) { grey_of(p.hwnd) } else { 0.0 },
                     p.mix,
                     (wl as f32 + p.cut[0] - gpu.origin.0 as f32) / DOWN,
                     (wt as f32 + p.cut[1] - gpu.origin.1 as f32) / DOWN,
@@ -3941,9 +3975,11 @@ fn draw_in(
                     let _ = set_f32(&gpu.blur_light, 0, foot_blur(blur, g.strong));
                     let mut look = look_bytes(m_sat, m_hue, m_k);
                     // p627: Apple's grey first, then the slider's tint over it
-                    let grey = m_grey > 0.5;
+                    // (p628: as much of it as this window has: the Control Center's all, the dock's a third of that)
+                    let grey = m_grey > 0.0;
                     let tint = |g: (f32, f32)| {
-                        crate::glassfx::both_tints(if grey { g } else { (0.0, 0.0) }, (VEIL * m_veil, m_tone))
+                        let own = (g.0 * m_grey / crate::glassfx::GREY.0, g.1);
+                        crate::glassfx::both_tints(own, (VEIL * m_veil, m_tone))
                     };
                     if one.is_none() {
                         // (without the one-pass shader the tint is part of the colour)
@@ -4221,8 +4257,8 @@ struct MapData {
     /// the picture's size (small pixels)
     cw: u32,
     ch: u32,
-    /// where each pixel looks (across, down: 0.5 = right under it), how much of the glass shows, and how much of the strong
-    /// blur shows (only where the piece fades down)
+    /// where each pixel looks (across, down: 0.5 = right under it; p628: none: every one of them right under it), how much of the
+    /// glass shows, and how much of the strong blur shows (only where the piece fades down)
     dispf: Vec<f32>,
     mask: Vec<u8>,
     grad: Vec<u8>,
@@ -4380,7 +4416,8 @@ fn map_data(key: [i32; 6]) -> MapData {
     let (cw, ch) = ((w + 2.0 * margin).ceil() as u32, (h + 2.0 * margin).ceil() as u32);
     let n = (cw * ch * 4) as usize;
     // where each pixel looks, in full precision (an 8-bit map would show steps when the pull is strong)
-    let mut dispf = vec![0f32; n];
+    // (p628: the blur behind a panel looks nowhere but straight down: see `MapData::looks`)
+    let mut dispf = vec![0f32; if back.is_some() { 0 } else { n }];
     let mut mask = vec![0u8; n];
     let mut grad = vec![255u8; n];
     let (hx, hy) = (w * 0.5, h * 0.5);
@@ -4388,9 +4425,15 @@ fn map_data(key: [i32; 6]) -> MapData {
     // p593: the piece's corners are Apple's smooth ones, as it is drawn: each reaches `cp` along its edges
     let (cp, cn) = crate::gfx::smooth_corner_shape(rad, hx.min(hy), crate::gfx::SMOOTHING);
     // (p626: the blur behind a whole panel bends nothing: it is only a soft edge, see `back_look`)
-    let (rows, cols) = if back.is_some() { (0, 0) } else { (ch, cw) };
+    // p628: the clear glass of a button, a tile or a menu is the same in all four quarters: one is worked out, the others are its mirror
+    // images (every part of a panel had to be made before it could open)
+    let quarter = clear && cover && !orb && !ball && !gap && !bottom && fade == 0;
+    let (rows, cols) = match (back.is_some(), quarter) {
+        (true, _) => (0, 0),
+        (_, true) => (ch.div_ceil(2), cw.div_ceil(2)),
+        _ => (ch, cw),
+    };
     if let Some(b) = back {
-        dispf.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0.5, 0.5, 0.0, 1.0]));
         let far = |i: u32, j: u32| {
             let (px, py) = (i as f32 + 0.5 - margin - hx, j as f32 + 0.5 - margin - hy);
             crate::gfx::smooth_rr_dist(px, py, hx, hy, cp, cn).0
@@ -4404,6 +4447,13 @@ fn map_data(key: [i32; 6]) -> MapData {
             // signed distance to the rounded rectangle (below 0 inside) and the way out of it
             let (qx, qy) = (px.abs() - hx + rad, py.abs() - hy + rad);
             let (d, nx, ny, _) = crate::gfx::smooth_rr_dist(px, py, hx, hy, cp, cn);
+            // (further in than the bend reaches: straight down, and all glass)
+            if quarter && -d >= band {
+                let o = ((j * cw + i) * 4) as usize;
+                dispf[o..o + 4].copy_from_slice(&[0.5, 0.5, 0.0, 1.0]);
+                mask[o..o + 4].fill(255);
+                continue;
+            }
             // (which side this pixel is on: top / bottom, or left / right, and in between at the corners)
             let (rnx, rny) = (nx, ny);
             // LENS_CURVE: inside the glass the bend follows the glass's curve like a lens: it points away from the middle
@@ -4580,6 +4630,24 @@ fn map_data(key: [i32; 6]) -> MapData {
             grad[o..o + 4].copy_from_slice(&[g8; 4]);
         }
     }
+    if quarter {
+        let (w, half) = (cw as usize * 4, cw as usize / 2);
+        for j in 0..rows as usize {
+            let (line, cover) = (&mut dispf[j * w..(j + 1) * w], &mut mask[j * w..(j + 1) * w]);
+            for i in 0..half {
+                let (from, to) = (i * 4, w - 4 - i * 4);
+                line.copy_within(from..from + 4, to);
+                line[to] = 1.0 - line[to];
+                cover.copy_within(from..from + 4, to);
+            }
+            let foot = (ch as usize - 1 - j) * w;
+            if foot != j * w {
+                dispf.copy_within(j * w..(j + 1) * w, foot);
+                dispf[foot..foot + w].chunks_exact_mut(4).for_each(|p| p[1] = 1.0 - p[1]);
+                mask.copy_within(j * w..(j + 1) * w, foot);
+            }
+        }
+    }
     MapData {
         cw,
         ch,
@@ -4632,10 +4700,18 @@ fn back_look((cw, ch): (u32, u32), far: impl Fn(u32, u32) -> f32, b: f32, mask: 
             *l = grid[at + i] + (grid[at + across + i] - grid[at + i]) * fy;
         }
         let top = j as usize * wide;
-        for i in 0..cols {
+        // p628: (most of a row is all blur, from the edge's fade on: filled at once)
+        let depth = |i: u32| {
             let k = (i / G) as usize;
-            let d = line[k] + (line[k + 1] - line[k]) * part(i);
-            let t = (0.5 - d) / b;
+            (0.5 - line[k] - (line[k + 1] - line[k]) * part(i)) / b
+        };
+        let soft = (0..cols).step_by(G as usize).find(|i| depth(*i) >= 1.0).unwrap_or(cols);
+        if soft < cols {
+            mask[top + soft as usize * 4..top + (cw - soft) as usize * 4].fill(255);
+            grad[top + soft as usize * 4..top + (cw - soft) as usize * 4].fill(255);
+        }
+        for i in 0..soft {
+            let t = depth(i);
             let (a, g) = if t >= 1.0 { (1.0, 1.0) } else { back_fade(t) };
             for x in [i, cw - 1 - i] {
                 let o = top + x as usize * 4;
@@ -4668,8 +4744,22 @@ impl MapData {
         [l.saturating_sub(2) as f32, t.saturating_sub(2) as f32, (r + 2).min(w) as f32, (b + 2).min(h) as f32]
     }
 
+    /// p628: where each pixel looks, written out.
+    fn looks(&self) -> std::borrow::Cow<'_, [f32]> {
+        if self.dispf.is_empty() {
+            [0.5, 0.5, 0.0, 1.0].repeat((self.cw * self.ch) as usize).into()
+        } else {
+            (&self.dispf[..]).into()
+        }
+    }
+
     /// The one-pass shader's map: red and green where each pixel looks, blue how much of the glass shows.
     fn packed(&self) -> Vec<u16> {
+        if self.dispf.is_empty() {
+            const DOWN: u16 = 32768;
+            let of = |m: &[u8]| [DOWN, DOWN, u16::from(m[3]) * 257, u16::MAX];
+            return self.mask.chunks_exact(4).flat_map(of).collect();
+        }
         let mut v = vec![0u16; self.dispf.len()];
         for ((o, d), m) in v.chunks_exact_mut(4).zip(self.dispf.chunks_exact(4)).zip(self.mask.chunks_exact(4)) {
             let q = |x: f32| (x * 65535.0).round() as u16;
@@ -4811,12 +4901,13 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool, fresh: &[Shape]
             };
             map = Some(b.cast()?);
         } else {
-            let disp = match dc.CreateBitmap(size, Some(d.dispf.as_ptr() as *const _), cw * 16, &float()) {
+            let looks = d.looks();
+            let disp = match dc.CreateBitmap(size, Some(looks.as_ptr() as *const _), cw * 16, &float()) {
                 Ok(b) => b,
                 Err(_) => {
                     // this graphics card cannot take it: the same map in 8 bits (blue, green, red, alpha)
-                    let mut d8 = vec![0u8; d.dispf.len()];
-                    for (px, f) in d8.chunks_exact_mut(4).zip(d.dispf.chunks_exact(4)) {
+                    let mut d8 = vec![0u8; looks.len()];
+                    for (px, f) in d8.chunks_exact_mut(4).zip(looks.chunks_exact(4)) {
                         px.copy_from_slice(&[0, (f[1] * 255.0).round() as u8, (f[0] * 255.0).round() as u8, 255]);
                     }
                     dc.CreateBitmap(size, Some(d8.as_ptr() as *const _), cw * 4, &plain)?
@@ -5942,6 +6033,12 @@ mod tests {
         assert!(grey_painted(-624) && !grey_painted(-625));
         set_greyed(-624, false);
         assert!(!greyed(-624) && !is_grey(&piece(-624)));
+        // p628: the dock has a grey of its own, a third of that one, and nothing else of it
+        set_dock_grey(-628, true);
+        assert!(grey_of(-628) > 0.0 && grey_of(-628) < 0.4 * crate::glassfx::GREY.0 && grey_of(-625) == 0.0);
+        assert!(!is_grey(&piece(-628)) && words_range(&piece(-628), (628, 1)) < 0.0 && !grey_painted(-628));
+        set_dock_grey(-628, false);
+        assert_eq!(grey_of(-628), 0.0);
     }
 
     /// p625: only over something very dark has the rim a light line down its sides; it comes and goes softly, and holds still between.
@@ -6233,6 +6330,12 @@ mod tests {
         assert!(siri_card(7 | 0x40) && !siri_card(7 | 0x40 | 0x10) && !siri_card(4 | 0x40 | 0x30) && !siri_card(8));
         let px = |v: f32, lb: f32| card_blur(v) * (SIRI_BLUR.0 + (SIRI_BLUR.1 - SIRI_BLUR.0) * lb);
         assert!(px(0.24, 0.6) > 2.5 * 0.24 * 20.0 && px(1.0, 0.6) > 1.4 * 20.0 && px(0.0, 0.6) == 0.0);
+        // p628: Siri's own slider is the same up to 100 % and goes on from there, all the way to its end
+        for i in 0..200 {
+            let (a, b) = (i as f32 / 100.0, (i + 1) as f32 / 100.0);
+            assert!(siri_blur(b) > siri_blur(a) && (a > 1.0 || siri_blur(a) == card_blur(a)), "{a}");
+        }
+        assert!((siri_blur(2.0) - 2.6).abs() < 1e-5 && siri_blur(2.0) > 2.0 * card_blur(2.0));
         let key = map_key(&[0.0, 0.0, 640.0, 300.0, 56.0, 0.6], 7 | 0x40);
         let m = map_data(key);
         assert!((m.blur * DOWN) > 21.9, "{}", m.blur);

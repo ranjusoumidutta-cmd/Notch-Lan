@@ -3148,11 +3148,18 @@ impl<'a> Painter<'a> {
                         let e = b.remove(i);
                         b.push(e);
                     } else {
-                        // (a few are enough: the Control Center has three shapes, of four corners each at most)
-                        if b.len() >= 8 {
-                            b.remove(0);
-                        }
-                        b.push((shape, std::rc::Rc::new(work())));
+                        // (p628: every window's rims come from here now, and eight were too few: a colour that changed behind the
+                        // Control Center had all of them worked out again. As many as fit in 2.5 MB, the ones used last)
+                        let made = std::rc::Rc::new(work());
+                        let mut room = 640_000usize.saturating_sub(made.3.len());
+                        let kept = b.iter().rev().take_while(|e| {
+                            let fits = e.1 .3.len() <= room;
+                            room = room.saturating_sub(e.1 .3.len());
+                            fits
+                        });
+                        let gone = b.len() - kept.count();
+                        b.drain(..gone);
+                        b.push((shape, made));
                     }
                     b.last().map(|e| e.1.clone())
                 });
@@ -5458,8 +5465,9 @@ pub(crate) fn bevel_of(
     let n = 2 * cpx + 1;
     let ln = (lx * lx + ly * ly).sqrt().max(1e-4);
     let (lx, ly) = (lx / ln, ly / ln);
-    let dark_at = band + 1.5 * px1;
-    let dark_w = 2.4 * px1;
+    // p628: how far into the glass anything of the rim still shows (the glow's end, and the two lines)
+    let lines = if pale { 2.0 } else { px1.max(1.0) + (RIM_WIDE * px1).max(1.0) };
+    let reach_out = (band + 2.5 * px1).max(lines + 1.5);
     // the distance to the outline and its outward direction are worked out for one corner only (the others are
     // its mirror images): (signed distance, x, y of the direction)
     // p579: the outline's outward direction at each of its points (the mean of the two pieces either side), so the
@@ -5482,38 +5490,74 @@ pub(crate) fn bevel_of(
         .collect();
     let qn = cpx + 1;
     let mut quad = vec![(f32::MIN, 0.0f32, 0.0f32, 0.0f32); qn * qn];
-    let reach_out = dark_at + 3.0 * dark_w;
+    // p628: the outline's pieces: where each starts, its way, and one over its length squared
+    let segs: Vec<[f32; 5]> = pts
+        .windows(2)
+        .map(|w| {
+            let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+            [w[0].0, w[0].1, dx, dy, 1.0 / (dx * dx + dy * dy).max(1e-9)]
+        })
+        .collect();
+    // p628: every eighth point of the curve: the nearest of those says where on the outline the nearest piece is, so a pixel is held
+    // against about twenty pieces, not against all hundred and fifty (a new shape took 3 to 14 ms, so a panel that grew, which needs new
+    // ones for every picture, was drawn late); and how far apart they are at most
+    let some: Vec<usize> = (1..segs.len()).step_by(8).chain([segs.len() - 1]).collect();
+    let apart = some
+        .windows(2)
+        .map(|w| segs[w[0]..w[1]].iter().map(|s| (s[2] * s[2] + s[3] * s[3]).sqrt()).sum::<f32>())
+        .fold(0.0f32, f32::max);
     for qy in 0..qn {
         // (p593: the edge `fx`, `fy` px in from the picture's pixel grid, where it really falls)
         let cy = qy as f32 + 0.5 - of - fy;
-        for qx in 0..qn {
+        let mut next = 0;
+        while next < qn {
+            let qx = next;
+            next += 1;
             let cx = qx as f32 + 0.5 - of - fx;
             // (deep inside along a straight edge: nothing to draw)
             if cx >= p && cy >= p && cx.min(cy) > reach_out {
                 continue;
             }
-            let (mut best, mut inside) = (f32::MAX, true);
-            let mut sn = (-0.7071f32, -0.7071f32);
-            // (p627: how far the outline there has bent away from the straight edge it comes from)
-            let mut bent = 0.0f32;
-            for (k, w) in pts.windows(2).enumerate() {
-                let (x0, y0) = w[0];
-                let (dx, dy) = (w[1].0 - x0, w[1].1 - y0);
-                let l2 = (dx * dx + dy * dy).max(1e-9);
-                let t = (((cx - x0) * dx + (cy - y0) * dy) / l2).clamp(0.0, 1.0);
-                let (qx2, qy2) = (x0 + dx * t, y0 + dy * t);
-                let dd = (cx - qx2) * (cx - qx2) + (cy - qy2) * (cy - qy2);
-                if dd < best {
-                    best = dd;
-                    bent = qx2.min(qy2).max(0.0) / px1;
-                    // the glass is on the side (dy, -dx) of the outline's direction
-                    inside = (cx - qx2) * dy - (cy - qy2) * dx >= 0.0;
-                    let (n0, n1) = (vn[k], vn[k + 1]);
-                    let (x, y) = (n0.0 + (n1.0 - n0.0) * t, n0.1 + (n1.1 - n0.1) * t);
-                    let l = (x * x + y * y).sqrt().max(1e-6);
-                    sn = (x / l, y / l);
+            let (mut near, mut at) = (f32::MAX, 1usize);
+            for i in &some {
+                let s = &segs[*i];
+                let dd = (cx - s[0]) * (cx - s[0]) + (cy - s[1]) * (cy - s[1]);
+                if dd < near {
+                    (near, at) = (dd, *i);
                 }
             }
+            // (nor anywhere else so far in: and so many pixels on there is still nothing, for no pixel is
+            // nearer to the outline than the one before it by more than one; the two straight ends count from their own lines)
+            let near = near.sqrt() - apart * 0.5;
+            let past = if cx.min(cy) > 0.0 { near.min(cx.min(cy)) - reach_out } else { 0.0 };
+            if past > 0.0 {
+                next += past as usize;
+                continue;
+            }
+            let (mut best, mut hit) = (f32::MAX, (0usize, 0.0f32));
+            let mut hold = |k: usize| {
+                let s = &segs[k];
+                let t = (((cx - s[0]) * s[2] + (cy - s[1]) * s[3]) * s[4]).clamp(0.0, 1.0);
+                let (ex, ey) = (cx - s[0] - s[2] * t, cy - s[1] - s[3] * t);
+                let dd = ex * ex + ey * ey;
+                if dd < best {
+                    (best, hit) = (dd, (k, t));
+                }
+            };
+            hold(0);
+            (at.saturating_sub(9).max(1)..(at + 9).min(segs.len() - 1)).for_each(&mut hold);
+            hold(segs.len() - 1);
+            let (k, t) = hit;
+            let s = &segs[k];
+            let (qx2, qy2) = (s[0] + s[2] * t, s[1] + s[3] * t);
+            // (p627: how far the outline there has bent away from the straight edge it comes from)
+            let bent = qx2.min(qy2).max(0.0) / px1;
+            // the glass is on the side (dy, -dx) of the outline's direction
+            let inside = (cx - qx2) * s[3] - (cy - qy2) * s[2] >= 0.0;
+            let (n0, n1) = (vn[k], vn[k + 1]);
+            let (x, y) = (n0.0 + (n1.0 - n0.0) * t, n0.1 + (n1.1 - n0.1) * t);
+            let l = (x * x + y * y).sqrt().max(1e-6);
+            let sn = (x / l, y / l);
             let dist = best.sqrt();
             let sd = if inside { dist } else { -dist };
             // the edge's outward direction there
@@ -5521,7 +5565,10 @@ pub(crate) fn bevel_of(
         }
     }
     let mut out = vec![0u32; n * n];
-    for yy in 0..n {
+    // p628: with the light from straight above, all four corners are mirror images of the first
+    let even = lx.abs() < 1e-3 || ly.abs() < 1e-3;
+    let worked = if even { cpx + 1 } else { n };
+    for yy in 0..worked {
         let (qy, fy) = if yy < cpx {
             (yy, 1.0)
         } else if yy > cpx {
@@ -5529,7 +5576,7 @@ pub(crate) fn bevel_of(
         } else {
             (cpx, 1.0)
         };
-        for xx in 0..n {
+        for xx in 0..worked {
             let (qx, fx) = if xx < cpx {
                 (xx, 1.0)
             } else if xx > cpx {
@@ -5619,6 +5666,17 @@ pub(crate) fn bevel_of(
             let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
             // (plain white light, as Apple's)
             out[yy * n + xx] = (to8(at) << 24) | (to8(aw) * 0x01_01_01);
+        }
+    }
+    if even {
+        for yy in 0..worked {
+            let row = &mut out[yy * n..(yy + 1) * n];
+            for xx in worked..n {
+                row[xx] = row[n - 1 - xx];
+            }
+        }
+        for yy in worked..n {
+            out.copy_within((n - 1 - yy) * n..(n - yy) * n, yy * n);
         }
     }
     (n, cpx, o, out)

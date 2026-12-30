@@ -131,9 +131,10 @@ const WIFI_STOP_CMD: &str = "notchland:wifi-stop";
 /// The switches of the Wi-Fi and Bluetooth menus slide: when each was flipped and to which side ([0] Wi-Fi).
 static RADIO_FLIP: Mutex<[Option<(Instant, bool)>; 2]> = Mutex::new([None, None]);
 /// How long a flip shows (the glide across, then the glass settling back into a white knob).
-const FLIP_S: f32 = 0.46;
+/// (p628: a third quicker, as Apple's in its video.)
+const FLIP_S: f32 = 0.40;
 /// How long the knob takes to get across.
-const MOVE_S: f32 = 0.34;
+const MOVE_S: f32 = 0.27;
 /// The rows of the open list, and their move when some come or go (see `list_move`).
 static LIST: Mutex<Option<ListMove>> = Mutex::new(None);
 /// "Animation effects" are off in Windows: the menus open, close and change in one step (read when a panel opens).
@@ -221,7 +222,7 @@ fn cc_lift(h: Hit) -> f32 {
     let dt = at.map_or(0.0, |a| now.saturating_duration_since(a).as_secs_f32()).min(0.05);
     *at = Some(now);
     let to = if held { 1.0 } else { 0.0 };
-    *v += (to - *v) * (1.0 - (-dt / 0.07).exp());
+    *v += (to - *v) * (1.0 - (-dt / 0.045).exp());
     if (to - *v).abs() < 0.01 {
         *v = to;
     }
@@ -344,15 +345,17 @@ fn ease_in(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The pace of a held tile's swelling (p612).
-const JELLY_W: f32 = 18.0;
+/// The pace of a held tile's swelling (p612), and of its going back (p628: up quicker than back, as in Apple's video of its glass button:
+/// largest after 0.13 s, itself again 0.2 s later).
+const JELLY_UP: f32 = 34.0;
+const JELLY_W: f32 = 25.0;
 
 /// How big a Control Center tile is drawn: it swells to `goal` while held and goes softly back to 1 when let go (a
-/// spring, stepped by the time since its last frame; tiles at rest cost nothing).
-fn cc_jelly(i: usize, goal: f32) -> f32 {
+/// spring, stepped by the time since its last frame; tiles at rest cost nothing). And how fast that changes (of its size a second).
+fn cc_jelly(i: usize, goal: f32) -> (f32, f32) {
     // (the jelly setting: how much it swells)
     let goal = 1.0 + (goal - 1.0) * crate::glasscap::jelly();
-    let Ok(mut g) = CC_JELLY.lock() else { return 1.0 };
+    let Ok(mut g) = CC_JELLY.lock() else { return (1.0, 0.0) };
     let now = Instant::now();
     let k = match g.iter().position(|e| e.0 == i) {
         Some(k) => k,
@@ -360,10 +363,11 @@ fn cc_jelly(i: usize, goal: f32) -> f32 {
             g.push((i, 1.0, 0.0, now, goal));
             g.len() - 1
         }
-        None => return 1.0,
+        None => return (1.0, 0.0),
     };
     let (_, v, vel, at, to) = &mut g[k];
     *to = goal;
+    let pace = if goal > *v { JELLY_UP } else { JELLY_W };
     let mut left = now.saturating_duration_since(*at).as_secs_f32().min(0.05);
     *at = now;
     while left > 0.0 {
@@ -371,8 +375,8 @@ fn cc_jelly(i: usize, goal: f32) -> f32 {
         left -= h;
         // (p612: softly to its size and no further: it wobbled for half a second)
         let off = *v - goal;
-        *vel = crate::anim::arriving(off, *vel, JELLY_W);
-        *vel += (-JELLY_W * JELLY_W * off - 2.0 * JELLY_W * *vel) * h;
+        *vel = crate::anim::arriving(off, *vel, pace);
+        *vel += (-pace * pace * off - 2.0 * pace * *vel) * h;
         *v += *vel * h;
         if off * (*v - goal) < 0.0 {
             (*v, *vel) = (goal, 0.0);
@@ -381,9 +385,9 @@ fn cc_jelly(i: usize, goal: f32) -> f32 {
     let (out, speed) = (*v, *vel);
     if goal <= 1.0 && (out - 1.0).abs() < 0.0015 && speed.abs() < 0.02 {
         g.remove(k);
-        return 1.0;
+        return (1.0, 0.0);
     }
-    out
+    (out, speed)
 }
 
 /// A tile is still swelling or going back (one that is held and has swollen is still).
@@ -651,6 +655,13 @@ pub(crate) fn grey_here(hwnd: isize) {
     crate::glasscap::set_greyed(hwnd, on);
 }
 
+/// p628: the same for the dock: a light grey of its own, not the Control Center's (see `glasscap::set_dock_grey`).
+pub(crate) fn dock_here(hwnd: isize) {
+    let on = GREY_TINT.load(Ordering::Relaxed);
+    GREY_HERE.with(|g| g.set(if on { hwnd } else { 0 }));
+    crate::glasscap::set_dock_grey(hwnd, on);
+}
+
 pub(crate) fn grey_off() {
     GREY_HERE.with(|g| g.set(0));
 }
@@ -781,8 +792,14 @@ fn radio_lift(wifi: bool) -> f32 {
     s(el / 0.09) * (1.0 - s((el - MOVE_S + 0.04) / (FLIP_S - MOVE_S + 0.04)))
 }
 
+/// p628: how far that knob is pulled out of its shape on its way (0 - 1).
+fn radio_pull(wifi: bool) -> f32 {
+    let at = RADIO_FLIP.lock().ok().and_then(|g| g[usize::from(!wifi)]);
+    at.map_or(0.0, |(at, _)| crate::modules::widgets::flip_pull(at.elapsed().as_secs_f32()))
+}
+
 /// How long a row that came into an open list takes to fade in.
-const ROW_IN_S: f32 = 0.24;
+const ROW_IN_S: f32 = 0.17;
 
 /// A list whose rows come and go while it is open (networks found, "Other Networks" opened, a switch turned off). The
 /// rows above the change stay still, the ones below it ride on the panel's lower edge, and the new ones fade in in the
@@ -847,7 +864,7 @@ fn list_move(key: Panel, items: &[It], full: f32) -> (f32, usize, usize, f32) {
         }
         _ => {
             let long_ago = now.checked_sub(Duration::from_secs(9)).unwrap_or(now);
-            let h = Spring::new(full, 0.34, 1.0);
+            let h = Spring::new(full, 0.25, 1.0);
             *g = Some(ListMove { key, rows: read(), head: n, tail: 0, h, changed: long_ago, stepped: now });
             (full, n, 0, 9.0)
         }
@@ -874,7 +891,7 @@ fn menu_scroll_moving() -> bool {
 /// Something in the switch menus is still moving.
 /// NAME_SWAP: the app name that was there before, and when it changed (it rises away while the new one comes up).
 static NAME_SWAP: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
-const NAME_S: f32 = 0.28;
+const NAME_S: f32 = 0.20;
 
 fn name_swap(old: &str) {
     if let Ok(mut g) = NAME_SWAP.lock() {
@@ -2490,9 +2507,9 @@ struct Glide {
     born: Option<Instant>,
 }
 /// How long a control that was just put in takes to fade in.
-const BORN_S: f32 = 0.13;
+const BORN_S: f32 = 0.10;
 static GLIDES: Mutex<Vec<Glide>> = Mutex::new(Vec::new());
-const GLIDE_S: f32 = 0.38;
+const GLIDE_S: f32 = 0.27;
 
 /// How many pixels there are to a dip (for what glides: see `whole`).
 static PX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3092,12 +3109,13 @@ enum Bar {
 
 /// p623: how long a panel of the menu bar takes to fade in and out (the Control Center's own numbers), and one that makes room for
 /// another, or a menu opened while moving along the bar.
-const PAN_IN: f32 = 0.19;
-const PAN_OUT: f32 = 0.22;
-const PAN_QUICK: f32 = 0.12;
+/// (p628: about a quarter quicker, as asked: 0.19, 0.22 and 0.12 before; so are the pages, the lists and the controls that glide)
+const PAN_IN: f32 = 0.14;
+const PAN_OUT: f32 = 0.16;
+const PAN_QUICK: f32 = 0.09;
 /// p612: a control's page growing out of its button, and going back into it (quicker).
-const GROW_IN: f32 = 0.38;
-const GROW_OUT: f32 = 0.30;
+const GROW_IN: f32 = 0.26;
+const GROW_OUT: f32 = 0.21;
 
 /// p624: how long a panel waits for its glass at most (thousandths of a second). It hardly ever takes a third of the old 150 now, but
 /// where it does a panel opens a moment later, whole: it opened without its blur, and that jumped in on the open panel.
@@ -3588,6 +3606,8 @@ impl MenuBar {
         ui_scale: f32,
     ) {
         let old_hide = self.cfg.auto_hide;
+        // (p628: Wi-Fi and Bluetooth are asked again only with the bar's own settings, not with every step of any slider)
+        let other = !self.shown || format!("{:?}", self.cfg) != format!("{cfg:?}");
         self.cfg = cfg.clone();
         self.keep_top = keep_top;
         self.notch_half = (notch_w * 0.5 + 10.0) / K;
@@ -3601,7 +3621,9 @@ impl MenuBar {
         }
         self.place();
         self.refresh();
-        self.probe(P_RADIO);
+        if other {
+            self.probe(P_RADIO);
+        }
         unsafe {
             SetTimer(Some(self.hwnd), T_TICK, 1000, None);
         }
@@ -3666,6 +3688,19 @@ impl MenuBar {
             }
             let (x, y, w, _) = self.win_px;
             let h = (BAR_H * self.scale).ceil() as i32;
+            // p628: this very strip is ours already, and Windows still keeps it free: not asked for again. (Each time it is, Windows may
+            // tell every program that the free part of the screen changed, this one too, which places the bar anew and asks again.)
+            thread_local! {
+                static MINE: std::cell::Cell<Option<(isize, i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
+            }
+            let strip = (self.hwnd.0 as isize, x, y, w, h);
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let free = GetMonitorInfoW(self.mon, &mut mi).as_bool() && mi.rcWork.top >= y + h;
+            if was && free && MINE.with(|m| m.get()) == Some(strip) {
+                RESERVED_PX.store(h, Ordering::Relaxed);
+                return;
+            }
+            MINE.with(|m| m.set(Some(strip)));
             abd.uEdge = 1; // ABE_TOP
             abd.rc = windows::Win32::Foundation::RECT { left: x, top: y, right: x + w, bottom: y + h };
             SHAppBarMessage(2, &mut abd); // ABM_QUERYPOS
@@ -4996,7 +5031,7 @@ impl MenuBar {
         }
         if self.hide_s.target != self.hide_to {
             // (p612: it comes down calmly and goes a little faster)
-            self.hide_s.set_params(if self.hide_to > self.hide_t { 0.24 } else { 0.28 }, 1.0);
+            self.hide_s.set_params(if self.hide_to > self.hide_t { 0.19 } else { 0.21 }, 1.0);
             self.hide_s.set_target(self.hide_to);
         }
         self.hide_s.step(dt);
@@ -7854,6 +7889,7 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
                 tr,
                 kpos,
                 radio_lift(wifi),
+                radio_pull(wifi),
                 under,
                 (32.0, tr.h - 4.0),
                 2.0,
@@ -8456,14 +8492,17 @@ fn draw_ctl(
     let press = CC_PRESS.lock().ok().and_then(|g| *g);
     let drag = matches!((c, CC_DRAG.load(Ordering::Relaxed)), (Ctl::Sound, 1) | (Ctl::Display, 2));
     let held = !edit && (drag || (press.is_some() && (press == Some(Hit::Tile(i)) || press == own)));
-    let jk = cc_jelly(
+    // (p628: a small round one swells by a fifth, as Apple's does)
+    let small = r.w.max(r.h) < 90.0;
+    let most = if small { 1.21 } else { 1.13 };
+    let (jk, jv) = cc_jelly(
         i,
         if !held {
             1.0
         } else if drag {
             1.06
         } else {
-            1.13
+            most
         },
     );
     // (p607: a control beside one that is growing into its menu makes way for it)
@@ -8483,7 +8522,7 @@ fn draw_ctl(
         // and it glows while it is held
         let jl = crate::glasscap::jelly();
         let k = if jl > 0.05 {
-            ((jk - 1.0) / (0.13 * jl)).min(1.0)
+            ((jk - 1.0) / ((most - 1.0) * jl)).min(1.0)
         } else if held {
             1.0
         } else {
@@ -8501,6 +8540,9 @@ fn draw_ctl(
     if !held_up {
         lay.hits.push((r, Hit::Tile(i)));
     }
+    // (p628: what is on a small one is a breath out of focus while it swells and shrinks, as Apple's; still, it is sharp)
+    let blur = if small { 3.0 * (jv.abs() / 2.3).min(1.0) } else { 0.0 };
+    let soft = if blur > 0.25 { p.begin_soft() } else { None };
     // (p622: from the size it had to the one it gets: what both have glides, the rest fades)
     let (was, k) = from.unwrap_or((sz, 1.0));
     let mix = |a: f32, b: f32| a + (b - a) * k;
@@ -8523,14 +8565,15 @@ fn draw_ctl(
                 p.text(name, Rect::new(r.x + 19.0, r.y + 7.5, (r.w - 34.0).clamp(20.0, 200.0), 30.0), &title);
                 let left = 44.0;
                 let right = 47.5 + 45.0 * own;
-                let track = Rect::new(r.x + left, r.y + 47.0, (r.w - left - right).max(8.0), 8.0);
+                // (p628: thinner, and what is not filled a little lighter than the glass, not a dark groove: as Apple's)
+                let track = Rect::new(r.x + left, r.y + 48.0, (r.w - left - right).max(8.0), 6.0);
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = slider_ink(crate::modules::widgets::GLASS_GREY).0;
                 crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
                 if cc26() {
                     thin_slider(p, track, v, drag);
                 } else {
-                    let track_bg = slider_ink(Color::rgba(0.05, 0.05, 0.06, 0.65)).1;
+                    let track_bg = slider_ink(Color::white(0.17)).1;
                     crate::modules::widgets::glass_slider(
                         p,
                         track,
@@ -8642,6 +8685,9 @@ fn draw_ctl(
                 lay.hits.push((Rect::centered(r.right() - off, r.bottom() - off, 30.0, 30.0), Hit::Grip(i)));
             }
         }
+    }
+    if let Some(s) = soft {
+        p.end_soft(s, blur);
     }
     if let Some(prev) = jprev {
         p.pop_local(prev);

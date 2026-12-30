@@ -256,7 +256,8 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     let key = rect_key(r, "switch");
     let target = if on { 1.0 } else { 0.0 };
     // (p612: it glides to the other end and stops there)
-    let pos = ui.spring(key, target, 0.40, 1.0);
+    // (p628: there in a quarter of a second, as Apple's in its own video of it)
+    let pos = ui.spring(key, target, 0.28, 1.0);
     let t = pos.clamp(0.0, 1.0);
     // the same blue as the top bar's switches
     let on_col = GLASS_BLUE;
@@ -272,8 +273,8 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     if since < 0.7 && !still {
         ui.animate();
     }
-    let lift_to = if ui.pressed(r) || (since < 0.32 && !still) { 1.0 } else { 0.0 };
-    let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.22, 1.0);
+    let lift_to = if ui.pressed(r) || (since < 0.24 && !still) { 1.0 } else { 0.0 };
+    let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.16, 1.0);
     // the track as it looks under the glass (its colour over the dark panel)
     let under = crate::gfx::flipped(Color::rgba(0.27, 0.27, 0.29, 1.0)).lerp(on_col, t);
     // p576: a knob 22 tall, 2 in from the track (21 and 2.5 put its top and bottom edges on half pixels)
@@ -281,7 +282,8 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     let flip = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
     let behind = if flip { Color::white(1.0) } else { PANEL_BEHIND };
-    glass_knob(ui.p, track, pos, lift, under, (32.0 * k, track.h - 4.0 * k), 2.0 * k, behind);
+    let pull = if still { 0.0 } else { flip_pull(since) };
+    glass_knob(ui.p, track, pos, lift, pull, under, (32.0 * k, track.h - 4.0 * k), 2.0 * k, behind);
     crate::gfx::set_grey_flip(flip);
     stop(track, trr, StopKind::Press);
     ui.clicked(r)
@@ -308,17 +310,28 @@ fn flip_age(key: u64, on: bool) -> f32 {
     })
 }
 
+/// p628: how far a switch's knob is pulled out of its shape (0 - 1), `el` seconds after it was flipped: read off Apple's video, picture by
+/// picture: longest a tenth of a second after it set off, and back in its shape a little after it has arrived.
+pub fn flip_pull(el: f32) -> f32 {
+    let s = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    s(el / 0.10) * (1.0 - s((el - 0.13) / 0.21))
+}
+
 /// Apple's Liquid Glass switch knob. At rest a solid white capsule; while `lift` (0 - 1) is up it grows and turns
 /// into real glass: what lies under it (the track `tr`, its colour as it looks `under`) is seen through it like
 /// through a lens. `pos` (0 off - 1 on; a little past either end while it springs) places it on the track; `base`
 /// is its size at rest and `pad` its gap from the track's ends; `behind` is roughly what the panel behind the
-/// switch looks like (the glass covers what is under it and shows it bent, so it needs to know).
+/// switch looks like (the glass covers what is under it and shows it bent, so it needs to know). `pull`: see `flip_pull`.
 #[allow(clippy::too_many_arguments)]
 pub fn glass_knob(
     p: &mut Painter<'_>,
     tr: Rect,
     pos: f32,
     lift: f32,
+    pull: f32,
     under: Color,
     base: (f32, f32),
     pad: f32,
@@ -334,7 +347,13 @@ pub fn glass_knob(
         let c = (0.5 - rr_sdf(x, y, tr, trr) * sc).clamp(0.0, 1.0);
         [under.r * c, under.g * c, under.b * c, c]
     };
-    knob_at(p, x0 + (x1 - x0) * pos, tr.cy(), base, lift, &SWITCH_GLASS, behind, under, &scene);
+    let pull = pulled(0.20 * pull);
+    knob_at(p, x0 + (x1 - x0) * pos, tr.cy(), base, lift, pull, &SWITCH_GLASS, behind, &scene);
+}
+
+/// p628: a knob on its way is this much wider and lower (across, down), `d` of its width longer: as much both ways, as Apple's.
+fn pulled(d: f32) -> (f32, f32) {
+    (1.0 + d, 1.0 - 0.8 * d)
 }
 
 /// Apple's Liquid Glass slider: a thin track, filled with `fill` up to `frac` (0 - 1) and `empty` after it, and a
@@ -376,10 +395,9 @@ pub fn glass_slider(
     let a0 = p.alpha;
     p.alpha = a0 * s;
     let base = (base.0 * (0.6 + 0.4 * s), base.1 * (0.6 + 0.4 * s));
-    // (stretched out while it moves forward, squeezed while it moves back, and softly back into its shape after)
-    let (jx, jy) = jelly(track, track.x + track.w * f, lift);
-    let base = (base.0 * jx, base.1 * jy);
-    knob_at(p, track.x + track.w * f, track.cy(), base, lift, &SLIDER_GLASS, behind, fill, &scene);
+    // (stretched out and a little lower while it moves, and softly back into its shape after)
+    let pull = jelly(track, track.x + track.w * f, lift);
+    knob_at(p, track.x + track.w * f, track.cy(), base, lift, pull, &SLIDER_GLASS, behind, &scene);
     p.alpha = a0;
 }
 
@@ -398,25 +416,24 @@ pub fn jelly_moving() -> bool {
     })
 }
 
-/// How far a knob being dragged forward stretches (1 = twice as wide), and how far one dragged back squeezes.
-const JELLY_FWD: f32 = 0.5;
-const JELLY_BACK: f32 = 0.5;
+/// How far a knob being dragged stretches (1 = twice as wide). p628: a sixth, and the same whichever way it goes, as in Apple's own video
+/// of it (it was half as wide again forward, and squeezed to half going back).
+const JELLY_MOST: f32 = 0.18;
 /// How long after the knob last moved it still counts as being dragged that way (the pointer's moves come in steps).
 const JELLY_HOLD: f32 = 0.11;
 /// The pace of its spring: nearly in its new shape after a quarter of a second.
 const JELLY_W: f32 = 20.5;
 
 /// How much the knob of the slider on `track` is stretched (across, down) now that it is at `x`, `lift` showing whether
-/// it is held. While it is dragged forward it stays stretched out (up to twice as wide, more the faster it goes), while
-/// it is dragged back it stays squeezed (down to half as wide); once it stops, or is let go, it flows back into its shape
-/// (p612: and no further: it wobbled like jelly).
+/// it is held. While it is dragged it stays stretched out, more the faster it goes; once it stops, or is let go, it flows back into its
+/// shape (p612: and no further: it wobbled like jelly).
 fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
     if crate::anim::still() {
         return (1.0, 1.0);
     }
     let key = ((track.y * 4.0).round() as i64) * 1_000_000 + (track.x * 4.0).round() as i64;
     let now = std::time::Instant::now();
-    let shape = |d: f32| (1.0 + d, 1.0 / (1.0 + d).max(0.4).sqrt());
+    let shape = pulled;
     JELLY.with(|j| {
         let mut j = j.borrow_mut();
         j.retain(|e| e.4.elapsed().as_secs_f32() < 5.0);
@@ -454,7 +471,7 @@ fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
         }
         // (held stretched while it is dragged: most of the stretch at once, the rest as it goes faster)
         let amount = if going { (0.55 + 0.45 * (e.5 / 900.0).min(1.0)).min(1.0) } else { 0.0 };
-        let target = if e.6 >= 0.0 { JELLY_FWD * amount } else { -JELLY_BACK * amount };
+        let target = JELLY_MOST * amount;
         // (a soft spring, in small steps so it stays steady: quick to stretch, and it never runs past its mark)
         let steps = (dt / 0.004).ceil().max(1.0) as i32;
         let h = dt / steps as f32;
@@ -467,7 +484,7 @@ fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
                 (e.2, e.3) = (target, 0.0);
             }
         }
-        e.2 = e.2.clamp(-0.6, 1.3);
+        e.2 = e.2.clamp(0.0, JELLY_MOST);
         shape(e.2)
     })
 }
@@ -499,27 +516,26 @@ fn rr_sdf(x: f32, y: f32, r: Rect, rr: f32) -> f32 {
     crate::gfx::smooth_rr_dist(x - r.cx(), y - r.cy(), hx, hy, p, n).0
 }
 
-/// How a knob turns into glass: how much it grows (its height, and extra width in heights), how much smaller (above
-/// 1) or bigger (below 1) what is under it looks through the middle, and how thick the rim that reflects the track
-/// is along the straight sides (in heights; it thickens toward the rounded ends).
+/// How a knob turns into glass (p628: all of it measured in Apple's own video of its glass controls): how much it grows, how wide it is
+/// then (in heights), how thick the edge is that shows the line under the knob (in heights: along the straight sides, and how much more at
+/// the rounded ends), and how far out the glass inside that edge looks (in heights).
 struct GlassLook {
     grow: f32,
-    widen: f32,
-    mag_y: f32,
+    wide: f32,
     rim: f32,
-    /// p606: Apple's clear glass (the sliders' knob): see `clear_lens`.
-    clear: bool,
+    cap: f32,
+    push: f32,
 }
 
-/// The switches' knob: a round-ish knob that becomes a wide, clear lens; the track shows a little smaller inside.
-const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.28, widen: 0.32, mag_y: 1.6, rim: 0.075, clear: false };
+/// The switches' knob: a wide, clear lens a third taller than its track, which shows as a smaller pill inside it.
+const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.63, wide: 1.52, rim: 0.03, cap: 0.05, push: 0.8 };
 /// The sliders' knob: it swells by a quarter (p606: as Apple's kit has it held); the line runs straight through its clear
-/// middle.
-const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.26, widen: 0.0, mag_y: 1.0, rim: 0.06, clear: true };
+/// middle, and climbs up its rounded end.
+const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.26, wide: 1.55, rim: 0.035, cap: 0.20, push: 0.0 };
 
 /// A knob centred at (`cx`, `cy`), `base` big at rest: a white capsule that grows (more so across) and turns into
-/// glass as `lift` goes up, over what `scene` says lies under it (premultiplied colour at a point) on `behind`,
-/// with a soft glow of `glow` (the track's colour) round it while it is lifted.
+/// glass as `lift` goes up, over what `scene` says lies under it (premultiplied colour at a point) on `behind`.
+/// `pull`: how much wider and lower it is while it moves.
 #[allow(clippy::too_many_arguments)]
 fn knob_at(
     p: &mut Painter<'_>,
@@ -527,15 +543,16 @@ fn knob_at(
     cy: f32,
     base: (f32, f32),
     lift: f32,
+    pull: (f32, f32),
     look: &GlassLook,
     behind: Color,
-    glow: Color,
     scene: &dyn Fn(f32, f32) -> [f32; 4],
 ) {
     let l = lift.clamp(0.0, 1.0);
     let e = l * l * (3.0 - 2.0 * l);
-    let (w, h) = (base.0 * (1.0 + look.grow * e) + base.1 * look.widen * e, base.1 * (1.0 + look.grow * e));
-    let k = Rect::centered(cx, cy, w, h);
+    let h = base.1 * (1.0 + look.grow * e);
+    let w = base.0 + (base.1 * (1.0 + look.grow) * look.wide - base.0) * e;
+    let k = Rect::centered(cx, cy, w * pull.0, h * pull.1);
     // p576: at rest its top and bottom edges sit on whole screen pixels (so the white capsule's outline is smooth all
     // the way round; it moves freely across, and while it lifts)
     let k = if e < 0.01 {
@@ -551,16 +568,14 @@ fn knob_at(
         p.fill_rounded(k.translate(0.0, 1.0).inset(-1.0), rad + 1.0, Color::black(0.06 * a));
         p.fill_rounded(k.translate(0.0, 0.5).inset(-0.5), rad + 0.5, Color::black(0.06 * a));
     }
-    if e > 0.01 && look.clear {
-        let (pic, pw, ph, px) = clear_lens(k, rad, p.scale.max(0.5), behind, scene);
-        p.draw_pixels(pic, pw, ph, &px, e);
-    } else if e > 0.01 {
-        // the track's colour glows softly round the lifted glass (faint rings, wider and fainter outward)
-        for i in 1..=5 {
-            let s = 3.0 * i as f32;
-            p.fill_rounded(k.inset(-s), rad + s, crate::gfx::keep(glow.with_a(0.03 * e * glow.a)));
+    if e > 0.01 {
+        // (p628: a soft shadow under the lifted glass, as Apple's; the track's colour glowed round it)
+        for i in 1..=4 {
+            let s = 1.5 * i as f32;
+            p.fill_rounded(k.translate(0.0, 2.0).inset(-s), rad + s, crate::gfx::keep(Color::black(0.022 * e)));
         }
-        lens(p, k, rad, e, look, behind, scene);
+        let (pic, pw, ph, px) = clear_lens(k, rad, p.scale.max(0.5), look, behind, scene);
+        p.draw_pixels(pic, pw, ph, &px, e);
     }
     // the white knob melts into the glass as it lifts, and comes back as it settles
     if e < 0.99 {
@@ -568,15 +583,17 @@ fn knob_at(
     }
 }
 
-/// p606: the held knob of a slider, worked out per pixel as Apple's kit shows it: clear glass. The line runs straight
-/// through it at its own size and only flares a little right where it goes in and out at the sides (the edge bends what
-/// is under it). The glass is a breath lighter than what is behind, more so toward its foot, and has the rim every piece
-/// of glass has (see `bevel_pixels`): a line of light along the top and the bottom, a dark one down the sides.
+/// p606: the held knob, worked out per pixel as Apple's kit shows it: clear glass. The glass is a breath lighter than what is behind, more
+/// so toward its foot, and has the rim every piece of glass has (see `bevel_pixels`): a line of light along the top and the bottom, a dark
+/// one down the sides. p628: and it bends what is under it as in Apple's video: its very edge looks in to the middle, so the line under it
+/// climbs up its rounded end and runs on, thin, along its top and its foot; inside that a switch's looks outward (`push`), so its track
+/// shows as a smaller pill with clear glass all round. The switches have it too now (they had a stronger lens of their own).
 /// Returns the place of the picture, its size and its pixels.
 fn clear_lens(
     k: Rect,
     rad: f32,
     sc: f32,
+    look: &GlassLook,
     behind: Color,
     scene: &dyn Fn(f32, f32) -> [f32; 4],
 ) -> (Rect, usize, usize, Vec<u32>) {
@@ -613,9 +630,26 @@ fn clear_lens(
             let cover = (deep * sc + 0.5).clamp(0.0, 1.0);
             let mut c = [0f32; 4];
             if cover > 0.0 {
-                // (at the sides' very edge it looks a little further in toward the line: the line flares there)
-                let bend = 0.35 * nx.abs() * (1.0 - deep.max(0.0) / 2.5).clamp(0.0, 1.0);
-                let q = scene(x, cy + (y - cy) * (1.0 - bend));
+                let d = deep.max(0.0);
+                let capf = (ex.abs() / rad.max(1e-3)).clamp(0.0, 1.0);
+                let band = k.h * (look.rim + look.cap * capf * capf.sqrt());
+                // (how far past that edge: the two ways of looking melt into each other over a pixel or so)
+                let past = ((d - band) * sc + 0.5).clamp(0.0, 1.0);
+                let mut q = [0f32; 4];
+                if past < 1.0 {
+                    let a = scene(x, cy + (y - cy) * (d / band).min(1.0).powf(1.3));
+                    for n in 0..4 {
+                        q[n] = a[n] * (1.0 - past);
+                    }
+                }
+                if past > 0.0 {
+                    let t = (1.0 - d / (k.h * 0.25)).max(0.0);
+                    let out = look.push * k.h * t * t;
+                    let a = scene(x + nx * out, y + ny * out);
+                    for n in 0..4 {
+                        q[n] += a[n] * past;
+                    }
+                }
                 for n in 0..4 {
                     c[n] = q[n] + bk[n] * (1.0 - q[3]);
                 }
@@ -635,7 +669,8 @@ fn clear_lens(
             }
             // p609: the thin dark line down the sides, in the light one's place and as wide (one pixel)
             let side = 1.0 - ease((ny.abs() - 0.57) / 0.35);
-            let shade = part(0.0, 1.0) * 0.70 * side * cover;
+            // (p628: a faint one: Apple's knobs have next to none)
+            let shade = part(0.0, 1.0) * 0.28 * side * cover;
             for v in c.iter_mut().take(3) {
                 *v *= 1.0 - shade;
             }
@@ -645,81 +680,6 @@ fn clear_lens(
         }
     }
     (Rect::new(ox, oy, pw as f32 / sc, ph as f32 / sc), pw, ph, px)
-}
-
-/// The lifted knob as Apple's Liquid Glass, worked out per pixel. It is clear: what lies under it (`scene`, over the
-/// panel `behind`) shows straight through its middle. Its rounded rim reflects the middle line up into itself: a
-/// thin strip along the top and bottom edges shows the track's colour, and toward the rounded ends the strip
-/// widens into a curved fill where the line comes in. The colours split where the strip ends (a cyan inner edge),
-/// and a thin bright rim catches the light. A knob's worth of pixels, only while it is up.
-fn lens(
-    p: &mut Painter<'_>,
-    k: Rect,
-    rad: f32,
-    e: f32,
-    look: &GlassLook,
-    behind: Color,
-    scene: &dyn Fn(f32, f32) -> [f32; 4],
-) {
-    // where the strip ends, red reaches the middle line a little sooner and blue a little later: a cyan edge
-    const SPREAD: [f32; 3] = [0.86, 1.0, 1.18];
-    const CYAN: [f32; 3] = [0.55, 0.95, 1.0];
-    let sc = p.scale.max(0.5);
-    let (pw, ph) = (((k.w * sc).ceil() as usize + 2).min(400), ((k.h * sc).ceil() as usize + 2).min(400));
-    let (ox, oy) = (k.x - 1.0 / sc, k.y - 1.0 / sc);
-    let (cx, cy) = (k.cx(), k.cy());
-    // the straight part of the capsule (each side of the middle), and the panel behind (premultiplied)
-    let straight = (k.w * 0.5 - k.h * 0.5).max(0.0);
-    let bk = [behind.r * behind.a, behind.g * behind.a, behind.b * behind.a, behind.a];
-    // clear glass over a bright panel gets a 35% dark layer (Apple's), so the knob still reads
-    let lum = 0.2126 * behind.r + 0.7152 * behind.g + 0.0722 * behind.b;
-    let dim = 0.35 * ((lum - 0.55) / 0.25).clamp(0.0, 1.0) * (1.0 - crate::gfx::ink());
-    let mut px = vec![0u32; pw * ph];
-    for j in 0..ph {
-        let y = oy + (j as f32 + 0.5) / sc;
-        for i in 0..pw {
-            let x = ox + (i as f32 + 0.5) / sc;
-            let d = rr_sdf(x, y, k, rad);
-            let cover = (0.5 - d * sc).clamp(0.0, 1.0);
-            if cover <= 0.0 {
-                continue;
-            }
-            // how near the rounded ends (0 along the straight middle, 1 at the tip): the rim thickens there
-            let capf = (((x - cx).abs() - straight) / (k.h * 0.5)).clamp(0.0, 1.0);
-            let band = k.h * (look.rim + 0.30 * capf * capf.sqrt());
-            // 0 at the rim (it looks all the way in to the middle line), 1 past the rim (it looks straight through)
-            let keep = ((-d).max(0.0) / band).clamp(0.0, 1.0).powf(1.3);
-            let mut rgb = [0f32; 3];
-            let mut seen = [0f32; 3];
-            for c in 0..3 {
-                let q = scene(x, cy + (y - cy) * look.mag_y * (keep * SPREAD[c]).min(1.0));
-                rgb[c] = q[c] + bk[c] * (1.0 - q[3]);
-                seen[c] = q[3];
-            }
-            let mut alpha = seen[1] + bk[3] * (1.0 - seen[1]);
-            let fringe = ((seen[0] - seen[2]).max(0.0) * 0.9).min(1.0);
-            for (v, cy_) in rgb.iter_mut().zip(CYAN) {
-                *v = *v * (1.0 - fringe) + cy_ * fringe;
-            }
-            alpha = alpha * (1.0 - fringe) + fringe;
-            if dim > 0.0 {
-                for v in rgb.iter_mut() {
-                    *v *= 1.0 - dim;
-                }
-                alpha = alpha * (1.0 - dim) + dim;
-            }
-            // the thin bright rim
-            let lit = (1.0 - (d.abs() * sc) / 1.3).clamp(0.0, 1.0) * 0.45;
-            for v in rgb.iter_mut() {
-                *v = *v * (1.0 - lit) + lit;
-            }
-            alpha = alpha * (1.0 - lit) + lit;
-            let to8 = |v: f32| (v * cover * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-            px[j * pw + i] = (to8(alpha) << 24) | (to8(rgb[0]) << 16) | (to8(rgb[1]) << 8) | to8(rgb[2]);
-        }
-    }
-    p.draw_pixels(Rect::new(ox, oy, pw as f32 / sc, ph as f32 / sc), pw, ph, &px, e);
-    p.stroke_rounded(k.inset(-0.4), rad + 0.4, 0.8, Color::black(0.10 * e));
 }
 
 thread_local! {

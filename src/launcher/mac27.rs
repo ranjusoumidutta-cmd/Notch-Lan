@@ -76,6 +76,17 @@ fn pw() -> f32 {
 }
 /// p627: all of the launcher's sizes are Apple's now, read off its pictures and videos (one of its points is one of our dips).
 const BAR_W: f32 = 516.8;
+/// p628: all of the launcher (the bar, its results, the Applications, "Show Results", their words) is drawn this much smaller, as asked: it
+/// was too large, and its proportions stay exactly Apple's. Siri's panel, its orb and its capsule keep their size (see `Launcher::view`).
+pub(super) const BAR_K: f32 = 0.82;
+
+fn bar_k() -> f32 {
+    if mini() {
+        1.0
+    } else {
+        BAR_K
+    }
+}
 /// (the panel under the bar is this much wider than it, as Apple's)
 const PANEL_MORE: f32 = 1.8;
 /// How wide the panel under the bar is.
@@ -118,7 +129,7 @@ pub(super) fn wide_extra() -> f32 {
     if mini() {
         most
     } else {
-        most.max((grid_w() + 2.0 * 46.0 - W3) * 0.5)
+        most.max((grid_w() * BAR_K + 2.0 * 46.0 - W3) * 0.5)
     }
 }
 
@@ -136,7 +147,8 @@ pub(super) fn full_h() -> f32 {
     if mini() {
         FULL_H
     } else {
-        PY + PH + PANEL_GAP + GHEAD + GVIEW + 8.0
+        // (p628: and Siri's panel, which is not drawn smaller)
+        PY + ((PH + PANEL_GAP + GHEAD + GVIEW) * BAR_K).max(CARD_MAX) + 8.0
     }
 }
 
@@ -144,7 +156,7 @@ pub(super) fn full_h() -> f32 {
 static ROOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4402_0000); // 520
 
 pub(super) fn set_room(window_h: f32) {
-    let v = (window_h - PY - PH - PANEL_GAP - 8.0).clamp(200.0, 2000.0);
+    let v = ((window_h - PY - 8.0) / bar_k() - PH - PANEL_GAP).clamp(200.0, 2000.0);
     ROOM.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -157,7 +169,7 @@ pub(super) const HIGHEST: f32 = 0.30;
 
 /// The room the bar alone needs.
 fn bar_extra() -> f32 {
-    ((pw() + 2.0 * 60.0 - W3) * 0.5).max(0.0)
+    ((pw() * bar_k() + 2.0 * 60.0 - W3) * 0.5).max(0.0)
 }
 
 /// p622: how wide the Applications are: as Apple's, 1.63 times its bar at the bar's usual width.
@@ -7530,6 +7542,9 @@ pub(super) struct Spot {
     vt: f32,
     vw: f32,
     vh: f32,
+    /// p628: how large the launcher is drawn now (`BAR_K`; 1 for Siri), and how fast that changes.
+    z: f32,
+    vz: f32,
     fsel: usize,
     frows: Vec<Rect>,
     found_done: bool,
@@ -7696,6 +7711,8 @@ impl Spot {
             top: top_y(),
             w: pw(),
             h: ph(),
+            z: bar_k(),
+            vz: 0.0,
             a_find: 1.0,
             a_work: 0.0,
             a_siri: 0.0,
@@ -7866,6 +7883,22 @@ impl Spot {
         let ask = self.want_siri;
         *self = Self::new();
         self.ask_first = ask;
+    }
+
+    /// p628: how large the launcher is drawn once it is where it is going: the bar and what is under it `BAR_K`, Siri as it always was. While
+    /// the shape holds still before it turns into something else, so does this.
+    fn zoom_goal(&self) -> f32 {
+        if self.asked().is_some() {
+            return 1.0;
+        }
+        match self.phase {
+            Phase::Find if self.voice.is_some() && self.mk < 0.45 => self.z,
+            Phase::Find if self.voice.is_some() => 1.0,
+            Phase::Find => bar_k(),
+            Phase::Working if self.t_work < 0.1 => self.z,
+            Phase::Look if !self.back_siri => bar_k(),
+            _ => 1.0,
+        }
     }
 
     /// Where the shape is heading: top edge, width, height.
@@ -8117,8 +8150,13 @@ fn glass_k(s: f32) -> f32 {
 
 /// p627: how long the launcher takes to come and to go (seconds): Apple's own, counted in its slowed down recording (0.22 and 0.16 before,
 /// calmer than Apple's, as asked then).
+/// p628: to go, as long as to come, as asked: Apple's fades away in its place within 0.09 s, which looked like it was simply gone.
 pub(super) const OPEN_T: f32 = 0.183;
-pub(super) const CLOSE_T: f32 = 0.0917;
+pub(super) const CLOSE_T: f32 = 0.20;
+/// How long "Show Results" takes to go once there is nothing to show (seconds; Apple's).
+const CHIP_GONE: f32 = 0.0917;
+/// p628: this much of its going the launcher only moves; from then on it melts away.
+const CLOSE_HOLD: f32 = 0.25;
 /// p627: how much larger it is drawn when it begins to come, how far under the bar's middle the point lies that it shrinks toward, and how
 /// soon all of it shows.
 const OPEN_GROW: f32 = 0.165;
@@ -8128,7 +8166,7 @@ const OPEN_SEEN: f32 = 0.0667;
 const CLOSE_SOFT: f32 = 8.0;
 
 thread_local! {
-    /// p627: how much larger it begins (less if it turns round on its way out), and the size it goes with.
+    /// p627: how much larger it begins (less if it turns round on its way out), and the size it goes from (p628: it grows from there again).
     static OPEN_SIZE: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((OPEN_GROW, 1.0)) };
 }
 
@@ -8137,27 +8175,44 @@ pub(super) fn open_fresh() {
     OPEN_SIZE.with(|s| s.set((OPEN_GROW, 1.0)));
 }
 
+/// p628: the launcher goes the way it came, back out, as asked; its middle is darker, as in Apple's video.
 /// p627: how large the launcher is drawn, `t` of the way through its opening or back through its closing: it comes a little too large and
-/// settles, and it goes in its place, as large as it is.
+/// settles. p628: and it goes the way it came, back out toward the one who looks at it, slowly at first.
 fn launch_scale(t: f32, opening: bool) -> f32 {
     let (grow, held) = OPEN_SIZE.with(|s| s.get());
     let left = 1.0 - t.clamp(0.0, 1.0);
     if opening {
         1.0 + grow * left * left
     } else {
-        held
+        held + OPEN_GROW * left * left
     }
 }
 
-/// p627: how much of the launcher shows (0 - 1): all of it within the first third of its opening; going, evenly less.
+/// p627: how much of the launcher shows (0 - 1): all of it within the first third of its opening. p628: going, it is still nearly all there
+/// when it begins to move, so one sees where it goes, and melts away on the way.
 fn open_curve(t: f32, opening: bool) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if opening {
         let left = 1.0 - (t * OPEN_T / OPEN_SEEN).min(1.0);
         1.0 - left * left
     } else {
-        t
+        let gone = ((1.0 - t - CLOSE_HOLD) / (1.0 - CLOSE_HOLD)).max(0.0);
+        1.0 - gone * gone * (3.0 - 2.0 * gone)
     }
+}
+
+/// p628: how far back through its going the launcher is when this much of it shows.
+fn close_at(e: f32) -> f32 {
+    let (mut lo, mut hi) = (0.0, 1.0 - CLOSE_HOLD);
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        if open_curve(mid, false) < e {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
 }
 
 /// p605: the launcher turns round half-way (called while it goes, or put away while it comes): where the other curve is
@@ -8165,8 +8220,9 @@ fn open_curve(t: f32, opening: bool) -> f32 {
 pub(super) fn open_turn(t: f32, was_opening: bool) -> f32 {
     let (e, size) = (open_curve(t, was_opening), launch_scale(t, was_opening));
     if was_opening {
-        OPEN_SIZE.with(|s| s.set((OPEN_GROW, size)));
-        e
+        let t = if e >= 1.0 { 1.0 } else { close_at(e) };
+        OPEN_SIZE.with(|s| s.set((OPEN_GROW, size - OPEN_GROW * (1.0 - t) * (1.0 - t))));
+        t
     } else {
         let t = (1.0 - (1.0 - e).max(0.0).sqrt()) * OPEN_SEEN / OPEN_T;
         OPEN_SIZE.with(|s| s.set(((size - 1.0) / ((1.0 - t) * (1.0 - t)).max(0.01), 1.0)));
@@ -8392,8 +8448,11 @@ const BACK_WAIT: f32 = 0.10;
 /// p627: the results' grey, read off Apple's: a grey of its own over the glass, thicker and darker at the top, thinner and lighter from
 /// this far down (points). Each: how much of the glass it covers, and how light it is. Over a light screen there is more of a darker
 /// one, for the white words.
+/// p628: how much it covers is measured again, all the way down: Apple's hardly gets thinner after its first few points (627 let it go to 0.40
+/// in one line, so the middle of the panel was too clear).
 const GREY_LONG: f32 = 246.0;
-const GREY_DARK: [(f32, f32); 2] = [(0.55, 25.0 / 255.0), (0.40, 79.0 / 255.0)];
+const GREY_COVER: [(f32, f32); 5] = [(0.0, 0.66), (0.14, 0.57), (0.28, 0.53), (0.70, 0.52), (1.0, 0.48)];
+const GREY_TONE: (f32, f32) = (30.0 / 255.0, 79.0 / 255.0);
 const GREY_LIGHT: [(f32, f32); 2] = [(0.72, 30.0 / 255.0), (0.62, 45.0 / 255.0)];
 
 /// p627: that grey from the panel's upper edge down, over a screen as light as `light` (0 - 1), with the black slider at `black` and `k` of it
@@ -8404,7 +8463,7 @@ fn grey_fall(light: f32, black: f32, k: f32) -> [(f32, Color); 8] {
     std::array::from_fn(|i| {
         let u = i as f32 / 7.0;
         let of = |g: &[(f32, f32); 2]| (mix(g[0].0, g[1].0, u), mix(g[0].1, g[1].1, u));
-        let (d, w) = (of(&GREY_DARK), of(&GREY_LIGHT));
+        let (d, w) = ((along(&GREY_COVER, u), mix(GREY_TONE.0, GREY_TONE.1, u)), of(&GREY_LIGHT));
         let a = more_black(mix(d.0, w.0, l) * k, u, b);
         let v = mix(d.1, w.1, l) * (1.0 - b);
         (u, Color::rgba(v, v, v, a))
@@ -8412,9 +8471,9 @@ fn grey_fall(light: f32, black: f32, k: f32) -> [(f32, Color); 8] {
 }
 
 /// p627: how much of the grey there is with the results' own clearness slider at `v`: all of it from its usual place up, and never so little
-/// that the white words have nothing to lie on.
+/// that the white words have nothing to lie on. (p628: at least 85 % of it, 70 before.)
 fn clear_grey(v: f32) -> f32 {
-    0.7 + 0.3 * (glass_k(v) / glass_k(0.65)).min(1.0)
+    0.85 + 0.15 * (glass_k(v) / glass_k(0.65)).min(1.0)
 }
 
 /// p627: a piece of the results' glass (the panel, the Applications, or "Show Results"): its shadow, its grey and its rim. `bar`: the glass
@@ -8430,14 +8489,18 @@ fn results_glass(
     shadow: f32,
     look: (f32, f32, f32),
     bar: (Rect, f32),
+    rim: f32,
 ) {
     soft_shadow(p, r, rad, shadow, Some(bar));
     pane(p, img, whole, native, r, rad, 0.0);
     if let Some(g) = p.path(|b| rr(b, r, rad)) {
         p.fill_geometry_vgrad(&g, r.y, r.y + GREY_LONG, &grey_fall(look.0, look.1, look.2));
     }
-    // (with the thin dark line down its sides, as Apple's)
+    // (with the thin dark line down its sides, as Apple's; p628: `rim`: how much of the lines shows)
+    let whole = p.alpha;
+    p.alpha = whole * rim;
     crate::gfx::dark_sides(|| crate::menubar::cc_rim(p, r, rad));
+    p.alpha = whole;
 }
 
 /// p618: how large the results' glass is made (`was` until now), while the panel is `now` large and on its way to `goal`. Made again
@@ -8725,6 +8788,15 @@ fn card_fade(card: f32, light: f32) -> [(f32, Color); 18] {
         }
     }
     out
+}
+
+/// p628: Siri's blur slider past 100 % lets less through in the clear part as well, as asked (at 200 % a quarter less at its foot): the fade
+/// from black to clear stays as it is, it only ends a little darker.
+fn siri_darker(fade: &mut [(f32, Color)], card: f32, slider: f32) {
+    let k = (slider - 1.0).clamp(0.0, 1.0) * 0.25 * card.clamp(0.0, 1.0);
+    for (_, c) in fade.iter_mut() {
+        c.a += (0.95 - c.a).max(0.0) * k;
+    }
 }
 
 /// The lower lip of a piece of glass: light gathers along the bottom edge the way it does in a thick lens, with
@@ -9264,21 +9336,23 @@ const PANE_DARK: f32 = 0.06;
 /// p553: Apple's bar: how dark it is from its top (0) to its bottom (1), and how light that dark is (0 black - 1).
 /// p627: measured again on its pictures: black at the top, and at the foot the same dark grey glass its results have (621 let it go all the
 /// way to almost clear glass there).
+/// p628: and once more, as asked, from three moments of its video, by how much of the lit tower behind it still shows in each of its parts:
+/// its middle is darker than 627 had it (0.92 a quarter down, not 0.85; 0.80 in the middle, not 0.72), so its words lie on black.
 const BAR_APPLE: [(f32, f32, f32); 14] = [
-    (0.0, 0.98, 0.0),
-    (0.10, 0.975, 0.0),
-    (0.15, 0.94, 0.0),
-    (0.20, 0.89, 0.0),
-    (0.26, 0.85, 0.0),
-    (0.31, 0.82, 0.0),
-    (0.36, 0.79, 0.0),
-    (0.42, 0.76, 0.004),
-    (0.50, 0.72, 0.014),
-    (0.60, 0.70, 0.027),
-    (0.70, 0.68, 0.043),
-    (0.80, 0.67, 0.055),
-    (0.90, 0.66, 0.067),
-    (1.0, 0.65, 0.078),
+    (0.0, 0.985, 0.0),
+    (0.08, 0.978, 0.0),
+    (0.15, 0.955, 0.0),
+    (0.22, 0.935, 0.006),
+    (0.29, 0.915, 0.012),
+    (0.36, 0.88, 0.016),
+    (0.43, 0.84, 0.020),
+    (0.50, 0.80, 0.026),
+    (0.57, 0.77, 0.032),
+    (0.64, 0.74, 0.038),
+    (0.72, 0.715, 0.048),
+    (0.80, 0.70, 0.060),
+    (0.90, 0.72, 0.082),
+    (1.0, 0.73, 0.094),
 ];
 
 /// p621: the Siri orb keeps the bar's dark as it was before 621 (its look is its own): black at the top to half dark at the foot.
@@ -11391,6 +11465,7 @@ impl Launcher {
             || self.sp.look_at.is_some_and(|t| t.elapsed().as_secs_f32() < LOOK_OPEN_T + 0.05)
             || (self.sp.w - w).abs() > 0.05
             || (self.sp.h - h).abs() > 0.05
+            || self.sp.z != self.sp.zoom_goal()
             || (self.sp.a_find - af).abs() > 0.004
             || (self.sp.a_work - aw).abs() > 0.004
             || (self.sp.a_siri - asi).abs() > 0.004
@@ -11721,13 +11796,18 @@ impl Launcher {
         self.kick();
     }
 
+    /// There are results to show under the pill. (p628: not while Siri listens. What it hears is written into the search as it goes, so there
+    /// were results, and since 627 the button is a piece of blurred glass of its own: it came up right behind the orb.)
+    fn sp_has_chip(&self) -> bool {
+        self.sp.phase == Phase::Find
+            && self.sp.voice.is_none()
+            && !self.query.trim().is_empty()
+            && !self.hits.is_empty()
+    }
+
     /// 1 while the "Show Results" button belongs under the pill.
     fn sp_chip_goal(&self) -> f32 {
-        let on = self.sp.phase == Phase::Find
-            && self.sp_panel() == Panel::None
-            && !self.query.trim().is_empty()
-            && !self.hits.is_empty();
-        if on {
+        if self.sp_has_chip() && self.sp_panel() == Panel::None {
             1.0
         } else {
             0.0
@@ -11818,7 +11898,7 @@ impl Launcher {
                 && matches!(now, Panel::Hits | Panel::Grid | Panel::Empty);
         }
         let target = if self.sp.gone { 0.0 } else { self.sp_list_target() };
-        let over_chip = self.sp.phase == Phase::Find && !self.query.trim().is_empty() && !self.hits.is_empty();
+        let over_chip = self.sp_has_chip();
         // p622: the Applications are wider than the rest (closing, a panel keeps the width it has)
         if target > 6.0 {
             self.sp.wd_to = f32::from(u8::from(self.sp_panel() == Panel::Grid));
@@ -11886,6 +11966,7 @@ impl Launcher {
             s.gk = if g_on { 1.0 } else { 0.0 };
             s.lk = 1.0;
             s.lkey = lkey;
+            (s.z, s.vz) = (if s.phase == Phase::Working { 1.0 } else { s.zoom_goal() }, 0.0);
         } else {
             if lkey != s.lkey {
                 s.lkey = lkey;
@@ -11918,9 +11999,9 @@ impl Launcher {
                     s.ca = 1.0;
                 }
                 s.ck = (s.ck + dt / CHIP_T).min(1.0);
-                s.ca = (s.ca + dt / CLOSE_T).min(1.0);
+                s.ca = (s.ca + dt / CHIP_GONE).min(1.0);
             } else {
-                s.ca = (s.ca - dt / CLOSE_T).max(0.0);
+                s.ca = (s.ca - dt / CHIP_GONE).max(0.0);
                 if s.ca <= 0.0 {
                     s.ck = 0.0;
                 }
@@ -12006,6 +12087,14 @@ impl Launcher {
             };
             spring_k(&mut s.w, &mut s.vw, w, sdt, wk, wd);
             spring_k(&mut s.h, &mut s.vh, h, sdt, hk, hd);
+            // (p628: how large it is drawn goes along with the shape)
+            let zoom = s.zoom_goal();
+            if s.z != zoom {
+                // (counted in thousandths: the spring takes the last twentieth of anything as one step)
+                let (mut z, mut v) = (s.z * 1000.0, s.vz * 1000.0);
+                spring_k(&mut z, &mut v, zoom * 1000.0, sdt, hk, hd);
+                (s.z, s.vz) = if z == zoom * 1000.0 { (zoom, 0.0) } else { (z / 1000.0, v / 1000.0) };
+            }
             s.a_find = logic::follow(s.a_find, af, dt, if apple { 30.0 } else { fr }, 0.004);
             s.a_work = logic::follow(
                 s.a_work,
@@ -12710,12 +12799,28 @@ impl Launcher {
         }
     }
 
+    /// p628: how the launcher lies in its window: how many pixels a dip has, how far in from the window's left edge its own dips begin (dips)
+    /// and how far down (pixels). The bar and what is under it are drawn smaller (`BAR_K`), about the middle of the bar's top edge, so
+    /// where that is stays the same for the bar, the orb and Siri's panel.
+    pub(super) fn view(&self) -> (f32, f32, f32) {
+        let z = if self.mac27_on() { self.sp.z.clamp(0.5, 1.5) } else { 1.0 };
+        ((self.scale * z), (ex() + W * 0.5) / z - W * 0.5, ((1.0 - z) * top_y() * self.scale).round())
+    }
+
+    /// p628: the window's lower end in the launcher's own dips (without the room left for the shadow).
+    fn win_foot(&self) -> f32 {
+        let (sc, _, y0) = self.view();
+        (self.win_px.3 as f32 - foot_extra() * self.scale - y0) / sc
+    }
+
     /// p584: where Quick Look sits: over the launcher, wider than the results and nearly as tall as the window.
     fn sp_look_rect(&self) -> Rect {
-        let lw = (W3 + 2.0 * bar_extra() - 56.0).clamp(300.0, 640.0);
-        let wh = if self.win_px.3 > 0 { self.win_px.3 as f32 / self.scale - foot_extra() } else { FULL_H };
+        // (p628: as large as it was on the screen, also over the smaller launcher)
+        let z = self.view().0 / self.scale.max(0.1);
+        let lw = ((pw() + 2.0 * 60.0).max(W3) - 56.0).clamp(300.0, 640.0) / z;
+        let wh = if self.win_px.3 > 0 { self.win_foot() } else { FULL_H };
         let top = ctop();
-        let h = (wh - top - 46.0).clamp(240.0, 600.0);
+        let h = (wh - top - 46.0 / z).clamp(240.0 / z, 600.0 / z);
         Rect::new(W * 0.5 - lw * 0.5, top, lw, h)
     }
 
@@ -14334,7 +14439,7 @@ impl Launcher {
         if wpx == 0 {
             return;
         }
-        let sc = self.scale;
+        let (sc, x0, y0) = self.view();
         let cx = W * 0.5;
         let s = &self.sp;
         let mut r = Rect::new(cx - s.w * 0.5, s.top, s.w, s.h);
@@ -14344,7 +14449,7 @@ impl Launcher {
         }
         if self.sp.kmenu || self.sp.kk > 0.01 {
             // the dock under the shape
-            let win_h = hpx as f32 / sc - foot_extra();
+            let win_h = self.win_foot();
             r = r.union(&Rect::new(cx - 290.0, (s.top + s.h + 4.0).min(win_h - 124.0).max(0.0), 580.0, 124.0));
         }
         if self.sp.phase == Phase::Find && (!self.sp.attach.is_empty() || self.sp.ask_first) && !mini() {
@@ -14364,10 +14469,10 @@ impl Launcher {
         if self.sp.phase == Phase::Working && self.sp.voice.is_none() && self.sp.look.is_none() && !asks {
             let shape = Rect::new(cx - s.w * 0.5, s.top, s.w, s.h);
             SP_HIT.with(|h| h.set((shape.x, shape.y, shape.w, shape.h)));
-            let l = (((ex() + shape.x) * sc).floor() as i32).max(0);
-            let t = ((shape.y * sc).floor() as i32).max(0);
-            let rt = (((ex() + shape.right()) * sc).ceil() as i32).min(wpx);
-            let b = ((shape.bottom() * sc).ceil() as i32).min(hpx);
+            let l = (((x0 + shape.x) * sc).floor() as i32).max(0);
+            let t = ((shape.y * sc + y0).floor() as i32).max(0);
+            let rt = (((x0 + shape.right()) * sc).ceil() as i32).min(wpx);
+            let b = ((shape.bottom() * sc + y0).ceil() as i32).min(hpx);
             // (a mark that it is the capsule's cut, so the usual box is set again as soon as the thinking ends)
             let key = (l, t, rt, -b);
             if self.sp.reg == key {
@@ -14390,10 +14495,10 @@ impl Launcher {
         SP_HIT.with(|h| h.set((r.x, r.y, r.w, r.h)));
         // (p627: Apple's shadow reaches further)
         let (ps, pt, pb) = (((46.0 * sc) as i32).max(14), ((30.0 * sc) as i32).max(14), ((64.0 * sc) as i32).max(14));
-        let l = (((ex() + r.x) * sc).floor() as i32 - ps).max(0);
-        let t = ((r.y * sc).floor() as i32 - pt).max(0);
-        let rt = (((ex() + r.right()) * sc).ceil() as i32 + ps).min(wpx);
-        let b = ((r.bottom() * sc).ceil() as i32 + pb).min(hpx);
+        let l = (((x0 + r.x) * sc).floor() as i32 - ps).max(0);
+        let t = ((r.y * sc + y0).floor() as i32 - pt).max(0);
+        let rt = (((x0 + r.right()) * sc).ceil() as i32 + ps).min(wpx);
+        let b = ((r.bottom() * sc + y0).ceil() as i32 + pb).min(hpx);
         // the shape changes smoothly: only renew the region when it moved a few pixels
         let (ol, ot, or, ob) = self.sp.reg;
         // (after the capsule's cut, always set again)
@@ -14473,11 +14578,14 @@ impl Launcher {
         }
         // this look is always the dark one
         LIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
-        let sc = self.scale;
+        // (p628: `sc` with how large the launcher itself is drawn now; `x0`, `y0`: where its own dips begin in the window)
+        let (sc, x0, y0) = self.view();
         // p627: how much of the launcher shows and how large it is drawn: Apple's own ways (see `open_curve`). Its words are sharp from the
         // start, and go out of focus as it goes.
         let e = open_curve(self.anim, self.open);
-        let open_s = launch_scale(self.anim, self.open);
+        // (p628: Siri's panel goes in its place: its glass is made for its size, and making it anew for each picture would stutter)
+        let in_place = !self.open && self.sp.phase == Phase::Siri;
+        let open_s = if in_place { OPEN_SIZE.with(|s| s.get().1) } else { launch_scale(self.anim, self.open) };
         let lsig = if self.open || !self.cfg.animate { 0.0 } else { CLOSE_SOFT * (1.0 - self.anim.clamp(0.0, 1.0)) };
         // p567: the two best hits shown on "Show Results" (and when they last changed, for their swap)
         {
@@ -14514,6 +14622,7 @@ impl Launcher {
                 .map(|h| actions(h)[0].label().trim_end_matches('\u{2026}').to_string())
                 .unwrap_or_else(|| "Open".to_string())
         };
+        let win_foot = self.win_foot();
         let shape = Rect::new(cx - self.sp.w * 0.5, self.sp.top, self.sp.w, self.sp.h);
         // the grabber: the card is pulled down with it while it is held, and springs back when it is let go
         let (grab_pull, grab_moving) = if self.sp.phase == Phase::Siri {
@@ -14543,12 +14652,12 @@ impl Launcher {
         let pan_w = panel_w() + (grid_w() - panel_w()) * wd;
         let pr = Rect::new(cx - pan_w * 0.5, shape.bottom() + PANEL_GAP, pan_w, lh);
         let pan_r = PANEL_R.min(lh * 0.5);
-        let map = |r: Rect| Rect::new((ex() + r.x) * sc, r.y * sc, r.w * sc, r.h * sc);
+        let map = |r: Rect| Rect::new((x0 + r.x) * sc, r.y * sc + y0, r.w * sc, r.h * sc);
         // p617: the panel comes out of the "Show Results" button and goes back into it. p627: its shape now (see `panel_box`), how much of its
         // glass and of what is on it shows, and the button by itself: where it is as it comes, and how much of it shows
         let chip_w = CHIP_W.with(|c| c.get());
         let chip0 = Rect::new(cx - chip_w * 0.5, shape.bottom() + PANEL_GAP, chip_w, CHIP_HIGH);
-        let has_chip = self.sp.phase == Phase::Find && !self.query.trim().is_empty() && !self.hits.is_empty();
+        let has_chip = self.sp_has_chip();
         let pan_m = if lh > 8.0 { self.sp.pk } else { 1.0 };
         let (pan_box, pan_box_r) = panel_box(chip0, CHIP_HIGH * 0.5, pr, pan_r, pan_m);
         let on_way = lh > 8.0 && pan_m < 1.0;
@@ -14672,10 +14781,10 @@ impl Launcher {
             }
             // p579: the Siri orb's lower half is a glass ball that bends what is behind it (upside down)
             // p598: always, whatever the dock's glass does (its lower half is clear glass, barely blurred)
-            let ball_k = {
+            let (ball_k, orb_now) = {
                 let q = ((1.25 - shape.w / shape.h.max(1.0)) / 0.20).clamp(0.0, 1.0);
                 let round = q * q * (3.0 - 2.0 * q);
-                orb_raw * round * round
+                (orb_raw * round * round, orb_raw * round)
             };
             if ball_k > 0.01 {
                 // (after the bar's, the panel's and the buttons' pieces)
@@ -14692,7 +14801,9 @@ impl Launcher {
             // p616: the settled orb is its glass ball alone. The bar's own glass stayed on over it, blurring all of it once
             // more, and could be left behind it in the shape it had on its way there: a blurred box round the orb
             let (bare, more) = orb_bare(ball_k > 0.99 && self.host.glass_drawn(glass.len() - 1), ball_k > 0.99);
-            glass[0].2 *= 1.0 - bare;
+            // (p628: and it goes as the orb comes, as much of it as there is of the orb: the launcher's glass is a heavy blur, and all of it
+            // stayed on the round orb until the orb had come to rest)
+            glass[0].2 *= (1.0 - bare) * (1.0 - orb_now);
             if more {
                 self.kick();
             }
@@ -14868,7 +14979,7 @@ impl Launcher {
             let lr0 = self.sp_look_rect();
             let t_open = self.sp.look_at.map_or(9.0, |t| t.elapsed().as_secs_f32());
             let t_gone = self.sp.look_gone.map(|t| t.elapsed().as_secs_f32());
-            let mut p = Painter::new(dc, gfx, &mut self.res, sc, ex() * sc, 0.0);
+            let mut p = Painter::new(dc, gfx, &mut self.res, sc, x0 * sc, y0);
             // the launcher's panels (the results, Siri's card) get Apple's smooth corners
             p.smooth = true;
             // p592: Siri's card with half the smoothing (it eases in as the card grows from the bar); p593: from the
@@ -14892,11 +15003,11 @@ impl Launcher {
                     windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
                         && windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt).as_bool()
                 };
-                crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / sc - ex(), pt.y as f32 / sc)));
+                crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / sc - x0, (pt.y as f32 - y0) / sc)));
             }
             let prev = p.push_scale(open_s, ox, oy);
             let g_img = self.blur_img.as_ref().filter(|_| self.cfg.glass);
-            let g_whole = Rect::new(-ex(), 0.0, self.win_px.2 as f32 / sc, self.win_px.3 as f32 / sc);
+            let g_whole = Rect::new(-x0, -y0 / sc, self.win_px.2 as f32 / sc, self.win_px.3 as f32 / sc);
             let g_native = self.live;
             let base = p.alpha;
 
@@ -14908,7 +15019,7 @@ impl Launcher {
                 // as the glass reaches it)
                 let look = (light_bg, self.cfg.results_black, clear_grey(self.cfg.blur_panel));
                 let k = self.cfg.glass_shadow;
-                results_glass(&mut p, g_img, g_whole, g_native, pan_box, pan_box_r, k, look, (shape, shape_r));
+                results_glass(&mut p, g_img, g_whole, g_native, pan_box, pan_box_r, k, look, (shape, shape_r), 1.0);
                 // p627: out of focus on its way out, and as the whole launcher goes
                 let soft = pan_soft.max(lsig);
                 let soft_pan = if soft > 0.25 { p.begin_soft() } else { None };
@@ -15182,7 +15293,9 @@ impl Launcher {
                 p.alpha = base * chip_glass * self.sp.ca;
                 let look = (light_bg, self.cfg.results_black, clear_grey(self.cfg.blur_panel));
                 let (r, k) = (chip_box, self.cfg.glass_shadow);
-                results_glass(&mut p, g_img, g_whole, g_native, r, r.h * 0.5, k, look, (shape, shape_r));
+                // (p628: its rim last, once its glass is nearly as large as it gets, as Apple's: it was an empty outline at first)
+                let rim = ((self.sp.ck * CHIP_T - 0.10) / 0.05).clamp(0.0, 1.0);
+                results_glass(&mut p, g_img, g_whole, g_native, r, r.h * 0.5, k, look, (shape, shape_r), rim);
                 p.alpha = base;
             }
 
@@ -15224,7 +15337,9 @@ impl Launcher {
                 let a0 = p.alpha;
                 p.alpha = a0 * (1.0 - wk) * (1.0 - orb_in);
                 // p553: Apple's bar: 0.95 easing to 0.50 at the bottom (Siri's card keeps its own fall)
-                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &card_fade(card_t, light_bg));
+                let mut black = card_fade(card_t, light_bg);
+                siri_darker(&mut black, card_t, self.cfg.siri_blur());
+                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &black);
                 if wk > 0.001 {
                     p.alpha = a0 * wk * (1.0 - orb_in);
                     // p557: the thinking pill is liquid glass: a light tint (darkest behind the dots) lets the live,
@@ -16406,7 +16521,7 @@ impl Launcher {
                     })
                     .collect();
                 let total = sizes.iter().sum::<f32>() + gap * (n as f32 - 1.0);
-                let win_h = self.win_px.3 as f32 / sc - foot_extra();
+                let win_h = win_foot;
                 let ty = (shape.bottom() + 18.0).min(win_h - 124.0).max(0.0);
                 let yc = ty + 36.0 - (1.0 - kk) * 8.0;
                 p.alpha = base * kk;
@@ -17698,8 +17813,9 @@ impl Launcher {
             let _ = GetCursorPos(&mut pt);
         }
         let (wx, wy, _, _) = self.win_px;
-        let x = (pt.x - wx) as f32 / self.scale - E - wide_extra();
-        let y = (pt.y - wy) as f32 / self.scale;
+        let (sc, x0, y0) = self.view();
+        let x = (pt.x - wx) as f32 / sc - x0;
+        let y = ((pt.y - wy) as f32 - y0) / sc;
         x > card.right() - SIRI_CORNER
             && x <= card.right() + 2.0
             && y > card.bottom() - SIRI_CORNER
@@ -17961,6 +18077,21 @@ mod panel_tests {
         }
         open_fresh();
         assert_eq!((open_curve(0.0, true), launch_scale(0.0, true)), (0.0, 1.0 + OPEN_GROW));
+        // p628: put away from rest it goes back out the way it came: from where it lies, only outward, always less of it, and nothing at the end
+        let t = open_turn(1.0, true);
+        assert_eq!((t, open_curve(t, false), launch_scale(t, false)), (1.0, 1.0, 1.0));
+        let mut last = (1.0, 1.0);
+        for i in 1..=24 {
+            let t = 1.0 - i as f32 / 24.0;
+            let now = (open_curve(t, false), launch_scale(t, false));
+            assert!(now.0 <= last.0 && now.1 > last.1, "{t}");
+            last = now;
+        }
+        assert!(last.0.abs() < 1e-5 && (last.1 - 1.0 - OPEN_GROW).abs() < 1e-5);
+        // (it can be seen to move: half of it is still there when it has grown by a twentieth)
+        let half = close_at(0.5);
+        assert!(launch_scale(half, false) > 1.05);
+        open_fresh();
     }
 
     #[test]
@@ -17994,7 +18125,10 @@ mod panel_tests {
             assert!(grey_fall(l, 1.0, clear_grey(0.0)).iter().all(|(_, c)| over(*c, s) < 0.21));
         }
         let g = grey_fall(0.0, 0.0, 1.0);
-        assert!((g[0].1.a - GREY_DARK[0].0).abs() < 1e-3 && (g[7].1.a - GREY_DARK[1].0).abs() < 1e-3);
+        assert!((g[0].1.a - GREY_COVER[0].1).abs() < 1e-3 && (g[7].1.a - GREY_COVER[4].1).abs() < 1e-3);
+        // p628: never much clearer in its middle than at its foot, and the bar the same: hardly anything shows in its upper half
+        assert!(g.windows(2).all(|w| w[1].1.a <= w[0].1.a) && g[3].1.a > 0.5);
+        assert!(BAR_APPLE.iter().all(|(u, a, _)| *u > 0.5 || *a >= 0.80));
         // (its top over a dark blue screen is Apple's 36 to 52 of 255)
         assert!((36.0..52.0).contains(&(over(g[0].1, 0.20) * 255.0)));
     }
