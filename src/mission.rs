@@ -90,7 +90,7 @@ const MOST: f32 = 0.86;
 const TILE_R: f32 = 8.0;
 /// What a window is taken to measure when it is minimised (so nothing is known about its size).
 const ASSUMED: (f32, f32) = (960.0, 600.0);
-const BLUE: Color = Color::rgba(0.20, 0.52, 1.0, 1.0);
+const BLUE: Color = crate::gfx::WORDS_BLUE;
 
 /// It lies over the menu bar now.
 static COVERS: AtomicBool = AtomicBool::new(false);

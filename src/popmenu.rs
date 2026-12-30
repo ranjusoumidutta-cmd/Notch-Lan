@@ -27,11 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
 use crate::anim::Spring;
-use crate::desk::menu::{glass, group, lit, words_on, COME, GLOW, GO, IN, PAD, RAD, SMALL, WORDS};
+use crate::desk::menu::{self as look, glass, lit, words_on, COME, GLOW, GO, PAD, RAD, SMALL, WORDS};
 use crate::gfx::{Gfx, Icon, Painter, Res};
 use crate::host::Host;
 use crate::motion::Scroll;
-use crate::util::{Color, Rect};
+use crate::util::Rect;
 use crate::window::{with_app, WM_APP_FRAME};
 
 const CLASS: PCWSTR = w!("DynamicNotch.PopMenu");
@@ -85,11 +85,9 @@ impl Item {
 
 /// Where the rows are.
 mod plan {
-    use super::{Item, IN, PAD, WORDS};
+    use super::{Item, PAD, WORDS};
+    use crate::desk::menu::{ROW, SEP};
     use crate::util::Rect;
-
-    /// A row's height: closer than in the dock's menu, as this one is long; still an easy target.
-    pub const LINE: f32 = 28.0;
 
     /// The width words take at the rows' size (13.5), near enough and never too little.
     pub fn words_w(s: &str) -> f32 {
@@ -105,10 +103,11 @@ mod plan {
             .sum()
     }
 
-    /// A menu laid out: each row (a gap: an empty one) and each group, from the menu's corner, and its whole size.
+    /// A menu laid out: each row (a gap: an empty one), where the room of each line between two groups begins, from the menu's
+    /// corner, and its whole size.
     pub struct Plan {
         pub rows: Vec<Rect>,
-        pub groups: Vec<Rect>,
+        pub lines: Vec<f32>,
         pub w: f32,
         pub h: f32,
     }
@@ -116,28 +115,24 @@ mod plan {
     pub fn plan(items: &[Item]) -> Plan {
         let widest = items.iter().map(|i| words_w(&i.label) + if i.kids.is_empty() { 0.0 } else { 16.0 });
         let w = (widest.fold(0.0, f32::max) + WORDS + 2.0 * PAD + 22.0).clamp(200.0, 360.0).round();
-        let (mut rows, mut groups) = (Vec::with_capacity(items.len()), Vec::new());
-        let (mut y, mut top, mut n) = (PAD + IN, PAD, 0);
+        let (mut rows, mut lines) = (Vec::with_capacity(items.len()), Vec::new());
+        // (a line only between rows: `gap` one is due before the next row)
+        let (mut y, mut n, mut gap) = (PAD, 0, false);
         for it in items {
             if it.sep {
                 rows.push(Rect::new(0.0, 0.0, 0.0, 0.0));
-                if n > 0 {
-                    groups.push(Rect::new(PAD, top, w - 2.0 * PAD, y + IN - top));
-                    top = y + IN + PAD;
-                    y = top + IN;
-                    n = 0;
-                }
+                gap = n > 0;
                 continue;
             }
-            rows.push(Rect::new(PAD + 4.0, y, w - 2.0 * PAD - 8.0, LINE));
-            y += LINE;
+            if std::mem::take(&mut gap) {
+                lines.push(y);
+                y += SEP;
+            }
+            rows.push(Rect::new(PAD, y, w - 2.0 * PAD, ROW));
+            y += ROW;
             n += 1;
         }
-        if n > 0 {
-            groups.push(Rect::new(PAD, top, w - 2.0 * PAD, y + IN - top));
-            top = y + IN + PAD;
-        }
-        Plan { rows, groups, w, h: top }
+        Plan { rows, lines, w, h: y + PAD }
     }
 
     /// A pointer going from `a` to `b` is on its way to the edge from `c` to `d` (it stays inside the triangle they make).
@@ -179,21 +174,27 @@ mod plan {
         }
 
         #[test]
-        fn rows_lie_in_their_groups() {
+        fn a_line_lies_between_the_groups() {
             let p = plan(&list());
-            assert_eq!((p.rows.len(), p.groups.len()), (5, 2));
-            for (i, g) in [(0, 0), (1, 0), (3, 1), (4, 1)] {
-                let (r, g) = (p.rows[i], p.groups[g]);
-                assert!(r.x >= g.x && r.y >= g.y && r.right() <= g.right() && r.bottom() <= g.bottom());
-            }
-            assert!(p.groups[0].bottom() < p.groups[1].y);
-            assert_eq!(p.h, p.groups[1].bottom() + PAD);
+            assert_eq!((p.rows.len(), p.lines.len()), (5, 1));
+            assert_eq!((p.rows[0].y, p.rows[0].x), (PAD, PAD));
+            assert_eq!(p.rows[1].y, p.rows[0].bottom());
+            assert_eq!((p.lines[0], p.rows[3].y), (p.rows[1].bottom(), p.rows[1].bottom() + SEP));
+            assert_eq!(p.h, p.rows[4].bottom() + PAD);
+            assert_eq!(p.h, crate::desk::menu::tall(4, 2));
+            // (none at either end, and one where two gaps follow each other)
+            let mut l = list();
+            l.insert(2, Item::gap());
+            l.insert(0, Item::gap());
+            l.push(Item::gap());
+            let q = plan(&l);
+            assert_eq!((q.lines.len(), q.h), (1, p.h));
         }
 
         #[test]
         fn no_rows_no_trouble() {
             let p = plan(&[]);
-            assert!(p.rows.is_empty() && p.groups.is_empty() && p.h > 0.0);
+            assert!(p.rows.is_empty() && p.lines.is_empty() && p.h > 0.0);
             assert_eq!(next(&[], None, 1), None);
             assert_eq!(next(&[Item::gap()], None, 1), None);
             assert_eq!(letter(&[], None, 'a'), None);
@@ -384,7 +385,7 @@ impl Pop {
             let x = if to_right { right - px(2.0) } else { left - px(plan.w - 2.0) };
             // (its first row beside the row it belongs to)
             let row_y = r.top + px(ROOM + row.y);
-            let y = (row_y - px(PAD + IN)).min(area.bottom - px(view + 4.0)).max(area.top + px(4.0));
+            let y = (row_y - px(PAD)).min(area.bottom - px(view + 4.0)).max(area.top + px(4.0));
             let from = (if to_right { 0.0 } else { plan.w }, ((row_y - y) as f32 / self.scale + row.h * 0.5).min(view));
             if let Some(s) = Level::new(
                 gfx,
@@ -753,8 +754,8 @@ impl Level {
             crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
             p.alpha = k;
             p.push_scale(grown, ox, oy);
-            p.shadow(card, RAD, 0.22);
-            glass(&p, card, clear, false);
+            p.shadow(card, RAD, 0.12);
+            glass(&p, card, RAD, clear, false);
             let off = self.scroll.at(self.view);
             let long = self.plan.h > self.view + 0.5;
             let cut = long && {
@@ -762,8 +763,8 @@ impl Level {
                 let inside = Rect::new(card.x + 2.0, card.y + 3.0, card.w - 4.0, card.h - 6.0);
                 p.push_fade_clip(inside, off.clamp(0.0, 22.0), (most - off).clamp(0.0, 22.0))
             };
-            for g in &self.plan.groups {
-                group(&p, g.translate(card.x, card.y - off));
+            for y in &self.plan.lines {
+                look::line(&p, card, card.y + y - off);
             }
             let glow = self.glow.value.clamp(0.0, 1.0) * blink;
             for (i, it) in self.items.iter().enumerate() {
@@ -775,18 +776,17 @@ impl Level {
                 if on {
                     lit(&p, row, glow, it.red);
                 }
-                let st = words_on(it.red, on && glow > 0.5);
-                let sign = Rect::new(row.x + 6.0, row.y, 24.0, row.h);
+                let st = words_on(on && glow > 0.5);
+                let sign = look::sign(row);
                 if it.check == Some(true) {
                     p.icon(Icon::Check, Rect::centered(sign.cx(), row.cy(), 13.0, 13.0), st.color);
                 } else if let Some(ic) = it.icon {
-                    p.icon(ic, Rect::centered(sign.cx(), row.cy(), 16.0, 16.0), st.color);
+                    p.icon(ic, Rect::centered(sign.cx(), row.cy(), 15.0, 15.0), st.color);
                 }
                 let end = if it.kids.is_empty() { 6.0 } else { 24.0 };
                 p.text(&it.label, Rect::new(row.x + WORDS, row.y, row.w - WORDS - end, row.h), &st);
                 if !it.kids.is_empty() {
-                    let c = Color { a: st.color.a * 0.72, ..st.color };
-                    p.glyph('\u{E76C}', Rect::new(row.right() - 24.0, row.y, 18.0, row.h), 10.5, c);
+                    p.glyph('\u{E76C}', Rect::new(row.right() - 26.0, row.y, 18.0, row.h), 10.5, st.color);
                 }
             }
             if cut {

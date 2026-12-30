@@ -405,7 +405,7 @@ impl SettingsWin {
         {
             let mut p = Painter::new(dc, gfx, &mut self.res, self.scale, 0.0, 0.0);
             p.clear();
-            let base = crate::gfx::DARK_BASE;
+            let base = if light { crate::gfx::DARK_BASE } else { DARK_PAGE };
             p.fill_rounded(Rect::new(0.0, 0.0, self.w, self.h), 0.0, Color::rgba(base, base, base, 1.0));
             let mut ui = Ui {
                 p: &mut p,
@@ -503,13 +503,16 @@ fn create_window() -> Result<HWND> {
     }
 }
 
+/// p631: the page of the window in dark mode, as macOS 27's System Settings (43 of 255; the list of pages is darker, not lighter).
+const DARK_PAGE: f32 = 0.1686;
+
 /// p590: the title bar dark or light, in the page's own colour (Windows 11; older Windows keeps its own bar).
 fn set_bar(hwnd: HWND, light: bool) {
     unsafe {
         let dark = BOOL(if light { 0 } else { 1 });
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-        // (COLORREF: 0x00BBGGRR; the page's grey, `DARK_BASE`, is 30 of 255, and white in light mode)
-        let caption: u32 = if light { 0x00FF_FFFF } else { 0x001E_1E1E };
+        // (COLORREF: 0x00BBGGRR; the page's grey, `DARK_PAGE`, is 43 of 255, and white in light mode)
+        let caption: u32 = if light { 0x00FF_FFFF } else { 0x002B_2B2B };
         let text: u32 = if light { 0x0000_0000 } else { 0x00FF_FFFF };
         let _ = DwmSetWindowAttribute(
             hwnd,

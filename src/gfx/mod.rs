@@ -4509,11 +4509,12 @@ fn lens_map(w: u32, h: u32, ox: f32, oy: f32, dr: f32) -> Vec<u8> {
 }
 
 /// The app's one blue for a surface that carries white words (a main button, a chosen row): at rest, under the pointer and held
-/// down. White on them is 4.6, 5.4 and 6.9 to 1; it only ever gets darker, so the words never get harder to read.
-// p606: the blue of Apple's own kit (0088FF)
-pub const WORDS_BLUE: Color = Color::rgba(0.0, 0.533, 1.0, 1.0);
-pub const WORDS_BLUE_LIT: Color = Color::rgba(0.0, 0.508, 0.95, 1.0);
-pub const WORDS_BLUE_HELD: Color = Color::rgba(0.0, 0.482, 0.902, 1.0);
+/// down. White on them is 4.0, 4.4 and 4.9 to 1; it only ever gets darker, so the words never get harder to read.
+/// p631: 0, 122, 255: the one blue of macOS 27, the same in its menus, dialogs, switches and Control Center, light and dark (as
+/// measured there; the app had four that were nearly alike).
+pub const WORDS_BLUE: Color = Color::rgba(0.0, 0.478, 1.0, 1.0);
+pub const WORDS_BLUE_LIT: Color = Color::rgba(0.0, 0.454, 0.95, 1.0);
+pub const WORDS_BLUE_HELD: Color = Color::rgba(0.0, 0.431, 0.902, 1.0);
 
 /// How dark the shade behind small words on clear glass is: over a white page it brings them from about 3.8:1 to 4.5:1.
 pub const TEXT_SHADE: f32 = 0.14;

@@ -22,13 +22,16 @@ mod sys_pages;
 
 const ID: ModuleId = "settings";
 const ROW_H: f32 = 36.0;
-const ROW_GAP: f32 = 4.0;
+// (p631: 38 from row to row, as in Apple's System Settings, was 40)
+const ROW_GAP: f32 = 2.0;
 /// p622: the room the Liquid Glass slider takes above the rest of its page (a row and a gap, so it is a group of its own).
 const LIQUID_ROWS: f32 = 1.4;
 const TAB_H: f32 = 32.0;
 const FOOT_H: f32 = 22.0;
 /// Small helping words: grey, and still readable (at least 4.8:1 on this window's boxes, dark and light).
 const FAINT: Color = Color::white(0.56);
+/// The words of a page (see `sys_pages::TEXT`).
+const TEXT: Color = Color::white(0.85);
 /// Whatever the keyboard is on has a ring of this colour (at least 3:1 on the window, dark and light).
 const RING: Color = Color::rgba(0.039, 0.518, 1.0, 0.9);
 const MAX_HOME: usize = 4;
@@ -597,11 +600,7 @@ fn order_row(ui: &mut Ui, row: Rect, ids: &[String], names: &[(&str, &str)], col
         let r = Rect::new(row.x + (i % cols) as f32 * (w + gap), row.y + (i / cols) as f32 * (row.h + gap), w, row.h);
         ui.p.fill_rounded(r, r.h * 0.5, Color::white(0.07));
         let label = names.iter().find(|(k, _)| *k == id.as_str()).map(|(_, n)| *n).unwrap_or(id.as_str());
-        ui.p.text(
-            label,
-            Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h),
-            &TextStyle::new(12.0, palette::TEXT).medium().center(),
-        );
+        ui.p.text(label, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), &TextStyle::new(12.0, TEXT).medium().center());
         for (dir, can) in [(-1i32, i > 0), (1i32, i + 1 < ids.len())] {
             let a = if dir < 0 {
                 Rect::new(r.x + 3.0, r.y + 3.0, 24.0, r.h - 6.0)
@@ -613,7 +612,7 @@ fn order_row(ui: &mut Ui, row: Rect, ids: &[String], names: &[(&str, &str)], col
                 ui.hot = true;
                 ui.p.fill_rounded(a, a.h * 0.5, Color::white(0.14));
             }
-            let col = if can { palette::TEXT } else { FAINT.with_a(0.4) };
+            let col = if can { TEXT } else { FAINT.with_a(0.4) };
             ui.p.text(if dir < 0 { "‹" } else { "›" }, a, &TextStyle::new(17.0, col).medium().center());
             if can && ui.clicked(a) {
                 let mut next = ids.to_vec();
@@ -798,8 +797,8 @@ fn label(ui: &mut Ui, row: Rect, text: &str) {
 fn label_in(ui: &mut Ui, row: Rect, text: &str, room: f32) {
     // p590: every row sits in a rounded group, as in Apple's System Settings (drawn under the rows)
     sys_pages::group_row(row);
-    let st = TextStyle::new(13.0, palette::TEXT);
-    let x = row.x + 12.0;
+    let st = TextStyle::new(13.0, TEXT);
+    let x = row.x + 10.0;
     let two = text
         .strip_suffix(')')
         .and_then(|t| t.split_once(" ("))
@@ -820,13 +819,13 @@ fn label_in(ui: &mut Ui, row: Rect, text: &str, room: f32) {
 /// A push button of the window's one kind (see `sys_pages::button`), in the middle of `r`'s height. Grey words in
 /// `style` (`FAINT`) mean it can't be pressed now; a blue `style` is the one thing going on.
 fn push(ui: &mut Ui, r: Rect, text: &str, icon: Option<Icon>, style: ButtonStyle) -> bool {
-    let b = Rect::new(r.x, r.cy() - 13.0, r.w, 26.0);
+    let b = Rect::new(r.x, r.cy() - 12.0, r.w, 24.0);
     sys_pages::button_of(ui, b, text, icon, style.fg != FAINT, style.bg.b > style.bg.r + 0.2)
 }
 
 /// A text box of the window's one kind, in the middle of `r`'s height, with a blue ring while it is typed in.
 fn field_box(ui: &mut Ui, f: &mut TextField, r: Rect, hint: &str, focused: bool) -> bool {
-    let b = Rect::new(r.x, r.cy() - 13.0, r.w, 26.0);
+    let b = Rect::new(r.x, r.cy() - 12.0, r.w, 24.0);
     // (no caret, and nothing to draw for it, while the window is behind others)
     let focused = focused && ACTIVE.with(|a| a.get());
     // (p606: the ring round it is the field's own now)
@@ -839,7 +838,7 @@ fn label_row(ui: &mut Ui, row: Rect, text: &str) {
 
 fn toggle_row(ui: &mut Ui, row: Rect, text: &str, on: bool, section: &str, key: &str) {
     label_in(ui, row, text, row.w - 80.0);
-    let sw = Rect::new(row.right() - 56.0, row.y, 48.0, row.h);
+    let sw = Rect::new(row.right() - 46.0, row.y, 36.0, row.h);
     let accent = ui.accent;
     if switch(ui, sw, on, accent) {
         put(ui, section, key, (!on).to_string());
@@ -1489,7 +1488,7 @@ impl Settings {
         let row = row_rect(body, 3);
         label(ui, row, "When idle");
         let sel = ["notch", "pill", "hidden"].iter().position(|s| *s == g.idle_style);
-        let seg = Rect::new(row.right() - 232.0, row.y + 3.0, 224.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 234.0, row.y + 3.0, 224.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &["Notch", "Pill", "Hidden"], sel, accent) {
             put(ui, "general", "idle_style", toml_str(["notch", "pill", "hidden"][i]));
         }
@@ -1501,7 +1500,7 @@ impl Settings {
             "active" => Some(1),
             _ => None,
         };
-        let seg = Rect::new(row.right() - 232.0, row.y + 3.0, 224.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 234.0, row.y + 3.0, 224.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &["Main screen", "Active window"], sel, accent) {
             put(ui, "general", "monitor", toml_str(["primary", "active"][i]));
         }
@@ -1511,7 +1510,7 @@ impl Settings {
         // the name the unlock animation says hello to
         let row = row_rect(body, 6);
         label(ui, row, "Say hello to");
-        let save = Rect::new(row.right() - 70.0, row.y + 2.0, 64.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 74.0, row.y + 2.0, 64.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 190.0, row.y + 2.0, 190.0, row.h - 4.0);
         if field_box(ui, &mut self.name, field, "Your name", self.focus == Focus::Name) {
             self.focus = Focus::Name;
@@ -1536,7 +1535,7 @@ impl Settings {
         } else {
             None
         };
-        let seg = Rect::new(row.right() - 232.0, row.y + 3.0, 224.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 234.0, row.y + 3.0, 224.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &["Yellowtail", "Script Regular"], sel, accent) {
             put(ui, "greeting", "font", toml_str(["Yellowtail", "Script Regular"][i]));
         }
@@ -1565,7 +1564,7 @@ impl Settings {
         // updates: only ever checked when this button is pressed
         let row = row_rect(body, 9);
         label(ui, row, "Updates");
-        let btn = Rect::new(row.right() - 150.0, row.y + 2.0, 142.0, row.h - 4.0);
+        let btn = Rect::new(row.right() - 152.0, row.y + 2.0, 142.0, row.h - 4.0);
         let (note, action) = match &self.update {
             Update::Idle => (format!("Version {}", updater::VERSION), "Check for updates".to_string()),
             Update::Checking => ("Looking…".to_string(), String::new()),
@@ -1702,7 +1701,7 @@ impl Settings {
             "nothing" => 2,
             _ => 0,
         };
-        let seg = Rect::new(row.right() - 296.0, row.y + 3.0, 288.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 298.0, row.y + 3.0, 288.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &["Tuna", "Alcove", "Nothing"], Some(sel), accent) {
             put(ui, "appearance", "look", toml_str(["tuna", "alcove", "nothing"][i]));
         }
@@ -1711,7 +1710,7 @@ impl Settings {
         let row = row_rect(body, 10);
         label(ui, row, "Home clock");
         let sel = usize::from(a.clock_style.eq_ignore_ascii_case("flip"));
-        let seg = Rect::new(row.right() - 232.0, row.y + 3.0, 224.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 234.0, row.y + 3.0, 224.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &["Rolling digits", "Flip clock"], Some(sel), accent) {
             put(ui, "appearance", "clock_style", toml_str(["roll", "flip"][i]));
         }
@@ -1756,7 +1755,7 @@ impl Settings {
         let row = row_rect(body, 18);
         label(ui, row, "Launcher");
         let sel = if self.cfg.launcher.mac27 { 2 } else { usize::from(self.cfg.launcher.alcove) };
-        let seg = Rect::new(row.right() - 296.0, row.y + 3.0, 288.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 298.0, row.y + 3.0, 288.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &["Tuna", "Notch", "Mac 27"], Some(sel), accent) {
             put(ui, "launcher", "alcove", (i == 1).to_string());
             put(ui, "launcher", "mac27", (i == 2).to_string());
@@ -1895,7 +1894,7 @@ impl Settings {
             let row = row_rect(body, 37 + n);
             label(ui, row, name);
             let sel = keys.iter().position(|k| k.eq_ignore_ascii_case(now.trim()));
-            let seg = Rect::new(row.right() - 392.0, row.y + 3.0, 384.0, row.h - 6.0);
+            let seg = Rect::new(row.right() - 394.0, row.y + 3.0, 384.0, row.h - 6.0);
             if let Some(i) = segmented(ui, seg, &opts, sel, acc) {
                 put(ui, "menubar", key, toml_str(keys[i]));
             }
@@ -1923,7 +1922,7 @@ impl Settings {
         let chosen = self.cfg.home.widgets.clone();
         ui.p.text(
             &format!("Pick up to {MAX_HOME} widgets for the home page. Use the arrows below to change their order."),
-            Rect::new(body.x + 2.0, body.y, body.w, 18.0),
+            Rect::new(body.x + 10.0, body.y, body.w - 20.0, 18.0),
             &TextStyle::new(12.0, palette::TEXT_DIM),
         );
         let cols = 4;
@@ -1951,9 +1950,9 @@ impl Settings {
             }
         }
         // reorder what is chosen
-        let oy = top + 2.0 * (ch + gap) + 6.0;
+        let oy = top + HOME_CHOICES.len().div_ceil(cols) as f32 * (ch + gap) + 6.0;
         if chosen.len() > 1 {
-            ui.p.text("Order", Rect::new(body.x + 2.0, oy, 200.0, 16.0), &TextStyle::new(11.5, FAINT).semibold());
+            ui.p.text("Order", Rect::new(body.x + 10.0, oy, 200.0, 16.0), &TextStyle::new(11.5, FAINT).semibold());
             if let Some(next) = order_row(ui, Rect::new(body.x, oy + 20.0, body.w, 32.0), &chosen, &HOME_CHOICES, 4) {
                 put(ui, "home", "widgets", list_value(&next));
             }
@@ -1980,7 +1979,7 @@ impl Settings {
         let accent = ui.accent;
         let row = row_rect(body, 0);
         label(ui, row, "City");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         if field_box(ui, &mut self.city, field, "e.g. Berlin or Springfield, IL", self.focus == Focus::City) {
             self.focus = Focus::City;
@@ -1997,7 +1996,7 @@ impl Settings {
         let row = row_rect(body, 1);
         label(ui, row, "Units");
         let sel = if self.cfg.weather.units.eq_ignore_ascii_case("imperial") { 1 } else { 0 };
-        let seg = Rect::new(row.right() - 232.0, row.y + 3.0, 224.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 234.0, row.y + 3.0, 224.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &["Metric °C", "Imperial °F"], Some(sel), accent) {
             put(ui, "weather", "units", toml_str(["metric", "imperial"][i]));
         }
@@ -2005,7 +2004,7 @@ impl Settings {
         let row = row_rect(body, 2);
         ui.p.text(
             "Forecasts come from open-meteo.com. No account or key needed.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
     }
@@ -2018,8 +2017,8 @@ impl Settings {
             self.wdrag = false;
         }
         ui.p.text(
-            "Switch a widget on and pick its size, or drag its icon onto the desktop. There, drag it anywhere or right-click it.",
-            Rect::new(body.x + 2.0, body.y, body.w, 18.0),
+            "Switch a widget on and pick its size, or drag its icon onto the desktop. Right-click it there for more.",
+            Rect::new(body.x + 10.0, body.y, body.w - 20.0, 18.0),
             &TextStyle::new(12.0, palette::TEXT_DIM),
         );
         let mut changed = false;
@@ -2034,7 +2033,7 @@ impl Settings {
                 Rect::new(tile.right() + 12.0, row.y, 220.0, row.h),
                 &TextStyle::new(13.0, Color::white(0.95)),
             );
-            let sz = Rect::new(row.right() - 62.0 - 166.0, row.y + 4.0, 166.0, row.h - 8.0);
+            let sz = Rect::new(row.right() - 54.0 - 166.0, row.y + 4.0, 166.0, row.h - 8.0);
             let sel = at.map(|k| specs[k].size as usize);
             if let Some(k) = segmented(ui, sz, &["Small", "Medium", "Large"], sel, accent) {
                 match at {
@@ -2048,7 +2047,7 @@ impl Settings {
                 }
                 changed = true;
             }
-            let sw = Rect::new(row.right() - 54.0, row.y, 48.0, row.h);
+            let sw = Rect::new(row.right() - 46.0, row.y, 36.0, row.h);
             if switch(ui, sw, at.is_some(), accent) {
                 match at {
                     Some(a) => {
@@ -2089,14 +2088,14 @@ impl Settings {
         let row = row_rect(body, b);
         ui.p.text(
             "Glass clock: its own font, size, glass and colour",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(12.0, palette::TEXT_DIM).semibold(),
         );
         let row = row_rect(body, b + 1);
         label(ui, row, "Glass clock: font");
         let names: Vec<&str> = crate::desk::CLOCK_FONTS.iter().map(|f| f.1).collect();
         let sel = crate::desk::CLOCK_FONTS.iter().position(|f| f.0 == d.clock_font);
-        let seg = Rect::new(row.right() - 8.0 - 420.0, row.y + 3.0, 420.0, row.h - 6.0);
+        let seg = Rect::new(row.right() - 10.0 - 420.0, row.y + 3.0, 420.0, row.h - 6.0);
         if let Some(i) = segmented(ui, seg, &names, sel, accent) {
             put(ui, "desk", "clock_font", toml_str(crate::desk::CLOCK_FONTS[i].0));
         }
@@ -2181,7 +2180,7 @@ impl Settings {
             &format!(
                 "Pick up to {MAX_NOTCH} widgets for the closed notch. Use the arrows below to change their order."
             ),
-            Rect::new(body.x + 2.0, body.y, body.w, 18.0),
+            Rect::new(body.x + 10.0, body.y, body.w - 20.0, 18.0),
             &TextStyle::new(12.0, palette::TEXT_DIM),
         );
         let cols = 4;
@@ -2209,16 +2208,16 @@ impl Settings {
             }
         }
         // reorder what is chosen
-        let oy = top + 2.0 * (ch + gap) + 6.0;
+        let oy = top + NOTCH_CHOICES.len().div_ceil(cols) as f32 * (ch + gap) + 6.0;
         if chosen.len() > 1 {
-            ui.p.text("Order", Rect::new(body.x + 2.0, oy, 200.0, 16.0), &TextStyle::new(11.5, FAINT).semibold());
+            ui.p.text("Order", Rect::new(body.x + 10.0, oy, 200.0, 16.0), &TextStyle::new(11.5, FAINT).semibold());
             if let Some(next) = order_row(ui, Rect::new(body.x, oy + 20.0, body.w, 32.0), &chosen, &NOTCH_CHOICES, 4) {
                 put(ui, "notch", "widgets", list_value(&next));
             }
         }
         ui.p.text(
             "They show while nothing is playing. With the pill style they appear when you hover it.",
-            Rect::new(body.x + 2.0, oy + 58.0, body.w, 18.0),
+            Rect::new(body.x + 10.0, oy + 58.0, body.w - 20.0, 18.0),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
     }
@@ -2982,7 +2981,7 @@ impl Settings {
         let order = tab_order(&self.cfg.tabs.order);
         ui.p.text(
             "Use the arrows to change the order of the tabs in the header. Home always stays first.",
-            Rect::new(body.x + 2.0, body.y, body.w, 18.0),
+            Rect::new(body.x + 10.0, body.y, body.w - 20.0, 18.0),
             &TextStyle::new(12.0, palette::TEXT_DIM),
         );
         let top = body.y + 28.0;
@@ -3102,7 +3101,7 @@ impl Settings {
         let row = row_rect(body, 0);
         ui.p.text(
             "Your own hotkeys. Click the keys button, press the keys, then choose what to open.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, palette::TEXT_DIM).wrap(),
         );
         let row = row_rect(body, 1);
@@ -3158,7 +3157,7 @@ impl Settings {
             let row = row_rect(body, 2);
             ui.p.text(
                 "No combos yet. Example: Win+B opens your default browser.",
-                Rect::new(row.x + 2.0, row.y, row.w, row.h),
+                Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
                 &TextStyle::new(11.5, FAINT).wrap(),
             );
         }
@@ -3173,7 +3172,7 @@ impl Settings {
                 Rect::new(x, row.y, row.right() - x - 48.0, row.h),
                 &TextStyle::new(12.0, palette::TEXT_DIM),
             );
-            let rm = Rect::new(row.right() - 36.0, row.y + 4.0, 28.0, row.h - 8.0);
+            let rm = Rect::new(row.right() - 38.0, row.y + 4.0, 28.0, row.h - 8.0);
             if ui.icon_button(rm, Icon::Close, ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM)) {
                 let mut next = items.clone();
                 next.remove(i);
@@ -3227,7 +3226,7 @@ impl Settings {
             }
             let hover = ui.hovered(r);
             ui.row_bg(r, hover, None);
-            ui.p.text(name, Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h), &TextStyle::new(13.0, palette::TEXT));
+            ui.p.text(name, Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h), &TextStyle::new(13.0, TEXT));
             if ui.clicked(r) {
                 chosen = Some((name.to_string(), path.to_string()));
             }
@@ -3297,7 +3296,7 @@ impl Settings {
         let row = row_rect(body, 5);
         ui.p.text(
             "Pick an app for each slice. The inner ring comes first; both run clockwise from the top.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, palette::TEXT_DIM).wrap(),
         );
         const POS: [&str; 8] =
@@ -3333,7 +3332,7 @@ impl Settings {
                 self.load_apps();
             }
             if !item.is_empty() {
-                let rm = Rect::new(row.right() - 36.0, row.y + 4.0, 28.0, row.h - 8.0);
+                let rm = Rect::new(row.right() - 38.0, row.y + 4.0, 28.0, row.h - 8.0);
                 if ui.icon_button(rm, Icon::Close, ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM)) {
                     let mut next = apps.clone();
                     next[i].clear();
@@ -3349,7 +3348,7 @@ impl Settings {
 
         let row = row_rect(body, 0);
         label(ui, row, "API key");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         let hint = if self.has_key { "Saved. Paste a new key to replace it" } else { "Paste your key (AIza…)" };
         if field_box(ui, &mut self.key, field, hint, self.focus == Focus::Key) {
@@ -3367,7 +3366,7 @@ impl Settings {
 
         let row = row_rect(body, 1);
         label(ui, row, "Model");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         if field_box(ui, &mut self.model, field, "gemini-4-hydrogen", self.focus == Focus::Model) {
             self.focus = Focus::Model;
@@ -3402,7 +3401,7 @@ impl Settings {
 
         let row = row_rect(body, 3);
         label(ui, row, "Groq key");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         let hint = if self.has_gkey {
             "Saved. Paste new keys to replace them (several: separate with commas)"
@@ -3423,7 +3422,7 @@ impl Settings {
 
         let row = row_rect(body, 4);
         label(ui, row, "Groq model");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         if field_box(ui, &mut self.gmodel, field, "openai/gpt-oss-20b", self.focus == Focus::GModel) {
             self.focus = Focus::GModel;
@@ -3466,13 +3465,14 @@ impl Settings {
         }
         let row = row_rect(body, 7);
         ui.p.text(
-            "Siri asks them in this order (OR = OpenRouter); when one is busy or used up, the next answers. Keys stay on this PC.",Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            "Siri asks them in this order (OR = OpenRouter); if one is busy, the next answers. Keys stay on this PC.",
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         let row = row_rect(body, 8);
         label(ui, row, "Web search key");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         let hint = if self.has_tkey {
             "Saved. Paste a new key to replace it"
@@ -3512,7 +3512,7 @@ impl Settings {
         let row = row_rect(body, 10);
         ui.p.text(
             "Siri searches the web with Tavily. When its free credits run out, gpt-oss-120b searches with Groq instead.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
 
@@ -3526,14 +3526,14 @@ impl Settings {
         );
         let row = row_rect(body, 12);
         ui.p.text(
-            "Siri looks at your screen only when a question is about it, or when you press the screen button in the bar.",Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            "Siri looks at your screen only when a question is about it, or when you press the screen button in the bar.",Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         // Cloudflare Workers AI: account ID and API token in one box
         let row = row_rect(body, 13);
         label(ui, row, "Cloudflare");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         let hint = if self.has_cfkey {
             "Saved. Paste new ones to replace them"
@@ -3576,14 +3576,14 @@ impl Settings {
         let row = row_rect(body, 15);
         ui.p.text(
             "Free: 10,000 neurons a day. Siri asks Cloudflare (gpt-oss) when Groq is busy or used up.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
 
         // OpenRouter: one key for its free model and a paid one
         let row = row_rect(body, 16);
         label(ui, row, "OpenRouter key");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         let hint =
             if self.has_orkey { "Saved. Paste a new key to replace it" } else { "Paste your key (sk-or-\u{2026})" };
@@ -3600,7 +3600,7 @@ impl Settings {
         }
         let row = row_rect(body, 17);
         label(ui, row, "OpenRouter paid model");
-        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let save = Rect::new(row.right() - 84.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
         if field_box(ui, &mut self.ormodel, field, "anthropic/claude-haiku-5.5", self.focus == Focus::OrModel) {
             self.focus = Focus::OrModel;
@@ -3635,7 +3635,7 @@ impl Settings {
         let row = row_rect(body, 19);
         ui.p.text(
             "OR free: Nemotron 3.5 Lightning ($0; 50 a day, 1,000 once you have bought $10 of credit). OR paid: spends your credit.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
 
@@ -3651,7 +3651,7 @@ impl Settings {
         let row = row_rect(body, 21.6);
         ui.p.text(
             "Siri shows you each command first and runs it only when you press Allow.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
 
@@ -3667,7 +3667,7 @@ impl Settings {
         let row = row_rect(body, 24.2);
         ui.p.text(
             "A glass ball half full of light; as you talk its surface rolls into a rainbow wave. Off: the classic orb.",
-            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            Rect::new(row.x + 10.0, row.y, row.w - 20.0, row.h),
             &TextStyle::new(11.5, FAINT).wrap(),
         );
     }

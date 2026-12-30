@@ -247,8 +247,13 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     // (the Wi-Fi menu's switch, everywhere: its shape, scaled down to fit the room it is given, so it is never cut off)
     let tw = r.w.clamp(30.0, 54.0);
     let k = tw / 54.0;
+    // (p631: in a row of the Settings window as large as in Apple's own, 36 by 16, its knob 21 by 13)
+    let (th, knob, pad) = match tw <= 40.0 {
+        true => (tw * 16.0 / 36.0, tw * 21.0 / 36.0, 1.5),
+        false => (26.0 * k, 32.0 * k, 2.0 * k),
+    };
     // p576: the track on whole screen pixels (half a pixel off, its edges and its knob's came out soft and chipped)
-    let track = px_snap(Rect::centered(r.cx(), r.cy(), tw, 26.0 * k), ui.p.scale);
+    let track = px_snap(Rect::centered(r.cx(), r.cy(), tw, th), ui.p.scale);
     let trr = track.h * 0.5;
     if ui.hovered(r) {
         ui.hot = true;
@@ -261,10 +266,12 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     let t = pos.clamp(0.0, 1.0);
     // the same blue as the top bar's switches
     let on_col = GLASS_BLUE;
-    let off_col = Color::rgba(1.0, 1.0, 1.0, 0.20);
+    // (p631: in a light window as pale as Apple's, with no line round it)
+    let pale = crate::gfx::grey_flip();
+    let off_col = Color::white(if pale { 0.105 } else { 0.20 });
     ui.p.fill_rounded(track, trr, off_col.lerp(on_col, t));
     ui.glow(track, trr);
-    if t < 0.98 {
+    if t < 0.98 && !pale {
         ui.p.stroke_rounded(track.inset(0.5), trr, 1.0, Color::white(0.08 * (1.0 - t)));
     }
     // the knob turns into glass while it is held and for a moment after each flip, then settles back into white
@@ -283,7 +290,7 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     crate::gfx::set_grey_flip(false);
     let behind = if flip { Color::white(1.0) } else { PANEL_BEHIND };
     let pull = if still { 0.0 } else { flip_pull(since) };
-    glass_knob(ui.p, track, pos, lift, pull, under, (32.0 * k, track.h - 4.0 * k), 2.0 * k, behind);
+    glass_knob(ui.p, track, pos, lift, pull, under, (knob, track.h - 2.0 * pad), pad, behind);
     crate::gfx::set_grey_flip(flip);
     stop(track, trr, StopKind::Press);
     ui.clicked(r)
@@ -729,16 +736,18 @@ pub fn held_value(key: u64, real: f32) -> f32 {
 pub const GLASS_GREY: Color = Color::rgba(0.84, 0.84, 0.86, 0.95);
 
 /// The blue of the switches and sliders when on / filled.
-/// (p606: 0091FF, the blue of Apple's own kit)
-pub const GLASS_BLUE: Color = Color::rgba(0.0, 0.569, 1.0, 1.0);
+/// (p631: macOS 27's own, the same everywhere: see `gfx::WORDS_BLUE`)
+pub const GLASS_BLUE: Color = crate::gfx::WORDS_BLUE;
 /// Roughly what the notch's and the settings' dark panels look like behind a switch or a slider.
 pub const PANEL_BEHIND: Color = Color::rgba(0.07, 0.07, 0.08, 1.0);
 
 /// Row of mutually exclusive options. Returns the index that was clicked.
 pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>, _accent: Color) -> Option<usize> {
-    // p606: Apple's: a grey capsule, the chosen part filled blue to its full height with white words, and thin lines
-    // between the parts that are not chosen
-    ui.p.fill_rounded(r, r.h * 0.5, Color::white(0.09));
+    // p631: as macOS 27's in its Settings: a grey bar of 24 with corners of 6.75, the chosen part filled blue to its full height
+    // with white words, and thin lines between the parts that are not chosen
+    let r = Rect::new(r.x, r.cy() - 12.0, r.w, 24.0);
+    const RAD: f32 = 6.75;
+    ui.p.fill_rounded(r, RAD, Color::white(0.08));
     let n = labels.len().max(1) as f32;
     let w = r.w / n;
     // the blue highlight glides to the chosen option
@@ -756,9 +765,9 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
     }
     if pos.is_some() {
         let pill = Rect::new(r.x + slide * w, r.y, w, r.h);
-        ui.p.fill_rounded(pill, r.h * 0.5, if flip { Color::rgba(0.0, 0.533, 1.0, 1.0) } else { GLASS_BLUE });
+        ui.p.fill_rounded(pill, RAD, GLASS_BLUE);
     }
-    stop(r, r.h * 0.5, StopKind::Pick(labels.len(), selected));
+    stop(r, RAD, StopKind::Pick(labels.len(), selected));
     let mut hit = None;
     for (i, label) in labels.iter().enumerate() {
         let seg = Rect::new(r.x + i as f32 * w, r.y, w, r.h);
@@ -766,9 +775,9 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
         let near = if pos.is_some() { (1.0 - (slide - i as f32).abs()).clamp(0.0, 1.0) } else { 0.0 };
         let lit = (0.08 * hover + 0.07 * press) * (1.0 - near);
         if lit > 0.002 {
-            ui.p.fill_rounded(seg.inset(2.0), (r.h - 4.0) * 0.5, Color::white(lit));
+            ui.p.fill_rounded(seg.inset(2.0), RAD - 2.0, Color::white(lit));
         }
-        let fg = crate::gfx::flipped(palette::TEXT_DIM).lerp(Color::white(1.0), near);
+        let fg = crate::gfx::flipped(Color::white(0.85)).lerp(Color::white(1.0), near);
         crate::gfx::set_grey_flip(false);
         ui.p.text(label, seg, &TextStyle::new(12.0, fg).medium().center());
         crate::gfx::set_grey_flip(flip);

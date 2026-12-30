@@ -92,7 +92,7 @@ const RTL: isize = (WS_EX_RTLREADING.0 | WS_EX_LAYOUTRTL.0) as isize;
 const MARGIN: f32 = 28.0;
 /// The words: the title, the message under it, the caption over them.
 const TITLE_PT: f32 = 13.0;
-const BODY_PT: f32 = 12.0;
+const BODY_PT: f32 = 13.0;
 const HEAD_PT: f32 = 11.0;
 
 /// Settings -> `[general] mac_alerts`: on unless turned off.
@@ -288,7 +288,8 @@ impl Look {
 
 /// The card of an alert (and of the "Open with" picker): its shadow, its glass and its edge.
 pub(crate) fn draw_card(p: &mut Painter, card: Rect, rad: f32, dark: bool) {
-    p.shadow(card, rad, if dark { 0.55 } else { 0.30 });
+    // (p631: the shadow as faint as Apple's: an eighth of black at the edge)
+    p.shadow(card, rad, if dark { 0.30 } else { 0.13 });
     // (p605: more of its own colour than before (it was 56 %), so that small words read over any screen behind it; the
     // live blur still shows through; dark, more again: over a white window red words need it)
     p.fill_rounded(
@@ -321,9 +322,10 @@ pub(crate) fn draw_card(p: &mut Painter, card: Rect, rad: f32, dark: bool) {
 /// The words' colours on the card: the title's, and the message's.
 pub(crate) fn inks(dark: bool) -> (Color, Color) {
     if dark {
-        (Color::white(0.95), Color::white(0.78))
+        (Color::white(0.85), Color::white(0.85))
     } else {
-        (Color::black(0.88), Color::black(0.70))
+        // (p631: Apple's title and message have the same ink, 85 of 100; the title is only bolder)
+        (Color::black(0.85), Color::black(0.85))
     }
 }
 
@@ -1406,7 +1408,7 @@ impl Alert {
             let st = |pt: f32, bold: bool| {
                 let s = TextStyle::new(pt, Color::white(1.0));
                 if bold {
-                    s.semibold()
+                    s.weight(700)
                 } else {
                     s
                 }
@@ -1650,7 +1652,7 @@ impl Alert {
             ] {
                 let mut st = TextStyle::new(pt, c).wrap().top();
                 if bold {
-                    st = st.semibold();
+                    st = st.weight(700);
                 }
                 if *orig_ex & RTL != 0 {
                     st = st.right();

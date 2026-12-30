@@ -60,14 +60,19 @@ const ICON_MIN: f32 = 60.0;
 /// The row's size when no app is open: room for the words.
 const EMPTY_W: f32 = 220.0;
 const EMPTY_H: f32 = 64.0;
-const GAP: f32 = 22.0;
-const PADX: f32 = 24.0;
-const PADY: f32 = 23.0;
-const NAME_H: f32 = 25.0;
-const RAD: f32 = 34.0;
+/// p631: the proportions of macOS 27's own switcher, measured on it (there for icons of 104: 30 between two, 36 round the row, the
+/// outline 8 round the icon, corners of 57); the icons keep the size that was asked for.
+const GAP: f32 = 23.7;
+const PADX: f32 = 28.4;
+const PADY: f32 = 28.4;
+/// The room under the icons, with the name in it, and how far the middle of the name is from the lower edge.
+const FOOT: f32 = 31.0;
+const NAME_UP: f32 = 13.5;
+const NAME_H: f32 = 19.0;
+const RAD: f32 = 45.0;
 /// p620: how far the outline goes round the chosen icon (dips, for an icon of `ICON`), and how it comes and goes (measured from the
 /// video: all but at once, the old one going while the new one comes).
-const PLATE: f32 = 8.0;
+const PLATE: f32 = 6.3;
 const NAME: f32 = 13.0;
 const LIT: crate::motion::Pace = (0.10, 1.0);
 /// p620: after a quick swipe another one may follow; when none does for this long, the chosen app opens. And with nothing heard
@@ -733,7 +738,7 @@ impl AppSwitch {
         if self.wins.is_empty() {
             EMPTY_H
         } else {
-            PADY + self.icon + NAME_H + PADY * 0.5
+            PADY + self.icon + FOOT
         }
     }
 
@@ -808,7 +813,7 @@ impl AppSwitch {
             p.clear();
             p.alpha = a;
             let prev = p.push_scale(grow, pr.cx(), pr.cy());
-            p.shadow(pr, RAD, 0.22);
+            // (p631: no shadow round it: right beside Apple's the white is still white)
             // (p609: over something light the glass stays light; its icons and the name's capsule are the same on both)
             crate::gfx::set_ink(light);
             crate::menubar::glass_skin(&p, pr, RAD);
@@ -826,8 +831,9 @@ impl AppSwitch {
             for c in cells.iter().filter(|c| c.lit.value > 0.01) {
                 let k = c.lit.value.clamp(0.0, 1.0);
                 let o = Rect::new(x0 + c.x.value, pr.y + PADY, ic, ic).expand(more);
-                p.fill_rounded(o, rr + more, crate::gfx::either(Color::white(0.42 * k), Color::black(0.24 * k)));
-                let edge = crate::gfx::either(Color::white(0.62 * k), Color::black(0.30 * k));
+                p.fill_rounded(o, rr + more, crate::gfx::either(Color::white(0.42 * k), Color::black(0.25 * k)));
+                // (p631: on light glass a quarter of black and no line round it, as Apple's)
+                let edge = crate::gfx::either(Color::white(0.62 * k), Color::black(0.0));
                 p.stroke_rounded(o.inset(px * 0.5), rr + more - px * 0.5, px, edge);
             }
             crate::gfx::set_ink(0.0);
@@ -885,7 +891,7 @@ impl AppSwitch {
                 let nw = (p.measure(&name, &st).0 + 2.0).min((ic + gap) * 1.7);
                 let x = x0 + c.x.value + ic * 0.5 - nw * 0.5;
                 let x = x.clamp(pr.x + 14.0, (pr.right() - 14.0 - nw).max(pr.x + 14.0));
-                let at = Rect::new(x, pr.y + PADY + ic + more + 1.0, nw, NAME_H - 6.0);
+                let at = Rect::new(x, pr.bottom() - NAME_UP - NAME_H * 0.5, nw, NAME_H);
                 let under = TextStyle { color: Color { a: shade.a * k, ..shade }, ..st.clone() };
                 crate::gfx::raw(|| p.text_blurred(&name, at.expand(0.5), &under, 2.6));
                 p.text(&name, at, &st);

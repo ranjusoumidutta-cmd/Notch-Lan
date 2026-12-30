@@ -6,13 +6,13 @@ use crate::util::Rect;
 pub const WIDTHS: [f32; 4] = [260.0, 320.0, 380.0, 440.0];
 /// The buttons' distance from the card's edge, and their height. The card's corner is the button's own corner plus that
 /// distance, so the two curves run side by side.
-/// p606: Apple's own sizes: buttons one over the other are 28 tall and 6 apart, two side by side 32 tall and 8 apart.
+/// p631: macOS 27's own, measured on its dialogs: every button is 28 tall, one over the other 6 apart, two side by side 8.
 pub const EDGE: f32 = 16.0;
-pub const BTN_H: f32 = 32.0;
+pub const BTN_H: f32 = 28.0;
 pub const BTN_GAP: f32 = 8.0;
-const STACK_H: f32 = 28.0;
+const STACK_H: f32 = BTN_H;
 const STACK_GAP: f32 = 6.0;
-pub const CARD_R: f32 = 26.0;
+pub const CARD_R: f32 = 27.0;
 /// The words' and the picture's distance from the card's edge.
 pub const TEXT_IN: f32 = 22.0;
 pub const TOP: f32 = 20.0;
@@ -20,8 +20,8 @@ pub const ICON: f32 = 56.0;
 /// Between the picture and the words, the head and the title, the title and the message, the words and the buttons.
 const ICON_GAP: f32 = 12.0;
 const HEAD_GAP: f32 = 2.0;
-const BODY_GAP: f32 = 9.0;
-const BTN_TOP: f32 = 17.0;
+const BODY_GAP: f32 = 10.0;
+const BTN_TOP: f32 = 16.0;
 /// The room a button keeps on each side of its name.
 const NAME_IN: f32 = 14.0;
 

@@ -28,69 +28,83 @@ const CLASS: PCWSTR = w!("DynamicNotch.DeskMenu");
 /// While it is open: has something else been pressed?
 const T_WATCH: usize = 2;
 
-/// The look of the right-click menus of the dock and of the widgets (and of the dock's list of apps), in one place: a
-/// row's height, the room round and inside the groups, the corners (dips), where a row's words begin, and how long (a
-/// spring's response, seconds) one takes to come, to go, and its lit row to fade.
-pub(crate) const ROW: f32 = 33.0;
-pub(crate) const PAD: f32 = 7.0;
-pub(crate) const IN: f32 = 6.0;
-pub(crate) const RAD: f32 = 24.0;
+/// The look of the right-click menus of the dock, of the widgets and of the tray, in one place. p631: as macOS 27's own menus,
+/// measured on them: a row's height, the room round the rows, what a line between two groups of them takes, the corners (dips),
+/// where a row's words begin, and how long (a spring's response, seconds) one takes to come, to go, and its lit row to fade.
+pub(crate) const ROW: f32 = 25.0;
+pub(crate) const PAD: f32 = 5.0;
+pub(crate) const SEP: f32 = 11.0;
+pub(crate) const RAD: f32 = 13.5;
 pub(crate) const WORDS: f32 = 38.0;
 pub(crate) const COME: f32 = 0.26;
 pub(crate) const GO: f32 = 0.20;
 pub(crate) const GLOW: f32 = 0.18;
 /// How large one is as it starts to come (it grows out of the place it was asked for).
 pub(crate) const SMALL: f32 = 0.90;
-/// The corners of its groups, and of a lit row (as round as the group round it, less the gap between them).
-pub(crate) const RAD_IN: f32 = RAD - PAD;
-pub(crate) const RAD_ROW: f32 = RAD_IN - 4.0;
+/// The corners of a lit row (one centre with the menu's own).
+pub(crate) const RAD_ROW: f32 = RAD - PAD;
+/// The corners of the dock's list of apps, and of its lit row.
+pub(crate) const LIST_RAD: f32 = 24.0;
+pub(crate) const LIST_ROW: f32 = 13.0;
 /// How dark a menu is where there is no live glass under it (clear glass without it, and the frosted look over Windows' own blur),
 /// so that its words read. p610: on the live glass it has no dark of its own.
 const DARK_FLAT: f32 = 0.70;
 const DARK_FROST: f32 = 0.74;
 
-/// The glass of a menu in `r`, with its rim: `clear` (the clear look), `solid` (no glass at all is set).
-pub(crate) fn glass(p: &Painter, r: Rect, clear: bool, solid: bool) {
+/// The glass of a menu in `r` with corners of `rad`, and its rim: `clear` (the clear look), `solid` (no glass at all is set).
+pub(crate) fn glass(p: &Painter, r: Rect, rad: f32, clear: bool, solid: bool) {
     if clear {
         if !crate::glasscap::running() {
-            p.fill_rounded(r, RAD, Color::black(DARK_FLAT));
+            p.fill_rounded(r, rad, Color::black(DARK_FLAT));
         }
-        crate::menubar::glass_skin(p, r, RAD);
+        crate::menubar::glass_skin(p, r, rad);
     } else {
-        p.fill_rounded(r, RAD, Color::rgba(0.08, 0.08, 0.10, if solid { 0.96 } else { DARK_FROST }));
-        crate::menubar::cc_rim(p, r, RAD);
+        p.fill_rounded(r, rad, Color::rgba(0.08, 0.08, 0.10, if solid { 0.96 } else { DARK_FROST }));
+        crate::menubar::cc_rim(p, r, rad);
     }
 }
 
-/// A group of rows on that glass.
-pub(crate) fn group(p: &Painter, r: Rect) {
-    crate::menubar::group_fill(p, r, RAD_IN, 0.07);
-    crate::menubar::cc_rim(p, r, RAD_IN);
+/// How tall a menu of so many rows in so many groups is.
+pub(crate) fn tall(rows: usize, groups: usize) -> f32 {
+    2.0 * PAD + rows as f32 * ROW + groups.saturating_sub(1) as f32 * SEP
 }
 
-/// The row that is pointed at, `k` (0 - 1) of its light: `red` for one that can lose something.
+/// p631: the line between two groups of rows of the menu `r`, in the middle of the room that begins at `y`: one point thick, from
+/// where the words begin to as far from the other side (they were cards on the glass; Apple's menus are one sheet).
+pub(crate) fn line(p: &Painter, r: Rect, y: f32) {
+    let l = Rect::new(r.x + 16.5, y + SEP * 0.5 - 0.5, r.w - 33.0, 1.0);
+    let c = crate::gfx::either(Color::white(0.14), Color::black(0.10));
+    p.fill_rect(crate::modules::widgets::px_snap(l, p.scale), c);
+}
+
+/// The row that is pointed at, `k` (0 - 1) of its light: Apple's blue, `red` for one that can lose something.
 pub(crate) fn lit(p: &Painter, r: Rect, k: f32, red: bool) {
-    let c = if red { Color::rgba(0.80, 0.20, 0.20, k) } else { Color::white(0.10 * k) };
-    p.fill_rounded(r, RAD_ROW, c);
+    let c = if red { Color::rgba(0.80, 0.20, 0.20, 1.0) } else { crate::gfx::WORDS_BLUE };
+    p.fill_rounded(r, RAD_ROW, c.alpha(k));
 }
 
-/// The words of a row.
+/// The words of a row (p631: 85 of 100 of black, or of white over something dark, as Apple's).
 pub(crate) fn words() -> TextStyle {
-    TextStyle::new(13.5, Color::white(1.0)).medium()
+    TextStyle::new(13.5, Color::white(0.85))
 }
 
-/// p609: the words of the row that is pointed at, `red` for one that can lose something: white on its red on any glass.
-pub(crate) fn words_on(red: bool, lit: bool) -> TextStyle {
+/// p609: the words of a row, `lit` while it is pointed at: white on its blue or red on any glass.
+pub(crate) fn words_on(lit: bool) -> TextStyle {
     let st = words();
-    if red && lit {
-        TextStyle { color: crate::gfx::keep(st.color), ..st }
+    if lit {
+        TextStyle { color: crate::gfx::keep(Color::white(1.0)), ..st }
     } else {
         st
     }
 }
 
+/// Where the sign in front of a row's words is.
+pub(crate) fn sign(row: Rect) -> Rect {
+    Rect::new(row.x + 8.0, row.y, 24.0, row.h)
+}
+
 /// Its rows' width, and the room round the whole for its shadow (dips).
-const WIDTH: f32 = 216.0;
+const WIDTH: f32 = 190.0;
 const ROOM: f32 = 22.0;
 
 /// What a row does.
@@ -138,13 +152,13 @@ pub struct Menu {
 
 /// The menu's own size (dips).
 fn face() -> (f32, f32) {
-    (WIDTH, ROWS.len() as f32 * ROW + 4.0 * IN + 3.0 * PAD)
+    (WIDTH, tall(ROWS.len(), 2))
 }
 
 /// Row `i` inside the menu (dips, from the menu's top left).
 fn row_rect(i: usize) -> Rect {
-    let second = if i >= FIRST { 2.0 * IN + PAD } else { 0.0 };
-    Rect::new(PAD + 4.0, PAD + IN + i as f32 * ROW + second, WIDTH - 2.0 * PAD - 8.0, ROW)
+    let second = if i >= FIRST { SEP } else { 0.0 };
+    Rect::new(PAD, PAD + i as f32 * ROW + second, WIDTH - 2.0 * PAD, ROW)
 }
 
 impl Menu {
@@ -382,13 +396,9 @@ impl Menu {
             crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
             p.alpha = k;
             p.push_scale(grown, ox, oy);
-            p.shadow(card, RAD, 0.22);
-            glass(&p, card, clear, false);
-            for (a, n) in [(0, FIRST), (FIRST, ROWS.len() - FIRST)] {
-                let top = card.y + row_rect(a).y - IN;
-                let g = Rect::new(card.x + PAD, top, card.w - 2.0 * PAD, n as f32 * ROW + 2.0 * IN);
-                group(&p, g);
-            }
+            p.shadow(card, RAD, 0.12);
+            glass(&p, card, RAD, clear, false);
+            line(&p, card, card.y + row_rect(FIRST).y - SEP);
             let dark = self.picked.is_some_and(|t| t.elapsed().as_secs_f32() < crate::popmenu::BLINK);
             let glow = if dark { 0.0 } else { self.glow.value.clamp(0.0, 1.0) };
             for (i, (cmd, name)) in ROWS.iter().enumerate() {
@@ -396,8 +406,8 @@ impl Menu {
                 if i == self.lit && glow > 0.0 {
                     lit(&p, row, glow, *cmd == Cmd::Remove);
                 }
-                let st = words_on(*cmd == Cmd::Remove, i == self.lit && glow > 0.5);
-                let sign = Rect::new(row.x + 6.0, row.y, 24.0, row.h);
+                let st = words_on(i == self.lit && glow > 0.5);
+                let sign = sign(row);
                 match cmd {
                     Cmd::Size(z) if *z == self.size => {
                         p.icon(Icon::Check, Rect::centered(sign.cx(), row.cy(), 13.0, 13.0), st.color)

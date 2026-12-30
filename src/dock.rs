@@ -42,7 +42,7 @@ use windows::UI::Composition::Compositor;
 
 use crate::anim::Spring;
 use crate::config::DockCfg;
-use crate::desk::menu::{self as look, IN as MENU_IN, PAD as MENU_PAD, RAD as MENU_R, ROW as MENU_ROW};
+use crate::desk::menu::{self as look, PAD as MENU_PAD, ROW as MENU_ROW};
 use crate::gfx::image::decode;
 use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
@@ -1410,8 +1410,7 @@ impl Dock {
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, self.engage);
         // BAR_STILL: the bar keeps its resting size and place; only the icons grow (and may reach past its ends)
         let bar = self.bar_now();
-        // p561: corners as round as Apple's dock (about a quarter of its height)
-        let radius = bar.h * 0.27;
+        let radius = bar.h * ROUND;
         let sc = self.scale;
         let dy = self.hide_t * (bar.h + self.foot() + 6.0);
         let op = self.cfg.opacity;
@@ -1451,10 +1450,10 @@ impl Dock {
         let n = if list_r.is_some() { 3 } else { 1 + menu_r.is_some() as usize };
         self.host.set_glass_styles(if clear { &[8u8; 3][..n] } else { &[][..] });
         self.host.set_glass_bend(if clear || crate::host::dock_bend() { crate::host::bend_level() } else { 0.0 });
-        let piece = |r: Option<Rect>, k: f32, at: (f32, f32)| {
+        let piece = |r: Option<Rect>, rad: f32, k: f32, at: (f32, f32)| {
             let (r, g) = small(r.unwrap_or_default(), k, at);
             let op = if self.cfg.glass { dock_glass.2.max(0.6) * k } else { 0.0 };
-            (Rect::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc), MENU_R * g * sc, op)
+            (Rect::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc), rad * g * sc, op)
         };
         // (p609: on whole pixels, under its one-pixel rim)
         let dock_glass = {
@@ -1462,7 +1461,8 @@ impl Dock {
             let (x0, y0, x1, y1) = (g.x.round(), g.y.round(), g.right().round(), g.bottom().round());
             (Rect::new(x0, y0, x1 - x0, y1 - y0), dock_glass.1, dock_glass.2)
         };
-        let pieces = [dock_glass, piece(menu_r, menu_a, menu_at), piece(list_r, list_a, list_at)];
+        let menu = piece(menu_r, look::RAD, menu_a, menu_at);
+        let pieces = [dock_glass, menu, piece(list_r, look::LIST_RAD, list_a, list_at)];
         self.host.set_glass(&pieces[..n]);
         let hover = if self.engage_to > 0.5
             && self.hide_t < 0.3
@@ -1578,14 +1578,16 @@ impl Dock {
             }
             let icon_bottom = bar.bottom() - pad;
             let line = |p: &Painter, x: f32, seen: f32| {
-                p.fill_rect(
-                    Rect::new(x + 0.5, bar.y + pad * 0.72, 1.0, base * 1.12),
-                    Color::white(0.22 * seen.clamp(0.0, 1.0)),
-                );
+                // (p631: as Apple's: 73 of 100 of the dock's height, in its middle, and as dark)
+                let seen = seen.clamp(0.0, 1.0);
+                let c = crate::gfx::either(Color::white(0.34 * seen), Color::black(0.35 * seen));
+                p.fill_rect(Rect::new(x + 0.5, bar.y + bar.h * 0.135, 1.0, bar.h * 0.73), c);
             };
             let dot = |p: &Painter, x: f32, k: f32, seen: f32| {
-                let r = (base * 0.052).clamp(2.0, 4.0) * (0.4 + 0.6 * k);
-                p.fill_circle(x, bar.bottom() - pad * 0.48, r * seen, Color::white(0.60 * k * seen));
+                // (p631: Apple's dot: 4 points across under an icon of 44, all but solid)
+                let r = (base * 0.046).clamp(1.8, 3.6) * (0.4 + 0.6 * k);
+                let c = crate::gfx::either(Color::white(0.72 * k * seen), Color::black(0.90 * k * seen));
+                p.fill_circle(x, bar.bottom() - pad * 0.48, r * seen, c);
             };
             let mut label: Option<(f32, f32, &str, f32)> = None;
             // (p612: the one that was just let go of flies over the others: it is drawn last)
@@ -1696,28 +1698,29 @@ impl Dock {
                 draw_name(&mut p, self.win_w, (cx, top), (w, self.tip_w.value), text, seen);
             }
             if let (Some(mr), Some(m)) = (menu_r, self.dmenu.as_ref()) {
-                // p561: the glass right-click menu, as Apple's: rounded groups of rows on a piece of glass
+                // p631: the glass right-click menu, as Apple's: one sheet of glass, a fine line between two groups of rows
                 p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
                 p.alpha = menu_a;
                 let was = p.push_scale(look::SMALL + (1.0 - look::SMALL) * menu_a, menu_at.0, menu_at.1);
-                look::glass(&p, mr, clear, !self.cfg.glass);
+                look::glass(&p, mr, look::RAD, clear, !self.cfg.glass);
                 let glow = m.glow.value.clamp(0.0, 1.0);
                 let mut y = mr.y + MENU_PAD;
-                for g in &m.groups {
-                    let gh = g.len() as f32 * MENU_ROW + 2.0 * MENU_IN;
-                    let gr = Rect::new(mr.x + MENU_PAD, y, mr.w - 2.0 * MENU_PAD, gh);
-                    look::group(&p, gr);
-                    for (k, (cmd, ic, words, red)) in g.iter().enumerate() {
-                        let row = Rect::new(gr.x + 4.0, gr.y + MENU_IN + k as f32 * MENU_ROW, gr.w - 8.0, MENU_ROW);
+                for (n, g) in m.groups.iter().enumerate() {
+                    if n > 0 {
+                        look::line(&p, mr, y);
+                        y += look::SEP;
+                    }
+                    for (cmd, ic, words, red) in g {
+                        let row = Rect::new(mr.x + MENU_PAD, y, mr.w - 2.0 * MENU_PAD, MENU_ROW);
+                        y += MENU_ROW;
                         if m.lit == *cmd && glow > 0.0 {
                             look::lit(&p, row, glow, *red);
                         }
-                        let st = look::words_on(*red, m.lit == *cmd && glow > 0.5);
+                        let st = look::words_on(m.lit == *cmd && glow > 0.5);
                         let words = if *red && m.armed.is_some() { FORCE_AGAIN } else { words };
-                        p.glyph(*ic, Rect::new(row.x + 6.0, row.y, 24.0, row.h), 14.5, st.color);
+                        p.glyph(*ic, look::sign(row), 14.5, st.color);
                         p.text(words, Rect::new(row.x + look::WORDS, row.y, row.w - look::WORDS - 4.0, row.h), &st);
                     }
-                    y += gh + MENU_PAD;
                 }
                 p.pop_local(was);
                 p.alpha = 1.0;
@@ -1726,7 +1729,7 @@ impl Dock {
                 p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
                 p.alpha = list_a;
                 let was = p.push_scale(look::SMALL + (1.0 - look::SMALL) * list_a, list_at.0, list_at.1);
-                look::glass(&p, pw, clear, !self.cfg.glass);
+                look::glass(&p, pw, look::LIST_RAD, clear, !self.cfg.glass);
                 draw_list(&mut p, pw, l, &self.icons, &self.pinned);
                 p.pop_local(was);
                 p.alpha = 1.0;
@@ -2175,9 +2178,7 @@ impl Dock {
     /// p561: the menu's height (dips), while it is open.
     fn menu_size(&self) -> Option<f32> {
         let m = self.dmenu.as_ref()?;
-        let rows: usize = m.groups.iter().map(|g| g.len()).sum();
-        let n = m.groups.len() as f32;
-        Some(rows as f32 * MENU_ROW + n * 2.0 * MENU_IN + (n + 1.0) * MENU_PAD)
+        Some(look::tall(m.groups.iter().map(|g| g.len()).sum(), m.groups.len()))
     }
 
     /// p561: where the menu is (window dips): above the dock, over the icon it is for.
@@ -2195,18 +2196,13 @@ impl Dock {
         let mr = self.menu_rect()?;
         let mut gy = mr.y + MENU_PAD;
         for g in &m.groups {
-            for (k, row) in g.iter().enumerate() {
-                let r = Rect::new(
-                    mr.x + MENU_PAD + 4.0,
-                    gy + MENU_IN + k as f32 * MENU_ROW,
-                    mr.w - 2.0 * MENU_PAD - 8.0,
-                    MENU_ROW,
-                );
-                if r.contains(x, y) {
+            for row in g {
+                if Rect::new(mr.x + MENU_PAD, gy, mr.w - 2.0 * MENU_PAD, MENU_ROW).contains(x, y) {
                     return Some(row.0);
                 }
+                gy += MENU_ROW;
             }
-            gy += g.len() as f32 * MENU_ROW + 2.0 * MENU_IN + MENU_PAD;
+            gy += look::SEP;
         }
         None
     }
@@ -3045,7 +3041,7 @@ impl Dock {
         let (bw, bh) = ((bar.w * sc).round() as i32, (bar.h * sc).round() as i32);
         let prev = if self.glass.is_some() && self.glass_key == Some((bw, bh)) { self.glass_sum } else { 0 };
         let (sx, sy) = (self.win_px.0 + wx, self.win_px.1 + wy);
-        let (radius, tune) = (bar.h * 0.27 * sc, self.tune);
+        let (radius, tune) = (bar.h * ROUND * sc, self.tune);
         let (tx, hwnd) = (self.glass_tx.clone(), self.hwnd.0 as isize);
         self.glass_busy = true;
         std::thread::spawn(move || {
@@ -3589,7 +3585,8 @@ fn draw_list(p: &mut Painter, pw: Rect, l: &AppList, icons: &HashMap<String, Opt
     p.text("Done", done, &TextStyle::new(13.0, Color::rgba(0.08, 0.08, 0.10, 1.0)).semibold().center());
     p.pop_local(was);
     let view = Rect::new(pw.x, pw.y + LIST_TOP, pw.w, pw.h - LIST_TOP);
-    let round = p.push_round_clip(Rect::new(pw.x, view.y - look::RAD, pw.w, view.h + look::RAD), look::RAD);
+    let rad = look::LIST_RAD;
+    let round = p.push_round_clip(Rect::new(pw.x, view.y - rad, pw.w, view.h + rad), rad);
     p.push_clip(view);
     let seen = p.alpha;
     let small = TextStyle::new(12.0, white).semibold();
@@ -3619,9 +3616,9 @@ fn draw_list(p: &mut Painter, pw: Rect, l: &AppList, icons: &HashMap<String, Opt
         };
         let light = l.light(Spot::Row(i));
         if light > 0.01 {
-            look::lit(p, r, light, false);
+            p.fill_rounded(r, look::LIST_ROW, Color::white(0.10 * light));
         }
-        shade(p, r, look::RAD_ROW, Spot::Row(i));
+        shade(p, r, look::LIST_ROW, Spot::Row(i));
         let ir = Rect::new(r.x + 8.0, r.y + (r.h - 26.0) * 0.5, 26.0, 26.0);
         match icons.get(&it.key).and_then(|o| o.as_ref()) {
             Some(img) => p.image(img, ir, 0.0, 1.0),
@@ -3913,6 +3910,9 @@ const GAP: f32 = 0.20;
 // (p607: less over and under the icons, so the bar fits them; it was 0.27)
 const PAD: f32 = 0.19;
 const END: f32 = 0.27;
+
+/// p631: the corners of the dock, measured on macOS 27's: 22.5 points at a height of 74.
+const ROUND: f32 = 0.304;
 
 /// How far the magnification reaches to each side of the pointer, in icon sizes.
 const REACH: f32 = 1.7;

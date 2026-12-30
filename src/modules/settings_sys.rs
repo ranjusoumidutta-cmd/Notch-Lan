@@ -24,10 +24,12 @@ use crate::winnative::{self, job, ready, Entry, Job};
 use crate::winset::{self, About, Touchpad};
 
 /// The sidebar's width, the header's height, and the widest the page's rows get (as Apple's).
-const SIDE_W: f32 = 228.0;
-const HEAD_H: f32 = 46.0;
+const SIDE_W: f32 = 232.0;
+const HEAD_H: f32 = 52.0;
 const PAGE_MAX: f32 = 640.0;
-const ITEM_H: f32 = 30.0;
+const ITEM_H: f32 = 32.0;
+/// p631: the words of a page: 85 of 100, as Apple's (223 of 255 over its dark boxes, 38 over its light ones).
+const TEXT: Color = super::TEXT;
 
 /// p591: a sidebar symbol, each drawn here as a filled glyph (as Apple's System Settings draws its own), not one of
 /// the app's line icons.
@@ -188,12 +190,12 @@ fn draw_groups(ui: &mut Ui, ox: f32, oy: f32) {
             j += 1;
         }
         let (a, b) = (rows[i], rows[j]);
-        let boxr = Rect::new(a.x + ox, a.y + oy - 2.0, a.w, b.bottom() - a.y + 4.0);
-        ui.p.fill_rounded(boxr, 11.0, Color::white(0.052));
-        ui.p.stroke_rounded(boxr.inset(0.5), 10.5, 1.0, Color::white(0.055));
+        // (p631: Apple's: flat, a breath lighter or darker than the page, corners of 12.5, the lines 10 from its sides)
+        let boxr = Rect::new(a.x + ox, a.y + oy - 1.0, a.w, b.bottom() - a.y + 2.0);
+        ui.p.fill_rounded(boxr, 12.5, Color::white(0.03));
         for k in i..j {
             let y = (rows[k].bottom() + rows[k + 1].y) * 0.5 + oy;
-            ui.p.fill_rect(Rect::new(boxr.x + 12.0, y - 0.5, boxr.w - 24.0, 1.0), Color::white(0.075));
+            ui.p.fill_rect(Rect::new(boxr.x + 10.0, y - 0.5, boxr.w - 20.0, 1.0), Color::white(0.0485));
         }
         i = j + 1;
     }
@@ -450,31 +452,39 @@ impl Lay {
     }
     /// A group's title, over its box.
     fn head(&mut self, ui: &mut Ui, text: &str) {
-        self.y += if self.y > self.top + 1.0 { 16.0 } else { 2.0 };
-        ui.p.text(text, Rect::new(self.x + 4.0, self.y, self.w, 18.0), &TextStyle::new(13.0, palette::TEXT).semibold());
-        self.y += 26.0;
+        self.y += if self.y > self.top + 1.0 { 26.0 } else { 2.0 };
+        ui.p.text(text, Rect::new(self.x + 10.0, self.y, self.w - 10.0, 18.0), &TextStyle::new(13.0, TEXT).semibold());
+        self.y += 27.0;
     }
     /// A small grey line of explanation under a group.
     fn note(&mut self, ui: &mut Ui, text: &str) {
         let st = TextStyle::new(11.5, super::FAINT).wrap();
-        let h = ui.p.measure_wrapped(text, &st, self.w - 8.0).max(16.0);
-        ui.p.text(text, Rect::new(self.x + 4.0, self.y + 3.0, self.w - 8.0, h), &st);
+        let h = ui.p.measure_wrapped(text, &st, self.w - 20.0).max(16.0);
+        ui.p.text(text, Rect::new(self.x + 10.0, self.y + 3.0, self.w - 20.0, h), &st);
         self.y += h + 8.0;
     }
 }
 
-/// The blue of the page that is open and of the main button (p606: Apple's own).
-const BLUE: u32 = 0x0088FF;
+/// The blue of the page that is open and of the main button (p631: macOS 27's own, see `gfx::WORDS_BLUE`).
+const BLUE: u32 = 0x007AFF;
 
 fn hex(c: u32) -> Color {
     Color::hex(c)
+}
+
+/// Draws with a colour of its own in the light and in the dark window (this one's greys are not turned round).
+fn own(light: Color, dark: Color, draw: impl FnOnce(Color)) {
+    let flip = crate::gfx::grey_flip();
+    crate::gfx::set_grey_flip(false);
+    draw(if flip { light } else { dark });
+    crate::gfx::set_grey_flip(flip);
 }
 
 /// The right-hand end of a row: a value in grey.
 fn value(ui: &mut Ui, row: Rect, v: &str) {
     ui.p.text(
         v,
-        Rect::new(row.x + row.w * 0.35, row.y, row.w * 0.65 - 14.0, row.h),
+        Rect::new(row.x + row.w * 0.35, row.y, row.w * 0.65 - 10.0, row.h),
         &TextStyle::new(13.0, palette::TEXT_DIM).right(),
     );
 }
@@ -487,7 +497,7 @@ fn info(ui: &mut Ui, row: Rect, text: &str, v: &str) {
 /// A row with a switch; true when it is flipped.
 fn sw(ui: &mut Ui, row: Rect, text: &str, on: bool) -> bool {
     super::label_in(ui, row, text, row.w - 80.0);
-    let r = Rect::new(row.right() - 58.0, row.y, 48.0, row.h);
+    let r = Rect::new(row.right() - 46.0, row.y, 36.0, row.h);
     let accent = ui.accent;
     switch(ui, r, on, accent)
 }
@@ -503,7 +513,7 @@ fn sl(ui: &mut Ui, row: Rect, text: &str, frac: f32, words: impl Fn(f32) -> Stri
     let r = Rect::new(row.right() - 70.0 - 196.0, row.cy() - 12.0, 186.0, 24.0);
     ui.p.text(
         &words(slider_shown(ui, r, frac)),
-        Rect::new(row.right() - 74.0, row.y, 62.0, row.h),
+        Rect::new(row.right() - 72.0, row.y, 62.0, row.h),
         &TextStyle::new(12.0, palette::TEXT_DIM).right(),
     );
     let accent = ui.accent;
@@ -570,12 +580,12 @@ pub(super) fn button_of(
     let ink = if main {
         crate::gfx::flipped(Color::white(1.0))
     } else if on {
-        palette::TEXT
+        TEXT
     } else {
-        palette::TEXT.with_a(0.36)
+        TEXT.with_a(0.36)
     };
     if main {
-        ui.p.fill_rounded(r, 6.0, if down { hex(0x007BE6) } else { hex(BLUE) });
+        ui.p.fill_rounded(r, 6.0, if down { hex(0x006EE6) } else { hex(BLUE) });
     } else {
         let a = match (on, down, hov) {
             // (p606: Apple's flat push button: at rest, held and off as its kit has them)
@@ -606,9 +616,9 @@ pub(super) fn button_of(
 /// A row with a push button at its end.
 fn btn(ui: &mut Ui, row: Rect, text: &str, label: &str) -> bool {
     super::label(ui, row, text);
-    let st = TextStyle::new(13.0, palette::TEXT);
+    let st = TextStyle::new(13.0, TEXT);
     let (tw, _) = ui.p.measure(label, &st);
-    let r = Rect::new(row.right() - 12.0 - (tw + 28.0), row.y + 5.0, tw + 28.0, row.h - 10.0);
+    let r = Rect::new(row.right() - 10.0 - (tw + 24.0), row.y + 6.0, tw + 24.0, row.h - 12.0);
     button(ui, r, label)
 }
 
@@ -690,25 +700,27 @@ impl Settings {
 
         // --- the header: back, forward and the page's name ---
         let main = Rect::new(side.right() + 12.0, r.y, (r.right() - side.right() - 12.0).max(80.0), r.h);
-        let hb = Rect::new(main.x + 8.0, main.y + 9.0, 64.0, 28.0);
-        ui.p.fill_rounded(hb, 14.0, Color::white(0.07));
-        ui.p.stroke_rounded(hb.inset(0.5), 13.5, 1.0, Color::white(0.07));
+        // (p631: Apple's: a capsule of 74 by 36 with a hairline, a short line between the two arrows)
+        let hb = Rect::new(main.x + 8.0, main.y + (HEAD_H - 36.0) * 0.5, 74.0, 36.0);
+        own(Color::black(0.028), Color::white(0.09), |c| ui.p.fill_rounded(hb, 18.0, c));
+        own(Color::black(0.13), Color::black(0.45), |c| ui.p.stroke_rounded(hb.inset(0.5), 17.5, 1.0, c));
+        ui.p.fill_rect(Rect::new(hb.cx() - 0.5, hb.cy() - 10.0, 1.0, 20.0), Color::white(0.20));
         let mut step = 0;
         for (k, dir) in [(0usize, -1i32), (1, 1)] {
-            let b = Rect::new(hb.x + k as f32 * 32.0, hb.y, 32.0, hb.h);
+            let b = Rect::new(hb.x + k as f32 * 37.0, hb.y, 37.0, hb.h);
             let can = if dir < 0 { self.hpos > 0 } else { self.hpos + 1 < self.hist.len() };
             if can && ui.hovered(b) {
                 ui.hot = true;
                 let a = if ui.pressed(b) { 0.16 } else { 0.08 };
-                ui.p.fill_rounded(b.inset(2.0), 12.0, Color::white(a));
+                ui.p.fill_rounded(b.inset(2.0), 16.0, Color::white(a));
             }
-            let c = if can { palette::TEXT } else { super::FAINT.with_a(0.35) };
-            let (x, y) = (b.cx() + if dir < 0 { 2.0 } else { -2.0 }, b.cy());
-            let d = if dir < 0 { -4.5 } else { 4.5 };
+            let c = if can { TEXT } else { Color::white(0.26) };
+            let (x, y) = (b.cx() + if dir < 0 { 3.3 } else { -3.3 }, b.cy());
+            let d = if dir < 0 { -6.6 } else { 6.6 };
             ui.p.line(x, y - 6.5, x + d, y, 1.8, c);
             ui.p.line(x + d, y, x, y + 6.5, 1.8, c);
             if can {
-                crate::ui::stop(b.inset(1.0), 13.0, StopKind::Press);
+                crate::ui::stop(b.inset(1.0), 17.0, StopKind::Press);
                 if ui.clicked(b) {
                     step = dir;
                 }
@@ -721,7 +733,7 @@ impl Settings {
             Some(t) => t,
             None => name_of(self.tab).to_string(),
         };
-        let st = TextStyle::new(15.0, palette::TEXT).semibold();
+        let st = TextStyle::new(15.0, TEXT).semibold();
         let tr = Rect::new(hb.right() + 14.0, main.y, main.right() - hb.right() - 22.0, HEAD_H);
         // p629: another page: its name takes the place of the last one's, and it comes up softly (it was simply another picture)
         let (was, new) = crate::motion::words(crate::motion::Who::Notch, ("settings-page", 0), &title);
@@ -848,14 +860,14 @@ impl Settings {
         let mut right = r.right();
         let undo = self.undo.is_some() && right - r.x > 120.0;
         if undo {
-            let b = Rect::new(right - 60.0, r.cy() - 13.0, 60.0, 26.0);
+            let b = Rect::new(right - 60.0, r.cy() - 12.0, 60.0, 24.0);
             if button(ui, b, "Undo") {
                 self.undo_now(ui);
                 return;
             }
             right = b.x - 10.0;
         }
-        let st = TextStyle::new(12.0, palette::TEXT.with_a(a));
+        let st = TextStyle::new(12.0, TEXT.with_a(a));
         let room = right - r.x - 22.0;
         if room < 40.0 {
             return;
@@ -936,15 +948,17 @@ impl Settings {
 
     /// The sidebar: a frosted panel with the search field, the account and every page.
     fn sidebar(&mut self, ui: &mut Ui, side: Rect) {
-        ui.p.fill_rounded(side, 14.0, Color::white(0.06));
-        ui.p.stroke_rounded(side.inset(0.5), 13.5, 1.0, Color::white(0.08));
+        // (p631: darker than the page, in light and in dark mode, and with no line round it, as macOS 27's)
+        own(Color::black(0.07), Color::black(0.30), |c| ui.p.fill_rounded(side, 14.0, c));
 
         // the search field
-        let f = Rect::new(side.x + 10.0, side.y + 10.0, side.w - 20.0, 30.0);
-        ui.p.fill_rounded(f, 9.0, Color::white(0.075));
+        // (p631: Apple's: a capsule of 28, a touch lighter than what it lies on, with a hairline)
+        let f = Rect::new(side.x + 10.0, side.y + 10.0, side.w - 20.0, 28.0);
+        own(Color::white(0.28), Color::white(0.19), |c| ui.p.fill_rounded(f, 14.0, c));
+        own(Color::black(0.10), Color::white(0.05), |c| ui.p.stroke_rounded(f.inset(0.5), 13.5, 1.0, c));
         let focused = self.focus == Focus::Find && super::ACTIVE.with(|a| a.get());
         if focused {
-            ui.p.stroke_rounded(f.inset(-1.5), 10.5, 3.0, super::RING);
+            ui.p.stroke_rounded(f.inset(-1.5), 15.5, 3.0, super::RING);
         }
         let (mx, my) = (f.x + 16.0, f.cy() - 1.0);
         ui.p.stroke_circle(mx, my, 4.6, 1.5, palette::TEXT_DIM);
@@ -1033,7 +1047,7 @@ impl Settings {
         self.scroll_bar(ui, true, list, shown, total);
         if rows.is_empty() {
             let r = Rect::new(side.x + 16.0, list.y + 24.0, side.w - 32.0, 20.0);
-            ui.p.text("No Results", r, &TextStyle::new(13.0, palette::TEXT).semibold().center());
+            ui.p.text("No Results", r, &TextStyle::new(13.0, TEXT).semibold().center());
             let r = Rect::new(r.x, r.bottom() + 2.0, r.w, 32.0);
             let st = TextStyle::new(11.5, super::FAINT).wrap().center();
             ui.p.text("Check the spelling, or try another word.", r, &st);
@@ -1060,18 +1074,18 @@ impl Settings {
                     );
                 }
                 Some((page, name, g, col)) => {
-                    let it = Rect::new(side.x + 10.0, y + 1.0, side.w - 20.0, h - 2.0);
+                    let it = Rect::new(side.x + 10.0, y, side.w - 20.0, h);
                     let open = is_open(*page);
                     // (blue in the window in front, grey behind other windows)
                     let on = open && super::ACTIVE.with(|a| a.get());
                     if on {
-                        ui.p.fill_rounded(it, 8.0, hex(BLUE));
+                        ui.p.fill_rounded(it, 8.75, hex(BLUE));
                     } else if open {
-                        ui.p.fill_rounded(it, 8.0, Color::white(0.14));
+                        ui.p.fill_rounded(it, 8.75, Color::white(0.14));
                     } else if ui.hovered(it) {
                         ui.hot = true;
                         let a = if ui.pressed(it) { 0.12 } else { 0.06 };
-                        ui.p.fill_rounded(it, 8.0, Color::white(a));
+                        ui.p.fill_rounded(it, 8.75, Color::white(a));
                     }
                     if open && self.kb_show && matches!(self.kb, Some((Part::List, ..))) {
                         let flip = crate::gfx::grey_flip();
@@ -1082,15 +1096,15 @@ impl Settings {
                     if *page == 200 {
                         self.account_row(ui, it, on);
                     } else {
-                        let ic = Rect::new(it.x + 6.0, it.cy() - 11.0, 22.0, 22.0);
+                        let ic = Rect::new(it.x + 9.0, it.cy() - 10.0, 20.0, 20.0);
                         symbol(ui, ic, *g, hex(*col));
-                        let st = TextStyle::new(13.0, palette::TEXT);
-                        let tr = Rect::new(ic.right() + 9.0, it.y, it.right() - ic.right() - 12.0, it.h);
+                        let st = TextStyle::new(13.0, TEXT);
+                        let tr = Rect::new(ic.right() + 7.5, it.y, it.right() - ic.right() - 12.0, it.h);
                         if on {
                             // (white on the blue in light mode too)
                             let flip = crate::gfx::grey_flip();
                             crate::gfx::set_grey_flip(false);
-                            ui.p.text(name, tr, &st.color(Color::white(1.0)));
+                            ui.p.text(name, tr, &st.semibold().color(Color::white(1.0)));
                             crate::gfx::set_grey_flip(flip);
                         } else {
                             ui.p.text(name, tr, &st);
@@ -1133,7 +1147,7 @@ impl Settings {
     /// The account at the top of the sidebar: the Windows user, with a round picture of their first letter.
     fn account_row(&mut self, ui: &mut Ui, it: Rect, on: bool) {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "User".into());
-        let (cx, cy, rad) = (it.x + 22.0, it.cy(), 16.0);
+        let (cx, cy, rad) = (it.x + 25.0, it.cy(), 18.5);
         let flip = crate::gfx::grey_flip();
         crate::gfx::set_grey_flip(false);
         if let Some(g) = ui.p.path(|b| b.circle(cx, cy, rad, true)) {
@@ -1157,7 +1171,7 @@ impl Settings {
         } else {
             (Color::white(1.0), Color::white(0.55))
         };
-        let tx = it.x + 46.0;
+        let tx = it.x + 52.5;
         ui.p.text(&user, Rect::new(tx, it.y + 7.0, it.right() - tx - 6.0, 20.0), &TextStyle::new(13.0, a).semibold());
         ui.p.text("Windows account", Rect::new(tx, it.y + 25.0, it.right() - tx - 6.0, 18.0), &TextStyle::new(11.0, b));
         crate::gfx::set_grey_flip(flip);
@@ -1226,13 +1240,13 @@ fn pick(ui: &mut Ui, row: Rect, text: &str, detail: &str, chosen: bool) -> bool 
 /// A row with two or more push buttons at its end; which was clicked.
 fn btns(ui: &mut Ui, row: Rect, text: &str, labels: &[&str]) -> Option<usize> {
     super::label(ui, row, text);
-    let st = TextStyle::new(13.0, palette::TEXT);
-    let mut x = row.right() - 12.0;
+    let st = TextStyle::new(13.0, TEXT);
+    let mut x = row.right() - 10.0;
     let mut hit = None;
     for (i, lb) in labels.iter().enumerate().rev() {
         let (tw, _) = ui.p.measure(lb, &st);
-        let w = tw + 26.0;
-        let r = Rect::new(x - w, row.y + 5.0, w, row.h - 10.0);
+        let w = tw + 24.0;
+        let r = Rect::new(x - w, row.y + 6.0, w, row.h - 12.0);
         if button(ui, r, lb) {
             hit = Some(i);
         }
@@ -1256,7 +1270,7 @@ fn icon_row(ui: &mut Ui, row: Rect, s: &mut Sys, path: &str, name: &str, detail:
         }
     }
     let tx = ic.right() + 10.0;
-    let st = TextStyle::new(13.0, palette::TEXT);
+    let st = TextStyle::new(13.0, TEXT);
     if detail.is_empty() {
         ui.p.text(name, Rect::new(tx, row.y, row.w * 0.6, row.h), &st);
     } else {
@@ -1379,10 +1393,10 @@ impl Settings {
     /// A text box row: its label, the box and a button. True when the button is pressed (or Enter).
     fn field_row(&mut self, ui: &mut Ui, row: Rect, text: &str, hint: &str, pw: bool, label: &str) -> bool {
         super::label(ui, row, text);
-        let st = TextStyle::new(13.0, palette::TEXT);
+        let st = TextStyle::new(13.0, TEXT);
         let (tw, _) = ui.p.measure(label, &st);
-        let b = Rect::new(row.right() - 12.0 - (tw + 26.0), row.y + 5.0, tw + 26.0, row.h - 10.0);
-        let f = Rect::new(row.x + row.w * 0.36, row.y + 5.0, b.x - 10.0 - (row.x + row.w * 0.36), row.h - 10.0);
+        let b = Rect::new(row.right() - 10.0 - (tw + 24.0), row.y + 6.0, tw + 24.0, row.h - 12.0);
+        let f = Rect::new(row.x + row.w * 0.36, row.y + 6.0, b.x - 10.0 - (row.x + row.w * 0.36), row.h - 12.0);
         let focus = if pw { Focus::SysPw } else { Focus::SysText };
         let on = self.focus == focus;
         let clicked = super::field_box(ui, if pw { &mut self.syspw } else { &mut self.sysf }, f, hint, on);
@@ -1456,10 +1470,10 @@ impl Settings {
                                 ui.p.text(
                                     &cur.name,
                                     Rect::new(row.x + 40.0, row.y, row.w * 0.5, row.h),
-                                    &TextStyle::new(13.0, palette::TEXT),
+                                    &TextStyle::new(13.0, TEXT),
                                 );
                                 group_row(row);
-                                let b = Rect::new(row.right() - 112.0, row.y + 5.0, 100.0, row.h - 10.0);
+                                let b = Rect::new(row.right() - 110.0, row.y + 6.0, 100.0, row.h - 12.0);
                                 if button(ui, b, "Disconnect") {
                                     Self::act(&mut s, || {
                                         if winnative::wifi_disconnect() {
@@ -1485,7 +1499,7 @@ impl Settings {
                                 ui.p.text(
                                     &e.name,
                                     Rect::new(row.x + 40.0, row.y, row.w * 0.6, row.h),
-                                    &TextStyle::new(13.0, palette::TEXT),
+                                    &TextStyle::new(13.0, TEXT),
                                 );
                                 group_row(row);
                                 if !e.path.is_empty() {
@@ -2772,7 +2786,7 @@ impl Settings {
                             let row = l.row();
                             icon_row(ui, row, &mut s, &e.path, &e.name, &e.detail);
                             let on = e.on == Some(true);
-                            let r = Rect::new(row.right() - 58.0, row.y, 48.0, row.h);
+                            let r = Rect::new(row.right() - 46.0, row.y, 36.0, row.h);
                             let accent = ui.accent;
                             if switch(ui, r, on, accent) {
                                 let k = e.key.clone();
@@ -3092,7 +3106,7 @@ fn wifi_bars(ui: &mut Ui, row: Rect, bars: i64) {
     let (cx, cy) = (row.x + 22.0, row.cy() + 5.0);
     let lit = (bars.clamp(0, 4) as f32 / 4.0 * 3.0).ceil() as i32;
     for (k, rad) in [(1, 0.0f32), (2, 6.0), (3, 11.0)] {
-        let c = if k <= lit.max(1) { palette::TEXT } else { palette::TEXT.with_a(0.22) };
+        let c = if k <= lit.max(1) { TEXT } else { TEXT.with_a(0.22) };
         if rad == 0.0 {
             ui.p.fill_circle(cx, cy - 1.0, 1.9, c);
         } else if let Some(g) = ui.p.path(|b| {

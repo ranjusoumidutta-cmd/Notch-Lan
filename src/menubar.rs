@@ -2019,29 +2019,34 @@ const CAP_PAD: f32 = 12.5;
 const TITLE_GAP: f32 = 28.0;
 /// The least the space shrinks to when the titles would run under the notch.
 const TITLE_GAP_MIN: f32 = 14.0;
-const ROW_H: f32 = 37.0;
-const SEP_H: f32 = 17.0;
+/// p631: the lists as macOS 27's own menus, measured on them: a row of 24 points, 11 for a line between two groups, 5 round the rows,
+/// corners of 13 (the highlight's 8), words 16 from the edge (one of its points is 1.377 here, as our 17.9 is its 13).
+const ROW_H: f32 = 33.0;
+const SEP_H: f32 = 15.0;
 /// Space around the rows of a menu, the same on all four sides (so the highlight's corners follow the panel's).
-const PANEL_PAD: f32 = 9.0;
+const PANEL_PAD: f32 = 7.0;
+/// The corners of a list, and the line between two groups of rows: how thick it is.
+const LIST_R: f32 = 18.0;
+const SEP_LINE: f32 = 4.0 / 3.0;
 const PANEL_TOP: f32 = 41.0;
 const PANEL_R: f32 = 18.0;
 /// The menus: one panel of dark frosted glass (the macOS 27 look, in dark).
 const MAC_MENUS: bool = true;
-/// The corners of a menu (p574: large, as asked for).
+/// The corners of a sheet: a page of the Control Center, a big widget (p574: large, as asked for; the lists have `LIST_R`).
 const MENU_R: f32 = 34.0;
-/// The corners of a row's highlight: as near to concentric with the panel's as a row's height allows (a capsule). With
-/// `PANEL_PAD` around it, the first and the last row's highlight keep 6 from the panel's rounded corner (at a corner of
-/// 16 and an inset of 5 it was 0.3: they touched).
-const ROW_R: f32 = ROW_H * 0.5;
+/// The corners of a row's highlight: one centre with the panel's (`LIST_R` less `PANEL_PAD`).
+const ROW_R: f32 = LIST_R - PANEL_PAD;
 /// A menu is as wide as its words need, between these two.
 const MENU_W: f32 = 230.0;
 const MENU_W_MAX: f32 = 560.0;
 /// Where the words of a row start, and how far from the panel's right edge its shortcut ends.
-const ROW_IN: f32 = 23.0;
+const ROW_IN: f32 = 22.0;
+/// How far from the panel's right edge a shortcut ends (as Apple's: a little inside the lines between the groups).
+const HINT_IN: f32 = 24.5;
 /// Where they start in a menu with check marks (in every row of it, ticked or not).
 const ROW_IN_CHECK: f32 = 45.0;
 /// Where they start behind a program's picture, and behind the round icon of a network or a device.
-const ROW_IN_PIC: f32 = 55.0;
+const ROW_IN_PIC: f32 = 57.0;
 const ROW_IN_ROUND: f32 = 67.0;
 /// The least room between a row's words and its shortcut.
 const HINT_GAP: f32 = 30.0;
@@ -2470,7 +2475,7 @@ const CC_COLW: f32 = 79.5;
 const CC_COLG: f32 = 44.5 / 3.0;
 const CC_ROWH: f32 = 79.5;
 const CC_ROWG: f32 = 15.0;
-const BLUE: Color = Color::rgba(0.0, 0.569, 1.0, 1.0);
+const BLUE: Color = crate::gfx::WORDS_BLUE;
 
 /// Where each thing goes: the first free spot, reading left to right and top to bottom (None: no room).
 fn pack(sizes: &[(usize, usize)], cols: usize, rows: usize) -> Vec<Option<(usize, usize)>> {
@@ -7789,7 +7794,7 @@ const LONG_NAME: f32 = 220.0;
 const LONG_INFO: f32 = 350.0;
 
 fn list_width(p: &mut Painter, items: &[It]) -> f32 {
-    let st = row_styles();
+    let st = list_styles();
     let bold = st.item.semibold();
     let checks = has_checks(items);
     let mut w = 0.0f32;
@@ -7804,7 +7809,7 @@ fn list_width(p: &mut Painter, items: &[It]) -> f32 {
             8 => (&st.info, ROW_IN, ROW_IN),
             11 => (&st.item, ROW_IN + WARN_IN, ROW_IN),
             9 => (&st.item, ROW_IN_ROUND, ROW_IN),
-            _ => (&st.item, row_in(m, checks), ROW_IN),
+            _ => (&st.item, row_in(m, checks), if m.hint.is_empty() { ROW_IN } else { HINT_IN }),
         };
         let mut lw = p.measure(&m.label, words).0;
         // (p614: a very long name of a network, a device or a program does not make the whole list wide: its end fades out. They
@@ -7884,9 +7889,22 @@ fn row_styles() -> RowSt {
     }
 }
 
+// p631: menus, dialogs, the dock, the app switcher and Settings in macOS 27's own sizes, measured on its screenshots, as asked.
+/// p631: the words of a list as in Apple's menus: 85 of 100 of black (or of white, over something dark), and 26 of 100 for a shortcut
+/// and for what can't be chosen now.
+fn list_styles() -> RowSt {
+    let (words, faint) = (Color::white(0.85), Color::white(0.26));
+    RowSt {
+        item: TextStyle::new(FONT, words),
+        dim: TextStyle::new(FONT, faint),
+        hint: TextStyle::new(FONT, faint),
+        ..row_styles()
+    }
+}
+
 /// The picture in front of a program's row (a plain tile for one without a picture, so the rows of a group match).
 fn row_pic(p: &mut Painter, x: f32, r: Rect, m: &It) {
-    let at = Rect::centered(x + 34.0, r.cy(), 22.0, 22.0);
+    let at = Rect::centered(x + 33.0, r.cy(), 22.0, 22.0);
     if let Some(img) = &m.img {
         p.image(img, at, 5.0, 1.0);
     } else if m.style == 10 || matches!(m.act, Act::App(_)) {
@@ -7923,16 +7941,24 @@ fn menu_row(
         p.fill_rounded(r, rad, if armed == Some(k) { Color::rgba(0.80, 0.20, 0.20, 1.0) } else { lit });
     }
     let label = if armed == Some(k) { CONFIRM } else { m.label.as_str() };
-    let words = if m.dim { &st.dim } else { &st.item };
+    // (p631: on the blue the words are plain white, as Apple's)
+    let bright = TextStyle::new(FONT, Color::white(1.0)).medium();
+    let words = if m.dim {
+        &st.dim
+    } else if on && solid {
+        &bright
+    } else {
+        &st.item
+    };
     let tx = x + row_in(m, checks);
     row_pic(p, x, r, m);
     p.text(label, Rect::new(tx, r.y - 4.0, r.right() - tx - 8.0, r.h + 8.0), words);
     if m.check == Some(true) {
-        p.icon(Icon::Check, Rect::centered(x + 30.5, r.cy(), 15.0, 15.0), Color::white(0.96));
+        p.icon(Icon::Check, Rect::centered(x + 30.5, r.cy(), 15.0, 15.0), words.color);
     }
     if !m.hint.is_empty() && armed != Some(k) {
-        let hs = if on && !m.dim { TextStyle::new(FONT, Color::white(0.90)).medium() } else { st.hint };
-        p.text(&m.hint, Rect::new(r.x, r.y - 4.0, r.w - (ROW_IN - PANEL_PAD), r.h + 8.0), &hs.right());
+        let hs = if on && !m.dim { bright } else { st.hint };
+        p.text(&m.hint, Rect::new(r.x, r.y - 4.0, r.w - (HINT_IN - PANEL_PAD), r.h + 8.0), &hs.right());
     }
 }
 
@@ -8136,7 +8162,7 @@ fn dropdown(
     let h = h.min(room);
     // p576: on whole screen pixels, so its outline and rim are crisp
     let panel = crate::modules::widgets::px_snap(Rect::new(x, top, w, h), p.scale);
-    let menu_r = MENU_R;
+    let menu_r = LIST_R;
     if clear_glass() {
         // (the clear look: clear liquid glass; p610: no tint of its own)
         glass_skin_bare(p, panel, menu_r);
@@ -8167,7 +8193,7 @@ fn dropdown(
     let press = if PRESS_DOWN.load(Ordering::Relaxed) { 0.20 } else { 0.11 };
     touch_light(p, panel, menu_r, 150.0, if on { press } else { 0.0 });
     let whole_a = p.alpha;
-    let st = row_styles();
+    let st = list_styles();
     let checks = has_checks(items);
     let mut y = top + PANEL_PAD - scroll.at;
     let mut rows = Vec::new();
@@ -8198,13 +8224,14 @@ fn dropdown(
             continue;
         }
         if m.sep {
-            let line = Rect::new(x + ROW_IN, ry + SEP_H * 0.5 - 0.5, w - 2.0 * ROW_IN, 1.0);
-            p.fill_rounded(line, 0.5, Color::white(0.15));
+            let line = Rect::new(x + ROW_IN, ry + (SEP_H - SEP_LINE) * 0.5, w - 2.0 * ROW_IN, SEP_LINE);
+            let line = crate::modules::widgets::px_snap(line, p.scale);
+            p.fill_rect(line, crate::gfx::either(Color::white(0.14), Color::black(0.10)));
             continue;
         }
         let r = Rect::new(x + PANEL_PAD, ry, w - 2.0 * PANEL_PAD, rh);
         let on = hot == Some(Hit::Row(k)) && !picked_dark(k);
-        menu_row(p, &st, x, r, m, k, on, armed, Color::rgba(0.0, 0.533, 1.0, 1.0), ROW_R, checks);
+        menu_row(p, &st, x, r, m, k, on, armed, BLUE, ROW_R, checks);
         if !m.dim {
             // (only the part in view can be clicked)
             let (a, b) = (r.y.max(panel.y), r.bottom().min(panel.bottom()));
@@ -8290,10 +8317,10 @@ fn menu_list(
         dropdown_glass(p, lay, x, top, w, items, hot, armed)
     } else {
         let out = dropdown(p, key, x, top, w, items, hot, armed);
-        glass(lay, out.0, MENU_R);
+        glass(lay, out.0, LIST_R);
         // p567: the lists have the Control Center's liquid glass (the app's own clear blur with rich colour, bending
         // what is behind at the edge), not only Windows' plain blur
-        lay.menus.push((out.0, MENU_R));
+        lay.menus.push((out.0, LIST_R));
         out
     }
 }
