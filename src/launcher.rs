@@ -69,12 +69,15 @@ enum Load {
     Thumb(String, i32),
     /// A text file's first lines (its path).
     Text(String),
+    /// p632: the grey line under a file in the results: what it is, how large and from when (its path, a file or a folder).
+    Line(String, Kind),
 }
 
 /// What came back.
 enum Loaded {
     Img(Option<ImageData>),
     Text(String),
+    Line(String),
 }
 
 #[derive(Default)]
@@ -149,6 +152,7 @@ fn load_worker() {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
             Load::Icon(path, name) => Loaded::Img(crate::dock::icon_for_path(&path, &name)),
             Load::Thumb(path, size) => Loaded::Img(dragdrop::thumbnail(&path, size)),
+            Load::Line(path, kind) => Loaded::Line(mac27::file_line(&path, kind)),
             Load::Text(path) => {
                 use std::io::Read;
                 let mut buf = vec![0u8; 1500];
@@ -1211,6 +1215,8 @@ impl Launcher {
             }
             self.anim = 0.0;
             mac27::open_fresh();
+            // (p632: a file may have changed since)
+            self.sp.lines.clear();
             self.lh = 0.0;
             self.focus_t = 0.0;
             self.sel_y = 0.0;
@@ -2178,6 +2184,12 @@ impl Launcher {
                     }
                     let path = k.strip_prefix("text:").unwrap_or(&k).to_string();
                     self.texts.insert(path, t);
+                }
+                Loaded::Line(t) => {
+                    if self.sp.lines.len() > 128 {
+                        self.sp.lines.clear();
+                    }
+                    self.sp.lines.insert(k.strip_prefix("line:").unwrap_or(&k).to_string(), t);
                 }
             }
         }
@@ -3305,6 +3317,14 @@ impl Launcher {
             for h in self.hits.iter().skip(self.top).take(n) {
                 if h.kind.has_icon() {
                     want.push((h.path.clone(), h.name.clone()));
+                }
+            }
+        }
+        // p632: what the files on show are, for the line under their names (asked for once, on the helper threads too)
+        if self.mac27_on() && self.list_open {
+            for h in self.hits.iter().skip(self.top).take(VIS + 2) {
+                if matches!(h.kind, Kind::File | Kind::Folder) && !self.sp.lines.contains_key(&h.path) {
+                    want_load(&format!("line:{}", h.path), Load::Line(h.path.clone(), h.kind));
                 }
             }
         }

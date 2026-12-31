@@ -1231,7 +1231,7 @@ impl Shelf {
                 );
                 let area = Rect::new(inner.x, inner.y + 22.0, inner.w, inner.h - 22.0);
                 let (cw, g) = (64.0_f32, 8.0_f32);
-                let max_cols = (((area.w + g) / (cw + g)).floor() as usize).clamp(1, fmts.len());
+                let max_cols = (((area.w + g) / (cw + g)).floor() as usize).clamp(1, fmts.len().max(1));
                 let rows = fmts.len().div_ceil(max_cols);
                 let cols = fmts.len().div_ceil(rows);
                 let ch = ((area.h - (rows - 1) as f32 * g) / rows as f32).clamp(18.0, 30.0);

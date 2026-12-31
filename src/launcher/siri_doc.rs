@@ -66,7 +66,7 @@ impl Maker<'_> {
                     .dwrite
                     .CreateTextFormat(
                         face(mono),
-                        None,
+                        self.gfx.letters.as_ref().filter(|_| !mono),
                         DWRITE_FONT_WEIGHT(weight as i32),
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
@@ -82,6 +82,13 @@ impl Maker<'_> {
             let f = &self.looks.iter().find(|l| l.0 == key)?.1;
             let words = utf16(&r.text);
             let lay = self.gfx.dwrite.CreateTextLayout(&words, f, w.max(1.0), 100_000.0).ok()?;
+            // (p634: spaced as every other word, see `gfx::spacing`)
+            if let (false, Some(_), Ok(l)) =
+                (mono, &self.gfx.letters, windows::core::Interface::cast::<IDWriteTextLayout1>(&lay))
+            {
+                let all = DWRITE_TEXT_RANGE { startPosition: 0, length: words.len() as u32 };
+                let _ = l.SetCharacterSpacing(0.0, crate::gfx::spacing(size) * size, 0.0, all);
+            }
             for &(at, len, look) in &r.spans {
                 let range = DWRITE_TEXT_RANGE { startPosition: at, length: len };
                 if look & text::BOLD != 0 {
@@ -91,6 +98,8 @@ impl Maker<'_> {
                     let _ = lay.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
                 }
                 if look & text::CODE != 0 {
+                    // (the code's letters are among Windows' own)
+                    let _ = lay.SetFontCollection(None, range);
                     let _ = lay.SetFontFamilyName(face(true), range);
                     let _ = lay.SetFontSize(size * 0.9, range);
                 }

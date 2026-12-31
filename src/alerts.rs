@@ -336,9 +336,7 @@ pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bo
     if !on {
         p.alpha *= 0.40;
     }
-    // p612: held down, it gives a little (nothing grows or shrinks with Windows' animations off)
-    let give = if crate::anim::still() { 1.0 } else { crate::motion::press_scale(r.w.max(r.h), k.held) };
-    let local = p.push_scale(give, r.cx(), r.cy());
+    // (p632: held down it only changes its shade, as Apple's: a button that is not glass keeps its size. It shrank a little)
     let rad = (r.h * 0.5).min(plan::BTN_H * 0.5);
     let plain = |a: f32| if dark { Color::white(a) } else { Color::black(a) };
     let (rest, lit, held) = if dark { (0.09, 0.04, 0.05) } else { (0.08, 0.04, 0.05) };
@@ -370,7 +368,6 @@ pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bo
     } else {
         p.text(label, r, &st);
     }
-    p.pop_local(local);
     p.alpha = was;
 }
 

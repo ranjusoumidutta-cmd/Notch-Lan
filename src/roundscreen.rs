@@ -155,7 +155,7 @@ unsafe fn put(x: i32, y: i32, n: usize, cover: &[u8], right: bool, foot: bool) -
     let side = n as i32;
     let hwnd =
         CreateWindowExW(look, CLASS, w!(""), WS_POPUP, x, y, side, side, None, None, Some(module.into()), None).ok()?;
-    let shown = picture(hwnd, x, y, n, |px| {
+    let shown = picture(hwnd, (x, y), (n, n), |px| {
         for (i, p) in px.iter_mut().enumerate() {
             let (cx, cy) = (i % n, i / n);
             let (sx, sy) = (if right { n - 1 - cx } else { cx }, if foot { n - 1 - cy } else { cy });
@@ -172,14 +172,19 @@ unsafe fn put(x: i32, y: i32, n: usize, cover: &[u8], right: bool, foot: bool) -
     Some(hwnd)
 }
 
-/// Gives a window its picture of `n` x `n` pixels, which `fill` draws. False: it could not be made.
-unsafe fn picture(hwnd: HWND, x: i32, y: i32, n: usize, fill: impl FnOnce(&mut [u32])) -> bool {
+/// Gives a layered window at `at` its picture of `wide` x `high` pixels, which `fill` draws. False: it could not be made.
+pub unsafe fn picture(
+    hwnd: HWND,
+    (x, y): (i32, i32),
+    (wide, high): (usize, usize),
+    fill: impl FnOnce(&mut [u32]),
+) -> bool {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: n as i32,
+            biWidth: wide as i32,
             // (from the top down)
-            biHeight: -(n as i32),
+            biHeight: -(high as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -194,7 +199,7 @@ unsafe fn picture(hwnd: HWND, x: i32, y: i32, n: usize, fill: impl FnOnce(&mut [
         return false;
     };
     if !bits.is_null() {
-        fill(std::slice::from_raw_parts_mut(bits as *mut u32, n * n));
+        fill(std::slice::from_raw_parts_mut(bits as *mut u32, wide * high));
     }
     let was = SelectObject(dc, bmp.into());
     let blend = BLENDFUNCTION {
@@ -203,7 +208,7 @@ unsafe fn picture(hwnd: HWND, x: i32, y: i32, n: usize, fill: impl FnOnce(&mut [
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    let (at, size, from) = (POINT { x, y }, SIZE { cx: n as i32, cy: n as i32 }, POINT::default());
+    let (at, size, from) = (POINT { x, y }, SIZE { cx: wide as i32, cy: high as i32 }, POINT::default());
     let done = !bits.is_null()
         && UpdateLayeredWindow(
             hwnd,

@@ -657,6 +657,8 @@ pub struct LauncherCfg {
     /// p562: four blur sliders: the live glass's blur for the dock, the menu bar (with Control Center, its menus and the
     /// widgets panel), the desktop widgets, and the launcher (with Siri), each times `glass_blur_k` (0 - 2; 1 = as it is).
     pub lg_blur_dock: f32,
+    /// p633: which update's measure those are in (633: 1 is just as much as Apple's dock and Control Center blur).
+    pub lg_blur_from: u32,
     pub lg_blur_bar: f32,
     pub lg_blur_desk: f32,
     pub lg_blur_launcher: f32,
@@ -745,6 +747,7 @@ impl Default for LauncherCfg {
             glass_blur_k: 1.0,
             glass_tinted: 0.0,
             lg_blur_dock: 1.0,
+            lg_blur_from: 0,
             lg_blur_bar: 1.0,
             lg_blur_desk: 1.0,
             lg_blur_launcher: 1.0,
@@ -1419,12 +1422,22 @@ pub fn load() -> LoadResult {
                     c.launcher.lg_blur_siri = c.launcher.siri_blur();
                     set_value("launcher", "lg_blur_siri", &format!("{:.3}", c.launcher.lg_blur_siri));
                 }
+                // (p633: 100 % of the dock's and the menu bar's blur is Apple's own now, a fraction of what it was for the dock: a slider
+                // turned down for the old blur would leave next to none, so both start at Apple's, once)
+                if c.launcher.lg_blur_from < 633 {
+                    c.launcher.lg_blur_from = 633;
+                    (c.launcher.lg_blur_dock, c.launcher.lg_blur_bar) = (1.0, 1.0);
+                    set_value("launcher", "lg_blur_dock", "1.000");
+                    set_value("launcher", "lg_blur_bar", "1.000");
+                    set_value("launcher", "lg_blur_from", "633");
+                }
                 LoadResult::Ok(c.sanitized())
             }
             Err(e) => LoadResult::Invalid(e.message().to_string()),
         },
         Err(_) => {
             let _ = std::fs::write(&path, DEFAULT_TEMPLATE);
+            set_value("launcher", "lg_blur_from", "633");
             LoadResult::Ok(Config::default())
         }
     }

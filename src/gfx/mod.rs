@@ -39,6 +39,10 @@ pub struct Gfx {
     pub d2d_device: ID2D1Device,
     pub dwrite: IDWriteFactory,
     pub fonts: FontNames,
+    /// p634: the letters the app brings along (`own_letters`); None where Windows cannot take them.
+    pub letters: Option<IDWriteFontCollection>,
+    /// p634: how letters are put on the screen (`plain_ink`).
+    ink: Option<IDWriteRenderingParams>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,8 +64,14 @@ impl Gfx {
             let dxgi: IDXGIDevice = d3d.cast()?;
             let d2d_device = d2d_factory.CreateDevice(&dxgi)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let fonts = pick_fonts(&dwrite);
-            Ok(Self { d3d, d2d_factory, d2d_device, dwrite, fonts })
+            let mut fonts = pick_fonts(&dwrite);
+            let letters = own_letters(&dwrite);
+            if letters.is_some() {
+                fonts.text = wide(OWN_LETTERS);
+                fonts.display = wide(OWN_LETTERS);
+            }
+            let ink = plain_ink(&dwrite);
+            Ok(Self { d3d, d2d_factory, d2d_device, dwrite, fonts, letters, ink })
         }
     }
 
@@ -124,6 +134,68 @@ unsafe fn create_d3d_device() -> Result<ID3D11Device> {
         )?;
     }
     Ok(dev.unwrap())
+}
+
+/// p634: the family name of the letters below.
+const OWN_LETTERS: &str = "Notch Inter";
+/// p634: the app's own letters, so words look the same on every PC (before, only a PC with Inter on it had letters close
+/// to Apple's; the others had Segoe). They are cut from Inter (rsms.me/inter, Open Font License, see assets/inter/OFL.txt):
+/// of all its weights and optical sizes the ones that lie closest to Apple's letters, measured on 21 words in seven of its
+/// pictures. At these cuts a word of Apple's 13 pt is 13 pt here too.
+static LETTERS: [&[u8]; 5] = [
+    include_bytes!("../assets/inter/Light.ttf"),
+    include_bytes!("../assets/inter/Regular.ttf"),
+    include_bytes!("../assets/inter/Medium.ttf"),
+    include_bytes!("../assets/inter/SemiBold.ttf"),
+    include_bytes!("../assets/inter/Bold.ttf"),
+];
+
+/// A font collection with just `LETTERS` in it, read straight from the app (nothing is copied or put on the PC).
+unsafe fn own_letters(dwrite: &IDWriteFactory) -> Option<IDWriteFontCollection> {
+    let f: IDWriteFactory5 = dwrite.cast().ok()?;
+    let loader = f.CreateInMemoryFontFileLoader().ok()?;
+    f.RegisterFontFileLoader(&loader).ok()?;
+    let all = f.CreateFontSetBuilder().ok()?;
+    for l in LETTERS {
+        // (with an owner named, the letters stay where they are; without one they are copied)
+        let file = loader.CreateInMemoryFontFileReference(&f, l.as_ptr().cast(), l.len() as u32, &f).ok()?;
+        all.AddFontFile(&file).ok()?;
+    }
+    let set = all.CreateFontSet().ok()?;
+    let c: IDWriteFontCollection = f.CreateFontCollectionFromFontSet(&set).ok()?.cast().ok()?;
+    let (mut i, mut found, w) = (0u32, BOOL(0), wide(OWN_LETTERS));
+    c.FindFamilyName(PCWSTR(w.as_ptr()), &mut i, &mut found).ok()?;
+    found.as_bool().then_some(c)
+}
+
+/// p634: letters are laid down as they are, smooth up and down too. (Windows adds its own contrast to them, which makes
+/// dark words heavier than light ones; Apple's are the same shape on both.)
+unsafe fn plain_ink(dwrite: &IDWriteFactory) -> Option<IDWriteRenderingParams> {
+    let f: IDWriteFactory1 = dwrite.cast().ok()?;
+    f.CreateCustomRenderingParams(
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        DWRITE_PIXEL_GEOMETRY_FLAT,
+        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+    )
+    .ok()?
+    .cast()
+    .ok()
+}
+
+/// p634: Apple sets its letters closer together the bigger they are: how much for letters of `pt` of its points, as a part
+/// of the letter size (measured on the same words).
+pub fn spacing(pt: f32) -> f32 {
+    const AT: [(f32, f32); 6] =
+        [(11.0, 0.0), (13.0, 0.004), (15.0, -0.009), (17.0, -0.016), (22.0, -0.024), (44.0, 0.0)];
+    let i = AT.partition_point(|a| a.0 <= pt);
+    if i == 0 || i == AT.len() {
+        return AT[i.min(AT.len() - 1)].1;
+    }
+    let ((a, x), (b, y)) = (AT[i - 1], AT[i]);
+    x + (y - x) * (pt - a) / (b - a)
 }
 
 fn pick_fonts(dwrite: &IDWriteFactory) -> FontNames {
@@ -269,6 +341,8 @@ struct LKey {
     align: u8,
     valign: u8,
     wrap: bool,
+    /// p634: the space between letters, in thousandths of a unit.
+    space: i32,
 }
 
 struct Fmt {
@@ -684,7 +758,7 @@ impl Res {
                 .dwrite
                 .CreateTextFormat(
                     PCWSTR(family.as_ptr()),
-                    None,
+                    gfx.letters_for(family),
                     DWRITE_FONT_WEIGHT(weight as i32),
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -735,6 +809,13 @@ thread_local! {
 }
 
 impl Gfx {
+    /// Where a family is found: among the app's own letters, or (None) among Windows' fonts.
+    pub fn letters_for(&self, family: &[u16]) -> Option<&IDWriteFontCollection> {
+        self.letters
+            .as_ref()
+            .filter(|_| family == self.fonts.text.as_slice() || family == self.fonts.display.as_slice())
+    }
+
     /// Whether a font family with this name is installed (remembered per name).
     pub fn font_installed(&self, name: &str) -> bool {
         if let Some(v) = FAMILIES.with(|m| m.borrow().get(name).copied()) {
@@ -985,6 +1066,9 @@ pub struct Painter<'a> {
     pub shade: f32,
     /// p616: a thin soft edge just under white words (0 none - 1): for words that stay white over something light too.
     pub drop: f32,
+    /// p634: how many of the window's units are one of Apple's points (1.2417 in the Control Center and the menu bar's
+    /// panels): letters are spaced by their size in points (`spacing`).
+    pub unit: f32,
     /// p565: the clips in force, oldest first.
     clips: std::cell::RefCell<Vec<ClipRec>>,
 }
@@ -1011,6 +1095,9 @@ impl<'a> Painter<'a> {
         unsafe {
             dc.SetTransform(&base);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            if let Some(i) = &gfx.ink {
+                dc.SetTextRenderingParams(i);
+            }
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let dc1 = dc.cast::<ID2D1DeviceContext1>().ok();
@@ -1028,6 +1115,7 @@ impl<'a> Painter<'a> {
             smoothing: SMOOTHING,
             shade: 0.0,
             drop: 0.0,
+            unit: 1.0,
             clips: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -1763,6 +1851,9 @@ impl<'a> Painter<'a> {
         if !(max_w.is_finite() && max_h.is_finite()) {
             return None;
         }
+        // (p634: the app's own letters only: pictures, code and handwriting keep their own)
+        let own = gfx.letters.is_some() && matches!(style.font, Font::Text | Font::Display);
+        let space = if own { spacing(style.size / self.unit) * style.size } else { 0.0 };
         // the same text in the same box and font: reuse the finished layout
         let key = {
             use std::hash::{Hash, Hasher};
@@ -1786,6 +1877,7 @@ impl<'a> Painter<'a> {
                 align: style.align as u8,
                 valign: style.valign as u8,
                 wrap: style.wrap,
+                space: (space * 1000.0) as i32,
             }
         };
         let frame = self.res.frame;
@@ -1816,6 +1908,16 @@ impl<'a> Painter<'a> {
             if matches!(style.font, Font::Display | Font::Mono | Font::Clock) {
                 if let Some(t) = &self.res.tnum {
                     let _ = layout.SetTypography(t, DWRITE_TEXT_RANGE { startPosition: 0, length: text.len() as u32 });
+                }
+            }
+            if space.abs() > 0.005 {
+                if let Ok(l) = layout.cast::<IDWriteTextLayout1>() {
+                    let _ = l.SetCharacterSpacing(
+                        0.0,
+                        space,
+                        0.0,
+                        DWRITE_TEXT_RANGE { startPosition: 0, length: text.len() as u32 },
+                    );
                 }
             }
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -1917,7 +2019,7 @@ impl<'a> Painter<'a> {
             self.draw_layout(&l, r.x, r.y, st.color);
             return;
         }
-        let (top, tall, end) = (last.0, last.1, last.2.clamp(1.0, r.w));
+        let (top, tall, end) = (last.0, last.1, last.2.clamp(1.0, r.w.max(1.0)));
         if top > 0.5 {
             self.push_clip(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, top + 2.0));
             self.draw_layout(&l, r.x, r.y, st.color);
@@ -2070,6 +2172,11 @@ impl<'a> Painter<'a> {
 
     pub fn icon(&mut self, icon: Icon, r: Rect, c: Color) {
         icons::draw(self, icon, r, c);
+    }
+
+    /// p633: a symbol filled in, as those in Apple's Control Center (the sun, the speaker and the moon; the others as `icon`).
+    pub fn icon_solid(&mut self, icon: Icon, r: Rect, c: Color) {
+        icons::draw_solid(self, icon, r, c);
     }
 
     /// An icon in exactly the colour given, even in the monochrome look.
@@ -2674,13 +2781,22 @@ thread_local! {
 /// The dark line down the sides (60 places on six pictures) is one point wide too, soft at both its edges, with no glow. Apple's takes a
 /// sixth of full brightness off every colour there, about 42 % of what most glass has; just inside it the light goes on, all but gone.
 /// (All of it is drawn 0.85 strong, see `menubar::cc_rim`: that is made up for here.)
+/// p633: and once more, pixel by pixel on 37 flat tops and feet of its buttons (two sharp pictures and three frames of films): the line is not
+/// soft across. Nothing at all before the edge, then at once all of its light (112 of 255), after half a point a good half (64), after a
+/// whole one only the glow (20). Ours rose to a middle and fell again, half a point further out: over white that made it look thicker.
 const RIM_LINE: f32 = 0.37 / 0.85;
 /// (points)
 const RIM_WIDE: f32 = 1.5;
+/// p633: half a point of Apple's in ours, and how much of the line's light is there in the second one.
+const RIM_STEP: (f32, f32) = (0.63, 0.48);
 /// p630: the glow as Apple's by depth, from its Control Center against the bare desktop behind it (25, 19, 14, 11, 8, 5, 3 and 1 of 255 from 1.4 to
 /// 7.3 points in, the same over a dark page): half as strong again as it was. It is a good part of what makes its buttons look thick.
 const RIM_HALO: [(f32, f32); 2] = [(0.090 / 0.85, 1.9), (0.012 / 0.85, 5.0)];
-const RIM_SHADE: f32 = 0.44 / 0.85;
+const RIM_SHADE: f32 = 0.60 / 0.85;
+/// p634: the dark line, once more, at Apple's own size and pixel on pixel, on 60 sides in five pictures: it is half a point wide (this much in
+/// ours) and lies just outside the edge, not on it; the light begins right inside it, at the edge. (Ours lay inside, a point wide and half as
+/// dark, and pushed the light in.)
+const RIM_OUT: f32 = 0.62;
 /// How much of the light is left at the very side, beside the dark line.
 const RIM_LAST: f32 = 0.07;
 
@@ -2715,8 +2831,9 @@ fn rim_flat(u: f32, d: f32) -> f32 {
 /// p625: how much of the dark line is there where the edge faces `v` sideways, from the same pictures (p627: and the four more: it ends
 /// sooner round the corner than ours did): all of it at the side, 60 % at 15 degrees round, 32 at 30, 14 at 45, 5 at 60, none under the
 /// light along the top. A line, no glow, outside the light where both are.
+/// p634: and pixel on pixel: 6 % at 25 degrees round from the top, 20 at 40, 43 at 55, 64 at 70.
 fn rim_shade(v: f32) -> f32 {
-    turned(v).powf(2.8)
+    turned(v).powf(1.9)
 }
 
 /// How far the edge has turned from facing (`u` = 1) to a quarter round (0): 1 to 0, evenly.
@@ -2784,7 +2901,10 @@ thread_local! {
 const LIGHT_TAKES: f32 = 0.6;
 /// p627: what Apple's dark line takes away, where it is strongest, measured in 106: this much from every colour alike, and this share of what
 /// is there. (Black laid over it takes a share only: over blue it came out grey where Apple's is a deep blue.)
-const DARK_TAKES: (f32, f32) = (0.135, 0.155);
+/// p634: of what lies beside the glass (it is outside it, see `RIM_OUT`): over 60 of 255 it leaves 16, over 107 39, over 147 62, over 222 111.
+const DARK_TAKES: (f32, f32) = (0.066, 0.46);
+/// (how much of it is black: the least, and 16 steps of this)
+const DARK_COVER: (f32, f32) = (0.46, 0.026);
 
 /// p627: the colours of a rim on glass that is `over`, by its left or its right side, in a few steps each (rims on glass of nearly the same
 /// colour are one picture): the light's three (4 bits each), how much the dark line covers (4), and the three it is painted in (4 each).
@@ -2796,8 +2916,8 @@ fn rim_colours(over: [[f32; 3]; 3], right: bool) -> u32 {
     // (what covers and is painted in the glass's own colour, less what is taken away, takes both away; where little covers it, what is
     // not quite the colour it was taken for still comes out right)
     let low = by.iter().fold(1.0f32, |a, b| a.min(*b)).max(0.05);
-    let cover = step(((DARK_TAKES.1 + DARK_TAKES.0 / low).clamp(0.26, 0.62) - 0.2) / 0.03);
-    let k = 0.2 + 0.03 * cover as f32;
+    let cover = step((DARK_TAKES.1 + DARK_TAKES.0 / low - DARK_COVER.0) / DARK_COVER.1);
+    let k = DARK_COVER.0 + DARK_COVER.1 * cover as f32;
     let paint = by.map(|c| step(((k - DARK_TAKES.1) * c - DARK_TAKES.0) / 0.02));
     let join = |c: [u32; 3]| c[0] | (c[1] << 4) | (c[2] << 8);
     join(light) | (cover << 12) | (join(paint) << 16) | (1 << 31)
@@ -2812,7 +2932,7 @@ fn colour_rim(px: &[u32], code: u32) -> Vec<u32> {
     // (red, green, blue, as the picture has them: the lowest byte is the blue)
     let light = [at(8), at(4), at(0)].map(|v| 0.72 + 0.04 * v);
     let line = RIM_SHADE * 255.0;
-    let cover = (0.2 + 0.03 * at(12)) / 0.85;
+    let cover = (DARK_COVER.0 + DARK_COVER.1 * at(12)) / 0.85;
     let paint = [at(24), at(20), at(16)].map(|v| 0.02 * v / 0.85);
     px.iter()
         .map(|p| {
@@ -2870,6 +2990,193 @@ pub fn full_rims() -> bool {
 thread_local! {
     /// p606: rims for light glass (Apple's have a much fainter dark line there): on only while a light card draws.
     static PALE_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// p633: the rims of Apple's panels are not those of its Control Center's buttons: a panel's light lies right on its edge, one point wide and
+/// strongest on the outermost half of that (a button's is a point and a half, strongest in its middle, and glows on into the glass), and it is a
+/// good deal fainter. Every kind below was measured with one ruler, straight across the edges and round the corners: the menus on seven
+/// pictures (one of them dark), the dock on three, the bar and Siri's panel on seven, the results and the app switcher on five.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Edge {
+    /// The dock.
+    Dock,
+    /// The launcher's bar and Siri's panel.
+    Bar,
+    /// The launcher's results, its "Show Results" and the app switcher.
+    Results,
+    /// Menus and lists, dark or light as their words are: a hairline of shadow goes round them outside the glass (that is what makes them crisp).
+    Menu,
+    /// p634: the round buttons and the "Ask Siri" box on Siri's panel: far fainter than the Control Center's buttons (ten of them on five
+    /// pictures and films: 12 to 24 of 255 along the top and the foot), with a dark line at the sides that shows over something light.
+    Key,
+}
+
+/// What such a rim is made of. The light, as a share of full brightness on the outermost half point: along the top, the foot, round the
+/// corners and at the sides; what the next two half points have of it; the dark half point at the sides; the hairline outside; and whether
+/// the light is added to the glass or white painted over it (light menus). `glow`: the soft light further in, along the top and the foot,
+/// where the line ends (see `GLOW_FALL`; measured on the dock in seven pictures, the same in all of them to 1 of 255).
+struct EdgeOf {
+    top: f32,
+    foot: f32,
+    corner: f32,
+    side: f32,
+    fall: [f32; 2],
+    shade: f32,
+    /// p634: the dark line down the sides where it lies just outside the glass, as the Control Center's buttons have it (the dock: the same on
+    /// all of eight pictures).
+    beside: f32,
+    hair: f32,
+    paint: bool,
+    glow: (f32, f32),
+}
+
+/// p633: that glow: how far in its measure is taken, in how many points it falls to a third, and where nothing is left of it.
+const GLOW_FALL: (f32, f32, f32) = (1.25, 1.8, 8.0);
+
+const EDGES: [EdgeOf; 8] = [
+    // the dock (6: over something very dark)
+    EdgeOf {
+        top: 0.29,
+        foot: 0.31,
+        corner: 0.09,
+        side: 0.02,
+        fall: [0.56, 0.09],
+        shade: 0.0,
+        beside: 0.61,
+        hair: 0.0,
+        paint: false,
+        glow: (0.055, 0.067),
+    },
+    // the bar
+    EdgeOf {
+        top: 0.185,
+        foot: 0.175,
+        corner: 0.075,
+        side: 0.02,
+        fall: [0.50, 0.10],
+        shade: 0.04,
+        beside: 0.0,
+        hair: 0.0,
+        paint: false,
+        glow: (0.0, 0.0),
+    },
+    // the results
+    EdgeOf {
+        top: 0.125,
+        foot: 0.165,
+        corner: 0.08,
+        side: 0.0,
+        fall: [0.52, 0.07],
+        shade: 0.20,
+        beside: 0.0,
+        hair: 0.0,
+        paint: false,
+        glow: (0.0, 0.0),
+    },
+    // a light menu
+    EdgeOf {
+        top: 0.47,
+        foot: 0.55,
+        corner: 0.14,
+        side: 0.16,
+        fall: [0.46, 0.07],
+        shade: 0.0,
+        beside: 0.0,
+        hair: 0.195,
+        paint: true,
+        glow: (0.0, 0.0),
+    },
+    // a dark menu
+    EdgeOf {
+        top: 0.23,
+        foot: 0.235,
+        corner: 0.165,
+        side: 0.12,
+        fall: [0.64, 0.08],
+        shade: 0.0,
+        beside: 0.0,
+        hair: 0.85,
+        paint: false,
+        glow: (0.0, 0.0),
+    },
+    // the dock and the results over something very dark: no dark line would show there, so the light goes on down the sides
+    EdgeOf {
+        top: 0.29,
+        foot: 0.31,
+        corner: 0.14,
+        side: 0.10,
+        fall: [0.56, 0.09],
+        shade: 0.0,
+        beside: 0.0,
+        hair: 0.0,
+        paint: false,
+        glow: (0.055, 0.067),
+    },
+    EdgeOf {
+        top: 0.125,
+        foot: 0.165,
+        corner: 0.10,
+        side: 0.08,
+        fall: [0.52, 0.07],
+        shade: 0.0,
+        beside: 0.0,
+        hair: 0.0,
+        paint: false,
+        glow: (0.0, 0.0),
+    },
+    // Siri's round buttons and its box
+    EdgeOf {
+        top: 0.11,
+        foot: 0.12,
+        corner: 0.08,
+        side: 0.0,
+        fall: [0.60, 0.15],
+        shade: 0.38,
+        beside: 0.0,
+        hair: 0.0,
+        paint: false,
+        glow: (0.0, 0.0),
+    },
+];
+
+impl EdgeOf {
+    /// The light where the edge faces `ny` toward straight up (-1) or down (1).
+    fn lit(&self, ny: f32) -> f32 {
+        let turn = ny.abs().min(1.0).acos().to_degrees();
+        // (all of it only where the edge is flat, and gone from there within a few degrees)
+        let flat = (-(turn / 6.0) * (turn / 6.0)).exp();
+        let k = ((turn - 50.0) / 32.0).clamp(0.0, 1.0);
+        let round = self.corner + (self.side - self.corner) * k * k * (3.0 - 2.0 * k);
+        round + (if ny < 0.0 { self.top } else { self.foot } - round) * flat
+    }
+}
+
+thread_local! {
+    /// The panel whose rim is drawn now, if it is one's (see `Edge`), and which of `EDGES` (1 on; 0: a button's).
+    static EDGE: std::cell::Cell<Option<Edge>> = const { std::cell::Cell::new(None) };
+    static EDGE_NOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How large one of Apple's points is there, in the units the panel is drawn in.
+    static EDGE_PT: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// `with_edge` where one of Apple's points is `pt` of the units that are drawn in (the menu bar's lists have units of their own).
+pub fn with_edge_of<T>(e: Edge, pt: f32, f: impl FnOnce() -> T) -> T {
+    let was = EDGE_PT.with(|c| c.replace(pt));
+    let out = with_edge(e, f);
+    EDGE_PT.with(|c| c.set(was));
+    out
+}
+
+/// p633: `f`, in which every rim is that of the panel `e`.
+pub fn with_edge<T>(e: Edge, f: impl FnOnce() -> T) -> T {
+    let was = EDGE.with(|c| c.replace(Some(e)));
+    let out = f();
+    EDGE.with(|c| c.set(was));
+    out
+}
+
+pub fn edge() -> Option<Edge> {
+    EDGE.with(|c| c.get())
 }
 
 thread_local! {
@@ -3016,6 +3323,29 @@ impl<'a> Painter<'a> {
         PALE_RIMS.with(|c| c.set(false));
     }
 
+    /// p633: the rim of one of Apple's panels (see `Edge`) round `r`.
+    pub fn panel_rim(&self, r: Rect, radius: f32, e: Edge) {
+        if self.alpha <= 0.002 || r.w < 2.0 || r.h < 2.0 {
+            return;
+        }
+        // (`EDGES` to draw, each by its share: between dark and light words both, and the dock over something very dark)
+        let deep = DEEP.with(|c| c.get());
+        let two = match e {
+            Edge::Bar => [(2, 1.0), (0, 0.0)],
+            Edge::Key => [(8, 1.0), (0, 0.0)],
+            Edge::Menu => [(4, ink()), (5, 1.0 - ink())],
+            Edge::Dock => [(1, 1.0 - deep), (6, deep)],
+            Edge::Results => [(3, 1.0 - deep), (7, deep)],
+        };
+        for (n, k) in two {
+            if k > 0.002 {
+                EDGE_NOW.with(|c| c.set(n));
+                self.glass_rim_step(r, radius, self.alpha * k, -8);
+                EDGE_NOW.with(|c| c.set(0));
+            }
+        }
+    }
+
     /// p614: only the dark line down the sides of a rounded shape (see `dark_sides`), for the looks whose rim is drawn another
     /// way. Nothing unless `dark_sides` is on.
     pub fn side_lines(&self, r: Rect, radius: f32, k: f32) {
@@ -3113,7 +3443,10 @@ impl<'a> Painter<'a> {
         let far_px = ((1.0 + ease) * rad_px).min((long * sc).ceil()).max(reach_px);
         // p583: a circle keeps its rim as it was; on every other shape the light fades out sooner round the corners
         let round = (r.w - r.h).abs() * sc < 1.0 && reach_px >= budget * sc - 1.0;
-        let icon = ICON_RIMS.with(|c| c.get());
+        let edge_now = EDGE_NOW.with(|c| c.get());
+        // (how many pixels a point is: that of the line's width)
+        let pt = if edge_now > 0 { sc * EDGE_PT.with(|c| c.get()) } else { sc };
+        let icon = ICON_RIMS.with(|c| c.get()) && edge_now == 0;
         // (p564: a narrower glow inside the rim; p568: the Control Center's as it was before)
         let full = full_rims();
         // (p627: room for all of the glow, on every glass)
@@ -3131,10 +3464,11 @@ impl<'a> Painter<'a> {
             (wide * 20.0).round() as u32 + 32 * (tall * 20.0).round() as u32 + 1024 * q(far_px - reach_px),
             q(band_px),
             step.rem_euclid(32) as u32
-                + 32 * (sc * 8.0).round() as u32
+                + 32 * (pt * 8.0).round() as u32
                 + if full { 1 << 20 } else { 0 }
                 + if round { 1 << 21 } else { 0 }
                 + if icon { 1 << 22 } else { 0 }
+                + ((edge_now as u32) << 16)
                 + if PALE_RIMS.with(|c| c.get()) { 1 << 27 } else { 0 }
                 + if DEEP_RIMS.with(|c| c.get()) { 1 << 30 } else { 0 }
                 + ((SIDE_RIMS.with(|c| c.get()) as u32) << 28),
@@ -3157,7 +3491,7 @@ impl<'a> Painter<'a> {
         let mut pics: Vec<(ID2D1Bitmap, usize, usize, usize)> = Vec::with_capacity(4);
         let mut cache = self.res.bevels.borrow_mut();
         // (p627: only the plain rims take the colour of the glass)
-        let plain = !(icon || PALE_RIMS.with(|c| c.get()));
+        let plain = !(icon || edge_now > 0 || PALE_RIMS.with(|c| c.get()));
         let over = OVER.with(|c| c.get()).filter(|_| plain);
         for (n, (fx, fy)) in [(ph[0], ph[2]), (ph[1], ph[2]), (ph[0], ph[3]), (ph[1], ph[3])].into_iter().enumerate() {
             let colours = over.map_or(0, |o| rim_colours(o, n % 2 == 1));
@@ -3174,7 +3508,7 @@ impl<'a> Painter<'a> {
                     }
                     let far = p + u(shape.2 / 1024);
                     let reach = if wide > tall { (far, p) } else { (p, far) };
-                    bevel_of(rad, reach, (wide, tall), band, sc, at.0, at.1, round, u(f4x), u(f4y))
+                    bevel_of(rad, reach, (wide, tall), band, pt, at.0, at.1, round, u(f4x), u(f4y))
                 };
                 let made = BEVELS.with(|b| {
                     let mut b = b.borrow_mut();
@@ -5461,6 +5795,8 @@ pub(crate) fn bevel_of(
     // (p625: over something very dark)
     let deep = DEEP_RIMS.with(|c| c.get());
     let sides = SIDE_RIMS.with(|c| c.get());
+    // (p633: a panel's rim)
+    let panel = EDGE_NOW.with(|c| c.get()).checked_sub(1).map(|i| &EDGES[i]);
     // -- the corner's outline, as smooth_rounded_rect draws it, in the corner's own frame: the corner at (0, 0), the
     // top edge along +x and the left edge along +y; the glass is at +x, +y
     let p = px.max(py);
@@ -5514,7 +5850,11 @@ pub(crate) fn bevel_of(
     let (lx, ly) = (lx / ln, ly / ln);
     // p628: how far into the glass anything of the rim still shows (the glow's end, and the two lines)
     let lines = if pale { 2.0 } else { px1.max(1.0) + (RIM_WIDE * px1).max(1.0) };
-    let reach_out = (band + 2.5 * px1).max(lines + 1.5);
+    let reach_out = if let Some(e) = panel {
+        (if e.glow.1 > 0.0 { GLOW_FALL.2 } else { 1.5 }) * px1 + 1.0
+    } else {
+        (band + 2.5 * px1).max(lines + 1.5)
+    };
     // the distance to the outline and its outward direction are worked out for one corner only (the others are
     // its mirror images): (signed distance, x, y of the direction)
     // p579: the outline's outward direction at each of its points (the mean of the two pieces either side), so the
@@ -5615,7 +5955,9 @@ pub(crate) fn bevel_of(
     // p628: with the light from straight above, all four corners are mirror images of the first
     let even = lx.abs() < 1e-3 || ly.abs() < 1e-3;
     let worked = if even { cpx + 1 } else { n };
-    for yy in 0..worked {
+    // (p633: a panel's foot is not quite its top)
+    let down = if panel.is_some() { n } else { worked };
+    for yy in 0..down {
         let (qy, fy) = if yy < cpx {
             (yy, 1.0)
         } else if yy > cpx {
@@ -5638,6 +5980,45 @@ pub(crate) fn bevel_of(
             let cov = (sd + 0.5).clamp(0.0, 1.0);
             // (turned back for a mirrored corner)
             let (nx, ny) = (nx * fx, ny * fy);
+            if let Some(e) = panel {
+                // p633: how much of the pixel each part of the rim covers (8 x 8 points): three half points inside the edge, the dark one of the
+                // sides, and the hairline outside
+                let half = 0.5 * px1;
+                let hair = half.max(1.0);
+                let (mut line, mut dark, mut out_by) = (0.0f32, 0.0f32, 0.0f32);
+                for sy in 0..8 {
+                    let oy = (sy as f32 + 0.5) / 8.0 - 0.5;
+                    for sx in 0..8 {
+                        let ox = (sx as f32 + 0.5) / 8.0 - 0.5;
+                        let t = sd - (ox * nx + oy * ny);
+                        if t < 0.0 {
+                            out_by += if t >= -hair { 1.0 / 64.0 } else { 0.0 };
+                            continue;
+                        }
+                        line += match t / half {
+                            h if h < 1.0 => 1.0 / 64.0,
+                            h if h < 2.0 => e.fall[0] / 64.0,
+                            h if h < 3.0 => e.fall[1] / 64.0,
+                            _ => 0.0,
+                        };
+                        dark += if t < hair { 1.0 / 64.0 } else { 0.0 };
+                    }
+                }
+                let lit = line * e.lit(ny);
+                // (the glow lies inside the line, lit where that is)
+                let (at, near) = (sd / px1, if ny < 0.0 { e.glow.0 / e.top } else { e.glow.1 / e.foot });
+                let glow = if near > 0.0 && at > 1.0 {
+                    let end = ((GLOW_FALL.2 - at) / 2.0).clamp(0.0, 1.0);
+                    near * (e.lit(ny) - e.side).max(0.0) * (-(at - GLOW_FALL.0) / GLOW_FALL.1).exp() * end
+                } else {
+                    0.0
+                };
+                let lit = lit.max(glow).clamp(0.0, 1.0);
+                let shade = (dark * e.shade + out_by * e.beside) * rim_shade(nx.abs().min(1.0)) + out_by * e.hair;
+                let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                out[yy * n + xx] = (to8(shade + if e.paint { lit } else { 0.0 }) << 24) | (to8(lit) * 0x01_01_01);
+                continue;
+            }
             let f = nx * lx + ny * ly;
             // p609: lines exactly one pixel of the screen wide, just inside the edge. Each pixel takes the share of the line it
             // covers (8 x 8 points), so it never breaks up into beads on a curve.
@@ -5647,39 +6028,47 @@ pub(crate) fn bevel_of(
             // of the next. (The grey one of light glass stays a pixel.)
             let w = if pale { 1.0 } else { px1.max(1.0) };
             // (both lines are strongest in their middle and half as strong at their edges, as Apple's: no hard hairline)
-            // (the dark line is dark in its middle and half so at its sides; p627: the light rises to its middle from nothing and back)
+            // (the dark line is dark in its middle and half so at its sides; p633: the light is all there at the edge, and half of it right behind)
             let (soft, lw) = if pale { (true, w) } else { (false, (RIM_WIDE * px1).max(1.0)) };
             let bell = |t: f32| if soft { 1.0 } else { 1.0 - 0.5 * (2.0 * t / w - 1.0).powi(2) };
-            let peak = |t: f32| if soft { 1.0 } else { 1.0 - (2.0 * t / lw - 1.0).powi(2) };
+            let peak = |t: f32| match t / (RIM_STEP.0 * px1.max(1.0)) {
+                h if soft || h < 1.0 => 1.0,
+                h if h < 2.0 => RIM_STEP.1,
+                _ => 0.0,
+            };
             let ease = |t: f32| {
                 let t = t.clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
             };
             let u = f.abs().min(1.0);
             let v = (1.0 - u * u).max(0.0).sqrt();
-            // (the dark line takes the outermost pixel, and the light goes on beside it: p627: only from where there is a dark line)
-            let step = if sides > 0 && !pale && !deep { ease((v - 0.55) / 0.40) * w } else { 0.0 };
+            // (p634: the dark line lies outside the edge, a pixel of the screen wide at least; where that is more than Apple's half point, so
+            // much the fainter)
+            let past = if pale || deep { 0.0 } else { (RIM_OUT * px1).max(1.0) };
+            let thin = if past > 0.0 { (RIM_OUT * px1 / past).min(1.0) } else { 1.0 };
             let (mut line, mut outer) = (0.0f32, 0.0f32);
-            if sd > -1.5 && sd < w + lw + 1.5 {
+            if sd > -past - 1.0 && sd < w + lw + 1.5 {
                 for sy in 0..8 {
                     let oy = (sy as f32 + 0.5) / 8.0 - 0.5;
                     for sx in 0..8 {
                         let ox = (sx as f32 + 0.5) / 8.0 - 0.5;
                         let t = sd - (ox * nx + oy * ny);
-                        if (step..step + lw).contains(&t) {
-                            line += peak(t - step) / 64.0;
+                        if (0.0..lw).contains(&t) {
+                            line += peak(t) / 64.0;
                         }
-                        if (0.0..w).contains(&t) {
+                        if past > 0.0 && (-past..0.0).contains(&t) {
+                            outer += thin / 64.0;
+                        } else if past <= 0.0 && (0.0..w).contains(&t) {
                             outer += bell(t) / 64.0;
                         }
                     }
                 }
             }
             // (how far into the glass from the line's inner side, in dips; nothing of the light is left where the picture ends)
-            let t = ((sd - step - lw) / px1).max(0.0);
+            let t = ((sd - lw) / px1).max(0.0);
             // (p627: brightest in the middle of its length, where the edge is flat)
             let flat = rim_flat(u, bent);
-            let left = if sd > step { (1.0 - line) * cov * (1.0 - sd / (band + 2.5 * px1)).max(0.0) } else { 0.0 };
+            let left = if sd > 0.0 { (1.0 - line) * cov * (1.0 - sd / (band + 2.5 * px1)).max(0.0) } else { 0.0 };
             let (lit, shade) = if pale {
                 // light glass: a thin grey line all the way round, darker at the sides, and just inside it white light along the
                 // top and the foot
@@ -5693,7 +6082,7 @@ pub(crate) fn bevel_of(
                     // (the glow is under the line too, from the light's own edge on; all of it is gone where the picture ends)
                     let end = band + 2.5 * px1;
                     let fade = ease((end - sd) / (0.5 * end));
-                    let from = (sd - step + 0.5).clamp(0.0, 1.0) * cov;
+                    let from = (sd + 0.5).clamp(0.0, 1.0) * cov;
                     let glow = rim_halo(t, u) * from * fade;
                     // (the glow, further in, is less the brighter for it)
                     rim_lit(u) * (RIM_LINE * line * flat + glow * (1.0 + 0.6 * (flat - 1.0)))
@@ -5716,13 +6105,13 @@ pub(crate) fn bevel_of(
         }
     }
     if even {
-        for yy in 0..worked {
+        for yy in 0..down {
             let row = &mut out[yy * n..(yy + 1) * n];
             for xx in worked..n {
                 row[xx] = row[n - 1 - xx];
             }
         }
-        for yy in worked..n {
+        for yy in down..n {
             out.copy_within((n - 1 - yy) * n..(n - yy) * n, yy * n);
         }
     }
@@ -6000,6 +6389,67 @@ pub(crate) fn bevel_pixels_icon(
 mod tests {
     use super::*;
 
+    /// p633: the panels' rims against Apple's own, read off its pictures at two pixels to the point: how much of full brightness each line of
+    /// pixels gets, from the edge inwards (the dock's in seven pictures, the bar's, the results' in three).
+    #[test]
+    fn the_panels_rims_are_apples() {
+        // (which one, the top's first pixels, the foot's, in 255ths)
+        let there: [(usize, &[f32], &[f32]); 3] = [
+            (1, &[76.0, 43.0, 14.0, 11.0, 8.0, 6.0, 5.0, 4.0], &[79.0, 46.0, 17.0, 13.0, 10.0, 7.0, 6.0, 4.0]),
+            (2, &[47.0, 24.0], &[45.0, 22.0]),
+            (3, &[32.0, 16.0], &[42.0, 21.0]),
+        ];
+        for (which, top, foot) in there {
+            EDGE_NOW.with(|c| c.set(which));
+            SIDE_RIMS.with(|c| c.set(1));
+            let (n, mid, o, px) = bevel_of(44.0, (70.0, 70.0), (0.6, 0.6), 12.0, 2.0, 0.0, -1.0, false, 0.0, 0.0);
+            EDGE_NOW.with(|c| c.set(0));
+            SIDE_RIMS.with(|c| c.set(0));
+            let light = |y: usize| (px[y * n + mid] & 255) as f32;
+            for (i, v) in top.iter().enumerate() {
+                assert!((light(o + i) - v).abs() < 5.0, "{which}, top {i}: {} for {v}", light(o + i));
+            }
+            for (i, v) in foot.iter().enumerate() {
+                let is = light(n - 1 - o - i);
+                assert!((is - v).abs() < 5.0, "{which}, foot {i}: {is} for {v}");
+            }
+            // (nothing outside the glass, and the light is gone in the middle of it and at the sides)
+            assert!(light(0) == 0.0 && light(mid) == 0.0);
+            assert!(((px[mid * n + o] & 255) as f32) < 8.0);
+            // (p634: the dock's dark side line is the pixel just outside, and none of it is along the top; the others have none there)
+            let dark = |at: usize| (px[at] >> 24) as f32 / 255.0;
+            assert!(
+                (dark(mid * n + o - 1) - if which == 1 { 0.61 } else { 0.0 }).abs() < 0.03,
+                "{which}: {}",
+                dark(mid * n + o - 1)
+            );
+            assert!(dark((o - 1) * n + mid) < 0.01 && px[mid * n + o - 1] & 0xFF_FF_FF == 0);
+        }
+    }
+
+    /// p634: the letters the app brings along can be read by Windows, all five weights of them, and a letter size between two that were measured
+    /// has a spacing between theirs.
+    #[test]
+    fn the_apps_own_letters_are_there() {
+        unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let all = own_letters(&dwrite).expect("the letters");
+            let (mut i, mut found, w) = (0u32, BOOL(0), wide(OWN_LETTERS));
+            all.FindFamilyName(PCWSTR(w.as_ptr()), &mut i, &mut found).unwrap();
+            assert!(found.as_bool());
+            // (Windows may add slanted ones of its own making)
+            let f = all.GetFontFamily(i).unwrap();
+            let real = (0..f.GetFontCount()).filter_map(|k| f.GetFont(k).ok()).filter(|f| f.GetSimulations().0 == 0);
+            let mut weights: Vec<i32> = real.map(|f| f.GetWeight().0).collect();
+            weights.sort_unstable();
+            assert_eq!(weights, [300, 400, 500, 600, 700]);
+        }
+        assert_eq!((spacing(9.0), spacing(60.0)), (0.0, 0.0));
+        assert!(
+            (spacing(14.0) + 0.0025).abs() < 1e-5 && spacing(16.0) < spacing(15.0) && spacing(16.0) > spacing(17.0)
+        );
+    }
+
     #[test]
     fn only_words_with_no_room_fade_out() {
         // (they fit, or miss by less than a pixel: nothing fades)
@@ -6037,14 +6487,15 @@ mod tests {
             // (black: covers what is behind, and adds no light)
             ((c >> 24) as f32 - (c & 0xFF) as f32) / 255.0
         };
-        [black(o), black(n - 1 - o)]
+        // (p634: just outside the edge)
+        [black(o - 1), black(n - o)]
     }
 
     #[test]
     fn the_dark_side_lines_stay_wherever_the_light_is() {
         for v in dark_sides(|| sides_of(0.0, -1.0)) {
-            // (p627: its middle is `RIM_SHADE` dark, the mean across it five sixths of that: one pixel at 100 % shows the mean)
-            assert!((v - RIM_SHADE * 5.0 / 6.0).abs() < 0.02, "{v}");
+            // (p634: half a point of it, `RIM_OUT`: a pixel at 100 % shows so much of it)
+            assert!((v - RIM_SHADE * RIM_OUT).abs() < 0.02, "{v}");
         }
         // (glass without them: no dark line)
         assert!(sides_of(0.0, -1.0).iter().all(|v| *v < 0.02));
@@ -6061,7 +6512,8 @@ mod tests {
             .map(|deg| {
                 let (s, c) = (deg as f32).to_radians().sin_cos();
                 let (mut light, mut dark) = (0.0f32, 0.0f32);
-                for i in 0..10 {
+                // (p634: from two pixels outside: the dark line lies there)
+                for i in -4..10 {
                     let k = rad - i as f32 * 0.5;
                     let at = |v: f32| (o as f32 + rad - k * v).max(0.0) as usize;
                     let p = px[at(c) * n + at(s)];
@@ -6149,7 +6601,7 @@ mod tests {
             let flat = at(1.6);
             assert!((at(1.55) / flat - 1.0).abs() < 0.03, "{px1}: {}", at(1.55) / flat);
             for t in [1.0, 1.1, 1.2] {
-                assert!((0.76..0.93).contains(&(at(t) / flat)), "{px1} {sy} at {t}: {}", at(t) / flat);
+                assert!((0.72..0.93).contains(&(at(t) / flat)), "{px1} {sy} at {t}: {}", at(t) / flat);
             }
             assert!(at(0.6) < at(1.0) && at(0.4) < at(0.6), "{px1}");
         }
@@ -6195,14 +6647,15 @@ mod tests {
                 glass[2 - n as usize] * (1.0 - (p >> 24) as f32 / 255.0 * 0.85) + c
             })
         };
-        // (the pictures are soft: they show the mean across the line, five sixths of its middle)
-        let line = (RIM_SHADE * 255.0 * 5.0 / 6.0).round() as u32;
-        // the dark one, in places where its middle is seen best (over blue, brown and grey): as deep, and of the same colour
+        let line = (RIM_SHADE * 255.0).round() as u32;
+        // the dark one (p634: what is right beside the button, and the line there): as deep, and of the same colour
         for (glass, apple) in [
-            ([49.0, 107.0, 157.0], [6.0, 60.0, 101.0]),
-            ([48.0, 101.0, 156.0], [8.0, 58.0, 102.0]),
-            ([154.0, 144.0, 136.0], [100.0, 90.0, 82.0]),
-            ([163.0, 153.0, 145.0], [116.0, 108.0, 99.0]),
+            ([74.0, 64.0, 60.0], [22.0, 18.0, 16.0]),
+            ([107.0, 98.0, 94.0], [39.0, 33.0, 30.0]),
+            ([147.0, 136.0, 131.0], [62.0, 52.0, 48.0]),
+            ([154.0, 148.0, 151.0], [75.0, 69.0, 72.0]),
+            ([222.0, 213.0, 204.0], [104.0, 94.0, 84.0]),
+            ([222.0, 217.0, 215.0], [119.0, 113.0, 111.0]),
         ] {
             let ours = on(glass, 0, line);
             assert!(ours.iter().zip(apple).all(|(a, b)| (a - b).abs() < 18.0), "{glass:?}: {ours:?}, not {apple:?}");
@@ -6262,14 +6715,19 @@ mod tests {
                 for x in 0..mid {
                     let at = |v: usize, h: f32| v as f32 + 0.5 - o as f32 - h;
                     let d = smooth_rr_dist(at(x, hx).min(0.0), at(y, hy).min(0.0), hx, hy, p, k).0;
-                    assert!(d < 0.85 || px[y * n + x] == 0, "{sx} at {x}, {y}: {d} outside");
+                    // (p634: no light; the dark line is there, and no wider than it should be)
+                    let there = px[y * n + x];
+                    assert!(
+                        (d < 0.85 || there & 0xFF_FF_FF == 0) && (d < 1.85 || there == 0),
+                        "{sx} at {x}, {y}: {d} outside"
+                    );
                 }
             }
         }
     }
 
     /// p625: as asked: no rim ever spills over its edge: nothing of it lies outside the glass, on any corner, in any look (but the soft
-    /// half of a pixel the edge itself runs through).
+    /// half of a pixel the edge itself runs through). p634: that is the light; the dark line lies outside, as Apple's, and is half a point.
     #[test]
     fn no_rim_spills_over_the_edge() {
         for (pale, deep) in [(false, false), (true, false), (false, true)] {
@@ -6284,8 +6742,10 @@ mod tests {
                     for x in 0..mid {
                         let (dx, dy) = (rad + o as f32 - x as f32 - 0.5, rad + o as f32 - y as f32 - 0.5);
                         let out = if dx > 0.0 && dy > 0.0 { dx.hypot(dy) } else { dx.max(dy) } - rad;
+                        let there = px[y * n + x];
+                        let dark = if pale || deep { 0.0 } else { (RIM_OUT * px1).max(1.0) };
                         assert!(
-                            out < 0.75 || px[y * n + x] == 0,
+                            (out < 0.75 || there & 0xFF_FF_FF == 0) && (out < 0.75 + dark || there == 0),
                             "{rad} x{px1} {pale} {deep}: at {x}, {y}, {out} outside"
                         );
                     }
@@ -6328,7 +6788,8 @@ mod tests {
             let (n, mid, o, px) = dark_sides(|| bevel_pixels(36.0, 36.0, 0.0, 8.5, 1.0, 0.0, -1.0, false, 0.0, 0.0));
             (0..12)
                 .map(|i| {
-                    let p = if side { px[mid * n + o + i] } else { px[(o + i) * n + mid] };
+                    // (p634: the dark line is the first pixel outside the edge)
+                    let p = if side { px[mid * n + o + i - 1] } else { px[(o + i) * n + mid] };
                     let l = (p & 0xFF) as f32;
                     (l, (p >> 24) as f32 - l * PAINTED)
                 })
@@ -6387,20 +6848,25 @@ mod tests {
             let (top, foot) = (sum(&|i| px[i * n + mid], false), sum(&|i| px[(n - 1 - i) * n + mid], false));
             let side = sum(&|i| px[mid * n + i], true);
             // (p630: 0.65 before, with the glow too weak)
-            assert!((0.66..=0.76).contains(&top) && (top - foot).abs() < 0.005, "{px1}: {top} {foot}");
+            // (p633: and 0.63 now, as measured pixel by pixel)
+            assert!((0.60..=0.70).contains(&top) && (top - foot).abs() < 0.005, "{px1}: {top} {foot}");
             assert!((0.34..=0.41).contains(&side), "{px1}: {side}");
             // (nothing outside, and the line is where it is brightest)
-            assert!((0..o).all(|i| px[i * n + mid] == 0 && px[mid * n + i] == 0), "{px1}");
-            // (p627: in its middle, 0.75 of a point in, and on both sides of that less and less)
+            // (p634: no light, that is: the dark line is there)
+            assert!((0..o).all(|i| px[i * n + mid] == 0 && px[mid * n + i] & 0xFF_FF_FF == 0), "{px1}");
+            // (p633: right at the edge, and less and less from there)
             let line = |i: usize| px[(o + i) * n + mid] & 0xFF;
-            let top = (0..mid - o).max_by_key(|i| line(*i)).unwrap();
-            assert_eq!(top, (0.75 * px1 - 0.01) as usize, "{px1}");
-            assert!(
-                (0..mid - o - 1).all(|i| if i < top { line(i) < line(i + 1) } else { line(i) >= line(i + 1) }),
-                "{px1}"
-            );
+            assert!((0..mid - o - 1).all(|i| line(i) >= line(i + 1)) && line(0) > line(2), "{px1}");
             // (never a white hairline: Apple's brightest is under half white)
             assert!((0..mid).all(|i| (px[i * n + mid] & 0xFF) as f32 * 0.85 < 0.50 * 255.0), "{px1}");
+        }
+        // p633: pixel by pixel against its pictures, which have 1.61 pixels to one of our points: 37 tops and feet, each line against the
+        // glass seven pixels in
+        let (n, mid, o, px) = dark_sides(|| bevel_pixels(60.0, 60.0, 0.0, 13.7, 1.611, 0.0, -1.0, false, 0.0, 0.0));
+        let line = |i: usize| (px[(o + i) * n + mid] & 0xFF) as f32 * 0.85;
+        for (i, there) in [112.0f32, 64.0, 20.0, 12.0, 5.0, 2.0].into_iter().enumerate() {
+            let is = line(i) - line(6);
+            assert!((is - there).abs() < 7.0, "{i}: {is} for {there}");
         }
     }
 }

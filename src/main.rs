@@ -7,6 +7,7 @@ mod alerts;
 mod anim;
 mod app;
 mod appswitch;
+mod barshade;
 mod bloom;
 mod bus;
 mod claude;

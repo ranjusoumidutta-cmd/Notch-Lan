@@ -743,7 +743,7 @@ impl Level {
         let (ox, oy) = (card.x + self.from.0, card.y + self.from.1);
         let now = Rect::new(ox + (card.x - ox) * grown, oy + (card.y - oy) * grown, card.w * grown, card.h * grown);
         let clear = crate::menubar::clear_glass();
-        self.host.set_glass_styles(&[8]);
+        self.host.set_glass_styles(&[9]);
         self.host.set_glass_bend(crate::host::bend_level());
         self.host.set_glass(&[(Rect::new(now.x * sc, now.y * sc, now.w * sc, now.h * sc), RAD * grown * sc, k)]);
         let Ok((dc, _)) = self.host.begin_draw() else { return };
@@ -751,7 +751,7 @@ impl Level {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             p.smooth = true;
             p.clear();
-            crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
+            crate::gfx::set_ink(crate::menubar::menu_sheet(self.hwnd.0 as isize));
             p.alpha = k;
             p.push_scale(grown, ox, oy);
             p.shadow(card, RAD, 0.12);

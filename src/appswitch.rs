@@ -53,7 +53,7 @@ const M: f32 = 26.0;
 /// The icons, the space between them, the glass's padding and its corner (dips).
 /// (p620: 84 and 52 before: too small)
 // (p621: 108 before, and more room round them: too big, as asked)
-const ICON: f32 = 82.0;
+const ICON: f32 = 93.0;
 /// The smallest the icons get when there are very many apps (p612: still easy to know and to hit; a row that does not fit
 /// even so scrolls along with the outline).
 const ICON_MIN: f32 = 60.0;
@@ -62,17 +62,17 @@ const EMPTY_W: f32 = 220.0;
 const EMPTY_H: f32 = 64.0;
 /// p631: the proportions of macOS 27's own switcher, measured on it (there for icons of 104: 30 between two, 36 round the row, the
 /// outline 8 round the icon, corners of 57); the icons keep the size that was asked for.
-const GAP: f32 = 23.7;
-const PADX: f32 = 28.4;
-const PADY: f32 = 28.4;
+const GAP: f32 = 26.9;
+const PADX: f32 = 32.2;
+const PADY: f32 = 32.2;
 /// The room under the icons, with the name in it, and how far the middle of the name is from the lower edge.
 const FOOT: f32 = 31.0;
 const NAME_UP: f32 = 13.5;
 const NAME_H: f32 = 19.0;
-const RAD: f32 = 45.0;
+const RAD: f32 = 51.0;
 /// p620: how far the outline goes round the chosen icon (dips, for an icon of `ICON`), and how it comes and goes (measured from the
 /// video: all but at once, the old one going while the new one comes).
-const PLATE: f32 = 6.3;
+const PLATE: f32 = 7.1;
 const NAME: f32 = 13.0;
 const LIT: crate::motion::Pace = (0.10, 1.0);
 /// p620: after a quick swipe another one may follow; when none does for this long, the chosen app opens. And with nothing heard
@@ -782,6 +782,8 @@ impl AppSwitch {
         let pr = self.panel();
         let gr = Rect::new(pr.cx() - pr.w * grow * 0.5, pr.cy() - pr.h * grow * 0.5, pr.w * grow, pr.h * grow);
         // the liquid glass behind the row
+        // (p634: with the light tint of Apple's, which is its dock's)
+        crate::menubar::switch_here(self.hwnd.0 as isize);
         self.host.set_glass_styles(&[8]);
         self.host.set_glass_bend(crate::host::bend_level());
         self.host.set_glass(&[(Rect::new(gr.x * sc, gr.y * sc, gr.w * sc, gr.h * sc), RAD * grow * sc, a)]);
@@ -816,7 +818,7 @@ impl AppSwitch {
             // (p631: no shadow round it: right beside Apple's the white is still white)
             // (p609: over something light the glass stays light; its icons and the name's capsule are the same on both)
             crate::gfx::set_ink(light);
-            crate::menubar::glass_skin(&p, pr, RAD);
+            crate::gfx::with_edge(crate::gfx::Edge::Results, || crate::menubar::glass_skin(&p, pr, RAD));
             crate::gfx::set_ink(0.0);
             let ic = *icon;
             // (the tile's own corners, see `launcher::icon_tile`)
@@ -831,8 +833,8 @@ impl AppSwitch {
             for c in cells.iter().filter(|c| c.lit.value > 0.01) {
                 let k = c.lit.value.clamp(0.0, 1.0);
                 let o = Rect::new(x0 + c.x.value, pr.y + PADY, ic, ic).expand(more);
-                p.fill_rounded(o, rr + more, crate::gfx::either(Color::white(0.42 * k), Color::black(0.25 * k)));
-                // (p631: on light glass a quarter of black and no line round it, as Apple's)
+                p.fill_rounded(o, rr + more, crate::gfx::either(Color::white(0.42 * k), Color::black(0.265 * k)));
+                // (p631: on light glass a quarter of black (229 goes to 168) and no line round it, as Apple's)
                 let edge = crate::gfx::either(Color::white(0.62 * k), Color::black(0.0));
                 p.stroke_rounded(o.inset(px * 0.5), rr + more - px * 0.5, px, edge);
             }

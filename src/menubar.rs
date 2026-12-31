@@ -581,6 +581,11 @@ fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
 /// The thick look's edge. p627: as asked, the Control Center's new rim, Apple's own, on every piece of glass in the app, whichever look
 /// is set: its light along the top and the foot, and always its dark line down the sides.
 fn thick_rim(p: &Painter, r: Rect, rad: f32) {
+    // (p633: a panel's is its own)
+    if let Some(e) = crate::gfx::edge() {
+        p.panel_rim(r, rad, e);
+        return;
+    }
     crate::gfx::dark_sides(|| tahoe_rim(p, r, rad));
 }
 
@@ -662,11 +667,39 @@ pub(crate) fn grey_here(hwnd: isize) {
     crate::glasscap::set_greyed(hwnd, on);
 }
 
+/// p634: the sheet every menu is now (see `glasscap::set_sheet`): it goes by Windows' own light or dark, as Apple's by its appearance (looked
+/// up while a menu shows, at most every two seconds). Returns how dark its words are (`hwnd`: its window, for a look without a sheet).
+pub(crate) fn menu_sheet(hwnd: isize) -> f32 {
+    thread_local! {
+        static LIGHT: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    if !GREY_TINT.load(Ordering::Relaxed) {
+        crate::glasscap::set_sheet(0);
+        return crate::glasscap::ink(hwnd);
+    }
+    let light = LIGHT.with(|c| match c.get() {
+        Some((t, v)) if t.elapsed().as_secs_f32() < 2.0 => v,
+        _ => {
+            let v = crate::alerts::light_mode();
+            c.set(Some((std::time::Instant::now(), v)));
+            v
+        }
+    });
+    crate::glasscap::set_sheet(if light { 2 } else { 1 });
+    // (words are dark on live glass alone: anything else under them is dark, whatever Windows is)
+    f32::from(u8::from(light && clear_glass() && crate::glasscap::running()))
+}
+
 /// p628: the same for the dock: a light grey of its own, not the Control Center's (see `glasscap::set_dock_grey`).
 pub(crate) fn dock_here(hwnd: isize) {
     let on = GREY_TINT.load(Ordering::Relaxed);
     GREY_HERE.with(|g| g.set(if on { hwnd } else { 0 }));
     crate::glasscap::set_dock_grey(hwnd, on);
+}
+
+/// p634: and for the app switcher, whose glass is the dock's.
+pub(crate) fn switch_here(hwnd: isize) {
+    crate::glasscap::set_switch_grey(hwnd, GREY_TINT.load(Ordering::Relaxed));
 }
 
 pub(crate) fn grey_off() {
@@ -1139,8 +1172,8 @@ pub(crate) fn cc26() -> bool {
     CC26.load(Ordering::Relaxed)
 }
 
-/// The macOS 26 accent (as in the video): the symbol on a switched-on control, the Done button.
-const ACCENT26: Color = Color::rgba(1.0, 0.80, 0.14, 1.0);
+/// The symbol on a switched-on control. p634: macOS 27's blue, as on every picture and film of it (the yellow was macOS 26's video).
+const ACCENT26: Color = Color::rgba(0.0, 0.478, 1.0, 1.0);
 
 /// The size a control has in the macOS 26 gallery (as it would come into the Control Center).
 /// (p621: the ones with words on them are wide, one is a large square, as in Apple's.)
@@ -2021,12 +2054,17 @@ const TITLE_GAP: f32 = 28.0;
 const TITLE_GAP_MIN: f32 = 14.0;
 /// p631: the lists as macOS 27's own menus, measured on them: a row of 24 points, 11 for a line between two groups, 5 round the rows,
 /// corners of 13 (the highlight's 8), words 16 from the edge (one of its points is 1.377 here, as our 17.9 is its 13).
-const ROW_H: f32 = 33.0;
-const SEP_H: f32 = 15.0;
+const ROW_H: f32 = 24.0 * APPLE_PT;
+const SEP_H: f32 = 11.0 * APPLE_PT;
 /// Space around the rows of a menu, the same on all four sides (so the highlight's corners follow the panel's).
 const PANEL_PAD: f32 = 7.0;
 /// The corners of a list, and the line between two groups of rows: how thick it is.
-const LIST_R: f32 = 18.0;
+/// (p633: Apple's 12.5 points, fitted to the outline of four of its menus; 13 before)
+const LIST_R: f32 = 17.2;
+/// One of Apple's points in the lists' units.
+const APPLE_PT: f32 = 1.377;
+/// p634: and in the Control Center's and the widgets'.
+const CC_PT: f32 = 1.2417;
 const SEP_LINE: f32 = 4.0 / 3.0;
 const PANEL_TOP: f32 = 41.0;
 const PANEL_R: f32 = 18.0;
@@ -2131,6 +2169,16 @@ struct It {
     /// row with a chevron, 6 a password being typed (the letters are in `label`), 7 the menu's title with its value at
     /// the right, 8 a line of information, 10 the same with a picture in front.
     style: u8,
+    /// p634: a small symbol in front, as in Apple's menus, and how wide the menu's symbols are (in points: its words begin after the widest).
+    sym: Option<(Sym, f32)>,
+}
+
+/// p634: the symbols of the menus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sym {
+    Laptop,
+    Gear,
+    Bag,
 }
 
 fn it(label: &str, hint: &str, act: Act) -> It {
@@ -2144,7 +2192,12 @@ fn it(label: &str, hint: &str, act: Act) -> It {
         check: None,
         img: None,
         style: 0,
+        sym: None,
     }
+}
+/// A row with a symbol in front, in a menu whose widest is `w` points.
+fn with_sym(sym: Sym, w: f32, m: It) -> It {
+    It { sym: Some((sym, w)), ..m }
 }
 fn dim(label: &str) -> It {
     It { dim: true, ..it(label, "", Act::None) }
@@ -2201,20 +2254,21 @@ fn menu_names(kind: u8, exe: &str) -> Vec<&'static str> {
 fn menu_items(i: usize, name: &str, app: &str, user: &str) -> Vec<It> {
     match (i, name) {
         (0, _) => vec![
-            it("About This PC", "", Act::About),
+            // (p634: with symbols in front, as Apple's, and the keys Windows itself has for them at the right)
+            with_sym(Sym::Laptop, 17.0, it("About This PC", "", Act::About)),
             sep(),
-            it("System Settings\u{2026}", "", run("ms-settings:")),
-            it("Microsoft Store\u{2026}", "", run("ms-windows-store:")),
+            with_sym(Sym::Gear, 17.0, it("System Settings\u{2026}", "", run("ms-settings:"))),
+            with_sym(Sym::Bag, 17.0, it("Microsoft Store", "", run("ms-windows-store:"))),
             sep(),
             it("Recent Items", "", run("shell:recent")),
             sep(),
-            it("Force Quit\u{2026}", "", run("taskmgr.exe")),
+            it("Force Quit\u{2026}", "Ctrl+Shift+Esc", run("taskmgr.exe")),
             sep(),
             it("Sleep", "", run("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")),
             sure("Restart\u{2026}", run("shutdown /r /t 0")),
             sure("Shut Down\u{2026}", run("shutdown /s /t 0")),
             sep(),
-            it("Lock Screen", "", run("rundll32.exe user32.dll,LockWorkStation")),
+            it("Lock Screen", "Win+L", run("rundll32.exe user32.dll,LockWorkStation")),
             sure(&format!("Log Out {user}\u{2026}"), run("shutdown /l")),
             sep(),
             it("Quit Notch and Show Taskbar", "", Act::Exit),
@@ -2222,7 +2276,7 @@ fn menu_items(i: usize, name: &str, app: &str, user: &str) -> Vec<It> {
         (1, _) => vec![
             dim(&format!("About {app}")),
             sep(),
-            it("Settings\u{2026}", "Ctrl+,", keys(true, false, false, VK_COMMA)),
+            with_sym(Sym::Gear, 12.0, it("Settings\u{2026}", "Ctrl+,", keys(true, false, false, VK_COMMA))),
             sep(),
             it(&format!("Hide {app}"), "", Act::Minimize),
             it("Hide Others", "", Act::WinKey(0x24)),
@@ -2468,8 +2522,10 @@ const WD_K: f32 = 172.5 / 202.7;
 const WD_R: f32 = 31.0;
 const CC_TOP: f32 = 53.5;
 /// p617: how far the blur behind the Control Center reaches past it, fading out on the way (as asked).
-/// (p621: 96 before; much further and much softer, so nobody can tell where it ends)
-const BACK_REACH: f32 = 230.0;
+/// p633: as Apple's: the blur ends 48 of its points out and the soft shade 120 (one of its points is 1.242 of these), both from just inside
+/// the outermost buttons on (`BACK_IN`). See `glasscap::back_fade`. (230 before: a third more to draw.)
+const BACK_REACH: f32 = 159.0;
+const BACK_IN: f32 = 10.0;
 // (p622: Apple's own proportions: a round button is a true circle, and what lies between two is 0.19 of one: it was 0.22)
 const CC_COLW: f32 = 79.5;
 const CC_COLG: f32 = 44.5 / 3.0;
@@ -3853,6 +3909,9 @@ impl MenuBar {
                 self.shown = true;
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
+            // p633: the shade behind it on the wallpaper, where the bar is always there
+            let screen = [m.left, m.top, wpx, m.bottom - m.top];
+            crate::barshade::sync(Some(screen).filter(|_| !self.cfg.auto_hide));
         }
         // (always show: the bar's strip is reserved; auto-hide: it is given back)
         self.appbar(!self.cfg.auto_hide);
@@ -4370,6 +4429,8 @@ impl MenuBar {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             // the menus, their lists and Control Center get Apple's smooth corners
             p.smooth = true;
+            // (p634: how large one of Apple's points is here, for the letters' spacing)
+            p.unit = APPLE_PT;
             p.clear();
             p.set_local(1.0, 0.0, 0.0, 0.0, dy);
             // (always show: the strip is black like the bezel while the pointer is away, and the bar fades in over it)
@@ -4575,6 +4636,10 @@ impl MenuBar {
                     under_cc = Some(u);
                 }
                 p.set_local(1.0, 0.0, 0.0, 0.0, dy);
+                // (p634: a menu's points are larger here than the Control Center's)
+                if !matches!(pn, Panel::Menu(_)) {
+                    p.unit = CC_PT;
+                }
                 if pn == Panel::Ctl(Ctl::Media) {
                     // the big player: the size of the Control Center, in its place
                     p.alpha = fa;
@@ -4685,7 +4750,7 @@ impl MenuBar {
         // (p618: behind the menu bar's widgets too)
         crate::glasscap::set_back_reach(BACK_REACH * sc);
         crate::glasscap::set_bar_blur(sc);
-        let back_piece = |r: Rect| (r.expand(BACK_REACH), MENU_R + BACK_REACH);
+        let back_piece = |r: Rect| (r.expand(BACK_REACH - BACK_IN), MENU_R + BACK_REACH - BACK_IN);
         if gap_first {
             thread_local! {
                 static BACK: std::cell::Cell<Rect> = const { std::cell::Cell::new(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) };
@@ -4779,7 +4844,9 @@ impl MenuBar {
                 let (l, r) = (win_w * 0.5 - gap, win_w * 0.5 + gap);
                 vec![Rect::new(0.0, by, l * sc, bh), Rect::new(r * sc, by, (win_w - r) * sc, bh)]
             };
-            self.host.set_blur_fade(&strips, BAR_SOLID, bar_op);
+            // p633: macOS 27's bar does not blur the desktop at all, it only has a soft shade behind it (`barshade`). Ours blurs only
+            // where it slides in over an app's window.
+            self.host.set_blur_fade(&strips, BAR_SOLID, if reserve { 0.0 } else { bar_op });
         }
         // the Control Center's buttons and cards bend like Apple's (the top to the right, the bottom to the left, the
         // sides inward); every other piece bends the usual way
@@ -7606,6 +7673,7 @@ impl MenuBar {
 
 impl Drop for MenuBar {
     fn drop(&mut self) {
+        crate::barshade::sync(None);
         self.appbar(false);
         unsafe {
             crate::pacer::rest(self.hwnd);
@@ -7770,8 +7838,68 @@ fn row_in(m: &It, checks: bool) -> f32 {
         ROW_IN_PIC
     } else if checks && m.act != Act::Back {
         ROW_IN_CHECK
+    } else if let Some((_, w)) = m.sym {
+        // (Apple's: 8 points after the widest symbol of the menu)
+        ROW_IN + (w + 8.0) * APPLE_PT
     } else {
         ROW_IN
+    }
+}
+
+/// p634: a menu's symbol, centred on (`cx`, `cy`): measured on Apple's own (a laptop 15 by 8.7 points, a gear wheel 11.7 across), drawn as one
+/// shape each, so they are as sharp as its words; the store's bag in the same lines.
+fn draw_sym(p: &Painter, s: Sym, cx: f32, cy: f32, c: Color) {
+    let u = APPLE_PT;
+    let key = |k: i32| (91, k, (u * 100.0) as i32, 0, 0);
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::new((8.0 + x) * u, (8.0 + y) * u, w * u, h * u);
+    let (x0, y0) = (cx - 8.0 * u, cy - 8.0 * u);
+    match s {
+        Sym::Laptop => {
+            // (its screen is lit a little)
+            p.fill_rounded(Rect::new(cx - 5.2 * u, cy - 3.7 * u, 10.4 * u, 6.4 * u), 0.4 * u, c.alpha(0.32));
+            p.fill_cached(key(0), x0, y0, c, |b| {
+                b.smooth_rounded_rect(at(-5.95, -4.45, 11.9, 8.0), 1.7 * u);
+                b.smooth_rounded_rect_ccw(at(-4.65, -3.15, 9.3, 6.0), 0.5 * u);
+                b.smooth_rounded_rect(at(-7.55, 2.75, 15.1, 1.5), 0.75 * u);
+            });
+        }
+        Sym::Gear => p.fill_cached(key(1), x0, y0, c, |b| {
+            use std::f32::consts::TAU;
+            let o = 8.0 * u;
+            let spot = |a: f32, d: f32| (o + a.cos() * d * u, o + a.sin() * d * u);
+            const TEETH: usize = 24;
+            for i in 0..TEETH {
+                let a = i as f32 / TEETH as f32 * TAU;
+                for (k, (da, d)) in [(-0.29, 4.95), (-0.16, 5.85), (0.16, 5.85), (0.29, 4.95)].into_iter().enumerate() {
+                    let (x, y) = spot(a + da * TAU / TEETH as f32, d);
+                    if i == 0 && k == 0 {
+                        b.move_to(x, y);
+                    } else {
+                        b.line_to(x, y);
+                    }
+                }
+            }
+            b.close();
+            b.circle(o, o, 3.95 * u, false);
+            // (three spokes, one to the right)
+            for i in 0..3 {
+                let a = i as f32 / 3.0 * TAU;
+                let (dx, dy) = (-a.sin() * 0.52 * u, a.cos() * 0.52 * u);
+                let (far, near) = (spot(a, 4.4), spot(a, 0.35));
+                b.move_to(near.0 - dx, near.1 - dy);
+                b.line_to(far.0 - dx, far.1 - dy);
+                b.line_to(far.0 + dx, far.1 + dy);
+                b.line_to(near.0 + dx, near.1 + dy);
+                b.close();
+            }
+        }),
+        Sym::Bag => p.fill_cached(key(2), x0, y0, c, |b| {
+            b.smooth_rounded_rect(at(-5.4, -2.9, 10.8, 8.6), 2.0 * u);
+            b.smooth_rounded_rect_ccw(at(-4.15, -1.65, 8.3, 6.1), 0.9 * u);
+            // (its handle: a ring whose lower part lies in the bag's upper line)
+            b.smooth_rounded_rect(at(-2.9, -5.6, 5.8, 3.9), 2.4 * u);
+            b.smooth_rounded_rect_ccw(at(-1.7, -4.4, 3.4, 2.7), 1.2 * u);
+        }),
     }
 }
 
@@ -7942,7 +8070,7 @@ fn menu_row(
     }
     let label = if armed == Some(k) { CONFIRM } else { m.label.as_str() };
     // (p631: on the blue the words are plain white, as Apple's)
-    let bright = TextStyle::new(FONT, Color::white(1.0)).medium();
+    let bright = TextStyle::new(FONT, Color::white(1.0));
     let words = if m.dim {
         &st.dim
     } else if on && solid {
@@ -7952,6 +8080,9 @@ fn menu_row(
     };
     let tx = x + row_in(m, checks);
     row_pic(p, x, r, m);
+    if let Some((s, wide)) = m.sym {
+        draw_sym(p, s, x + ROW_IN + wide * 0.5 * APPLE_PT, r.cy(), words.color);
+    }
     p.text(label, Rect::new(tx, r.y - 4.0, r.right() - tx - 8.0, r.h + 8.0), words);
     if m.check == Some(true) {
         p.icon(Icon::Check, Rect::centered(x + 30.5, r.cy(), 15.0, 15.0), words.color);
@@ -8165,7 +8296,7 @@ fn dropdown(
     let menu_r = LIST_R;
     if clear_glass() {
         // (the clear look: clear liquid glass; p610: no tint of its own)
-        glass_skin_bare(p, panel, menu_r);
+        crate::gfx::with_edge_of(crate::gfx::Edge::Menu, APPLE_PT, || glass_skin_bare(p, panel, menu_r));
     } else {
         p.fill_rounded(panel.inset(-1.5), menu_r + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
         // (macOS 27 in dark mode: a dark frosted glass)
@@ -8183,7 +8314,7 @@ fn dropdown(
         }
         // (the thick look's rim on the frosted lists too: p595, the Control Center's)
         if thick_glass() {
-            crate::gfx::dark_sides(|| cc_rim(p, panel, menu_r));
+            crate::gfx::with_edge_of(crate::gfx::Edge::Menu, APPLE_PT, || cc_rim(p, panel, menu_r));
         } else {
             crate::gfx::dark_sides(|| p.side_lines(panel, menu_r, RIM_BRIGHT));
         }
@@ -8316,7 +8447,11 @@ fn menu_list(
     if cards && !MAC_MENUS {
         dropdown_glass(p, lay, x, top, w, items, hot, armed)
     } else {
+        // (p634: in the words of its sheet)
+        let was = crate::gfx::ink();
+        crate::gfx::set_ink(menu_sheet(GREY_HERE.with(|g| g.get())));
         let out = dropdown(p, key, x, top, w, items, hot, armed);
+        crate::gfx::set_ink(was);
         glass(lay, out.0, LIST_R);
         // p567: the lists have the Control Center's liquid glass (the app's own clear blur with rich colour, bending
         // what is behind at the edge), not only Windows' plain blur
@@ -8350,8 +8485,9 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32) {
     });
     let mut one = |img: Option<&ImageData>, a: f32| match img {
         Some(img) => p.image(img, r, rad, a),
-        // p569: a plain light squircle (p627: as faint as Apple's in its Control Center: a tenth of white, the same all over)
-        None => p.fill_rounded(r, rad, Color::white(0.095 * a)),
+        // p569: a plain light squircle (p627: as faint as Apple's in its Control Center: a tenth of white, the same all over;
+        // p634: 0.13 on five pictures)
+        None => p.fill_rounded(r, rad, Color::white(0.13 * a)),
     };
     if was.is_some() {
         // (the old one stays under the new one until that covers it, so what is behind never shows through)
@@ -8391,13 +8527,25 @@ fn tile(p: &Painter, lay: &mut Lay, r: Rect, rad: f32) {
     milk_clear(p, r, rad);
 }
 
+/// p634: on whole pixels, as all of Apple's are: at 100 % the tiles' tops lay between two pixels, and their one pixel of light on both.
 fn cc_rect(x0: f32, col: usize, row: usize, w: usize, h: usize) -> Rect {
-    Rect::new(
+    crisp(Rect::new(
         x0 + col as f32 * (CC_COLW + CC_COLG),
         CC_TOP + row as f32 * (CC_ROWH + CC_ROWG),
         w as f32 * CC_COLW + (w - 1) as f32 * CC_COLG,
         h as f32 * CC_ROWH + (h - 1) as f32 * CC_ROWG,
-    )
+    ))
+}
+
+/// Every side of it on a whole pixel (as it is while nothing was drawn yet).
+fn crisp(r: Rect) -> Rect {
+    let s = f32::from_bits(PX.load(Ordering::Relaxed));
+    if s < 0.5 {
+        return r;
+    }
+    let w = |v: f32| (v * s).round() / s;
+    let (x, y) = (w(r.x), w(r.y));
+    Rect::new(x, y, w(r.right()) - x, w(r.bottom()) - y)
 }
 
 /// The half-filled circle of dark mode, `k` times the size it has on a small button.
@@ -8420,7 +8568,7 @@ fn dark_glyph(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
 /// light Control Center (a white circle would not show on light glass); the ones without a colour turn dark.
 fn on_inks(blue: bool) -> (Color, Color) {
     use crate::gfx::either;
-    let white = Color::white(0.97);
+    let white = Color::white(1.0);
     if blue {
         (either(white, BLUE), either(if cc26() { ACCENT26 } else { BLUE }, white))
     } else {
@@ -8559,6 +8707,9 @@ struct Player {
 
 fn player_at(sz: Sz, r: Rect) -> Player {
     let key = |x: f32, y: f32| (x, y, 24.0, 1.0);
+    // p633: the big tile's things where Apple's are, on seven pictures of it (in points: the picture 13.5 in and 13 down, 40 wide; the
+    // words' middle 80 down; the three buttons at 29.5, 71 and 111, 110.7 down, play 17.5 x 20 and the others 22 x 12.5)
+    let pt = 1.2417;
     match sz {
         // (a round play button)
         Sz::S => Player {
@@ -8570,12 +8721,14 @@ fn player_at(sz: Sz, r: Rect) -> Player {
             keys: [(r.cx() - 24.0, r.cy(), 20.0, 0.0), (r.cx(), r.cy(), 30.0, 1.0), (r.cx() + 24.0, r.cy(), 20.0, 0.0)],
         },
         Sz::L => Player {
-            art: Rect::new(r.x + 19.0, r.y + 16.5, 58.5, 58.5),
+            // (p634: pixel on pixel: the picture 14 in and 14 down; the words and the buttons as their own shapes lie in their boxes)
+            art: crisp(Rect::new(r.x + 14.0 * pt, r.y + 14.0 * pt, 40.0 * pt, 40.0 * pt)),
             art_a: 1.0,
-            name: Rect::new(r.x + 19.0, r.y + 81.0, (r.w - 30.0).max(20.0), 30.0),
-            by: Rect::new(r.x + 19.0, r.y + 101.0, (r.w - 30.0).max(20.0), 30.0),
+            name: Rect::new(r.x + 14.5 * pt, r.y + 83.8, (r.w - 30.0).max(20.0), 30.0),
+            by: Rect::new(r.x + 14.5 * pt, r.y + 102.8, (r.w - 30.0).max(20.0), 30.0),
             words: 1.0,
-            keys: [40.0, 85.0, 131.0].map(|x| key(r.x + x, r.bottom() - 26.0)),
+            keys: [(30.2, 111.7), (68.6, 111.2), (109.5, 111.7)]
+                .map(|(x, y)| (r.x + x * pt, r.y + r.h * (y * pt / 174.0), 33.0, 1.0)),
         },
         Sz::M => Player {
             art: Rect::new(r.x + 11.0, r.cy() - 29.25, 58.5, 58.5),
@@ -8609,22 +8762,24 @@ fn button_at(sz: Sz, r: Rect, alone: bool) -> Button {
             // (the whole of it is the circle when it is on; its middle stays where it is while the tile grows)
             let (w, h) = (r.w.min(CC_COLW + 0.5), r.h.min(CC_ROWH));
             let m = if r.w - w < 1.0 && r.h - h < 1.0 { (r.cx(), r.cy()) } else { (r.x + w * 0.5, r.y + h * 0.5) };
-            let (name, sub) = (line(r.x + 69.5, m.1 - 25.0, r.w - 75.5), line(r.x + 69.5, m.1 - 4.0, r.w - 75.5));
-            Button { c: m, d: r.w.min(w), ring: 0.0, icon: 28.0, glyph: 1.0, name, sub, words: 0.0 }
+            let (name, sub) = (line(r.x + 70.1, m.1 - 25.0, r.w - 75.5), line(r.x + 70.1, m.1 - 4.4, r.w - 75.5));
+            // (p633: Apple's round ones: 23 points across, on six pictures; ours were 18.6)
+            Button { c: m, d: r.w.min(w), ring: 0.0, icon: 35.0, glyph: 1.0, name, sub, words: 0.0 }
         }
         Sz::M => {
             let tw = r.w - 75.5;
             let name =
-                if alone { Rect::new(r.x + 69.5, r.y, tw.max(20.0), r.h) } else { line(r.x + 69.5, r.cy() - 25.0, tw) };
+                if alone { Rect::new(r.x + 70.1, r.y, tw.max(20.0), r.h) } else { line(r.x + 70.1, r.cy() - 25.0, tw) };
             Button {
                 // (as wide as Apple's, and as far from the end of the capsule)
                 c: (r.x + 17.5 + 22.5, r.cy()),
                 d: 45.0,
                 ring: 1.0,
-                icon: 45.0 * 0.52,
+                // (p633: its Wi-Fi 19.4 x 14 points, Bluetooth 11 x 17.7, moon 17 x 17, on seven pictures: a sixth larger than ours)
+                icon: 45.0 * 0.61,
                 glyph: 45.0 / 62.0,
                 name,
-                sub: line(r.x + 69.5, r.cy() - 4.0, tw),
+                sub: line(r.x + 70.1, r.cy() - 4.4, tw),
                 words: 1.0,
             }
         }
@@ -8632,7 +8787,7 @@ fn button_at(sz: Sz, r: Rect, alone: bool) -> Button {
             c: (r.x + 19.0 + 29.0, r.y + 19.0 + 29.0),
             d: 58.0,
             ring: 1.0,
-            icon: 58.0 * 0.52,
+            icon: 58.0 * 0.61,
             glyph: 58.0 / 62.0,
             name: line(r.x + 19.0, r.bottom() - 66.0, r.w - 30.0),
             sub: line(r.x + 19.0, r.bottom() - 44.0, r.w - 30.0),
@@ -8663,8 +8818,12 @@ fn draw_ctl(
 ) {
     let white = Color::white(0.97);
     // (Apple's sizes, as measured on its Control Center)
-    let title = TextStyle::new(14.5, white).semibold();
-    let subst = TextStyle::new(12.5, cc_soft(if cc26() { 0.78 } else { 0.55 })).medium();
+    // (p633: its words 3 % larger than ours, and the lower line as white as the upper: "Bluetooth" 55.5 points wide and "On" beside it, on
+    // seven pictures)
+    // (p634: once more, pixel on pixel on four of them: the upper line is bold and a tenth short of white on dark glass, all white on light;
+    // the lower one a good half point larger)
+    let title = TextStyle::new(14.8, cc_soft(0.90)).weight(700);
+    let subst = TextStyle::new(13.6, cc_soft(if cc26() { 0.92 } else { 0.55 })).medium();
     let own = own_hit(c);
     let hov = !edit && hot.is_some() && (hot == Some(Hit::Tile(i)) || hot == own);
     // (Sound and Display as wide cards: Apple's gentler corners, not a capsule)
@@ -8776,8 +8935,8 @@ fn draw_ctl(
                 }
                 let (small, big) =
                     if c == Ctl::Display { (Icon::Brightness, Icon::Brightness) } else { (Icon::Mute, Icon::Volume) };
-                p.icon(small, Rect::centered(r.x + 25.0, track.cy(), 17.0, 17.0), Color::white(0.8));
-                p.icon(big, Rect::centered(track.right() + 22.0, track.cy(), 22.0, 22.0), Color::white(0.8));
+                p.icon_solid(small, Rect::centered(r.x + 25.0, track.cy(), 19.0, 19.0), white);
+                p.icon_solid(big, Rect::centered(track.right() + 22.0, track.cy(), 23.5, 23.5), white);
                 if own > 0.004 {
                     let b0 = p.alpha;
                     p.alpha = b0 * own;
@@ -8796,13 +8955,15 @@ fn draw_ctl(
         }
         Ctl::Media => {
             let (mt, ma, playing) = MEDIA.lock().map(|m| m.clone()).unwrap_or_default();
-            let name = if mt.is_empty() { "Not Playing".to_string() } else { mt };
+            let mt_empty = mt.is_empty();
+            let name = if mt_empty { "Not Playing".to_string() } else { mt };
             let play_icon = if playing { Icon::Pause } else { Icon::Play };
             let (a, b) = (player_at(was, r), player_at(sz, r));
             let art_a = mix(a.art_a, b.art_a);
             if art_a > 0.004 {
                 p.alpha = a0 * art_a;
-                art_box(p, mix_rect(a.art, b.art, k), 11.0);
+                let art = mix_rect(a.art, b.art, k);
+                art_box(p, art, art.w * 0.25);
             }
             let words = mix(a.words, b.words);
             if words > 0.004 {
@@ -8810,6 +8971,8 @@ fn draw_ctl(
                 song_words(p, (&name, mix_rect(a.name, b.name, k), &title), (&ma, mix_rect(a.by, b.by, k), &subst));
             }
             let keys = [(Icon::Prev, Hit::Prev), (play_icon, Hit::Play), (Icon::Next, Hit::Next)];
+            // (p633: with nothing playing Apple's are only a breath of white: a good third, on seven pictures. They still work.)
+            let live = motion::soft(Who::Bar, ("a song", 0), f32::from(u8::from(!mt_empty)), motion::SMOOTH);
             for ((icon, h), (u, v)) in keys.into_iter().zip(a.keys.into_iter().zip(b.keys)) {
                 let show = mix(u.3, v.3);
                 if show <= 0.004 {
@@ -8817,7 +8980,7 @@ fn draw_ctl(
                 }
                 p.alpha = a0 * show;
                 let (x, y, d) = (mix(u.0, v.0), mix(u.1, v.1), mix(u.2, v.2));
-                let ink = if hot == Some(h) { Color::white(1.0) } else { white };
+                let ink = if hot == Some(h) { Color::white(1.0) } else { Color::white(0.38 + 0.59 * live) };
                 play_key(p, h, icon, Rect::centered(x, y, d, d), ink);
                 if !edit && v.3 > 0.5 && sz != Sz::S {
                     lay.hits.push((Rect::centered(x, y, 34.0, 28.0), h));
@@ -8845,6 +9008,8 @@ fn draw_ctl(
                 }
             }
             let ir = Rect::centered(c.0, c.1, mix(a.icon, b.icon), mix(a.icon, b.icon));
+            // (p634: Bluetooth's sign stands with its stem in the middle of the circle, as Apple's: ours lay a little to the right)
+            let ir = if icon == Some(Icon::Bluetooth) { ir.translate(ir.w * -0.03, 0.0) } else { ir };
             let turn = icon.map(|ic| motion::symbol(Who::Bar, ("sign", of), ic));
             for (ink, lit, much) in [(white, false, 1.0 - lit), (ink, true, lit)] {
                 if much <= 0.004 {
@@ -8854,8 +9019,8 @@ fn draw_ctl(
                 match icon.zip(turn) {
                     Some((ic, (was, t))) if was.is_some() => p.icon_to(was, ic, t, ir, ink),
                     // (the blue symbol keeps its blue, even in the monochrome look)
-                    Some((ic, _)) if lit && blue_ink => p.icon_keep(ic, ir, ink),
-                    Some((ic, _)) => p.icon(ic, ir, ink),
+                    Some((ic, _)) if lit && blue_ink && ic != Icon::Wifi => p.icon_keep(ic, ir, ink),
+                    Some((ic, _)) => p.icon_solid(ic, ir, ink),
                     None => dark_glyph(p, c.0, c.1, mix(a.glyph, b.glyph), ink),
                 }
             }
@@ -9064,7 +9229,8 @@ fn draw_control(
         *g = menu_at;
     }
     lay.panel = Rect::new(x0, CC_TOP, 362.5, end - CC_TOP);
-    lay.back = Rect::new(x0, CC_TOP, 362.5, bottom + 49.0 - CC_TOP);
+    // (p633: Apple's ends half way to "Edit Controls")
+    lay.back = Rect::new(x0, CC_TOP, 362.5, bottom + 27.0 - CC_TOP);
     CC_H.store((end - CC_TOP).to_bits(), Ordering::Relaxed);
 }
 
@@ -9531,9 +9697,9 @@ fn page_level(p: &mut Painter, lay: &mut Lay, r: Rect, v: f32, sound: bool) {
     let track = Rect::new(r.x + TRACK_IN, r.bottom() - 26.0, r.w - 2.0 * TRACK_IN, 8.0);
     let c = Color::white(0.90);
     let small = if sound { Icon::Mute } else { Icon::Brightness };
-    p.icon(small, Rect::centered(r.x + 31.0, track.cy(), 17.0, 17.0), c);
+    p.icon_solid(small, Rect::centered(r.x + 31.0, track.cy(), 17.0, 17.0), c);
     let big = if sound { Icon::Volume } else { Icon::Brightness };
-    p.icon(big, Rect::centered(r.right() - 29.0, track.cy(), 23.0, 23.0), c);
+    p.icon_solid(big, Rect::centered(r.right() - 29.0, track.cy(), 23.0, 23.0), c);
     crate::modules::widgets::knob_show(1.0);
     let (fill, empty) = (crate::modules::widgets::GLASS_BLUE, slider_ink(Color::white(0.24)).1);
     crate::modules::widgets::glass_slider(p, track, v, cc_lift(h), fill, empty, (28.0, 20.0), TILE_BEHIND);
@@ -10306,7 +10472,7 @@ fn draw_clock_panel(
     for (i, spot) in spots.iter().enumerate() {
         let Some((col, row)) = *spot else { continue };
         let (w, h) = sizes[i];
-        let r = cc_rect(gx, 2 * col, 2 * row, 2 * w, 2 * h).translate(0.0, wy - CC_TOP);
+        let r = crisp(cc_rect(gx, 2 * col, 2 * row, 2 * w, 2 * h).translate(0.0, wy - CC_TOP));
         bottom = bottom.max(r.bottom());
         draw_wid(p, lay, i, wids[i].0, wids[i].1, r, edit, &n, battery, ram_sum);
     }
@@ -11223,5 +11389,27 @@ mod gal_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod music_tile_tests {
+    use super::*;
+
+    /// p633: what lies on the big music tile lies where Apple's does, on seven pictures of its Control Center (points from the tile's
+    /// corner: the picture 13.5 to 53.5 and 13 to 53, back, play and next at 29.5, 71 and 111, 110.7 down).
+    #[test]
+    fn the_music_tile_is_apples() {
+        let r = Rect::new(100.0, 50.0, 2.0 * CC_COLW + CC_COLG, 2.0 * CC_ROWH + CC_ROWG);
+        let at = player_at(Sz::L, r);
+        let pt = |v: f32| v / 1.2417;
+        let (x, y) = (pt(at.art.x - r.x), pt(at.art.y - r.y));
+        assert!((x - 14.0).abs() < 0.6 && (y - 14.0).abs() < 0.6 && (pt(at.art.w) - 40.0).abs() < 0.6, "{x} {y}");
+        // (p634: the middles of the symbols themselves: play lies 2.2 points right of its box's middle, next 1.5, back 0.7 left)
+        for ((k, x), off) in at.keys.iter().zip([29.5, 70.8, 111.0]).zip([-0.7, 2.2, 1.5]) {
+            assert!((pt(k.0 - r.x) + off - x).abs() < 0.5 && (pt(k.1 - r.y) - 111.5).abs() < 1.0, "{} {}", k.0, k.1);
+        }
+        // (and the words between the picture and the buttons touch neither, with the singer's name under the song's)
+        assert!(at.name.cy() - 7.5 > at.art.bottom() && at.by.cy() + 6.5 < at.keys[0].1 - 8.0);
     }
 }

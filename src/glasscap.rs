@@ -120,6 +120,8 @@ struct Maps {
     apart: Option<(ID2D1Image, ID2D1Image)>,
     /// How much of the strong blur shows, top to bottom (none: the piece does not fade, all of it shows).
     grad: Option<ID2D1Image>,
+    /// p633: its map shades instead of bending (the blur behind a whole panel, see `back_fade`)
+    shade: bool,
     /// p615: how much of the middle's stronger blur shows (made the first time there is text behind the piece), and how wide the
     /// edge is in which the glass bends (small pixels).
     mid: RefCell<Option<ID2D1Image>>,
@@ -672,7 +674,9 @@ pub fn over_at(x: f32, y: f32) -> Option<[[f32; 3]; 3]> {
 }
 
 fn over_of(hwnd: isize, at: Option<(f32, f32)>) -> Option<[[f32; 3]; 3]> {
-    look(hwnd, at, |i| (i.luma >= 0.0).then(|| i.over.map(|c| crate::glassfx::seen(c, i.grey)))).flatten()
+    // (p634: its two sides as they are beside the glass: the dark line lies outside it)
+    look(hwnd, at, |i| (i.luma >= 0.0).then(|| [crate::glassfx::seen(i.over[0], i.grey), i.over[1], i.over[2]]))
+        .flatten()
 }
 
 /// Whether the screen behind the glass is known: the live clear glass is on.
@@ -729,6 +733,12 @@ fn nearest_ink(all: &[Ink], hwnd: isize, x: f32, y: f32) -> Option<&Ink> {
 /// How dark the words on this piece are when its range moves for them (p622: its own words, so whatever is behind a button, the
 /// words on it can be read); below 0: it stays as it is.
 fn words_range(p: &Piece, pk: (usize, usize)) -> f32 {
+    // (p634: a menu's words go by its sheet)
+    match sheet_of(p) {
+        2 => return 1.0,
+        1 => return 0.0,
+        _ => {}
+    }
     // (p625: with the grey tint the words are white whatever is behind: all of that window's glass keeps dark enough for them)
     if is_grey(p) {
         return 0.0;
@@ -857,17 +867,19 @@ const CLEAR_SPREAD: f32 = 0.0;
 
 /// The clear look, as measured on Apple's Control Center: right at the rim the glass shows what lies this share of the
 /// piece's shorter side further in (past the middle, so the far side shows there, turned round and small)...
-const CLEAR_REACH: f32 = 0.8;
+/// (p634: 0.91, with `CLEAR_DEPTH` 0.275 and `CLEAR_CURVE` 2.63: fitted once more, all three at once and pixel on pixel, on four pictures of its
+/// Control Center over a page and over a desktop: half of what was still off is gone. They were 0.8, 0.23 and 2.35.)
+const CLEAR_REACH: f32 = 0.91;
 
 /// ...over a band this share of the shorter side...
 // p630: Apple's own lens, measured on its Control Center: as thick round a curve as along a straight edge.
 /// (p630: 0.23, and `CLEAR_CURVE` 2.35, both measured on Apple's real Control Center against the bare desktop behind it, on round buttons,
 /// pills, wide sliders and the music tile alike: one lens for all of them. It was 0.3 and 2: a wider, flatter edge.)
-const CLEAR_DEPTH: f32 = 0.23;
+const CLEAR_DEPTH: f32 = 0.275;
 
 /// p630: lists, banners and the launcher's plain glass keep the edge they had: Apple's lists and banners are thin sheets, not thick
 /// buttons, and bend next to nothing.
-const SHEET_EDGE: (f32, f32) = (0.3, 2.0);
+const SHEET_EDGE: (f32, f32, f32) = (0.3, 2.0, 0.8);
 
 /// How far in the glass looks at depth `s` (0 at its edge), as a share of the most: all of it right at the edge, easing to nothing
 /// where the band ends. (p622: up to the very edge again, as asked: 621 left a thin strip along it that did not bend.)
@@ -878,7 +890,7 @@ fn clear_pull(s: f32, band: f32, curve: f32) -> f32 {
 /// ...easing to nothing as (1 - depth)^this, so the middle shows what is behind exactly.
 /// (p630: the same round a curve as along a straight edge, as Apple's: 617 let a round button bend a third as far as a pill's long side,
 /// against a ring that a word right behind it can make, and that left every round button and round end flat.)
-const CLEAR_CURVE: f32 = 2.35;
+const CLEAR_CURVE: f32 = 2.63;
 
 /// A big piece's edge is as thick as a Control Center button's (this many times the widest band), so a menu's rim does
 /// not show the whole menu.
@@ -1005,18 +1017,25 @@ const CLEAR_RAINBOW: f32 = 0.15;
 /// all the way down, a setting) and 0x80 the light glass. A PC that cannot make it has the launcher's glass as it was (7).
 pub const LENS: u8 = 12;
 
-/// How thick that glass is (points, for a piece at least as large): its bent edge is 0.27 of it wide and looks 0.8 of it in, both read off
-/// Apple's launcher. (A smaller piece is as thick as it is tall.)
+/// How thick that glass is (points, for a piece at least as large), and how wide its bent edge is and how far that looks in, as shares of
+/// it. (A smaller piece is as thick as it is tall.)
+/// p633: read anew off three pictures of macOS 27's Spotlight, in 14 places, against the very wallpaper behind it (it moves, and 627
+/// had measured against another moment of it: 43 points of pull right at the sides). Apple's looks 14 points in at the sides, 24 round the
+/// corners (the shader's 1.4), falls off steeply and is gone 42 in; its error over those places went from 3.4 times the least there can be
+/// to 1.4 times.
 const LENS_DEEP: f32 = 54.0;
-const LENS_BAND: f32 = 0.27;
-const LENS_REACH: f32 = 0.8;
+const LENS_BAND: f32 = 0.78;
+const LENS_REACH: f32 = 0.26;
 /// How far from a corner the bend begins to turn round it (points).
 const LENS_TURN: f32 = 92.0;
-/// The heavy blur of its middle (points; how far a sharp edge spreads), the light one of its edge as a share of it, and from where to where
-/// the one goes over into the other (points in from the edge, and at most this share of half the piece).
-const LENS_BLUR: f32 = 8.2;
-const LENS_EDGE_BLUR: f32 = 0.27;
-const LENS_SOFT: ((f32, f32), (f32, f32)) = ((5.0, 0.2), (36.0, 0.8));
+/// Its blur (points; how far a sharp edge spreads): one true Gaussian for the whole piece (p633: 8.2 before, and lighter at the edges, which
+/// Apple's is not).
+const LENS_BLUR: f32 = 12.0;
+/// p633: Apple's search bar goes over into the nearly sharp picture toward its foot, up to this much of it, and does not bend it there; and
+/// how sharp that is, as a share of the blur (0x20, the results that clear toward their foot: a setting: a little less sharp).
+const LENS_CLEAR: f32 = 0.45;
+const LENS_SHARP: f32 = 0.09;
+const LENS_FOOT_BLUR: f32 = 0.18;
 /// How much richer its colours are than those behind it.
 const LENS_SAT: f32 = 1.4;
 
@@ -1056,17 +1075,19 @@ fn without_lens(style: u8) -> u8 {
 fn lens_of(mid: (f32, f32), half: (f32, f32), rad: f32, style: u8) -> (crate::glassfx::Lens, f32) {
     let pt = lens_scale() / DOWN;
     let short = half.0.min(half.1);
+    let bar = style & 0x30 == 0x30;
     let deep = (short * 2.0).min(LENS_DEEP * pt);
-    let from = |v: (f32, f32)| (v.0 * pt).min(v.1 * short);
     let lens = crate::glassfx::Lens {
         mid,
         half,
         rad,
         turn: LENS_TURN * pt,
         band: deep * LENS_BAND,
-        blur: (from(LENS_SOFT.0), from(LENS_SOFT.1)),
-        foot: f32::from_bits(STRETCH_K.load(std::sync::atomic::Ordering::Relaxed)),
+        // (the one blur right from the edge)
+        blur: (-2.0, -1.0),
+        foot: if bar { 0.0 } else { f32::from_bits(STRETCH_K.load(std::sync::atomic::Ordering::Relaxed)) },
         thin: if style & 0x30 == 0x20 { 1.0 } else { 0.0 },
+        clear: if bar { LENS_CLEAR } else { 0.0 },
     };
     (lens, deep * LENS_REACH)
 }
@@ -1245,12 +1266,23 @@ fn greyed(hwnd: isize) -> bool {
 
 /// The dock's window, if it has its own light grey tint (else 0).
 static DOCK_GREY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// p634: and the app switcher's: Apple's is the dock's glass (white is 229 behind both, a dark window's 50 is 76).
+static SWITCH_GREY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// p628: the dock's grey is its own now, as asked, and only a breath of it (`glassfx::GREY_DOCK`): with the Control Center's it was a grey
+/// p628: the dock's grey is its own now, as asked, a light one (`glassfx::GREY_DOCK`; p633: Apple's): with the Control Center's it was a grey
 /// bar. Nothing else of the Control Center's goes with it: over something light the dock stays light, and its lines and dots turn dark.
 pub fn set_dock_grey(hwnd: isize, on: bool) {
+    dock_glass(&DOCK_GREY, hwnd, on);
+}
+
+/// p634: the same for the app switcher.
+pub fn set_switch_grey(hwnd: isize, on: bool) {
+    dock_glass(&SWITCH_GREY, hwnd, on);
+}
+
+fn dock_glass(of: &std::sync::atomic::AtomicIsize, hwnd: isize, on: bool) {
     let v = if on { hwnd } else { 0 };
-    if DOCK_GREY.swap(v, std::sync::atomic::Ordering::Relaxed) != v {
+    if of.swap(v, std::sync::atomic::Ordering::Relaxed) != v {
         redraw_all();
         redo();
     }
@@ -1260,8 +1292,10 @@ pub fn set_dock_grey(hwnd: isize, on: bool) {
 fn grey_of(hwnd: isize) -> f32 {
     if greyed(hwnd) {
         crate::glassfx::GREY.0
-    } else if hwnd != 0 && hwnd == DOCK_GREY.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::glassfx::GREY_DOCK
+    } else if hwnd != 0
+        && [&DOCK_GREY, &SWITCH_GREY].iter().any(|g| g.load(std::sync::atomic::Ordering::Relaxed) == hwnd)
+    {
+        crate::glassfx::GREY_DOCK.0
     } else {
         0.0
     }
@@ -1275,11 +1309,35 @@ pub fn set_list_piece(at: Option<usize>) {
     LIST_PIECE.store(at.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// p634: every menu is one of Apple's sheets (see `glassfx::SHEET_LIGHT`): 2 the light one, 1 the dark one, 0 none (Settings: no grey tint).
+static SHEET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// p634: which sheet the menus are from now on.
+pub fn set_sheet(v: u8) {
+    if SHEET.swap(v, std::sync::atomic::Ordering::Relaxed) != v {
+        redraw_all();
+        redo();
+    }
+}
+
+fn sheet_of(p: &Piece) -> u8 {
+    if p.style & 15 == 9 {
+        SHEET.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
 /// p629: how much grey there is in this piece's glass (see `grey_of`): more in a list of small words.
 fn grey_in(p: &Piece, pk: (usize, usize)) -> f32 {
     use std::sync::atomic::Ordering::Relaxed;
     if !words_on(p.style) {
         return 0.0;
+    }
+    match sheet_of(p) {
+        2 => return crate::glassfx::SHEET_LIGHT.0,
+        1 => return crate::glassfx::SHEET_DARK.0,
+        _ => {}
     }
     let list = p.style & 15 == 9 || (p.hwnd == WORDS_IN.load(Relaxed) && pk.1 == LIST_PIECE.load(Relaxed));
     if list && greyed(p.hwnd) {
@@ -1374,7 +1432,7 @@ fn piece_blur(hwnd: isize, style: u8, first: bool) -> f32 {
     } else if siri_card(style) {
         most_blur(if first { siri_blur(slider(SIRI_GROUP)) } else { card_blur(group_blur(hwnd)) })
     } else {
-        group_blur(hwnd) * more_blur(style) * as_apples(group_of(hwnd), style)
+        group_blur(hwnd) * as_apples(group_of(hwnd), style)
     }
 }
 
@@ -1426,16 +1484,6 @@ fn foot_blur(blur: f32, strong: bool) -> f32 {
     }
 }
 
-/// How much more or less a piece blurs than its window's slider says.
-fn more_blur(style: u8) -> f32 {
-    if style & 15 == 9 {
-        // p608: a menu blurs what is behind it more, instead of darkening it, so nothing there can be read through it
-        1.8
-    } else {
-        1.0
-    }
-}
-
 /// The sliders in one number, so a change to any of them draws all the glass again.
 fn group_sig() -> u32 {
     GROUP_BLUR.iter().enumerate().fold(
@@ -1445,11 +1493,28 @@ fn group_sig() -> u32 {
     )
 }
 
+// p633: every blur, rim, fade and shade measured once more on macOS 27's own pictures and films, as asked.
 /// p627: how much Apple's Control Center blurs, in points (how far a sharp edge spreads, measured in its pictures: inside the buttons over a
 /// forest and over a brown wallpaper, and in the gaps between them). Ours were blurred by 5.5 and 6.5 screen pixels, more than twice that on
 /// most screens.
-const APPLE_BLUR: f32 = 2.2;
-const APPLE_BACK: f32 = 1.5;
+const APPLE_BLUR: f32 = 5.0;
+const APPLE_BACK: f32 = 3.7;
+/// p633: a menu blurs much more, so nothing behind it can be read through it (p634: 16 points, fitted over the whole of three menus at once;
+/// 18 before, from five single places: 12, 17, 20, 20 and 23). Measured against what is
+/// really behind them, the menu bar's and the dock's alike.
+const APPLE_MENU: f32 = 16.5;
+/// p633: the dock blurs only a little: 2 points of the 44 its icons have (nine frames of a film, two sharp lines behind it).
+pub const APPLE_DOCK: f32 = 2.0 / 44.0;
+/// How many pixels an icon of the dock has.
+static DOCK_ICON: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4240_0000); // 48.0
+
+/// p633: the dock's glass blurs by Apple's measure for icons of so many pixels.
+pub fn set_dock_blur(icon: f32) {
+    let v = if icon.is_finite() { icon.clamp(16.0, 512.0) } else { 48.0 };
+    if DOCK_ICON.swap(v.to_bits(), std::sync::atomic::Ordering::Relaxed) != v.to_bits() {
+        moved();
+    }
+}
 /// How many pixels a point has where the menu bar is.
 static BAR_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
@@ -1462,11 +1527,14 @@ pub fn set_bar_blur(scale: f32) {
 }
 
 /// p627: what brings a piece's own blur to Apple's, with the slider at 100 %: the Control Center's buttons, the menu bar's widgets and
-/// pop-ups, and the blur behind a whole panel. (Not its menus: those are to hide the words behind them, see `more_blur`.)
+/// pop-ups, and the blur behind a whole panel. (p633: and the dock, and every menu.)
 fn as_apples(kind: u8, style: u8) -> f32 {
     let px = f32::from_bits(BAR_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+    let base = || f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed));
     match (kind, style & 15) {
-        (1, 8) => APPLE_BLUR * px / f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed)),
+        (_, 9) => APPLE_MENU * px / base(),
+        (0, 8) => APPLE_DOCK * f32::from_bits(DOCK_ICON.load(std::sync::atomic::Ordering::Relaxed)) / base(),
+        (1, 8) => APPLE_BLUR * px / base(),
         (1, 10) if style & 0x20 != 0 => APPLE_BACK * px / BACK_BLUR,
         _ => 1.0,
     }
@@ -3024,9 +3092,8 @@ const GAP_BLUR: f32 = 3.0;
 const GAP_SAT: f32 = 1.1;
 
 /// p617: the blur behind the whole Control Center (the same piece as the gaps' blur, with 0x20 in its style): how strong it is
-/// under the panel (screen pixels). It reaches past the panel on every side, thins to a light blur there and then to nothing,
-/// so it has no edge. How far it reaches (screen pixels) is set by the menu bar, for the screen's scale.
-/// p621: 11 before, too strong, and it was gone after 96 dips: one could see where it ends.
+/// under the panel (screen pixels; as Apple's with the slider at 100 %, see `APPLE_BACK`). How far it reaches past the panel (screen
+/// pixels) is set by the menu bar, for the screen's scale.
 const BACK_BLUR: f32 = 6.5;
 static BACK_REACH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -3035,15 +3102,23 @@ pub fn set_back_reach(px: f32) {
     BACK_REACH.store(px.clamp(0.0, 999.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// p617: how much of that blur shows, and how much of it is the strong one (the rest is light), `t` of the way in from its
+/// p633: Apple's shade behind a whole panel: how much light it takes away there.
+const BACK_DIM: f32 = 0.11;
+
+/// p617: how much of what is behind it that blur covers, and how much of the light is left in its own picture, `t` of the way in from its
 /// outer edge (0) to the panel's edge (1).
+/// p633: Apple's, measured on two sharp stills and on a film of its Control Center against the very screen behind them, step by step
+/// outwards: under the panel everything is a little out of focus and 0.11 darker, over white, rock and wallpaper alike; the blur is half
+/// gone 20 points out and all gone after 48, and the shade goes on further, thinner and thinner, for 120. (Ours was half as blurred, not
+/// darkened at all, and reached half as far again: over a white page there was nothing for the buttons to stand out from.)
+/// Both in one: 1 - (1 - blur) * light, and what is left for the blurred picture itself: no second blur, and no second layer.
 fn back_fade(t: f32) -> (f32, f32) {
-    // (p621: over the whole way, with no visible start or end)
-    let soft = |t: f32| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-    };
-    (soft(t), soft((t - 0.20) / 0.80))
+    let t = t.clamp(0.0, 1.0);
+    let light = 1.0 - BACK_DIM * t.powf(1.45);
+    let b = ((t - 0.5625) / 0.4375).clamp(0.0, 1.0);
+    let blur = b * b * (3.0 - 2.0 * b);
+    let all = 1.0 - (1.0 - blur) * light;
+    (all, if all > 0.0 { blur * light / all } else { 0.0 })
 }
 
 /// The size a shape's maps are made for (small pixels, and the strength in 50ths), so a growing piece only makes
@@ -3382,6 +3457,8 @@ struct Geo {
     pk: (usize, usize),
     /// p616: its blur fades all the way down to a light one (the setting)
     strong: bool,
+    /// p633: the launcher's search bar (its lens clears toward the foot)
+    bar: bool,
     /// the part of the screen its picture covers (full pixels), and that part kept inside the screen
     s0: (f32, f32, f32, f32),
     s1: (f32, f32, f32, f32),
@@ -3442,15 +3519,28 @@ fn draw_lens(dc: &ID2D1DeviceContext, l: &LensFx, g: &Geo, m: &Maps, lite: bool)
     }
     let half = (w * 0.5, h * 0.5);
     // (0x20 is all of its style that counts here)
-    let (lens, reach) = lens_of((x + half.0, y + half.1), half, r, if g.strong { 0x20 } else { 0x10 });
+    let kind = if g.bar {
+        0x30
+    } else if g.strong {
+        0x20
+    } else {
+        0x10
+    };
+    let (lens, reach) = lens_of((x + half.0, y + half.1), half, r, kind);
     let heavy = with_tint(blur * blur_k(), veil);
     let _ = set_f32(&l.heavy, 0, heavy);
-    let _ = set_f32(&l.light, 0, heavy * LENS_EDGE_BLUR);
+    // (p633: a piece with one blur throughout has no use for the other: none is worked out)
+    let light = match kind {
+        0x30 => LENS_SHARP,
+        0x20 => LENS_FOOT_BLUR,
+        _ => 0.0,
+    };
+    let _ = set_f32(&l.light, 0, heavy * light);
     let mut look = look_bytes(sat, hue, k);
     crate::glassfx::veil_look(&mut look, VEIL * veil, tone);
     crate::glassfx::set_look_on(&l.fx, &look);
     let s = |k: f32| reach * (1.0 + split() * rainbow * k);
-    crate::glassfx::set_scales_on(&l.fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite, false);
+    crate::glassfx::set_scales_on(&l.fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite, false, false);
     crate::glassfx::set_lens_on(&l.fx, &lens);
     let part = D2D_RECT_F { left: g.inner[0], top: g.inner[1], right: g.inner[2], bottom: g.inner[3] };
     let at = Vector2 { X: g.at[0], Y: g.at[1] };
@@ -3598,6 +3688,7 @@ fn draw_in(
                 geo.push(Geo {
                     pk: *pk,
                     strong: p.style & 0x30 == 0x20,
+                    bar: p.style & 0x30 == 0x30,
                     s0,
                     s1,
                     from,
@@ -3739,6 +3830,7 @@ fn draw_in(
             geo.push(Geo {
                 pk: *pk,
                 strong: p.style & 0x20 != 0,
+                bar: false,
                 s0,
                 s1,
                 from,
@@ -3982,8 +4074,14 @@ fn draw_in(
                 let mk = mat_factor(m_op);
                 let one = gpu.one.as_ref().filter(|_| one_on);
                 // (everything the numbers below are made of, so the effects are only told when something of it changed)
-                let ways =
-                    [lite.into(), one_on.into(), blur_k().to_bits(), split().to_bits(), mk.to_bits(), g.strong.into()];
+                let ways = [
+                    lite.into(),
+                    one_on.into(),
+                    blur_k().to_bits(),
+                    split().to_bits(),
+                    mk.to_bits(),
+                    u32::from(g.strong) + 2 * u32::from(m.shade),
+                ];
                 let tell = Some((g.nums, ways));
                 if gpu.told.get() != tell {
                     gpu.told.set(tell);
@@ -3994,15 +4092,16 @@ fn draw_in(
                     let _ = set_f32(&gpu.blur_light, 0, foot_blur(blur, g.strong));
                     let mut look = look_bytes(m_sat, m_hue, m_k);
                     // p627: Apple's grey first, then the slider's tint over it
-                    // (p628: as much of it as this window has: the Control Center's all, the dock's a third of that)
+                    // (p628: as much of it as this window has; p633: and as light as it is there)
                     let grey = m_grey > 0.0;
                     let tint = |g: (f32, f32)| {
-                        let own = (g.0 * m_grey / crate::glassfx::GREY.0, g.1);
+                        let own = if grey { (m_grey, crate::glassfx::grey_tone(m_grey)) } else { (0.0, g.1) };
                         crate::glassfx::both_tints(own, (VEIL * m_veil, m_tone))
                     };
                     if one.is_none() {
                         // (without the one-pass shader the tint is part of the colour; p629: the same one)
-                        let (a, t) = tint(crate::glassfx::GREY);
+                        // (p633: and the shade behind a panel, without its far end)
+                        let (a, t) = if m.shade { (BACK_DIM, 0.0) } else { tint(crate::glassfx::GREY) };
                         crate::glassfx::veil_plain(&mut look, a, t);
                     }
                     if mid.is_some() {
@@ -4019,12 +4118,17 @@ fn draw_in(
                         let (a, t) = tint(crate::glassfx::GREY);
                         if grey {
                             crate::glassfx::grey_look(&mut look, a, t);
+                            // (p634: a dark menu never gets lighter than its white words can be read on)
+                            if m_grey == crate::glassfx::SHEET_DARK.0 {
+                                crate::glassfx::shift_look(&mut look, 0.0);
+                            }
                         } else {
                             crate::glassfx::veil_look(&mut look, a, t);
                         }
                         crate::glassfx::set_look_on(fx, &look);
                         let reach = if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] };
-                        crate::glassfx::set_scales_on(fx, reach, lite, want || mid.is_some());
+                        let reach = if m.shade { [0.0; 3] } else { reach };
+                        crate::glassfx::set_scales_on(fx, reach, lite || m.shade, want || mid.is_some(), m.shade);
                     } else {
                         let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
                         for (ch, b) in gpu.bends.iter().enumerate() {
@@ -4282,6 +4386,8 @@ struct MapData {
     mask: Vec<u8>,
     grad: Vec<u8>,
     fades: bool,
+    /// p633: `grad` is how much of the light is left instead (the blur behind a whole panel, see `back_fade`)
+    shade: bool,
     down: f32,
     blur: f32,
     sat: f32,
@@ -4358,7 +4464,7 @@ fn map_data(key: [i32; 6]) -> MapData {
     // (a menu: Apple's thin edge, the same on a long list as on a short one)
     let sheet = clear && cc && (key[4] / 64) % 64 == 1;
     let deep = if sheet { deep.min(MENU_DEEP / DOWN) } else { deep };
-    let (edge, curve) = if cc && !sheet { (CLEAR_DEPTH, CLEAR_CURVE) } else { SHEET_EDGE };
+    let (edge, curve, far) = if cc && !sheet { (CLEAR_DEPTH, CLEAR_CURVE, CLEAR_REACH) } else { SHEET_EDGE };
     let band = if clear { (deep * edge).max(1.0) } else { band };
     // how much the inside bend stretches (1 = none); the rim then shows what lies (1 - 1/q) of the band inside
     let q = 1.0 + 3.0 * amt * (pull_k / 1.6);
@@ -4379,7 +4485,7 @@ fn map_data(key: [i32; 6]) -> MapData {
     // (the clear look: room for the squeeze and its turn)
     // (the clear look: room for the squeeze, its lean and the corners' spread, so none of it is cut off)
     // (exactly as far as the glass looks, so the map holds it)
-    let reach = if clear { (deep * CLEAR_REACH + 1.0) / (WARP_GAIN * 1.35) } else { reach };
+    let reach = if clear { (deep * far + 1.0) / (WARP_GAIN * 1.35) } else { reach };
     // (the clear look: a plain squeeze, no turn)
     let shear_on = !orb && !twist;
     let gain = if shear_on { WARP_GAIN } else { 1.0 };
@@ -4502,7 +4608,7 @@ fn map_data(key: [i32; 6]) -> MapData {
             } else {
                 (nx, ny)
             };
-            let full = deep * CLEAR_REACH;
+            let full = deep * far;
             // 1 at the rim, 0 where the band ends
             let k = 1.0 - (-d / band).clamp(0.0, 1.0);
             // half a quarter circle (the rim's rounding, steep at the edge), half a gentle curve (so the bend
@@ -4673,11 +4779,16 @@ fn map_data(key: [i32; 6]) -> MapData {
         dispf,
         mask,
         grad,
-        fades: fade > 0,
+        // (p633: the blur behind a panel is one blur, with its shade in it)
+        fades: fade > 0 && back.is_none(),
+        shade: back.is_some(),
         down: if ball { ball_down() } else { DOWN },
         blur: blur_small,
         // (the clear look: the rich colour of the recording)
-        sat: if gap {
+        // (p633: behind a whole panel Apple's colours are as they come)
+        sat: if back.is_some() {
+            1.0
+        } else if gap {
             GAP_SAT
         } else if ball {
             1.0
@@ -4713,6 +4824,7 @@ fn back_look((cw, ch): (u32, u32), far: impl Fn(u32, u32) -> f32, b: f32, mask: 
         .collect();
     let part = |k: u32| (k % G) as f32 / G as f32;
     let (mut line, wide) = (vec![0f32; across], cw as usize * 4);
+    let full = (back_fade(1.0).1 * 255.0 + 0.5) as u8;
     for j in 0..rows {
         let (at, fy) = ((j / G) as usize * across, part(j));
         for (i, l) in line.iter_mut().enumerate() {
@@ -4727,11 +4839,11 @@ fn back_look((cw, ch): (u32, u32), far: impl Fn(u32, u32) -> f32, b: f32, mask: 
         let soft = (0..cols).step_by(G as usize).find(|i| depth(*i) >= 1.0).unwrap_or(cols);
         if soft < cols {
             mask[top + soft as usize * 4..top + (cw - soft) as usize * 4].fill(255);
-            grad[top + soft as usize * 4..top + (cw - soft) as usize * 4].fill(255);
+            grad[top + soft as usize * 4..top + (cw - soft) as usize * 4].fill(full);
         }
         for i in 0..soft {
             let t = depth(i);
-            let (a, g) = if t >= 1.0 { (1.0, 1.0) } else { back_fade(t) };
+            let (a, g) = back_fade(t);
             for x in [i, cw - 1 - i] {
                 let o = top + x as usize * 4;
                 mask[o..o + 4].copy_from_slice(&[(a * 255.0 + 0.5) as u8; 4]);
@@ -4776,8 +4888,9 @@ impl MapData {
     fn packed(&self) -> Vec<u16> {
         if self.dispf.is_empty() {
             const DOWN: u16 = 32768;
-            let of = |m: &[u8]| [DOWN, DOWN, u16::from(m[3]) * 257, u16::MAX];
-            return self.mask.chunks_exact(4).flat_map(of).collect();
+            // (p633: green: the light that is left, see `back_fade`)
+            let of = |(m, g): (&[u8], &[u8])| [DOWN, u16::from(g[3]) * 257, u16::from(m[3]) * 257, u16::MAX];
+            return self.mask.chunks_exact(4).zip(self.grad.chunks_exact(4)).flat_map(of).collect();
         }
         let mut v = vec![0u16; self.dispf.len()];
         for ((o, d), m) in v.chunks_exact_mut(4).zip(self.dispf.chunks_exact(4)).zip(self.mask.chunks_exact(4)) {
@@ -4954,6 +5067,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool, fresh: &[Shape]
             map,
             apart,
             grad,
+            shade: d.shade,
             mid: RefCell::new(None),
             lens: false,
             band: d.band,
@@ -4990,6 +5104,7 @@ fn lens_room(dc: &ID2D1DeviceContext, w: f32, h: f32) -> Result<Maps> {
         map: None,
         apart: None,
         grad: None,
+        shade: false,
         mid: RefCell::new(None),
         lens: true,
         band: 0.0,
@@ -6053,9 +6168,17 @@ mod tests {
         assert!(grey_painted(-624) && !grey_painted(-625));
         set_greyed(-624, false);
         assert!(!greyed(-624) && !is_grey(&piece(-624)));
-        // p628: the dock has a grey of its own, a third of that one, and nothing else of it
+        // p628: the dock has a grey of its own (p633: Apple's, less of it and lighter), and nothing else of that one
         set_dock_grey(-628, true);
-        assert!(grey_of(-628) > 0.0 && grey_of(-628) < 0.4 * crate::glassfx::GREY.0 && grey_of(-625) == 0.0);
+        assert!(grey_of(-628) == crate::glassfx::GREY_DOCK.0 && grey_of(-625) == 0.0);
+        // (over white, over the film's gold and its dark blue, and over black: as Apple's dock)
+        for (behind, there) in
+            [([255.0f32; 3], 229.0), ([170.0, 160.0, 150.0], 158.0), ([44.0, 50.0, 62.0], 76.0), ([0.0; 3], 39.0)]
+        {
+            let c = crate::glassfx::seen(behind.map(|v| v / 255.0), crate::glassfx::GREY_DOCK.0).map(|v| v * 255.0);
+            let luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+            assert!((luma - there).abs() < 4.5, "{behind:?}: {luma}");
+        }
         assert!(!is_grey(&piece(-628)) && words_range(&piece(-628), (628, 1)) < 0.0 && !grey_painted(-628));
         set_dock_grey(-628, false);
         assert_eq!(grey_of(-628), 0.0);
@@ -6185,7 +6308,7 @@ mod tests {
 
     /// p617: the blur behind the Control Center: all there under the panel, then less and less, and nothing at its outer edge (no
     /// line anywhere), the same on all four sides, never bent.
-    /// p630: Apple's lens, as measured on its Control Center: 0.8 of a button's height in at the edge, over a band 0.23 of it wide, the
+    /// p630: Apple's lens, as measured on its Control Center (p634: 0.91 of a button's height in at the edge, over a band 0.275 of it wide), the
     /// same on a round button, a pill's round end and its long side, and no deeper on a big tile than on a button; straight through
     /// further in; and it never turns back on the way. A list stays a thin sheet.
     #[test]
@@ -6204,7 +6327,7 @@ mod tests {
                 .collect()
         };
         // (the tallest a button may be before it counts as a big tile, unless the app says otherwise)
-        let apple = |depth: f32| 0.8 * 56.0 * (1.0 - (depth / (0.23 * 56.0)).min(1.0)).powf(2.35);
+        let apple = |depth: f32| 0.91 * 56.0 * (1.0 - (depth / (0.275 * 56.0)).min(1.0)).powf(2.63);
         for (sh, down, name) in [
             ([0.0, 0.0, 56.0, 56.0, 28.0, 0.9], false, "round"),
             ([0.0, 0.0, 56.0, 56.0, 28.0, 0.9], true, "round, top"),
@@ -6219,34 +6342,61 @@ mod tests {
         }
         let most = |sh, style| looks(sh, style, true).iter().map(|l| l.1).fold(0.0, f32::max);
         let (tile, list) = ([0.0, 0.0, 156.0, 156.0, 40.0, 0.9], [0.0, 0.0, 240.0, 300.0, 14.0, 0.9]);
-        assert!(most(tile, 8) < 0.8 * 56.5 && most(tile, 8) > 30.0, "{}", most(tile, 8));
+        assert!(most(tile, 8) < 0.91 * 56.5 && most(tile, 8) > 30.0, "{}", most(tile, 8));
         assert!(most(list, 9) < 16.0, "{}", most(list, 9));
     }
 
+    /// p633: the blur and the shade behind the Control Center are Apple's: what its films and stills show at each distance from the outermost
+    /// buttons (points): (how much of the blur, how much of the light).
     #[test]
-    fn the_blur_behind_the_control_center_fades_out_without_an_edge() {
+    fn the_blur_behind_the_control_center_fades_out_as_apples() {
+        for (out, blur, light) in [
+            (2.0f32, 0.87f32, 0.90f32),
+            (8.0, 0.78, 0.912),
+            (14.0, 0.65, 0.917),
+            (20.0, 0.50, 0.921),
+            (26.0, 0.34, 0.928),
+            (32.0, 0.21, 0.935),
+            (38.0, 0.09, 0.942),
+            (44.0, 0.02, 0.948),
+            (50.0, 0.0, 0.954),
+            (62.0, 0.0, 0.964),
+            (80.0, 0.0, 0.980),
+            (98.0, 0.0, 0.989),
+            (116.0, 0.0, 0.995),
+        ] {
+            let (all, left) = back_fade((120.0 - out) / 128.0);
+            // (over a white screen, and over a black one with white behind the blur)
+            let (over_white, own) = (1.0 - all + all * left, all * left);
+            assert!((over_white - light).abs() < 0.013, "{out}: {over_white} of the light");
+            assert!((own / light - blur).abs() < 0.10, "{out}: {} of the blur", own / light);
+        }
         set_back_reach(150.0);
         let sh = [0.0, 0.0, 544.0 + 300.0, 960.0 + 300.0, 200.0, 0.002];
         let d = map_data(map_key(&sh, 10 | 0x20));
-        assert!(d.fades);
+        assert!(d.shade && !d.fades, "one blur, not two");
         let at = |x: u32, y: u32| ((y * d.cw + x) * 4) as usize;
         let m = (d.cw as f32 - sh[2] / DOWN) * 0.5;
         let mid = d.ch / 2;
         // (from the outer edge in, along the middle of the left side)
         let row: Vec<(u8, u8)> = (0..d.cw / 2).map(|x| (d.mask[at(x, mid)], d.grad[at(x, mid)])).collect();
-        assert!(row.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1), "it only ever grows");
-        assert!(row.windows(2).all(|w| w[1].0 - w[0].0 <= 9 && w[1].1 - w[0].1 <= 9), "no step in it");
+        assert!(row.windows(2).all(|w| w[0].0 <= w[1].0), "it only ever grows");
+        assert!(row.windows(2).all(|w| w[1].0 - w[0].0 <= 12), "no step in it");
         let edge = (m + 150.0 / DOWN) as usize;
         assert_eq!(row[m as usize - 1], (0, 0));
-        assert_eq!(row[edge + 1], (255, 255), "all of it from the panel's edge in");
+        assert_eq!(row[edge + 1], (255, ((1.0 - BACK_DIM) * 255.0 + 0.5) as u8), "all of it from the panel's edge in");
         for (x, y) in [(3, 5), (60, 80), (90, 300), (200, 20)] {
             let (x2, y2) = (d.cw - 1 - x, d.ch - 1 - y);
             for (a, b) in [(x2, y), (x, y2), (x2, y2)] {
                 assert_eq!(d.mask[at(x, y) + 3], d.mask[at(a, b) + 3]);
+                assert_eq!(d.grad[at(x, y) + 3], d.grad[at(a, b) + 3]);
             }
         }
-        let far = d.dispf.chunks_exact(4).map(|p| ((p[0] - 0.5).abs().max((p[1] - 0.5).abs())) * d.scale);
-        assert!(far.fold(0.0, f32::max) < 0.1, "it bends nothing");
+        // (the shader is told how much light is left, and nothing of a bend)
+        let px = d.packed();
+        let o = at(edge as u32 + 1, mid);
+        assert_eq!((px[o], px[o + 2]), (crate::glassfx::MIDDLE, u16::MAX));
+        assert!((f32::from(px[o + 1]) / 65535.0 - (1.0 - BACK_DIM)).abs() < 0.003);
     }
 
     /// p626: worked out for every fourth pixel, it is the same as for every one.
@@ -6274,12 +6424,15 @@ mod tests {
                     let o = ((j * d.cw + i) * 4) as usize;
                     let by = (i32::from(d.mask[o]) - (a * 255.0 + 0.5) as i32)
                         .abs()
-                        .max((i32::from(d.grad[o]) - (g * 255.0 + 0.5) as i32).abs());
+                        // (p633: what shows of the blurred picture: both of them together)
+                        .max((i32::from(d.grad[o]) * i32::from(d.mask[o]) / 255 - (a * g * 255.0 + 0.5) as i32).abs());
                     off += u32::from(by > 1);
                     worst = worst.max(by);
                 }
             }
-            assert!(worst <= 2 && off * 200 < d.cw * d.ch, "{w} x {h}: {worst} at worst, {off} pixels");
+            // (p633: Apple's blur ends sooner, so it is steeper: a seam of the smooth corner's own shape, one pixel in 400, shows a
+            // little of what lies between two of the places worked out)
+            assert!(worst <= 10 && off * 1000 < d.cw * d.ch, "{w} x {h}: {worst} at worst, {off} pixels");
         }
     }
 
@@ -6393,19 +6546,23 @@ mod tests {
         assert!((siri - 0.6).abs() < 1e-4, "{siri}");
     }
 
-    /// p627: the launcher's lens, at Apple's own size: its edge looks 43 points in and the bent part is 14.6 wide, the button's less, as it is
-    /// thinner; hardly blurred at the edge, all of the heavy blur 36 points in; and where it cannot be made there is the glass from before.
+    /// p633: the launcher's lens at Apple's own size, measured in 14 places of three pictures against the wallpaper that is really behind them:
+    /// its edge looks 14 points in and the bend is gone 42 points in, the button's less, as it is thinner; one even blur right from the edge;
+    /// only the search bar lets a nearly sharp picture through at its foot, and does not bend there; and where it cannot be made there is the
+    /// glass from before.
     #[test]
     fn the_launchers_lens_is_as_thick_as_apples() {
         let pt = lens_scale() / DOWN;
         let of = |w: f32, h: f32, r: f32| lens_of((0.0, 0.0), (w * 0.5 * pt, h * 0.5 * pt), r * pt, LENS | 0x10);
         for (w, h, r) in [(518.0, 92.0, 46.0), (518.0, 400.0, 33.0), (840.0, 536.0, 33.0)] {
             let (l, reach) = of(w, h, r);
-            assert!((reach / pt - 43.2).abs() < 0.1 && (l.band / pt - 14.6).abs() < 0.1, "{w} x {h}");
-            assert!((l.blur.0 / pt - 5.0).abs() < 0.1 && l.blur.1 / pt <= 36.1 && l.blur.1 < h * 0.5 * pt);
+            assert!((reach / pt - 14.0).abs() < 0.1 && (l.band / pt - 42.1).abs() < 0.1, "{w} x {h}");
+            assert!(l.blur.0 < l.blur.1 && l.blur.1 < 0.0 && l.clear == 0.0, "{w} x {h}");
         }
         let (b, reach) = of(147.0, 44.5, 22.25);
-        assert!((reach / pt - 35.6).abs() < 0.1 && b.band / pt < 12.1 && b.blur.1 < 22.25 * pt);
+        assert!((reach / pt - 11.6).abs() < 0.1 && b.band / pt < 35.0);
+        let (bar, _) = lens_of((0.0, 0.0), (260.0 * pt, 43.5 * pt), 43.5 * pt, LENS | 0x30);
+        assert!(bar.foot == 0.0 && (bar.clear - 0.45).abs() < 1e-6);
         for (has, was) in
             [(LENS | 0x30, 0x77), (LENS | 0x10, 0x57), (LENS | 0x20 | 0x80, 0xE7), (8, 8), (7 | 0x40, 7 | 0x40)]
         {

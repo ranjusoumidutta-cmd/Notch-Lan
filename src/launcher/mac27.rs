@@ -64,9 +64,13 @@ fn orb_dy() -> f32 {
 }
 /// The least time (seconds) the capsule keeps thinking, even when the answer is already there.
 const MIN_THINK: f32 = 2.3;
-/// How long (seconds) the thinking dots take to come (one dot, then the ring) before the words come in (p555: the
-/// video).
-const DISC_T: f32 = 0.40;
+/// How long (seconds) the bar stays as it is, with the drop of light on it, before it draws together into the thinking pill (p633).
+const THINK_WAIT: f32 = 0.125;
+/// Its words: their size and weight.
+const THINK_TYPE: f32 = 17.0;
+/// How far down from the pill's top the middle of the ring is (as filmed, a hair under the pill's own middle).
+const THINK_MID: f32 = 27.3;
+const THINK_WEIGHT: u16 = 500;
 
 /// The pill and the results panel are this wide (dips; Apple's 518 times the "bar width" setting; p627: 400 before). The small bar
 /// at the top keeps its size.
@@ -75,10 +79,13 @@ fn pw() -> f32 {
     base * f32::from_bits(PW_K.load(std::sync::atomic::Ordering::Relaxed))
 }
 /// p627: all of the launcher's sizes are Apple's now, read off its pictures and videos (one of its points is one of our dips).
-const BAR_W: f32 = 516.8;
+/// (p632: measured again on four pictures at full size, which all say the same: the bar 520 by 86.5, the panel as wide, 10.5 under it. 627 had
+/// them from videos: 516.8 by 94.8 and 9.4, so the bar was a tenth too tall.)
+const BAR_W: f32 = 520.0;
 /// p628: all of the launcher (the bar, its results, the Applications, "Show Results", their words) is drawn this much smaller, as asked: it
 /// was too large, and its proportions stay exactly Apple's. Siri's panel, its orb and its capsule keep their size (see `Launcher::view`).
-pub(super) const BAR_K: f32 = 0.82;
+/// (p633: half way between Apple's own size, which was too large, and 628's 0.82, as asked)
+pub(super) const BAR_K: f32 = 0.91;
 
 fn bar_k() -> f32 {
     if mini() {
@@ -87,11 +94,9 @@ fn bar_k() -> f32 {
         BAR_K
     }
 }
-/// (the panel under the bar is this much wider than it, as Apple's)
-const PANEL_MORE: f32 = 1.8;
-/// How wide the panel under the bar is.
+/// How wide the panel under the bar is. (p632: exactly as wide, as Apple's)
 fn panel_w() -> f32 {
-    pw() + PANEL_MORE
+    pw()
 }
 const MINI_W: f32 = 400.0;
 static PW_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
@@ -158,6 +163,7 @@ static ROOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x
 pub(super) fn set_room(window_h: f32) {
     let v = ((window_h - PY - 8.0) / bar_k() - PH - PANEL_GAP).clamp(200.0, 2000.0);
     ROOM.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    CARD_ROOM.store((window_h - PY - 8.0).max(320.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn room() -> f32 {
@@ -182,7 +188,7 @@ fn ex() -> f32 {
     E + wide_extra()
 }
 /// The bar is this tall, its ends fully round (p627: Apple's; 68 before, as the small bar at the top still is).
-const PH: f32 = 94.8;
+const PH: f32 = 86.5;
 const MINI_H: f32 = 68.0;
 
 fn ph() -> f32 {
@@ -272,23 +278,47 @@ const ASK_REST: f32 = 66.0 + 14.0 + 36.0 + 22.0;
 const ASK_BOX_MAX: f32 = 250.0;
 /// The pill is centred where the middle of the old two-box card was.
 const PY: f32 = (FRAME_H - PH) * 0.5;
-const PANEL_GAP: f32 = 9.4;
+// p632: the launcher, Siri, Quick Look, the dock's names and Mission Control in macOS 27's own sizes, and glass that swells when pressed, as asked.
+const PANEL_GAP: f32 = 10.5;
+/// p632: Quick Look's window, as macOS 27's: its bar, and the thin frame round what it shows.
+/// (`LZ`: they are as large as Apple's on the screen, over the launcher that is drawn a little smaller)
+const LZ: f32 = 1.0 / BAR_K;
+const LOOK_BAR: f32 = 38.0 * LZ;
+const LOOK_IN: f32 = 5.0 * LZ;
 /// The soft edge of the answer's wipe from the top (pixels).
 // (p608: 96 before)
 const REVEAL_EDGE: f32 = 132.0;
 /// The row of chips at the top of the results (what to show): how much of the panel is over the first row, and where the chips begin.
 const CHIP_H: f32 = 61.0;
 const CHIP_TOP: f32 = 20.0;
-const PANEL_R: f32 = 33.0;
+/// (p632: and the light on a row in it has the same middle: 12 further in, 12 less round)
+const PANEL_R: f32 = 36.5;
 /// The small capsule shown while the answer is on its way.
 const WORK_H: f32 = 53.0;
-/// The assistant card: where its top edge is (p627: it hangs from the bar's upper edge, as Apple's), and how short and how tall it gets.
+/// The assistant card: where its top edge is (p627: it hangs from the bar's upper edge, as Apple's).
 const CARD_TOP: f32 = PY;
-// (p561: Siri's card is as tall as what it shows, down to this)
-const CARD_MIN: f32 = 150.0;
-const CARD_MAX: f32 = 560.0;
-/// What of the card is not conversation: the buttons over it, the box under it and a little air.
-const CARD_REST: f32 = 52.0 + 88.0 + 12.0;
+/// p633: Siri's panel is always this large, however short or long the answer is, as Apple's (420 by 600 points, measured on eight pictures
+/// of it with answers from two words to a page): a short answer leaves the rest of it empty. Only a screen too low for it gets less.
+const CARD_MAX: f32 = 600.0;
+
+fn card_h() -> f32 {
+    CARD_MAX.min(f32::from_bits(CARD_ROOM.load(std::sync::atomic::Ordering::Relaxed)))
+}
+/// How much room there is under the panel's top edge on this screen (dips).
+static CARD_ROOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4416_0000); // 600
+/// p632: Siri's panel as Apple's inside, measured on pictures of it (p633: in Apple's own points now): the four round buttons all as large
+/// and as far from the edges, so they sit in the corners; the box as tall as they are; the words 30 in from the sides, the question's as
+/// large as the answer's; what is over the first of them and between a question and its answer.
+const CARD_HEAD: f32 = 58.0;
+const CARD_FOOT: f32 = 70.0;
+const CARD_BTN: f32 = 36.0;
+const CARD_BTN_AT: f32 = 34.0;
+const CARD_BOX_AT: f32 = 64.0;
+const CARD_SIDE: f32 = 30.0;
+const CARD_LEAD: f32 = 25.4;
+const CARD_ANSWER: f32 = 42.0;
+/// The panel's corners.
+const CARD_CORNER: f32 = 39.0;
 /// Space above the first row of the four categories and under the last; how tall a row of them is, and the one of the last conversation
 /// (it has two lines).
 const CAT_HEAD: f32 = 10.7;
@@ -299,12 +329,12 @@ const CROW_LAST: f32 = 66.0;
 const ROW: f32 = 62.0;
 /// p627: how far the light on the chosen row is from the panel's left edge (and from its right one, with nothing to scroll), how far from
 /// the right one beside a scroll bar, and how round it is; the space under the last row.
-const ROW_IN: f32 = 12.7;
+const ROW_IN: f32 = 12.0;
 const ROW_BAR: f32 = 29.8;
-const ROW_R: f32 = 25.0;
-const LIST_FOOT: f32 = 11.0;
+const ROW_R: f32 = 24.5;
+const LIST_FOOT: f32 = 12.0;
 /// The results are never taller than this: the last row is cut, so that it is seen that there are more.
-const HITS_MAX: f32 = 408.5;
+const HITS_MAX: f32 = 409.5;
 /// A list with a title over it (Quick Actions, Recently Copied): how much is over its first row.
 const LIST_HEAD: f32 = 43.0;
 
@@ -766,7 +796,7 @@ struct ChipLook {
 const CHIPS: ChipLook = ChipLook {
     h: 26.0,
     r: 10.0,
-    pad: 13.5,
+    pad: 10.5,
     gap: 8.0,
     left: 20.0,
     fill: 0.07,
@@ -798,7 +828,7 @@ impl AppGrid<'_> {
             let r = p.snap_px(Rect::new(self.x + GSIDE, y, grid_w() - GSIDE - GSIDE_R + 1.5, 1.0));
             p.fill_rect(r, Color::white(0.17));
         }
-        let word = TextStyle::new(12.9, Color::white(0.96)).medium().center();
+        let word = TextStyle::new(13.0, Color::white(0.96)).medium().center();
         for (i, h) in self.hits.iter().enumerate() {
             let cell = self.cell((i % GCOLS) as f32, (i / GCOLS) as f32, top);
             if view.is_some_and(|v| cell.bottom() < v.y - 1.0 || cell.y > v.bottom() + 1.0) {
@@ -833,6 +863,23 @@ impl AppGrid<'_> {
     }
 }
 
+/// p632: chips that leave room at the end of their row share it, as Apple's do: the narrowest ones grow first, all to the same width, until
+/// the row is full (its "Siri" among longer names, and four short names that are all as wide). `w`: how wide each is by itself.
+fn share_row(w: &mut [f32], gap: f32, room: f32) {
+    let n = w.len();
+    let mut left = room - gap * n.saturating_sub(1) as f32;
+    if n == 0 || w.iter().sum::<f32>() >= left {
+        return;
+    }
+    let mut by: Vec<usize> = (0..n).collect();
+    by.sort_by(|a, b| w[*b].total_cmp(&w[*a]));
+    // (from the widest down: one wider than its even share of what is left keeps its width, and the rest share the rest)
+    for (k, i) in by.into_iter().enumerate() {
+        w[i] = w[i].max(left / (n - k) as f32);
+        left -= w[i];
+    }
+}
+
 /// p605: a row of chips over the results or the grid: the chosen one brighter, each lit a little under the pointer. A
 /// row wider than the panel is scrolled sideways (by `x`), and what runs past an edge fades out there. Each chip's
 /// place goes in `out` (6 dips taller than it looks). Returns how far the row can be scrolled, and where to scroll to
@@ -847,11 +894,13 @@ fn chip_row<'a, T: Copy>(
     out: &mut Vec<(Rect, T)>,
 ) -> (f32, f32) {
     let a0 = p.alpha;
-    let st = TextStyle::new(14.4, Color::white(look.word)).center();
+    let st = TextStyle::new(15.0, Color::white(look.word)).center();
     let (left, right) = (pr.x + look.left, pr.right() - 12.0);
     let (mut at, mut show) = (0.0, x);
-    for (label, id, on) in items {
-        let w = p.measure(label, &st).0.ceil() + 2.0 * look.pad;
+    let items: Vec<_> = items.collect();
+    let mut wide: Vec<f32> = items.iter().map(|(l, ..)| p.measure(l, &st).0.ceil() + 2.0 * look.pad).collect();
+    share_row(&mut wide, look.gap, pr.w - 2.0 * look.left);
+    for ((label, id, on), w) in items.into_iter().zip(wide) {
         let r = Rect::new(left + at - x, y, w, look.h);
         if on {
             // (with a little of its neighbour, so that it is seen that there is one)
@@ -959,12 +1008,11 @@ fn look_pop(t: f32, gone: Option<f32>) -> (f32, f32, f32) {
 /// The words of the capsule while it waits, and how wide the capsule is for each.
 
 fn label_text(stage: usize, _q: &str) -> String {
-    // as in the macOS 27 video: the capsule says what it is doing, and the words change as it goes on
-    match stage % 4 {
+    // as in the macOS 27 films: the capsule says what it is doing, and the words change as it goes on
+    match stage {
         0 => "Working",
-        1 => "Searching",
-        2 => "Looking into it",
-        _ => "Going over results",
+        1 => "Looking into it",
+        _ => "Looking over results",
     }
     .to_string()
 }
@@ -1089,17 +1137,31 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 /// "text \u{b7} 398 bytes \u{b7} 11/3/25, 3:24 PM \u{b7} My Files": the line under a file or folder.
 fn meta_line(h: &Hit) -> String {
-    let path = Path::new(&h.path);
+    let mut out = file_line(&h.path, h.kind);
+    if let Some(parent) = Path::new(&h.path).parent().and_then(|p| p.file_name()) {
+        out.push_str(&format!(" \u{b7} {}", parent.to_string_lossy()));
+    }
+    out
+}
+
+/// p632: what kind of file it is, how large and from when: what Apple's search says under its name. (It asks the disk: never while drawing.)
+pub(super) fn file_line(path: &str, kind: Kind) -> String {
+    let ext = ext_of(path);
+    let path = Path::new(path);
     let md = std::fs::metadata(path).ok();
-    let ext = ext_of(&h.path);
-    let kind = if h.kind == Kind::Folder {
+    let kind = if kind == Kind::Folder {
         "Folder".to_string()
-    } else if h.kind == Kind::App {
+    } else if kind == Kind::App {
         "Application".to_string()
     } else if ext == "txt" {
         "text".to_string()
     } else if IMAGES.contains(&ext.as_str()) {
-        format!("{} image", ext.to_uppercase())
+        let name = match ext.as_str() {
+            "jpg" => "JPEG".to_string(),
+            "tif" => "TIFF".to_string(),
+            _ => ext.to_uppercase(),
+        };
+        format!("{name} image")
     } else if ext == "pdf" {
         "PDF document".to_string()
     } else if ext.is_empty() {
@@ -1138,9 +1200,6 @@ fn meta_line(h: &Hit) -> String {
                 if hh < 12 { "AM" } else { "PM" }
             ));
         }
-    }
-    if let Some(parent) = path.parent().and_then(|p| p.file_name()) {
-        out.push_str(&format!(" \u{b7} {}", parent.to_string_lossy()));
     }
     out
 }
@@ -7522,6 +7581,8 @@ pub(super) struct Spot {
     scope: Option<String>,
     hi: usize,
     meta: HashMap<String, String>,
+    /// p632: the grey line under a file in the results (`file_line`), as the helper threads bring them.
+    pub(super) lines: HashMap<String, String>,
     /// The button went down on a result (x, y, which), and when a drag out of the window ended.
     press: Option<(f32, f32, usize)>,
     quiet: Option<Instant>,
@@ -7647,7 +7708,6 @@ pub(super) struct Spot {
     /// for a moment).
     roll: crate::motion::Scroll,
     scroll_at: Option<Instant>,
-    expanded: bool,
     /// How tall the conversation is (set while drawing) and where the clickable things are.
     content_h: f32,
     hot: Hot,
@@ -7732,6 +7792,7 @@ impl Spot {
             scope: None,
             hi: 0,
             meta: HashMap::new(),
+            lines: HashMap::new(),
             press: None,
             quiet: None,
             found: Vec::new(),
@@ -7812,7 +7873,6 @@ impl Spot {
             copied: String::new(),
             roll: crate::motion::Scroll::new(),
             scroll_at: None,
-            expanded: false,
             content_h: 0.0,
             hot: Hot::NONE,
             reg: (-1, -1, -1, -1),
@@ -7895,7 +7955,7 @@ impl Spot {
             Phase::Find if self.voice.is_some() && self.mk < 0.45 => self.z,
             Phase::Find if self.voice.is_some() => 1.0,
             Phase::Find => bar_k(),
-            Phase::Working if self.t_work < 0.1 => self.z,
+            Phase::Working if self.t_work < THINK_WAIT => self.z,
             Phase::Look if !self.back_siri => bar_k(),
             _ => 1.0,
         }
@@ -7921,20 +7981,17 @@ impl Spot {
                 ((top_y() + 4.0 + orb_dy()).max(2.0), d, d)
             }
             Phase::Find => (top_y(), pw(), ph() + q_extra()),
-            // thinking (p555, the video): for 0.1 s the bar stays as it is while a dot swells on it, then it snaps
+            // thinking (p633, the films): for an eighth of a second the bar stays as it is while a dot swells on it, then it snaps
             // into the pill, its top edge where the bar's was, already as wide as its words
             Phase::Working => {
-                if self.t_work < 0.1 {
+                if self.t_work < THINK_WAIT {
                     return (self.top, self.w, self.h);
                 }
                 (top_y(), self.label_w, WORK_H)
             }
             // p584: the preview floats over the launcher, which stays as it was behind it
             Phase::Look if !self.back_siri => (top_y(), pw(), ph() + q_extra()),
-            Phase::Look | Phase::Siri => {
-                let h = if self.expanded { CARD_MAX } else { (self.content_h + CARD_REST).clamp(CARD_MIN, CARD_MAX) };
-                (ctop(), siri_w(), h)
-            }
+            Phase::Look | Phase::Siri => (ctop(), siri_w(), card_h()),
         }
     }
 
@@ -7944,7 +8001,8 @@ impl Spot {
         }
         match self.phase {
             Phase::Find => (1.0, 0.0, 0.0, 0.0),
-            Phase::Working => (0.0, 1.0, 0.0, 0.0),
+            // (the drop of light comes up over the question's words; they go when the bar draws together)
+            Phase::Working => (if self.t_work < THINK_WAIT - 0.025 { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0),
             Phase::Siri => (0.0, 0.0, 1.0, 0.0),
             Phase::Look if self.back_siri => (0.0, 0.0, 1.0, 1.0),
             Phase::Look => (1.0, 0.0, 0.0, 1.0),
@@ -7998,7 +8056,7 @@ const BLACK_END: f32 = 0.56;
 /// How much dark tint Siri's card and window keep under the clear part, so their words stay easy to read over a bright
 /// background (0 for fully clear glass).
 // (p561: Siri's card fades almost to clear glass at the bottom, as Apple's)
-const SIRI_FLOOR: f32 = 0.02;
+const SIRI_FLOOR: f32 = 0.12;
 
 /// p614: the black of the results panel at `down` (0 its top, 1 its bottom) with the slider at `more` (0: as it was, 1: almost
 /// black). The top always stays darker than the bottom.
@@ -8319,7 +8377,7 @@ fn panel_box(chip: Rect, chip_r: f32, pr: Rect, pan_r: f32, m: f32) -> (Rect, f3
 }
 
 /// p627: "Show Results", as Apple's: how tall it is, and how long it takes to come (seconds).
-const CHIP_HIGH: f32 = 44.5;
+const CHIP_HIGH: f32 = 43.0;
 const CHIP_T: f32 = 0.30;
 
 thread_local! {
@@ -8450,20 +8508,31 @@ const BACK_WAIT: f32 = 0.10;
 /// one, for the white words.
 /// p628: how much it covers is measured again, all the way down: Apple's hardly gets thinner after its first few points (627 let it go to 0.40
 /// in one line, so the middle of the panel was too clear).
-const GREY_LONG: f32 = 246.0;
-const GREY_COVER: [(f32, f32); 5] = [(0.0, 0.66), (0.14, 0.57), (0.28, 0.53), (0.70, 0.52), (1.0, 0.48)];
-const GREY_TONE: (f32, f32) = (30.0 / 255.0, 79.0 / 255.0);
+/// p633: once more, against the very wallpaper behind it (it moves), at 23 depths of two panels, to within a step or two of 255: both fall in
+/// one straight line over the panel's whole height, however tall it is (ours had stopped 246 points down), with a little more grey in the
+/// first points under the upper edge.
+const GREY_COVER: (f32, f32) = (0.565, 0.31);
+const GREY_TONE: (f32, f32) = (24.0 / 255.0, 72.0 / 255.0);
+const GREY_EDGE: f32 = 0.055;
+const GREY_EDGE_TONE: f32 = 7.0 / 255.0;
+const GREY_EDGE_DEEP: f32 = 12.0;
 const GREY_LIGHT: [(f32, f32); 2] = [(0.72, 30.0 / 255.0), (0.62, 45.0 / 255.0)];
 
 /// p627: that grey from the panel's upper edge down, over a screen as light as `light` (0 - 1), with the black slider at `black` and `k` of it
 /// (1: Apple's; less for clearer glass, see `clear_grey`).
-fn grey_fall(light: f32, black: f32, k: f32) -> [(f32, Color); 8] {
+fn grey_fall(tall: f32, light: f32, black: f32, k: f32) -> [(f32, Color); 8] {
     let (l, b) = (light.clamp(0.0, 1.0), black.clamp(0.0, 1.0));
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let edge = (GREY_EDGE_DEEP / tall.max(1.0)).min(0.3);
     std::array::from_fn(|i| {
-        let u = i as f32 / 7.0;
+        let u = if i < 4 { edge * i as f32 / 3.0 } else { mix(edge, 1.0, (i - 3) as f32 / 4.0) };
         let of = |g: &[(f32, f32); 2]| (mix(g[0].0, g[1].0, u), mix(g[0].1, g[1].1, u));
-        let (d, w) = ((along(&GREY_COVER, u), mix(GREY_TONE.0, GREY_TONE.1, u)), of(&GREY_LIGHT));
+        let near = (1.0 - u / edge).max(0.0);
+        let more = GREY_EDGE * near;
+        let (d, w) = (
+            (mix(GREY_COVER.0, GREY_COVER.1, u) + more, mix(GREY_TONE.0, GREY_TONE.1, u) + GREY_EDGE_TONE * near),
+            of(&GREY_LIGHT),
+        );
         let a = more_black(mix(d.0, w.0, l) * k, u, b);
         let v = mix(d.1, w.1, l) * (1.0 - b);
         (u, Color::rgba(v, v, v, a))
@@ -8494,12 +8563,12 @@ fn results_glass(
     soft_shadow(p, r, rad, shadow, Some(bar));
     pane(p, img, whole, native, r, rad, 0.0);
     if let Some(g) = p.path(|b| rr(b, r, rad)) {
-        p.fill_geometry_vgrad(&g, r.y, r.y + GREY_LONG, &grey_fall(look.0, look.1, look.2));
+        p.fill_geometry_vgrad(&g, r.y, r.y + r.h, &grey_fall(r.h, look.0, look.1, look.2));
     }
     // (with the thin dark line down its sides, as Apple's; p628: `rim`: how much of the lines shows)
     let whole = p.alpha;
     p.alpha = whole * rim;
-    crate::gfx::dark_sides(|| crate::menubar::cc_rim(p, r, rad));
+    crate::gfx::with_edge(crate::gfx::Edge::Results, || crate::menubar::cc_rim(p, r, rad));
     p.alpha = whole;
 }
 
@@ -8522,6 +8591,20 @@ fn glass_size(
         was
     } else {
         to
+    }
+}
+
+/// p633: a spring that may go a little past its mark, as Apple's does (only for the thinking capsule; everywhere else see `spring_k`).
+fn spring_past(x: &mut f32, v: &mut f32, target: f32, dt: f32, k: f32, damp: f32) {
+    let mut left = dt.min(0.05);
+    while left > 0.0 {
+        let st = left.min(0.002);
+        left -= st;
+        *v += (-k * (*x - target) - damp * *v) * st;
+        *x += *v * st;
+    }
+    if (target - *x).abs() < 0.05 && v.abs() < 0.5 {
+        (*x, *v) = (target, 0.0);
     }
 }
 
@@ -8681,11 +8764,12 @@ thread_local! {
     static SP_HIT: std::cell::Cell<(f32, f32, f32, f32)> = const { std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)) };
 }
 
-/// p627: Apple's shadow, measured all round its bar, its button and its results: 61 % black, 20 points down, 16 points soft, and only where
-/// no glass is (`hole`: the launcher's other piece of glass, on which it does not fall either). `k`: the shadow slider, half way Apple's.
-const SHADE_DOWN: f32 = 20.0;
-const SHADE_SOFT: f32 = 16.0;
-const SHADE_DARK: f32 = 0.61;
+/// p627: Apple's shadow, all round its bar, its button and its results, and only where no glass is (p633: measured once more, against the
+/// very wallpaper behind three of its launchers and a plain red one behind Siri's: 39 % black, 21 points down, 20.5 points soft, within a
+/// hundredth everywhere; 627 had taken a darker part of the wallpaper for shadow: 61 %, and 16 points soft) (`hole`: the launcher's other piece of glass, on which it does not fall either). `k`: the shadow slider, half way Apple's.
+const SHADE_DOWN: f32 = 21.0;
+const SHADE_SOFT: f32 = 20.5;
+const SHADE_DARK: f32 = 0.39;
 
 fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, hole: Option<(Rect, f32)>) {
     if k <= 0.01 || r.w < 8.0 || r.h < 8.0 {
@@ -8708,38 +8792,20 @@ fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, hole: Option<(Rect, f
     p.pop_round_clip();
 }
 
-/// p627: the rim round the bar and Siri's card. As on Apple's, the light along the top hardly shows: it lies under the black there, and
-/// comes out of it on the way down.
-fn bar_rim(p: &mut Painter, r: Rect, rad: f32) {
-    let rim = |p: &Painter| crate::gfx::dark_sides(|| crate::menubar::cc_rim(p, r, rad));
-    let (a, way) = (p.alpha, (r.h * 0.5).min(48.0));
-    let all = r.expand(4.0);
-    if crate::host::contrast() || !p.push_fade_clip(all, way, 0.0) {
-        rim(p);
-        return;
-    }
-    rim(p);
-    p.pop_round_clip();
-    p.push_clip(Rect::new(all.x, all.y, all.w, way));
-    p.alpha = a * TOP_LIGHT;
-    rim(p);
-    p.alpha = a;
-    p.pop_clip();
+/// p633: the rim round the bar and Siri's card: Apple's own for them, fainter than its buttons' (see `gfx::Edge`).
+fn bar_rim(p: &Painter, r: Rect, rad: f32) {
+    crate::gfx::with_edge(crate::gfx::Edge::Bar, || crate::menubar::cc_rim(p, r, rad));
 }
-
-/// How much of that light is left at the very top.
-const TOP_LIGHT: f32 = 0.28;
 
 /// p553: the bar's black, as in macOS 27's Search or Ask (measured in the video): 0.95 at the top easing almost
 /// straight down to 0.50 at the bottom, so the bar never turns clear; Siri's card (`card` 1) keeps its own fall.
 fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
     let bar = BAR_APPLE.map(|(u, a, _)| (u, a));
     let tone = BAR_APPLE.map(|(u, _, v)| (u, v));
-    // p561: Siri's card: black over its top, then a long, deep fade. p621: as the bar's now: dark over most of it, half gone at
-    // about 80% (at 60% before), almost clear at its foot
+    // p633: Siri's card: Apple's straight line from black to nearly clear (see `SIRI_FLOOR`)
     let soft: [(f32, f32); 18] = std::array::from_fn(|i| {
         let u = i as f32 / 17.0;
-        (u, 0.95 + (floor - 0.95) * soft_fall((u - CARD_HOLD) / (1.0 - CARD_HOLD)))
+        (u, 1.0 + (floor - 1.0) * u)
     });
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
         for w in st.windows(2) {
@@ -8761,33 +8827,21 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
     out
 }
 
-/// p621: how far down Siri's card is all dark, before its fade to clear glass begins.
-/// p622: from a third of the way down (0.60 before: all of the fall was in the last part, and one could see where it began), in
-/// a curve that never falls steeply. The blur under it is the same all the way down, so only the black goes.
-const CARD_HOLD: f32 = 0.34;
-
-/// p622: the fall of Siri's black, `u` of the way through it (0 - 1): in and out as gently as there is, and over the longest way.
-fn soft_fall(u: f32) -> f32 {
-    let u = u.clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
+/// p634: the "Ask Siri" box is one glass over everything: this much black, then a tenth of white (read off seven of Apple's pictures and
+/// films, from a black screen to a white page. 633 made it far darker over white, after a single picture that no other one bears out).
+const ASK_DARK: f32 = 0.13;
+/// p634: the round buttons beside it: the same, a little stronger.
+const BTN_DARK: f32 = 0.155;
+/// p634: a question's bubble on Siri's card is a veil of white over the card, so it goes lighter with it (eight places on five pictures).
+const ASK_BUBBLE: f32 = 0.16;
 
 /// The black of the launcher's shape at `card` (0 the bar - 1 Siri's card) over a background as light as `light` (0 dark
-/// - 1 light). Siri's card fades from black to clear glass; over a light screen the fall sits lower, so the white words stay
-/// on the dark part. p617: its foot, where only the "Ask Siri" row is (that has a dark glass of its own there), ends almost
-/// clear over a light screen too: 0.14 dark, 0.32 before.
-fn card_fade(card: f32, light: f32) -> [(f32, Color); 18] {
-    let (c, l) = (card.clamp(0.0, 1.0), light.clamp(0.0, 1.0));
-    let mut out = bar_fade(c, SIRI_FLOOR * c);
-    if c * l > 0.001 {
-        let (hold, end, floor) = (CARD_HOLD + 0.20 * l, 1.0, SIRI_FLOOR + 0.12 * l);
-        for (u, col) in out.iter_mut() {
-            let s = soft_fall((*u - hold) / (end - hold));
-            let want = 0.95 + (floor - 0.95) * s;
-            col.a = col.a.max(col.a + (want - col.a) * c);
-        }
-    }
-    out
+/// - 1 light).
+/// p633: Siri's card is Apple's: read off macOS 27's own over a plain red and a plain white screen, 25 places down each: a straight line
+/// from black at its top to 0.12 at its foot. (Before: all dark for a third of the way, then a steeper curve.)
+/// p634: the same over white: between the sharpest picture there is of it (2 to 4 of 255 darker) and a film (up to 6 lighter).
+fn card_fade(card: f32, _light: f32) -> [(f32, Color); 18] {
+    bar_fade(card.clamp(0.0, 1.0), SIRI_FLOOR)
 }
 
 /// p628: Siri's blur slider past 100 % lets less through in the clear part as well, as asked (at 200 % a quarter less at its foot): the fade
@@ -8827,102 +8881,107 @@ fn glass_lip(p: &mut Painter, r: Rect, rad: f32, k: f32) {
     p.pop_clip();
 }
 
-/// What Siri is doing while it waits (the macOS 27 videos): the ring of dots, and grey words beside it that change
-/// as it goes on: "Searching", then "Looking into it", "Going over results", and round again. A new phrase comes in
-/// a word at a time out of a blur while the old one melts upward, and a soft light runs over the words. The dots sit
-/// at (`x` + 1.8 `ring`, `cy`), so their glow starts at `x`; `ts` is seconds since the question went out; `st` the
-/// words' look (grey).
-pub(super) fn think_line(p: &mut Painter, x: f32, cy: f32, ring: f32, ts: f32, spin: f32, st: &TextStyle) {
-    const WORDS: [&str; 3] = ["Searching", "Looking into it", "Going over results"];
-    let ease = |v: f32| {
-        let v = v.clamp(0.0, 1.0);
-        v * v * (3.0 - 2.0 * v)
-    };
-    let base = p.alpha;
-    let _ = spin;
-    // p574: the dots sit a full glow's width in from `x` (their soft light reaches about 1.8 rings out; at `x` +
-    // `ring` it was cut off by the card's edge)
-    dots(p, x + ring * 1.8, cy, ring, ts, 1.0);
-    // which phrase (the first stays 1.8 s, then each 2.4 s), the one before it, and how far the change has gone
-    let i = if ts < 1.8 { 0 } else { 1 + ((ts - 1.8) / 2.4) as usize };
-    let since = if i == 0 { ts } else { ts - 1.8 - (i - 1) as f32 * 2.4 };
-    let (now, old) = (WORDS[i % 3], WORDS[(i + 2) % 3]);
-    let ch = if i == 0 { 1.0 } else { (since / 0.9).min(1.0) };
-    let lx = x + ring * 3.6 + 8.0;
+/// What Siri is doing while it waits, in the card and in its window: Apple's dots and words (see `dots` and `think_words`), as in the capsule.
+/// The dots sit at (`x` + 1.8 `ring`, `cy`), so their glow starts at `x`; `ts` is seconds since the question went out; `st` the words' look.
+pub(super) fn think_line(p: &mut Painter, x: f32, cy: f32, ring: f32, ts: f32, st: &TextStyle) {
+    dots(p, x + ring * 1.8, cy, ring, ts, 1.0, 0.0);
+    let (now, since) = think_stage(ts);
+    let old = (now > 0).then(|| label_text(now - 1, ""));
     let h = st.size * 1.7;
-    let (full, _) = p.measure(now, st);
-    let mut lit_st = *st;
-    lit_st.color = Color::white(0.96);
-    let y = cy - h * 0.5;
-    if i > 0 && ch < 1.0 {
-        // the old words melt into a blur and drift up
-        let fade = (1.0 - ch * 2.2).max(0.0);
-        if fade > 0.001 {
-            let (ow, _) = p.measure(old, st);
-            p.alpha = base * fade;
-            p.text_blurred(old, Rect::new(lx, y - 4.0 * ch, ow + 12.0, h), st, 5.0 * ch);
+    think_words(
+        p,
+        Rect::new(x + ring * 3.6 + 8.0, cy - h * 0.5, 0.0, h),
+        &label_text(now, ""),
+        old.as_deref(),
+        since,
+        ts,
+        st,
+        0.0,
+    );
+}
+
+/// Which words show `t` seconds into the thinking, and for how long already. As filmed: the first go after 1.65 s, and then none stay less
+/// than 2.5 s; the last ones stay for as long as it takes.
+fn think_stage(t: f32) -> (usize, f32) {
+    if t < 1.65 {
+        (0, t)
+    } else if t < 4.15 {
+        (1, t - 1.65)
+    } else {
+        (2, t - 4.15)
+    }
+}
+
+/// p633: how bright Siri's thinking words are at `t` seconds: all of them together go from white down to a third and back, once every two
+/// swells of the dots (measured on macOS 27).
+fn think_breath(t: f32) -> f32 {
+    0.665 + 0.335 * (std::f32::consts::TAU * (t - 0.76) / 2.575).cos()
+}
+
+/// p633: Siri's thinking words as Apple's in macOS 27, measured frame by frame: `now` from `r`'s left edge, in its middle. A word comes in
+/// out of a blur, 0.167 s after the one before it; when they change (`since` seconds ago, from `old`), the words both have in front stay
+/// where they are, the others leave to the left in 0.08 s, and the new ones slide in from the right. `soft`: melting away (0 - 1).
+#[allow(clippy::too_many_arguments)]
+fn think_words(p: &mut Painter, r: Rect, now: &str, old: Option<&str>, since: f32, t: f32, st: &TextStyle, soft: f32) {
+    let base = p.alpha;
+    let light = base * think_breath(t) * (1.0 - soft).max(0.0);
+    let kept = old.map_or(0, |o| o.split(' ').zip(now.split(' ')).take_while(|(a, b)| a == b).count());
+    let mut word = |line: &str, i: usize, a: f32, blur: f32, dx: f32| {
+        // (where the word stands in its line)
+        let from: usize = line.split(' ').take(i).map(|w| w.len() + 1).sum();
+        let wd = line[from..].split(' ').next().unwrap_or("");
+        if a <= 0.004 || wd.is_empty() {
+            return;
+        }
+        let (ww, _) = p.measure(wd, st);
+        let (end, _) = p.measure(&line[..from + wd.len()], st);
+        let at = Rect::new(r.x + end - ww + dx, r.y, ww + 12.0, r.h);
+        p.alpha = light * a;
+        let blur = blur + 5.0 * soft;
+        if blur > 0.25 {
+            p.text_blurred(wd, at, st, blur);
+        } else {
+            p.text(wd, at, st);
+        }
+    };
+    if let Some(o) = old {
+        let k = since / 0.08;
+        if k < 1.0 {
+            for i in kept..o.split(' ').count() {
+                word(o, i, 1.0 - k, 4.4 * k, -28.0 * k);
+            }
         }
     }
-    let mut pre = String::new();
-    for (j, wd) in now.split(' ').enumerate() {
-        if j > 0 {
-            pre.push(' ');
-        }
-        pre.push_str(wd);
-        let r = if i > 0 { (ch - 0.25 - 0.12 * j as f32) / 0.35 } else { (ts - 0.40 - 0.14 * j as f32) / 0.32 };
-        let r = ease(r);
-        if r <= 0.001 {
-            continue;
-        }
-        let (end, _) = p.measure(&pre, st);
-        let (ww, _) = p.measure(wd, st);
-        p.alpha = base * r;
-        let wr = Rect::new(lx + end - ww, y + 3.0 * (1.0 - r), ww + 8.0, h);
-        let blur = 4.0 * (1.0 - r);
-        if blur > 0.3 {
-            p.text_blurred(wd, wr, st, blur);
+    for i in 0..now.split(' ').count() {
+        let s = if i < kept {
+            9.0
+        } else if old.is_some() {
+            since - 0.11 - 0.167 * i as f32
         } else {
-            p.text(wd, wr, st);
-            // p574: as in the macOS 27 video, a white light runs over the grey words a word at a time, left to
-            // right, and round again
-            let lit = word_light(ts, end - ww * 0.5, full);
-            if lit > 0.01 {
-                p.alpha = base * r * lit;
-                p.text(wd, wr, &lit_st);
-            }
+            t - 0.30 - 0.167 * i as f32
+        };
+        if s > 0.0 {
+            let dx = if old.is_some() { 20.0 * (-s / 0.125).exp() } else { 0.0 };
+            word(now, i, 1.0 - (-s / 0.075).exp(), 8.0 * (-s / 0.09).exp(), dx);
         }
     }
     p.alpha = base;
 }
 
-/// p574: how lit a word is (0 grey .. 1 white) by the light that runs over a line of thinking words, as in the
-/// macOS 27 video: it crosses the line from left to right in about 1.2 s, rests 0.5 s, and goes again. `mid` is the
-/// word's middle from the line's start, `full` the line's width.
-pub(super) fn word_light(ts: f32, mid: f32, full: f32) -> f32 {
-    const RUN: f32 = 1.2;
-    const REST: f32 = 0.5;
-    let s = ts.max(0.0) % (RUN + REST);
-    let reach = (full * 0.3).max(36.0);
-    let at = -reach + (s / RUN) * (full + 2.0 * reach);
-    let d = ((mid - at) / reach).abs();
-    if d >= 1.0 {
-        0.0
-    } else {
-        let v = 1.0 - d;
-        v * v * (3.0 - 2.0 * v)
-    }
-}
-
 /// A question's bubble (the macOS 27 videos): a rounded box with the little tail of a message at its lower right.
-/// `col` should be opaque (the tail is drawn over the box's corner).
+/// (p634: one shape with its tail, so a see-through `col` is as light in the tail as in the box)
 pub(super) fn bubble(p: &mut Painter, b: Rect, rad: f32, col: Color) {
-    p.fill_rounded(b, rad, col);
     let (x, y) = (b.right(), b.bottom());
+    // (p632: its tail as Apple's: a small point straight down out of the round corner, inside the bubble's own edge)
+    let at = rad - (rad * rad - (rad - 2.6) * (rad - 2.6)).max(0.0).sqrt();
     if let Some(g) = p.path(|pb| {
-        pb.move_to(x - 20.0, y - 12.0);
-        pb.line_to(x - 20.0, y);
-        pb.quad_to(x - 6.0, y + 0.5, x + 4.0, y + 3.0);
-        pb.quad_to(x - 3.0, y - 4.0, x - 2.0, y - 14.0);
+        pb.smooth_rounded_rect(b, rad);
+        // (the same way round as the box, so that where they overlap they fill once)
+        pb.move_to(x - rad - 0.5, y - 7.0);
+        pb.line_to(x - at - 1.0, y - 7.0);
+        pb.line_to(x - at, y - 2.6);
+        pb.quad_to(x - at - 1.7, y + 1.0, x - 5.9, y + 4.9);
+        pb.quad_to(x - 10.6, y + 1.2, x - rad - 0.5, y);
         pb.close();
     }) {
         p.fill_geometry(&g, col);
@@ -8931,10 +8990,9 @@ pub(super) fn bubble(p: &mut Painter, b: Rect, rad: f32, col: Color) {
 
 thread_local! {
     /// The thinking pill's clock (seconds, and when it was last read while thinking, so the dots keep turning while
-    /// the pill grows into the card), its words' width as drawn, and when its words last changed.
+    /// the pill grows into the card), and its words' width as drawn.
     static WORK_CLOCK: std::cell::Cell<(f32, Option<Instant>)> = const { std::cell::Cell::new((0.0, None)) };
     static WORK_TW: std::cell::Cell<(usize, f32)> = const { std::cell::Cell::new((usize::MAX, 0.0)) };
-    static LABEL_AT: std::cell::Cell<(usize, Option<Instant>)> = const { std::cell::Cell::new((usize::MAX, None)) };
 }
 
 thread_local! {
@@ -8942,16 +9000,13 @@ thread_local! {
     static CARD_WAIT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// p571: Siri's thinking dots: the "Fluid Dots" of Will Suo's Siri27SiriAnimation (MIT), worked out on the
-/// processor. Six soft white drops of light on a ring, turning; by turns pairs of them reach across the ring, pierce
-/// each other and spring back, the others giving way a little; their edges melt into each other where they meet, and
-/// each colour of their light sits a hair apart, so their edges catch a faint prism fringe. Every 12 s they gather
-/// into one drop, glow brighter as they press together, and burst back out into the ring. It starts (`t`, seconds
-/// since the question went out, from 0) gathered, and bursts at once, as Apple's does. `ring` is the ring's radius
-/// in dips, times `k`.
-fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, t: f32, k: f32) {
+/// p633: Siri's thinking dots as Apple draws them in macOS 27, measured frame by frame on films of it (`dots_pixels`): six white drops on
+/// a ring that turns once in 8.4 s, a swell going round them every 1.3 s, and every 5 s they change places, one after another straight
+/// through the middle. It starts as one drop that breaks open into the ring. `t` is seconds since the question went out, `ring` the ring's
+/// radius in dips (Apple's: `THINK_RING`), times `k`; `soft`: how far they have melted away (0 sharp - 1 gone soft).
+fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, t: f32, k: f32, soft: f32) {
     let ring = ring * k;
-    if ring < 1.0 || p.alpha <= 0.002 {
+    if ring < 1.0 || p.alpha <= 0.002 || t < 0.0 {
         return;
     }
     let half = ring * DOTS_EXT;
@@ -8960,8 +9015,7 @@ fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, t: f32, k: f32) {
         let mut px = cell.borrow_mut();
         px.clear();
         px.resize(n * n, 0);
-        // (the scene's own clock: just before a burst, so it starts gathered and bursts at once)
-        dots_pixels(&mut px, n, t.max(0.0) + 9.92);
+        dots_pixels(&mut px, n, t, soft);
         if crate::gfx::grey_flip() {
             // p605: in light mode the same drops in ink instead of light (white ones could not be seen on white)
             for q in px.iter_mut() {
@@ -8988,104 +9042,115 @@ fn ink_of(q: u32) -> u32 {
     (((a as f32 * k + 0.5) as u32) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
-/// How far the dots' picture reaches round them (in rings: the glow fades out before its edge).
-const DOTS_EXT: f32 = 2.2;
+/// How far the dots' picture reaches round them (in rings: as far as their glow goes).
+const DOTS_EXT: f32 = 2.55;
 /// The dots' picture is at most this many pixels across.
-const DOTS_MAX: usize = 128;
+const DOTS_MAX: usize = 144;
+/// Apple's ring: its radius in points.
+pub(super) const THINK_RING: f32 = 12.15;
 
 thread_local! {
     /// The dots' picture, kept from frame to frame so it is not made again each time.
     static DOTS_PX: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Paints the thinking dots into `px` (premultiplied BGRA, `n` x `n`, light only) at the scene's time `t` (seconds).
-fn dots_pixels(px: &mut [u32], n: usize, t: f32) {
-    use std::f32::consts::TAU;
-    const N: usize = 6;
-    // the ring's radius in the scene's units (the picture reaches DOTS_EXT rings out)
-    const RING: f32 = 0.17;
+/// A spring's way from 0 to 1, `t` seconds after it was let go (`w` how fast, `z` how damped, under 1).
+fn past_at(t: f32, w: f32, z: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let wd = w * (1.0 - z * z).max(1e-4).sqrt();
+    1.0 - (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin())
+}
+
+/// p633: the six drops at `t` seconds: where each is (from the middle, in half points as filmed: `DOTS_R` is the ring), the way it lies and
+/// how big it is. All of it measured on macOS 27 (three films): the ring turns 0.75 rad a second; a swell runs round it, each drop
+/// 0.151 s after the one before; it opens on a spring that goes a little past and back; and every 5 s the drops leave in turn, 0.2 s
+/// apart, each through the middle to the other side.
+fn dots_at(t: f32) -> [(f32, f32, f32, f32, f32); 6] {
+    use std::f32::consts::{PI, TAU};
+    // (the drops while they are still one, and just after: how big, against what they are later)
+    const OPEN: [(f32, f32); 13] = [
+        (0.12, 0.47),
+        (0.16, 0.58),
+        (0.20, 0.66),
+        (0.25, 0.79),
+        (0.30, 0.90),
+        (0.35, 0.99),
+        (0.40, 1.07),
+        (0.45, 1.13),
+        (0.52, 1.18),
+        (0.62, 1.19),
+        (0.75, 1.12),
+        (0.90, 1.04),
+        (1.05, 1.0),
+    ];
+    let big = if t >= 1.05 {
+        1.0
+    } else {
+        let i = OPEN.iter().position(|o| o.0 >= t).unwrap_or(12).max(1);
+        let (a, b) = (OPEN[i - 1], OPEN[i]);
+        // (before 0.12 s it goes on down the same line: one drop, growing)
+        a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0)
+    };
+    let ring = DOTS_R * past_at(t + 0.019, 6.63, 0.523);
+    std::array::from_fn(|j| {
+        let j = j as f32;
+        let ang = 0.75 * t + j * PI / 3.0;
+        // (how often this one has gone across, and how far it is on its way now)
+        let own = t - 0.1995 * j;
+        let n = (own / 5.0).floor().max(0.0);
+        let way = if n < 1.0 { 1.0 } else { 1.0 - 2.0 * past_at(own - 5.0 * n, 7.01, 0.469) };
+        let side = if (n as i32 - 1).max(0) % 2 == 0 { 1.0 } else { -1.0 };
+        let r = (5.9 - 1.98 * (TAU * (t - 0.151 * j) / 1.3).cos()) * big;
+        let (s, c) = ang.sin_cos();
+        (ring * way * side * c, ring * way * side * s, c, s, r)
+    })
+}
+
+/// The ring's radius as filmed (two film pixels to the point).
+const DOTS_R: f32 = 24.3;
+
+/// Paints the thinking dots into `px` (premultiplied BGRA, `n` x `n`, white only) at `t` seconds: each drop an oval along the ring, the more
+/// so the bigger it is, melting into the ones near it, with a soft edge and, when it is big, a glow round it.
+fn dots_pixels(px: &mut [u32], n: usize, t: f32, soft: f32) {
     let n = n.min(DOTS_MAX);
     if px.len() < n * n || n < 4 {
         return;
     }
-    let ss = |a: f32, b: f32, x: f32| {
-        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    let hash = |v: f32| ((v * 127.1 + 311.7).sin() * 43_758.547).rem_euclid(1.0);
-    // a spring that settles (with a bounce, or without)
-    let settle = |tau: f32, w: f32, l: f32| if tau <= 0.0 { 0.0 } else { 1.0 - (-l * tau).exp() * (w * tau).cos() };
-    let crit = |tau: f32, l: f32| if tau <= 0.0 { 0.0 } else { 1.0 - (-l * tau).exp() * (1.0 + l * tau) };
-    let dot_r = |fi: f32, seed: f32| 0.036 + 0.010 * (t * 1.3 + seed * TAU).sin() + 0.005 * (t * 2.4 + fi * 1.3).sin();
-    // the pairs reaching across (every 6 s), and the gathering and bursting (every 12 s)
-    let k = (t / 6.0).floor();
-    let te = (t / 6.0).rem_euclid(1.0) * 6.0;
-    let tg = t.rem_euclid(12.0);
-    let g = crit((tg - 9.2) * 1.8, 7.5) - settle(tg - 9.2 - 0.8, 6.5, 4.0);
-    let gc = g.clamp(0.0, 1.0);
-    let tb = tg - 10.0;
-    let charge = ss(-0.30, 0.0, tb.min(0.0)) * gc;
-    let flash = if tb > 0.0 { (-tb * 7.0).exp() } else { 0.0 };
-    let bright = (1.0 - 0.15 * gc) * (1.0 + 0.35 * charge + 1.2 * flash) * (1.0 + 0.05 * (t + 1.0).sin());
-    // each dot: where it is, which way it lies from the middle, its size, and how it is squashed and turned
-    let mut dots = [(0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32); N];
-    for (i, d) in dots.iter_mut().enumerate() {
-        let fi = i as f32;
-        let seed = hash(fi);
-        let ang = fi / N as f32 * TAU + t * 0.35;
-        let (dx, dy) = (ang.cos(), ang.sin());
-        let ring_r = 0.17 + 0.010 * t.sin() + 0.007 * (t * 1.3 + seed * TAU).sin();
-        let pair = fi % 3.0;
-        let mover_low = (k + pair) % 2.0;
-        let mover = if fi < 2.5 { (mover_low <= 0.5) as i32 as f32 } else { (mover_low >= 0.5) as i32 as f32 };
-        let go = pair * 0.33;
-        let back = 3.0 * 0.33 + pair * 0.33;
-        let m = (settle(te - go, 4.6, 3.2) - settle(te - back, 4.6, 3.2)) * mover;
-        let rec = (settle(te - go - 0.11, 4.6, 3.2) - settle(te - back - 0.11, 4.6, 3.2)) * (1.0 - mover);
-        let r = dot_r(fi, seed) * (1.0 - gc) + 0.036 * gc;
-        let r = r * (1.0 - 0.18 * charge);
-        let fj = (fi + 3.0) % 6.0;
-        let r_other = dot_r(fj, hash(fj));
-        let deep = -(ring_r + 0.035) - 0.12 * r_other;
-        let radial = ring_r + (deep - ring_r) * m + 0.035 * rec;
-        let radial = radial + (0.008 - radial) * g;
-        let sq = 0.075 * (0.5 + 0.5 * (t * 0.9 + fi * 2.0).sin()) * (1.0 - gc);
-        let rot = t * 0.35 + fi;
-        *d = (radial * dx, radial * dy, dx, dy, r, sq, rot.cos(), rot.sin());
-    }
-    // (the picture breathes a little)
-    let breathe = 1.0 + 0.03 * t.sin();
-    let span = DOTS_EXT * RING / breathe;
-    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    const MELT: f32 = 13.1;
+    const REACH: f32 = 4.91;
+    let soft = soft.clamp(0.0, 1.0);
+    // (melting away, as the answer opens: their edges spread and their glow goes)
+    let edge = 2.88 + 16.0 * soft;
+    let drops = dots_at(t).map(|(x, y, c, s, r)| {
+        let e = (1.0 + (0.0322 * (r - 3.6)).max(0.0)).sqrt();
+        let glow = 1.09 * ((r - 4.49) / 5.0).max(0.0).powf(1.12) * (1.0 - soft);
+        (x, y, c * e, s * e, -s / e, c / e, r, glow)
+    });
+    let to = 2.0 * DOTS_R * DOTS_EXT / n as f32;
     for y in 0..n {
-        let py = ((y as f32 + 0.5) / n as f32 * 2.0 - 1.0) * span;
+        let py = (y as f32 + 0.5) * to - DOTS_R * DOTS_EXT;
         for x in 0..n {
-            let pxx = ((x as f32 + 0.5) / n as f32 * 2.0 - 1.0) * span;
-            // the drops melted together, for each colour a hair apart
-            let mut sd = [1e5f32; 3];
-            for &(ox, oy, dx, dy, r, sq, ca, sa) in dots.iter() {
-                for (c, s) in sd.iter_mut().enumerate() {
-                    let off = 0.0025 * c as f32;
-                    let (qx, qy) = (pxx - off * dx - ox, py - off * dy - oy);
-                    let (rx, ry) = (ca * qx + sa * qy, -sa * qx + ca * qy);
-                    let (rx, ry) = (rx * (1.0 + sq), ry * (1.0 - sq));
-                    let dd = (rx * rx + ry * ry).sqrt() - r;
-                    let h = (0.08 - (*s - dd).abs()).max(0.0) / 0.08;
-                    *s = s.min(dd) - h * h * 0.08 * 0.25;
+            let pxx = (x as f32 + 0.5) * to - DOTS_R * DOTS_EXT;
+            let (mut d, mut g) = (1e4f32, 0.0f32);
+            for &(ox, oy, ux, uy, vx, vy, r, glow) in &drops {
+                let (qx, qy) = (pxx - ox, py - oy);
+                let (u, v) = (qx * ux + qy * uy, qx * vx + qy * vy);
+                let own = (u * u + v * v).sqrt() - r;
+                let h = (MELT - (d - own).abs()).max(0.0);
+                d = d.min(own) - h * h * (0.25 / MELT);
+                if glow > 0.0 && own < 7.0 * REACH {
+                    g += glow * (-own.max(0.0) / REACH).exp();
                 }
             }
-            // its light: a bright core and a glow that falls off with the distance, faded out toward the
-            // picture's edge
-            let edge = ss(1.0, 0.82, (pxx * pxx + py * py).sqrt() / span);
-            let mut l = [0f32; 3];
-            for (lc, &s) in l.iter_mut().zip(sd.iter()) {
-                let s = s.max(0.0) + 1e-4;
-                let core = (0.0025 / s.powf(1.35)).min(1.0);
-                let fade = 1.0 - ss(0.02, 0.56, s);
-                *lc = (core * fade * bright).max(0.0).powf(1.0 / 1.2).min(1.0) * edge;
+            let core = (0.5 - d / edge).clamp(0.0, 1.0);
+            let core = core * core * (3.0 - 2.0 * core);
+            if core <= 0.0 && g < 0.002 {
+                continue;
             }
-            let a = l[0].max(l[1]).max(l[2]);
-            px[y * n + x] = (to8(a) << 24) | (to8(l[0]) << 16) | (to8(l[1]) << 8) | to8(l[2]);
+            let a = ((1.0 - (1.0 - core) * (-g).exp()) * 255.0 + 0.5) as u32;
+            px[y * n + x] = a * 0x0101_0101;
         }
     }
 }
@@ -9338,21 +9403,18 @@ const PANE_DARK: f32 = 0.06;
 /// way to almost clear glass there).
 /// p628: and once more, as asked, from three moments of its video, by how much of the lit tower behind it still shows in each of its parts:
 /// its middle is darker than 627 had it (0.92 a quarter down, not 0.85; 0.80 in the middle, not 0.72), so its words lie on black.
-const BAR_APPLE: [(f32, f32, f32); 14] = [
-    (0.0, 0.985, 0.0),
-    (0.08, 0.978, 0.0),
-    (0.15, 0.955, 0.0),
-    (0.22, 0.935, 0.006),
-    (0.29, 0.915, 0.012),
-    (0.36, 0.88, 0.016),
-    (0.43, 0.84, 0.020),
-    (0.50, 0.80, 0.026),
-    (0.57, 0.77, 0.032),
-    (0.64, 0.74, 0.038),
-    (0.72, 0.715, 0.048),
-    (0.80, 0.70, 0.060),
-    (0.90, 0.72, 0.082),
-    (1.0, 0.73, 0.094),
+/// p633: read off three pictures of macOS 27's Spotlight against the very wallpaper behind it (it moves; 627 had another moment of it), to
+/// within one of 255 steps all the way down: a straight line from black to 0.555. (The middle is as dark as 628 made it, as asked.)
+const BAR_APPLE: [(f32, f32, f32); 9] = [
+    (0.0, 1.0, 0.0),
+    (0.1, 0.956, 0.004),
+    (0.2, 0.911, 0.010),
+    (0.32, 0.858, 0.019),
+    (0.5, 0.777, 0.036),
+    (0.69, 0.692, 0.052),
+    (0.83, 0.629, 0.069),
+    (0.92, 0.589, 0.085),
+    (1.0, 0.555, 0.100),
 ];
 
 /// p621: the Siri orb keeps the bar's dark as it was before 621 (its look is its own): black at the top to half dark at the foot.
@@ -10556,7 +10618,7 @@ fn draw_tip(p: &mut Painter, card: Rect, tips: &[(Rect, &'static str)]) {
 /// One of the two answers on the card that asks before a command runs.
 fn ask_btn(p: &mut Painter, key: u8, r: Rect, label: &str) {
     let (hk, dk) = (lhov(p, r), hold_k(p, key, r));
-    let prev = p.push_scale(1.0 - 0.03 * dk, r.cx(), r.cy());
+    let prev = p.push_scale(crate::motion::glass_press(r.h, dk), r.cx(), r.cy());
     p.fill_rounded(r, r.h * 0.5, Color::rgba(0.13, 0.13, 0.14, 0.97));
     p.fill_rounded(r, r.h * 0.5, Color::white(0.06 * hk + 0.10 * dk));
     lit(p, r, r.h * 0.5, 1.2);
@@ -10583,13 +10645,15 @@ pub(super) fn btn_moving() -> bool {
     BTN_AT.with(|b| b.borrow().iter().any(|(_, t)| t.elapsed().as_secs_f32() < 1.5))
 }
 
-/// A press: the button dips and comes softly back (1 at rest; p612: it wobbled there).
+/// A press: the button swells and goes softly back (1 at rest; p612: it wobbled there; p632: it dipped, where Apple's glass
+/// grows).
 pub(super) fn btn_press(age: f32) -> f32 {
     if !(0.0..0.6).contains(&age) {
         return 1.0;
     }
-    let left = 1.0 - (age / 0.32).min(1.0);
-    1.0 - 0.12 * left * left * left
+    // (up in a seventh of a second and down as quickly, soft at both ends: by as much as a held button swells)
+    let u = (1.0 - (age / 0.14 - 1.0).abs()).clamp(0.0, 1.0);
+    1.0 + 0.032 * u * u * (3.0 - 2.0 * u)
 }
 
 /// Eases the buttons' clear glass in once everything has settled, and drops it at once otherwise: how far in (0 - 1),
@@ -10647,7 +10711,7 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
 
 /// p561: Siri's card: a round button of dark glass over the card itself (it blurs the card, not the screen, so on
 /// the card's black top it is black too), with a faint light at its top and the hairline rim.
-/// `key`: its number (for `hold_k`). Returns how big its symbol is drawn: a little smaller while it is pressed.
+/// `key`: its number (for `hold_k`). Returns how big its symbol is drawn: a little bigger while it is pressed, as the glass.
 fn card_btn(p: &mut Painter, key: u8, cx: f32, cy: f32, rad: f32) -> f32 {
     // p566: as Apple's measure (the Siri panel's close and expand buttons): flat glass about a tenth white over the card
     // (the card under it bent by the lens), a fine line of light round its edge and a faint shadow below
@@ -10658,13 +10722,17 @@ fn card_btn(p: &mut Painter, key: u8, cx: f32, cy: f32, rad: f32) -> f32 {
     // (and more while it is held down, so a press answers at once, not when it is let go)
     let br = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
     let (hk, dk) = (lhov(p, br), hold_k(p, key, br.expand(4.0)));
-    // (over a light screen the glass is tinted dark first, so the white symbol stays plain to see)
-    p.fill_circle(cx, cy, rad, Color::black(0.34 * LIGHT_BG.with(|c| c.get().0)));
+    // (p632: and it swells, as Apple's glass under a finger)
+    let give = crate::motion::glass_press(rad * 2.0, dk);
+    let rad = rad * give;
+    // (p634: one that is a lens of its own is cut out of the card's black: it brings that share of it itself, so it stays the same glass)
+    let own = LENS.with(|l| l.borrow().iter().any(|e| (e.0 - cx).abs() < 2.0 && (e.1 - cy).abs() < 2.0));
+    p.fill_circle(cx, cy, rad, Color::black(if own { 0.32 } else { BTN_DARK }));
     // (p588: 34 of 255 over the card's black, as Apple's)
     p.fill_circle(cx, cy, rad, Color::white(0.13 + 0.07 * hk + 0.12 * dk));
-    dome(p, cx, cy, rad, 1.0);
-    glass_shadow(p, cx, cy, rad, 0.16);
-    1.0 - 0.09 * dk
+    crate::gfx::with_edge(crate::gfx::Edge::Key, || dome(p, cx, cy, rad, 1.0));
+    // (p634: and no shadow under it: Apple's have none on any of the five pictures)
+    give
 }
 
 /// p566: the rim of a round glass button, as Apple's measure (macOS 27, the Siri panel's buttons): the button itself is
@@ -10707,9 +10775,9 @@ pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, li
 // p588: the Siri panel's and window's symbols, drawn as Apple's (SF Symbols' shapes, measured from macOS 27's Siri):
 // round ends, a little bolder than a hairline, each in its button's middle. `r` is the button's radius.
 
-/// xmark: two strokes across, a third of the button wide.
+/// xmark: two strokes across, a third of the button wide (p632: with their ends; measured again on Apple's own picture).
 pub(super) fn sf_close(p: &mut Painter, cx: f32, cy: f32, r: f32, c: Color) {
-    let e = r * 0.34;
+    let e = r * 0.275;
     let w = (r * 0.095).clamp(1.4, 2.2);
     p.line(cx - e, cy - e, cx + e, cy + e, w, c);
     p.line(cx - e, cy + e, cx + e, cy - e, w, c);
@@ -10718,7 +10786,7 @@ pub(super) fn sf_close(p: &mut Painter, cx: f32, cy: f32, r: f32, c: Color) {
 /// arrow.up.left.and.arrow.down.right: two arrows out to the corners (`m` pushes them out a little).
 pub(super) fn sf_expand(p: &mut Painter, cx: f32, cy: f32, r: f32, m: f32, c: Color) {
     let w = (r * 0.085).clamp(1.3, 2.0);
-    let (a, b, h) = (r * 0.07 * m, r * 0.38 * m, r * 0.22);
+    let (a, b, h) = (r * 0.07 * m, r * 0.335 * m, r * 0.20);
     for s in [1.0f32, -1.0] {
         let (tx, ty) = (cx + s * b, cy - s * b);
         p.line(cx + s * a, cy - s * a, tx, ty, w, c);
@@ -10729,8 +10797,8 @@ pub(super) fn sf_expand(p: &mut Painter, cx: f32, cy: f32, r: f32, m: f32, c: Co
 
 /// plus: two strokes, bolder (as Apple's + by the "Ask Siri" box).
 pub(super) fn sf_plus(p: &mut Painter, cx: f32, cy: f32, r: f32, c: Color) {
-    let e = r * 0.36;
-    let w = (r * 0.11).clamp(1.6, 2.4);
+    let e = r * 0.27;
+    let w = (r * 0.09).clamp(1.5, 2.4);
     p.line(cx - e, cy, cx + e, cy, w, c);
     p.line(cx, cy - e, cx, cy + e, w, c);
 }
@@ -10741,22 +10809,24 @@ pub(super) fn sf_plus(p: &mut Painter, cx: f32, cy: f32, r: f32, c: Color) {
 /// white doubled into bright blots, and the holder had no arms (it read as a wine glass, not a microphone).
 pub(super) fn sf_mic(p: &mut Painter, cx: f32, cy: f32, s: f32, c: Color) {
     use std::f32::consts::PI;
-    let w = (s * 0.095).max(1.4);
+    // (p632: its shape as in Apple's own panel, 30 pixels tall there: the head 10 by 19.6, the holder 21 wide, the foot 15)
+    let w = (s * 0.08).max(1.3);
     let h = w * 0.5;
-    let (cw, ch) = (s * 0.38, s * 0.58);
+    let (cw, ch) = (s * 0.335, s * 0.65);
     let top = cy - s * 0.5;
     // (the holder's middle line: a little gap round the capsule)
-    let hr = cw * 0.5 + s * 0.07 + h;
-    let hy = top + ch - cw * 0.5;
-    let arm = hy - s * 0.12;
+    let hr = s * 0.35 - h;
+    let hy = top + s * 0.47;
+    let arm = top + s * 0.385;
     let foot = cy + s * 0.5 - h;
-    let fw = s * 0.40;
+    let fw = s * 0.50 - w;
     // (every part runs clockwise, so where they overlap they still fill once)
     let shape = p.path(|b| {
         b.rounded_rect(Rect::new(cx - cw * 0.5, top, cw, ch), cw * 0.5, true);
         b.rounded_rect(Rect::new(cx - hr - h, arm - h, w, hy - arm + w), h, true);
         b.rounded_rect(Rect::new(cx + hr - h, arm - h, w, hy - arm + w), h, true);
-        b.arc_stroke(cx, hy, hr, PI * 0.5, PI, w);
+        b.arc_stroke(cx, hy, hr, PI * 0.5, PI * 0.5, w);
+        b.arc_stroke(cx, hy, hr, PI, PI * 0.5, w);
         b.rounded_rect(Rect::new(cx - h, hy + hr - h, w, foot - hy - hr + w), h, true);
         b.rounded_rect(Rect::new(cx - fw * 0.5 - h, foot - h, fw + w, w), h, true);
     });
@@ -11123,8 +11193,8 @@ fn raster_model(v: &[[f32; 3]], w: usize, h: usize, yaw: f32, pitch: f32, zoom: 
     px
 }
 
-/// The mic: dim when idle, a pulsing white glow while it listens. Returns where it can be clicked.
-fn mic(p: &mut Painter, x: f32, y: f32, k: f32, pulse: f32) -> Rect {
+/// The mic: `idle` bright when idle, a pulsing white glow while it listens. Returns where it can be clicked.
+fn mic(p: &mut Painter, x: f32, y: f32, tall: f32, idle: f32, k: f32, pulse: f32) -> Rect {
     let k = k.clamp(0.0, 1.0);
     let b = pop(k);
     if k > 0.01 {
@@ -11134,10 +11204,10 @@ fn mic(p: &mut Painter, x: f32, y: f32, k: f32, pulse: f32) -> Rect {
             p.fill_circle(x, y, r, Color::white((0.05 * t * t + 0.02 * pulse) * k));
         }
     }
-    // (pressed: it dips and springs back)
-    let size = 22.0 * (1.0 + 0.12 * b) * btn_press(btn_age("mic"));
+    // (pressed: it swells a little and settles)
+    let size = tall * (1.0 + 0.12 * b) * btn_press(btn_age("mic"));
     // (p588: Apple's filled mic)
-    sf_mic(p, x, y, size * 0.78, Color::white(0.78 + 0.2 * k));
+    sf_mic(p, x, y, size, Color::white(idle + (0.98 - idle).max(0.0) * k));
     Rect::centered(x, y, 36.0, 36.0)
 }
 
@@ -11147,10 +11217,15 @@ fn bar_mic(p: &mut Painter, x: f32, y: f32, k: f32, pulse: f32) -> Rect {
     if hk > 0.0 || dk > 0.0 {
         p.fill_circle(x, y, 16.0, Color::white(0.07 * hk + 0.08 * dk));
     }
-    let prev = p.push_scale(1.0 - 0.09 * dk, x, y);
-    let r = mic(p, x, y, k, pulse);
+    let prev = p.push_scale(crate::motion::glass_press(32.0, dk), x, y);
+    let r = mic(p, x, y, 17.2, 0.78, k, pulse);
     p.pop_local(prev);
     r
+}
+
+/// p634: the caret in Siri's own box: a plain white line two points wide, without the bar's coloured glow, as on five of Apple's pictures.
+fn caret_plain(p: &mut Painter, x: f32, cy: f32, pulse: f32) {
+    p.fill_rounded(Rect::new(x - 1.0, cy - 7.6, 2.0, 15.2), 1.0, Color::white(0.94 * pulse.clamp(0.0, 1.0)));
 }
 
 /// (p569: `pulse` is how lit it is: 0 is out, as Apple's caret between its fades.)
@@ -11458,7 +11533,6 @@ impl Launcher {
             || (self.sp.sh - self.sp_list_target()).abs() > 0.2
             || self.sp.sv.abs() > 2.0
             || self.sp.wd != self.sp.wd_to
-            || (self.sp.phase == Phase::Working && self.sp.label_t < 0.995)
             || grid_moving()
             || (self.sp.a_look - alk).abs() > 0.004
             || self.sp.look_gone.is_some()
@@ -11938,19 +12012,20 @@ impl Launcher {
         let s = &mut self.sp;
         // the words of the capsule change over: the old ones rise away, the new ones come up from below
         if s.phase == Phase::Working {
-            // "Working", then "Looking into it", "Going over results", "Working" again, ... while it waits
-            let want = if s.t_work < 2.9 { 0 } else { 1 + ((s.t_work - 2.9) / 3.2) as usize % 3 };
+            // "Working", then "Looking into it", then "Looking over results" for as long as it waits
+            let (want, since) = think_stage(s.t_work);
             if want != s.label {
                 s.label_prev = s.label;
                 s.label = want;
-                s.label_t = 0.0;
             }
+            // (how long these words have been there, in seconds)
+            s.label_t = since;
         }
         // (p555: 47 dips to the words, the words as drawn, then 17)
         let tw = WORK_TW.with(|c| c.get());
         // (p574: the bigger dots and words need a little more room)
         let tw = if tw.0 == s.label && tw.1 > 1.0 { tw.1 } else { 8.4 * label_len as f32 };
-        s.label_w = 80.5 + tw;
+        s.label_w = 78.5 + tw;
         if snap {
             (s.top, s.w, s.h) = (t, w, h);
             (s.a_find, s.a_work, s.a_siri, s.a_look) = (af, aw, asi, alk);
@@ -12051,8 +12126,6 @@ impl Launcher {
                 s.gone_left -= dt;
                 s.gone = s.gone_left > 0.0;
             }
-            // (the words change over in 0.4 s: the old ones melt away in the first 0.08 s)
-            s.label_t = (s.label_t + dt / 0.40).min(1.0);
             s.a_look = logic::follow(s.a_look, alk, dt, 12.0, 0.004);
             // (p555: thinking, as in the video: the bar snaps into the pill in about four frames with no bounce, and
             // the pill widens smoothly when its words change)
@@ -12062,7 +12135,7 @@ impl Launcher {
             let to_orb = s.voice.is_some() && s.phase == Phase::Find;
             let orb_spring = (625.0, 50.0);
             let (hk, hd) = if apple {
-                (900.0, 60.0)
+                (350.0, 37.4)
             } else if to_orb {
                 orb_spring
             } else if s.phase == Phase::Siri && !morph {
@@ -12074,18 +12147,15 @@ impl Launcher {
             // p566: Siri's pill waits about 40 ms (while its words go) before it grows into the card, as Apple's does
             let sdt = if morph && s.a_work > 0.57 { 0.0 } else { dt };
             spring_k(&mut s.top, &mut s.vt, t, sdt, hk, hd);
-            let (wk, wd) = if to_orb {
-                orb_spring
-            } else if apple {
-                if s.t_work < 0.6 {
-                    (1600.0, 80.0)
-                } else {
-                    (330.0, 36.3)
-                }
+            if apple {
+                // p633: as filmed: the bar draws together in a tenth of a second and goes two points past its width; for other
+                // words the pill widens in a quarter of a second, a point or two past as well (inside the thinking Apple's own way)
+                let (wk, wd) = if s.t_work < 0.9 { (1444.0, 64.6) } else { (146.0, 17.4) };
+                spring_past(&mut s.w, &mut s.vw, w, sdt, wk, wd);
             } else {
-                (sk, sd)
-            };
-            spring_k(&mut s.w, &mut s.vw, w, sdt, wk, wd);
+                let (wk, wd) = if to_orb { orb_spring } else { (sk, sd) };
+                spring_k(&mut s.w, &mut s.vw, w, sdt, wk, wd);
+            }
             spring_k(&mut s.h, &mut s.vh, h, sdt, hk, hd);
             // (p628: how large it is drawn goes along with the shape)
             let zoom = s.zoom_goal();
@@ -12103,7 +12173,8 @@ impl Launcher {
                 if morph {
                     14.0
                 } else if apple {
-                    30.0
+                    // (the drop of light is there at once)
+                    240.0
                 } else {
                     fr
                 },
@@ -12814,6 +12885,7 @@ impl Launcher {
     }
 
     /// p584: where Quick Look sits: over the launcher, wider than the results and nearly as tall as the window.
+    /// Where Quick Look's window is.
     fn sp_look_rect(&self) -> Rect {
         // (p628: as large as it was on the screen, also over the smaller launcher)
         let z = self.view().0 / self.scale.max(0.1);
@@ -12821,7 +12893,17 @@ impl Launcher {
         let wh = if self.win_px.3 > 0 { self.win_foot() } else { FULL_H };
         let top = ctop();
         let h = (wh - top - 46.0 / z).clamp(240.0 / z, 600.0 / z);
-        Rect::new(W * 0.5 - lw * 0.5, top, lw, h)
+        let most = Rect::new(W * 0.5 - lw * 0.5, top, lw, h);
+        // (p632: a picture's window is as wide and as tall as the picture asks for, as Apple's: nothing empty round it)
+        match self.sp.look.as_ref().map(|l| &l.body) {
+            Some(LookBody::Image(img)) => {
+                let (iw, ih) = (img.width.max(1) as f32, img.height.max(1) as f32);
+                let k = ((lw - 2.0 * LOOK_IN) / iw).min((h - LOOK_BAR - LOOK_IN) / ih);
+                let w = (iw * k + 2.0 * LOOK_IN).max(320.0 / z).min(lw);
+                Rect::centered(most.cx(), most.cy(), w, ih * k + LOOK_BAR + LOOK_IN)
+            }
+            _ => most,
+        }
     }
 
     /// Things Siri does itself: open something, show files.
@@ -14644,8 +14726,8 @@ impl Launcher {
         let card_t = ((shape.h - ph() - q_extra()) / 70.0).clamp(0.0, 1.0);
         // p608: Siri's card less round (28 at its corners, 44 before), easing there from the bar's own as it grows
         let bar_r = ph() * 0.5;
-        let shape_r =
-            (shape.h * 0.5).min(bar_r + (28.0 - bar_r) * card_t + (orb_d() * 0.5 + 7.0 - bar_r).max(14.0) * orb_raw);
+        let shape_r = (shape.h * 0.5)
+            .min(bar_r + (CARD_CORNER - bar_r) * card_t + (orb_d() * 0.5 + 7.0 - bar_r).max(14.0) * orb_raw);
         let lh = self.sp.sh.max(0.0);
         // (p622: the Applications are wider, and a little rounder)
         let wd = self.sp.wd.clamp(0.0, 1.0);
@@ -14709,11 +14791,12 @@ impl Launcher {
                 {
                     let c = shape;
                     // (p561: the two top buttons are dark glass over the card itself now, not lenses on the screen)
-                    let iy = c.bottom() - 46.0;
+                    let iy = c.bottom() - CARD_BTN_AT;
+                    let btn = |x: f32| (Rect::centered(x, iy, CARD_BTN, CARD_BTN), CARD_BTN * 0.5, true);
                     if !mini() {
-                        lens.push((Rect::centered(c.x + 32.0, iy, 36.0, 36.0), 18.0, true));
+                        lens.push(btn(c.x + CARD_BTN_AT));
                     }
-                    lens.push((Rect::centered(c.right() - 32.0, iy, 36.0, 36.0), 18.0, true));
+                    lens.push(btn(c.right() - CARD_BTN_AT));
                 }
                 _ => {}
             }
@@ -14852,12 +14935,10 @@ impl Launcher {
         } else {
             0.0
         };
-        // how long the capsule has been thinking (for the words coming in); all in once it has stopped
-        let t_rev = if self.sp.phase == Phase::Working { self.sp.t_work } else { 9.0 };
         // the pill's own contents leave as the orb comes
         // (p569: gone as soon as the bar starts to move, as in the video)
         let a_find = a_find * (1.0 - ((orb_raw - 0.3) / 0.3).clamp(0.0, 1.0));
-        let (label, label_prev, label_t) = (self.sp.label, self.sp.label_prev, logic::ease_out(self.sp.label_t));
+        let (label, label_prev) = (self.sp.label, self.sp.label_prev);
         let (lt_new, lt_old) = (label_text(label, &self.sp.bubble), label_text(label_prev, &self.sp.bubble));
         // (p555: the words' change, the thinking clock, and how wide the pill is meant to be)
         let (lt_raw, tw_now, working, lw_goal) =
@@ -14870,7 +14951,6 @@ impl Launcher {
         let ready = self.sp.voice.as_ref().is_some_and(|v| v.ready);
         let busy = self.sp.voice.as_ref().is_some_and(|v| v.busy);
         let note = self.sp.note.clone();
-        let spin = self.sp.spin;
         let now_t = self.sp.born.elapsed().as_secs_f32();
         let ghost = self.sp_ghost();
         // p569: the caret fades out and in as Apple's does (see `caret_level`); the mic keeps its slow breath
@@ -14938,10 +15018,10 @@ impl Launcher {
         // (p612: at once as it is pressed, softly once it is let go)
         let hold = if self.sp.held.is_some() { 1.0 } else { 0.0 };
         let hold = L_HOV.with(|h| h.borrow_mut().ease(63, hold, if hold > 0.0 { 0.05 } else { 0.18 }));
-        // (p627: as faint as Apple's: a little more at its top than at its foot)
+        // (p627: as faint as Apple's: a little more at its top than at its foot; p634: 13 to 15 of 255 over the glass all the way down)
         let hl_c = Color::white(0.08 + 0.07 * hold);
         let lit = |p: &Painter, r: Rect, rad: f32| {
-            let (top, foot) = (hl_c, Color::white(0.045 + 0.07 * hold));
+            let (top, foot) = (hl_c, Color::white(0.058 + 0.07 * hold));
             match p.path(|b| b.smooth_rounded_rect(r, rad)) {
                 Some(g) => p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, top), (1.0, foot)]),
                 None => p.fill_rounded(r, rad, hl_c),
@@ -15037,9 +15117,10 @@ impl Launcher {
                 let y0 = pr.y + head;
                 let hl_a = ((lh - head) / ROW).clamp(0.0, 1.0);
                 let reveal_y = |off: f32| ((lh - head - off) / ROW).clamp(0.0, 1.0);
-                let name_st = TextStyle::new(15.8, Color::white(0.95)).medium();
-                let sub_st = TextStyle::new(14.3, Color::white(0.50));
-                let kind_st = TextStyle::new(14.3, Color::white(0.42)).right();
+                // (p634: letter on letter on three of its pictures: 17 pt, all white)
+                let name_st = TextStyle::new(17.0, Color::white(1.0)).medium();
+                let sub_st = TextStyle::new(15.0, Color::white(0.47));
+                let kind_st = TextStyle::new(15.0, Color::white(0.42)).right();
                 match panel {
                     Panel::Cats => {
                         let off = usize::from(has_last());
@@ -15066,10 +15147,10 @@ impl Launcher {
                                 let at = Rect::centered(row.x + 43.5, row.cy(), 28.0, 28.0);
                                 p.icon(Icon::Globe, at, Color::white(0.92));
                                 let line = |dy: f32| Rect::new(words.x, row.cy() + dy - 11.0, words.w, 22.0);
-                                p.text(&title_of(q), line(-10.25), &name_st);
+                                p.text(&title_of(q), line(-11.0), &name_st);
                                 p.text(
                                     &crate::util::one_line(&plain(a).chars().take(240).collect::<String>()),
-                                    line(10.25),
+                                    line(10.5),
                                     &sub_st,
                                 );
                             } else {
@@ -15100,7 +15181,7 @@ impl Launcher {
                             p.text(
                                 title,
                                 Rect::new(pr.x + 20.0, pr.y + 20.0, pr.w - 40.0, 19.0),
-                                &TextStyle::new(12.8, Color::white(0.82)).medium(),
+                                &TextStyle::new(13.0, Color::white(0.82)).medium(),
                             );
                             let line = p.snap_px(Rect::new(pr.x + 20.0, pr.y + 41.5, pr.w - 57.0, 1.0));
                             p.fill_rect(line, Color::white(0.17));
@@ -15164,7 +15245,9 @@ impl Launcher {
                                 }
                                 _ => 1.0,
                             };
-                            let ir = Rect::centered(row.x + 43.0, row.cy(), 35.0, 35.0);
+                            // (p632: an app's icon 36.5 large as Apple's, a file's picture 32)
+                            let size = if matches!(h.kind, Kind::File | Kind::Folder) { 35.0 } else { 36.5 };
+                            let ir = Rect::centered(row.x + 43.75, row.cy(), size, size);
                             p.alpha = base * ra * kn;
                             glyph(&mut p, ir, h, pick_img(&self.icons, h));
                             // p605: what tells it from the others, in grey (its folder, whose action it is). p627: under its name, as
@@ -15178,13 +15261,24 @@ impl Launcher {
                             };
                             let end = if h.kind == Kind::Clip { 46.0 } else { 14.0 };
                             let line = |dy: f32| {
-                                Rect::new(row.x + 78.0, row.cy() + dy - 11.0, (row.w - 78.0 - end).max(1.0), 22.0)
+                                Rect::new(row.x + 79.0, row.cy() + dy - 11.0, (row.w - 79.0 - end).max(1.0), 22.0)
                             };
                             let two = !note.is_empty();
-                            if two {
-                                p.text(note, line(10.25), &sub_st.color(note_c));
+                            // (p632: a file's says what it is, how large and from when first, as Apple's, and its folder after a small sign)
+                            let about = self.sp.lines.get(&h.path).filter(|_| two && note_c == sub_st.color);
+                            if let Some(about) = about {
+                                let r = line(10.5);
+                                let w = p.measure(about, &sub_st).0.min(r.w - 60.0);
+                                p.text(about, Rect::new(r.x, r.y, w + 1.0, r.h), &sub_st);
+                                let at = r.x + w + 6.0;
+                                p.fill_circle(at, r.cy() + 0.5, 0.95, sub_st.color);
+                                p.icon(Icon::Folder, Rect::centered(at + 12.0, r.cy() - 0.5, 15.5, 15.5), sub_st.color);
+                                let fx = at + 22.5;
+                                p.text(note, Rect::new(fx, r.y, (r.right() - fx).max(1.0), r.h), &sub_st);
+                            } else if two {
+                                p.text(note, line(10.5), &sub_st.color(note_c));
                             }
-                            p.text(&h.name, line(if two { -10.25 } else { 0.0 }), &name_st);
+                            p.text(&h.name, line(if two { -11.0 } else { 0.0 }), &name_st);
                             p.alpha = base * ra;
                             if h.kind == Kind::Clip {
                                 // the round button of a clipboard item
@@ -15367,7 +15461,7 @@ impl Launcher {
                 let k = (1.0 - self.sp.a_work.clamp(0.0, 1.0)) * (1.0 - orb_raw);
                 if k > 0.01 {
                     p.alpha = base * k;
-                    bar_rim(&mut p, shape, shape_r);
+                    bar_rim(&p, shape, shape_r);
                     p.alpha = base;
                 }
             }
@@ -15551,9 +15645,9 @@ impl Launcher {
                         p.alpha = base * a_find * f;
                         let inner = Rect::new(
                             shape.x + 14.0,
-                            shape.y + PH + q_extra() - 6.0,
+                            shape.y + ph() + q_extra() - 6.0,
                             shape.w - 28.0,
-                            (shape.h - PH - q_extra() - 4.0).max(0.0),
+                            (shape.h - ph() - q_extra() - 4.0).max(0.0),
                         );
                         p.fill_rounded(inner, 20.0, Color::white(0.10));
                         p.text(
@@ -15570,7 +15664,7 @@ impl Launcher {
                         let area = Rect::centered(bx, by, 32.0, 32.0);
                         let (hk, dk) = lfeel(&p, area);
                         // (p612: pressed it gives; copied, a tick shows for a moment, as on Siri's card)
-                        let prev = p.push_scale(1.0 - 0.09 * dk, bx, by);
+                        let prev = p.push_scale(crate::motion::glass_press(26.0, dk), bx, by);
                         disc(&mut p, g_img, g_whole, bx, by, 13.0);
                         p.fill_circle(bx, by, 13.0, Color::white(0.08 * hk + 0.10 * dk));
                         let ca = btn_age("calc");
@@ -15592,9 +15686,9 @@ impl Launcher {
                         p.alpha = base * a_find * f;
                         let inner = Rect::new(
                             shape.x + 14.0,
-                            shape.y + PH + q_extra() - 6.0,
+                            shape.y + ph() + q_extra() - 6.0,
                             shape.w - 28.0,
-                            (shape.h - PH - q_extra() - 4.0).max(0.0),
+                            (shape.h - ph() - q_extra() - 4.0).max(0.0),
                         );
                         p.fill_rounded(inner, 20.0, Color::white(0.10));
                         b.draw_icon(&mut p, Rect::new(inner.x + 16.0, inner.y + 12.0, 46.0, 46.0));
@@ -15652,14 +15746,14 @@ impl Launcher {
                     }
                     // (they grow from the glass's upper edge, down with it)
                     let about = if on_way { c.y } else { c.cy() };
-                    let press = p.push_scale(words.0 * crate::motion::press_scale(c.w, dk), c.cx(), about);
+                    let press = p.push_scale(words.0 * crate::motion::glass_press(c.h, dk), c.cx(), about);
                     let sw = if still { 1.0 } else { (self.sp.chip_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0) };
                     let ic = 17.0;
                     let slot = |i: usize| c.x + 24.6 + i as f32 * 12.6;
                     let n = self.sp.chip_now.len().min(2);
                     let room = if n == 0 { 16.0 } else { 37.4 + (n as f32 - 1.0) * 12.6 };
                     // (p622: a soft white over a dark screen, as Apple's; full over a light one, where it needs to be)
-                    let word = TextStyle::new(12.54, Color::white(0.86 + 0.10 * light_bg)).medium();
+                    let word = TextStyle::new(13.0, Color::white(0.86 + 0.10 * light_bg)).medium();
                     // (p621: as wide as what is in it)
                     let wide = (room + p.measure("Show Results", &word).0 + 16.0).round();
                     // (from the next picture on: they still come, for the icons change over and the button comes in)
@@ -15710,11 +15804,10 @@ impl Launcher {
             }
 
             // -- waiting: the spinner and what is going on ---------------------------------------------------
-            // p555: as in the video, frame by frame: the dots (see `dots`) sit in the middle of the pill's round left
-            // end; while the bar is still turning into the pill they start 12 dips further left, on the bar's line of
-            // words, and glide there. The words come out of a blur as one, then dim and brighten again every 2.1 s.
+            // p633: Apple's, measured on films of macOS 27: a drop of light comes up over the question's words, the bar draws together into the
+            // pill and the drop goes with it to the middle of the pill's round left end, breaking open into the ring on the way (see
+            // `dots`); the words come out of a blur and breathe (see `think_words`). As the answer opens, all of it melts away.
             if a_work > 0.01 {
-                let _ = (label_prev, label_t, t_rev, spin);
                 p.alpha = base * a_work;
                 let tw = WORK_CLOCK.with(|c| {
                     let (last, at) = c.get();
@@ -15725,98 +15818,24 @@ impl Launcher {
                         last + at.map_or(0.0, |a| a.elapsed().as_secs_f32())
                     }
                 });
-                let m = if working { ((ph() - shape.h) / (ph() - WORK_H)).clamp(0.0, 1.0) } else { 1.0 };
-                let sx = shape.cx() - lw_goal * 0.5 + WORK_H * 0.5 - 12.0 * (1.0 - m);
-                let sy = shape.y + if working { shape.h.min(ph()) * 0.5 } else { WORK_H * 0.5 };
-                // p574: bigger dots (the same animation) and bigger words
-                dots(&mut p, sx, sy, 12.5, tw, 1.0);
-                let st = TextStyle::new(16.5, Color::white(1.0)).semibold();
-                let lx = sx + 31.0;
+                let soft = if working { 0.0 } else { 1.0 - a_work };
+                // (all of it hangs on the pill's left end, which moves as the pill widens for other words)
+                let pill = if working && tw > 1.0 { shape.w } else { lw_goal };
+                let left = shape.cx() - pill * 0.5 + 26.75;
+                let late = |t: f32, w: f32| if t <= 0.0 { 1.0 } else { (1.0 + w * t) * (-w * t).exp() };
+                // (the drop comes up just above the question's line; the bar is drawn smaller than the pill, the drop is not)
+                let z = self.sp.z.clamp(0.5, 1.5);
+                let up = ph() * 0.5 * bar_k() - 7.0 - THINK_MID;
+                let sx = shape.cx() + (left - shape.cx() - 15.6 * late(tw - 0.125, 30.0)) / z;
+                let sy = shape.y + (THINK_MID + up * late(tw - 0.115, 19.0)) / z;
+                dots(&mut p, sx, sy, THINK_RING, tw, 1.0 / z, soft);
+                let st = TextStyle::new(THINK_TYPE, Color::white(1.0)).weight(THINK_WEIGHT);
                 let (nw, _) = p.measure(&lt_new, &st);
                 WORK_TW.with(|c| c.set((label, nw)));
-                let since = LABEL_AT.with(|c| {
-                    let (l, at) = c.get();
-                    match at {
-                        Some(a) if l == label => a.elapsed().as_secs_f32(),
-                        _ => {
-                            c.set((label, Some(Instant::now())));
-                            0.0
-                        }
-                    }
-                });
-                // p574: the words rest a little dim, and a white light runs over them a word at a time, left to right
-                // (as in the macOS 27 video), in place of the whole line dimming and brightening
-                const DIM: f32 = 0.55;
-                let line = |dx: f32, w: f32| Rect::new(lx + dx, sy - WORK_H * 0.5, w + 12.0, WORK_H);
                 p.push_clip(shape);
-                // the first words come out of a blur where they stand; later ones come in from 8 dips to the right as
-                // the old ones melt away to the left
-                let (r, dx, lit) = if label == 0 {
-                    ((tw - DISC_T) / 0.27, 0.0, tw - DISC_T - 0.27)
-                } else {
-                    let r = ((lt_raw - 0.2) / 0.675).clamp(0.0, 1.0);
-                    (r, 8.0 * (1.0 - r) * (1.0 - r), since - 0.35)
-                };
-                if label != 0 && lt_raw < 0.2 {
-                    let fo = lt_raw / 0.2;
-                    let (ow, _) = p.measure(&lt_old, &st);
-                    p.alpha = base * a_work * (1.0 - fo);
-                    p.text_blurred(&lt_old, line(-4.0 * fo, ow), &st, 6.0 * fo);
-                }
-                let r = r.clamp(0.0, 1.0);
-                // p569: as in the video, a new line of words comes in word by word from the left, each word out of
-                // its own blur where it will stand (the first word starts at once, the last a little later)
-                let words: Vec<&str> = if label != 0 && r < 1.0 { lt_new.split(' ').collect() } else { Vec::new() };
-                if words.len() > 1 {
-                    let n = words.len() as f32;
-                    let mut pre = String::new();
-                    for (i, wd) in words.iter().enumerate() {
-                        if i > 0 {
-                            pre.push(' ');
-                        }
-                        pre.push_str(wd);
-                        let ri = ((lt_raw - 0.2 - 0.22 * i as f32 / n) / 0.45).clamp(0.0, 1.0);
-                        if ri <= 0.001 || wd.is_empty() {
-                            continue;
-                        }
-                        let (ww, _) = p.measure(wd, &st);
-                        let (pw_, _) = p.measure(&pre, &st);
-                        p.alpha = base * a_work * (1.0 - (1.0 - ri) * (1.0 - ri)) * DIM;
-                        let blur = 6.0 * (1.0 - ri).powf(1.5);
-                        if blur > 0.3 {
-                            p.text_blurred(wd, line(pw_ - ww, ww), &st, blur);
-                        } else {
-                            p.text(wd, line(pw_ - ww, ww), &st);
-                        }
-                    }
-                } else if r > 0.001 {
-                    let shown = base * a_work * (1.0 - (1.0 - r) * (1.0 - r));
-                    p.alpha = shown * DIM;
-                    let blur = 6.0 * (1.0 - r).powf(1.5);
-                    if blur > 0.3 {
-                        p.text_blurred(&lt_new, line(dx, nw), &st, blur);
-                    } else {
-                        p.text(&lt_new, line(dx, nw), &st);
-                        // (the light running over the words)
-                        let mut pre = String::new();
-                        for (i, wd) in lt_new.split(' ').enumerate() {
-                            if i > 0 {
-                                pre.push(' ');
-                            }
-                            pre.push_str(wd);
-                            if wd.is_empty() {
-                                continue;
-                            }
-                            let (end, _) = p.measure(&pre, &st);
-                            let (ww, _) = p.measure(wd, &st);
-                            let glow = word_light(lit, end - ww * 0.5, nw);
-                            if glow > 0.01 {
-                                p.alpha = shown * (1.0 - DIM) * glow;
-                                p.text(wd, line(dx + end - ww, ww), &st);
-                            }
-                        }
-                    }
-                }
+                let old = (label > 0).then_some(lt_old.as_str());
+                let at = Rect::new(left + 31.75, shape.y + 0.5, 0.0, WORK_H);
+                think_words(&mut p, at, &lt_new, old, lt_raw, tw, &st, soft);
                 p.pop_clip();
                 p.alpha = base;
             }
@@ -15844,49 +15863,50 @@ impl Launcher {
                     let mv = p.push_move((from.0 - lr0.cx()) * (1.0 - pm), (from.1 - lr0.cy()) * (1.0 - pm));
                     let sc_prev = p.push_scale(ps, lr0.cx(), lr0.cy());
                     let c = lr0;
-                    const LR: f32 = 18.0;
-                    const BAR: f32 = 38.0;
+                    const LR: f32 = 16.0 * LZ;
+                    const BAR: f32 = LOOK_BAR;
                     p.shadow(c, LR, 0.55);
                     p.fill_rounded(c, LR, Color::rgba(0.118, 0.118, 0.125, 1.0));
                     let clipped = p.push_round_clip(c, LR);
-                    // the bar at the top: a light grey strip with a hairline under it
-                    p.fill_rect(Rect::new(c.x, c.y, c.w, BAR), Color::rgba(0.17, 0.17, 0.18, 1.0));
-                    p.fill_rect(Rect::new(c.x, c.y + BAR - 0.5, c.w, 0.5), Color::rgba(0.0, 0.0, 0.0, 0.55));
+                    // (p632: its bar is the same sheet, with no line under it, as in macOS 27)
                     // p585: dark, as Quick Look in macOS's dark mode (a light page read as a glaring empty space)
                     let ink = Color::rgba(0.92, 0.92, 0.93, 1.0);
                     let dim = Color::rgba(0.60, 0.60, 0.63, 1.0);
-                    let close = Rect::centered(c.x + 20.0, c.y + BAR * 0.5, 14.0, 14.0);
+                    let close = Rect::centered(c.x + 18.0 * LZ, c.y + BAR * 0.5, 12.0 * LZ, 12.0 * LZ);
                     let (hk, dk) = lfeel(&p, close.expand(7.0));
                     let cb = grow(close, 1.0 - 0.09 * dk);
-                    p.fill_rounded(cb, cb.h * 0.5, Color::white(0.16 + 0.12 * hk + 0.10 * dk));
-                    p.icon(Icon::Close, cb.inset(3.5), Color::white(0.75 + 0.2 * hk));
+                    // (a light disc with the cross cut out of it in the sheet's own colour)
+                    p.fill_rounded(cb, cb.h * 0.5, Color::white(0.62 + 0.20 * hk + 0.10 * dk));
+                    let (e, dark) = (cb.w * 0.2, Color::rgba(0.118, 0.118, 0.125, 1.0));
+                    p.line(cb.cx() - e, cb.cy() - e, cb.cx() + e, cb.cy() + e, 1.5 * LZ, dark);
+                    p.line(cb.cx() - e, cb.cy() + e, cb.cx() + e, cb.cy() - e, 1.5 * LZ, dark);
                     hot.close = close.expand(7.0);
-                    let ow_st = TextStyle::new(11.5, ink).center();
+                    let ow_st = TextStyle::new(13.0 * LZ, ink).center();
                     let (ow_w, _) = p.measure(&look.open_with, &ow_st);
-                    let open = Rect::new(c.right() - 14.0 - (ow_w + 22.0), c.y + 8.0, ow_w + 22.0, BAR - 16.0);
+                    let (ow_w, ow_h) = (ow_w + 25.0 * LZ, 24.0 * LZ);
+                    let open = Rect::new(c.right() - 8.0 * LZ - ow_w, c.y + (BAR - ow_h) * 0.5, ow_w, ow_h);
                     let (hk, dk) = lfeel(&p, open);
-                    let press = p.push_scale(crate::motion::press_scale(open.w, dk), open.cx(), open.cy());
-                    p.fill_rounded(open, open.h * 0.5, Color::white(0.12 + 0.06 * hk + 0.08 * dk));
-                    crate::menubar::cc_rim(&p, open, open.h * 0.5);
+                    let press = p.push_scale(crate::motion::glass_press(open.h, dk), open.cx(), open.cy());
+                    p.fill_rounded(open, open.h * 0.5, Color::white(0.10 + 0.06 * hk + 0.08 * dk));
                     p.text(&look.open_with, open, &ow_st);
                     p.pop_local(press);
                     hot.chip = open;
-                    let name_x = close.right() + 10.0;
+                    let name_x = close.right() + 8.0 * LZ;
                     let tr = Rect::new(name_x, c.y, (open.x - 12.0 - name_x).max(20.0), BAR);
-                    p.text(&look.name, tr, &TextStyle::new(12.5, ink).semibold());
-                    let area = Rect::new(c.x + 14.0, c.y + BAR + 12.0, c.w - 28.0, c.h - BAR - 12.0 - 14.0);
+                    p.text(&look.name, tr, &TextStyle::new(13.0 * LZ, ink).weight(700));
+                    let area = Rect::new(c.x + LOOK_IN, c.y + BAR, c.w - 2.0 * LOOK_IN, c.h - BAR - LOOK_IN);
                     hot.area = area;
                     // (the page is dark; the 3D model and the video sit on a plate a shade darker)
                     let plate = |_p: &mut Painter| {};
                     let dark_plate = |p: &mut Painter| {
-                        p.fill_rounded(area, 12.0, Color::rgba(0.10, 0.10, 0.11, 1.0));
+                        p.fill_rounded(area, LR - LOOK_IN, Color::rgba(0.08, 0.08, 0.09, 1.0));
                     };
                     match &mut look.body {
                         LookBody::Image(img) => {
                             let (iw, ih) = (img.width.max(1) as f32, img.height.max(1) as f32);
                             let k = (area.w / iw).min(area.h / ih);
                             let r = Rect::centered(area.cx(), area.cy(), iw * k, ih * k);
-                            p.image(img, r, 10.0, 1.0);
+                            p.image(img, r, LR - LOOK_IN, 1.0);
                         }
                         LookBody::Plain(img) => {
                             plate(&mut p);
@@ -15903,7 +15923,7 @@ impl Launcher {
                             plate(&mut p);
                             let inner = area.inset(14.0);
                             // (as Apple's: the text as it is, in a fixed-width face, dark on the white page)
-                            let st = TextStyle::new(11.5, ink).mono().top().wrap();
+                            let st = TextStyle::new(11.5 * LZ, ink).mono().top().wrap();
                             let hgt = p.measure_wrapped(t, &st, inner.w) + 4.0;
                             look.max_scroll = (hgt - inner.h).max(0.0);
                             look.roll.fit(look.max_scroll);
@@ -15998,13 +16018,13 @@ impl Launcher {
                             let k = (area.w / iw).min(area.h / ih);
                             let r = Rect::centered(area.cx(), area.cy(), iw * k, ih * k);
                             if let Some((w, h, px)) = &v.pic {
-                                let clipped = p.push_round_clip(r, 10.0);
+                                let clipped = p.push_round_clip(r, LR - LOOK_IN);
                                 p.draw_pixels(r, *w, *h, px, 1.0);
                                 if clipped {
                                     p.pop_round_clip();
                                 }
                             } else if let Some(i) = &v.poster {
-                                p.image(i, r, 10.0, 1.0);
+                                p.image(i, r, LR - LOOK_IN, 1.0);
                             }
                             if v.failed {
                                 p.text(
@@ -16080,39 +16100,42 @@ impl Launcher {
                 let settle = p.push_scale(0.97 + 0.03 * a_siri, c.cx(), c.y + 60.0);
                 // close at the left, expand at the right
                 let bk = 0.55 + 0.45 * pop(a_siri);
-                let close = Rect::centered(c.x + 30.0, c.y + 30.0, 34.0, 34.0);
-                let dip = card_btn(&mut p, 50, close.cx(), close.cy(), 17.0 * bk);
+                let close = Rect::centered(c.x + CARD_BTN_AT, c.y + CARD_BTN_AT, CARD_BTN, CARD_BTN);
+                let dip = card_btn(&mut p, 50, close.cx(), close.cy(), CARD_BTN * 0.5 * bk);
                 // closing: the cross turns a quarter round as the card goes
                 let xa = btn_age("close");
                 let xturn = if xa < 0.3 { 90.0 * (xa / 0.3) } else { 0.0 };
                 let prev = p.push_rotate(xturn, close.cx(), close.cy());
                 // (p588: Apple's xmark)
-                sf_close(&mut p, close.cx(), close.cy(), 17.0 * bk * btn_press(xa) * dip, Color::white(0.94));
+                sf_close(&mut p, close.cx(), close.cy(), CARD_BTN * 0.5 * bk * btn_press(xa) * dip, Color::white(0.94));
                 p.pop_local(prev);
-                let ex = Rect::centered(c.right() - 30.0, c.y + 30.0, 34.0, 34.0);
-                let dip = card_btn(&mut p, 51, ex.cx(), ex.cy(), 17.0 * bk);
+                let ex = Rect::centered(c.right() - CARD_BTN_AT, c.y + CARD_BTN_AT, CARD_BTN, CARD_BTN);
+                let dip = card_btn(&mut p, 51, ex.cx(), ex.cy(), CARD_BTN * 0.5 * bk);
                 {
                     // p588: Apple's two arrows out to the corners; opening the window, they push out
                     let m = btn_press(btn_age("expand"));
-                    sf_expand(&mut p, ex.cx(), ex.cy(), 17.0 * bk * dip, m, Color::white(0.94));
+                    sf_expand(&mut p, ex.cx(), ex.cy(), CARD_BTN * 0.5 * bk * dip, m, Color::white(0.94));
                 }
                 hot.close = close.expand(4.0);
                 hot.expand = ex.expand(4.0);
                 // the grabber at the bottom (iOS 27): click it to open the whole conversation in its window
                 // it swells smoothly under the pointer (and while it is held); where it can be grabbed stays the same
-                let gb = Rect::centered(c.cx(), c.bottom() - 10.0, 38.0 + 14.0 * grab_k_now, 4.5 + 1.5 * grab_k_now);
-                p.fill_rounded(gb, gb.h * 0.5, Color::white(0.55 + 0.40 * grab_k_now));
-                let gz = Rect::centered(c.cx(), c.bottom() - 10.0, 52.0, 6.0);
+                // (p632: between the box, which is further down now, and the edge)
+                let gb = Rect::centered(c.cx(), c.bottom() - 7.0, 38.0 + 14.0 * grab_k_now, 4.0 + 1.5 * grab_k_now);
+                // (p633: only while the pointer is there; Apple's panel shows nothing at its foot)
+                p.fill_rounded(gb, gb.h * 0.5, Color::white(0.95 * grab_k_now));
+                let gz = Rect::centered(c.cx(), c.bottom() - 7.0, 52.0, 6.0);
                 GRAB.with(|g| g.set([gz.x - 14.0, gz.y - 9.0, gz.w + 28.0, gz.h + 18.0]));
                 // where the card is on the screen (the window grows out of it)
                 let (cm, wp) = (map(c), self.win_px);
                 CARD_PX.with(|k| k.set([wp.0 + cm.x as i32, wp.1 + cm.y as i32, cm.w as i32, cm.h as i32]));
 
-                let area = Rect::new(c.x + 20.0, c.y + 54.0, c.w - 40.0, (c.h - 54.0 - 88.0).max(10.0));
+                let (side, tall) = (CARD_SIDE, (c.h - CARD_HEAD - CARD_FOOT).max(10.0));
+                let area = Rect::new(c.x + side, c.y + CARD_HEAD, c.w - 2.0 * side, tall);
                 hot.area = area;
                 let bub_one = TextStyle::new(13.0, Color::white(0.95));
                 let bub_st = TextStyle::new(13.0, Color::white(0.95)).top().wrap();
-                let ans_st = TextStyle::new(14.5, Color::white(0.93)).top().wrap();
+                let ans_st = TextStyle::new(15.0, Color::white(0.93)).top().wrap();
                 let dim_st = TextStyle::new(13.0, Color::white(0.55));
                 // the turns: what was asked (right), what came back (left)
                 let mut turns: Vec<(&str, String)> = Vec::new();
@@ -16139,7 +16162,7 @@ impl Launcher {
                 });
                 // first pass: how tall everything is
                 let mut sizes: Vec<(f32, f32, f32)> = Vec::with_capacity(turns.len());
-                let mut total = 0.0;
+                let mut total = CARD_LEAD;
                 // (where the newest question starts, and how much of its answer has not been wiped in yet)
                 let (mut newest, mut hidden) = (0.0, 0.0);
                 for (n, (q, a)) in turns.iter().enumerate() {
@@ -16149,17 +16172,17 @@ impl Launcher {
                     } else {
                         let (tw, _) = p.measure(q, &bub_one);
                         let bw = (tw + 26.0).min(bmax);
-                        (bw, p.measure_wrapped(q, &bub_st, bw - 26.0) + 18.0)
+                        (bw, p.measure_wrapped(q, &bub_st, bw - 26.0) + 13.3)
                     };
                     // (p574: room for the bigger thinking dots and their glow)
                     let ah = if a.is_empty() { 44.0 } else { p.measure_wrapped(a, &ans_st, area.w) + 4.0 };
                     sizes.push((bw, bh, ah));
                     if last {
-                        newest = total;
+                        newest = if n == 0 { 0.0 } else { total - 6.0 };
                         hidden = if a.is_empty() { 0.0 } else { (ah - self.sp.ans_n).max(0.0) };
                     }
                     total += bh
-                        + if bh > 0.0 { 14.0 } else { 0.0 }
+                        + if bh > 0.0 { CARD_ANSWER } else { 0.0 }
                         + ah
                         + if last && done { 34.0 * tail_k } else { 0.0 }
                         + if last { (PIC_H + 12.0) * pic_k } else { 0.0 }
@@ -16176,8 +16199,7 @@ impl Launcher {
                 self.sp.ans_h = sizes.last().map(|s| s.2).unwrap_or(0.0);
                 let reveal_px = self.sp.ans_n;
                 // (measured on the height the card is growing to, so nothing scrolls while it only grows)
-                let tall = if self.sp.expanded { CARD_MAX } else { (total + CARD_REST).clamp(CARD_MIN, CARD_MAX) };
-                max_scroll = (total - (tall - 54.0 - 88.0)).max(0.0);
+                max_scroll = (total - (card_h() - CARD_HEAD - CARD_FOOT)).max(0.0);
                 if self.sp.stick {
                     // it follows the words until the newest question is at the top, and stops there: a long answer is
                     // read from its start
@@ -16203,21 +16225,21 @@ impl Launcher {
                 if tail_k <= 0.01 {
                     hold_forget(52..54);
                 }
-                let mut y = area.y - scroll + over;
+                let mut y = area.y + CARD_LEAD - scroll + over;
                 for (n, ((q, a), (bw, bh, ah))) in turns.iter().zip(&sizes).enumerate() {
                     let last = n + 1 == turns.len();
                     if *bh > 0.0 {
                         // the newest question comes in with the card: it rises out of a soft blur
                         let kin = if last { a_siri.clamp(0.0, 1.0) } else { 1.0 };
-                        let b = Rect::new(area.right() - bw - 5.0, y + 8.0 * (1.0 - kin), *bw, *bh);
-                        bubble(&mut p, b, 16.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
-                        let qr = Rect::new(b.x + 13.0, b.y + 9.0, b.w - 26.0, b.h - 12.0);
+                        let b = Rect::new(area.right() - bw, y + 8.0 * (1.0 - kin), *bw, *bh);
+                        bubble(&mut p, b, 16.0, Color::white(ASK_BUBBLE));
+                        let qr = Rect::new(b.x + 13.0, b.y + 6.5, b.w - 25.0, b.h - 7.5);
                         if kin < 0.97 {
                             p.text_blurred(q, qr, &bub_st, 4.0 * (1.0 - kin));
                         } else {
                             p.text(q, qr, &bub_st);
                         }
-                        y += bh + 14.0;
+                        y += bh + CARD_ANSWER;
                     }
                     if last {
                         if !pics.is_empty() && pic_k > 0.01 {
@@ -16243,10 +16265,9 @@ impl Launcher {
                                     &mut p,
                                     area.x,
                                     y + 22.0,
-                                    11.0,
+                                    THINK_RING,
                                     ts,
-                                    spin,
-                                    &TextStyle::new(16.0, Color::white(0.5)),
+                                    &TextStyle::new(THINK_TYPE, Color::white(1.0)).weight(THINK_WEIGHT),
                                 );
                             } else {
                                 p.text(
@@ -16287,7 +16308,7 @@ impl Launcher {
                             p.text(
                                 &h.name,
                                 Rect::new(row.x + 58.0, row.y + 7.0, row.w - 70.0, 18.0),
-                                &TextStyle::new(13.5, Color::white(0.95)).semibold(),
+                                &TextStyle::new(13.0, Color::white(0.95)).semibold(),
                             );
                             if let Some(m) = self.sp.meta.get(&h.path) {
                                 p.text(
@@ -16359,19 +16380,20 @@ impl Launcher {
 
                 // the box at the bottom: more, what is typed, the mic
                 // (the bottom row of macOS 27: a round + button, the "Ask Siri" capsule, a round mic button)
-                let iy = c.bottom() - 46.0;
-                let side = if mini_on { 14.0 } else { 58.0 };
-                let inp = Rect::new(c.x + side, iy - 20.0, c.w - side - 58.0, 40.0);
-                // (over a light screen its glass is tinted dark first, so what is typed stays easy to read)
-                p.fill_rounded(inp, 20.0, Color::black(0.34 * light_bg));
-                p.fill_rounded(inp, 20.0, Color::white(0.10));
-                rim(&mut p, inp, 20.0, 0.5);
-                let plus = Rect::centered(c.x + 32.0, iy, 36.0, 36.0);
+                let iy = c.bottom() - CARD_BTN_AT;
+                let side = if mini_on { 15.0 } else { CARD_BOX_AT };
+                let inp = Rect::new(c.x + side, iy - CARD_BTN * 0.5, c.w - side - CARD_BOX_AT, CARD_BTN);
+                let ir2 = CARD_BTN * 0.5;
+                p.fill_rounded(inp, ir2, Color::black(ASK_DARK));
+                p.fill_rounded(inp, ir2, Color::white(0.10));
+                crate::gfx::with_edge(crate::gfx::Edge::Key, || rim(&mut p, inp, ir2, 0.5));
+                let plus = Rect::centered(c.x + CARD_BTN_AT, iy, CARD_BTN, CARD_BTN);
                 // p585: liquid glass: the button bends what is under it (as the close and expand buttons do)
-                let mdip = card_btn(&mut p, 54, c.right() - 32.0, iy, 18.0 * bk);
+                let mic_x = c.right() - CARD_BTN_AT;
+                let mdip = card_btn(&mut p, 54, mic_x, iy, ir2 * bk);
                 if !mini_on {
                     hot.plus = plus.expand(4.0);
-                    let dip = card_btn(&mut p, 55, plus.cx(), plus.cy(), 18.0 * bk);
+                    let dip = card_btn(&mut p, 55, plus.cx(), plus.cy(), ir2 * bk);
                     // attach: the plus turns a quarter round as the files are picked
                     let pa = btn_age("plus");
                     let turn = if pa < 0.45 {
@@ -16381,7 +16403,7 @@ impl Launcher {
                         0.0
                     };
                     let prev = p.push_rotate(turn, plus.cx(), plus.cy());
-                    sf_plus(&mut p, plus.cx(), plus.cy(), 18.0 * bk * btn_press(pa) * dip, Color::white(0.94));
+                    sf_plus(&mut p, plus.cx(), plus.cy(), ir2 * bk * btn_press(pa) * dip, Color::white(1.0));
                     p.pop_local(prev);
                 }
                 if attach_n > 0 && !mini_on {
@@ -16393,8 +16415,8 @@ impl Launcher {
                         &TextStyle::new(10.0, Color::white(1.0)).semibold().center(),
                     );
                 }
-                let ist = TextStyle::new(15.0, Color::white(0.96));
-                let lp = 16.0;
+                let ist = TextStyle::new(13.0, Color::white(1.0));
+                let lp = 15.0;
                 let sroom = if self.cfg.gemini.see_screen && !mini_on { 38.0 } else { 0.0 };
                 let ir = Rect::new(inp.x + lp, inp.y, inp.w - lp - 10.0 - sroom, inp.h);
                 if self.query.is_empty() {
@@ -16411,8 +16433,8 @@ impl Launcher {
                     } else {
                         "Ask Siri"
                     };
-                    p.text(ph, ir, &TextStyle::new(15.0, Color::white(0.66)));
-                    caret(&mut p, ir.x - 1.0, inp.cy(), 20.0, pulse);
+                    p.text(ph, ir, &TextStyle::new(13.0, Color::white(0.66)));
+                    caret_plain(&mut p, ir.x - 1.0, inp.cy(), pulse);
                 } else {
                     // as in any text field: all of it is there, and once it is wider than the box it slides left under
                     // the caret (it was cut to its last 30 letters, and jumped a letter at a time)
@@ -16421,10 +16443,10 @@ impl Launcher {
                     p.push_row_clip(Rect::new(ir.x - 2.0, ir.y, ir.w + 4.0, ir.h), off, 0.0);
                     p.text(&self.query, Rect::new(ir.x - off, ir.y, qw + 6.0, ir.h), &ist);
                     p.pop_clip();
-                    caret(&mut p, ir.x + qw - off + 1.5, inp.cy(), 20.0, pulse);
+                    caret_plain(&mut p, ir.x + qw - off + 1.5, inp.cy(), pulse);
                 }
-                let prev = p.push_scale(mdip, c.right() - 32.0, iy);
-                hot.mic = mic(&mut p, c.right() - 32.0, iy, mic_k, mic_pulse);
+                let prev = p.push_scale(mdip, mic_x, iy);
+                hot.mic = mic(&mut p, mic_x, iy, 15.2, 1.0, mic_k, mic_pulse);
                 p.pop_local(prev);
                 // the screen button (Settings → Gemini → "Let Siri see your screen"): pressed, the picture of the screen
                 // goes with the next question for sure (otherwise Siri looks only when the question is about the screen)
@@ -16502,8 +16524,18 @@ impl Launcher {
                 if chips.len() < 6 {
                     let add = Rect::new(x, row_y, 40.0, 40.0);
                     let (hk, dk) = lfeel(&p, add);
-                    p.fill_circle(add.cx(), add.cy(), 20.0 * (1.0 - 0.06 * dk), Color::rgba(0.04, 0.04, 0.05, 0.94));
-                    p.fill_circle(add.cx(), add.cy(), 20.0 * (1.0 - 0.06 * dk), Color::white(0.08 * hk + 0.10 * dk));
+                    p.fill_circle(
+                        add.cx(),
+                        add.cy(),
+                        20.0 * crate::motion::glass_press(40.0, dk),
+                        Color::rgba(0.04, 0.04, 0.05, 0.94),
+                    );
+                    p.fill_circle(
+                        add.cx(),
+                        add.cy(),
+                        20.0 * crate::motion::glass_press(40.0, dk),
+                        Color::white(0.08 * hk + 0.10 * dk),
+                    );
                     kglyph(&mut p, KG::Plus, add.cx(), add.cy(), 7.5, Color::white(0.9), Color::white(0.0));
                     add_hit = add;
                 }
@@ -17941,15 +17973,24 @@ mod tests_list {
 
     #[test]
     fn nothing_here_runs_past_its_mark() {
-        let (mut p0, mut l0, mut b0) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut p0, mut l0) = (0.0f32, 0.0f32);
         for i in 0..=200 {
             let t = i as f32 / 200.0;
-            let (p, l, b) = (pop(t), look_pop(t * LOOK_OPEN_T, None).1, btn_press(t * 0.6));
-            assert!(p <= 1.0 && l <= 1.0 && b <= 1.0, "{t}: {p} {l} {b}");
-            assert!(p >= p0 && l >= l0 && b >= b0, "{t}: it turned back");
-            (p0, l0, b0) = (p, l, b);
+            let (p, l) = (pop(t), look_pop(t * LOOK_OPEN_T, None).1);
+            assert!(p <= 1.0 && l <= 1.0, "{t}: {p} {l}");
+            assert!(p >= p0 && l >= l0, "{t}: it turned back");
+            (p0, l0) = (p, l);
         }
-        assert_eq!((p0, l0, b0), (1.0, 1.0, 1.0));
+        assert_eq!((p0, l0), (1.0, 1.0));
+        // (p632: a pressed button swells and settles: from its size and back to it, never smaller, with no jump, and
+        // only once out and once back)
+        let b: Vec<f32> = (0..=600).map(|i| btn_press(i as f32 / 1000.0)).collect();
+        assert!(b[0] == 1.0 && b[600] == 1.0 && b.iter().all(|&s| (1.0..=1.0321).contains(&s)));
+        assert!(b.windows(2).all(|w| (w[1] - w[0]).abs() < 0.0005), "it jumps");
+        let top = (0..=600).max_by(|&i, &j| b[i].total_cmp(&b[j])).unwrap();
+        assert!(
+            b[top] > 1.03 && b[..=top].windows(2).all(|w| w[1] >= w[0]) && b[top..].windows(2).all(|w| w[1] <= w[0])
+        );
         // (a spring, bouncy as it is asked to be, sent to its mark at speed)
         for (k, d, v) in [(230.0, 20.5, 0.0), (900.0, 60.0, 5000.0), (170.0, 26.0, -800.0)] {
             let (mut x, mut v) = (0.0f32, v);
@@ -18029,6 +18070,91 @@ fn the_bars_glass_goes_from_under_the_orb() {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
+
+    /// p633: Siri's thinking animation against the films of Apple's: when the words change, how they breathe, and where the drops are.
+    #[test]
+    fn siri_thinks_as_apples() {
+        assert_eq!([0.0, 1.6, 1.7, 4.1, 4.2, 90.0].map(|t| think_stage(t).0), [0, 0, 1, 1, 2, 2]);
+        assert!((think_breath(0.76) - 1.0).abs() < 1e-3 && (think_breath(0.76 + 2.575 * 0.5) - 0.33).abs() < 1e-3);
+        let far = |t: f32| dots_at(t).map(|d| d.0.hypot(d.1));
+        // (one drop at first; then the ring, a little past its size and back)
+        assert!(far(0.0).iter().all(|r| *r < 3.0));
+        let most = (0..200).map(|i| far(i as f32 * 0.01)[0]).fold(0.0f32, f32::max);
+        assert!(most > DOTS_R * 1.05 && most < DOTS_R * 1.25, "{most}");
+        assert!(far(3.0).iter().all(|r| (r - DOTS_R).abs() < 0.3));
+        // (a swell runs round the ring: never all alike, each between 3.9 and 7.9 half points)
+        for t in [2.0f32, 2.7, 3.3, 4.4] {
+            let size = dots_at(t).map(|d| d.4);
+            let (a, b) = size.iter().fold((9.0f32, 0.0f32), |(a, b), v| (a.min(*v), b.max(*v)));
+            assert!(a > 3.8 && b < 8.0 && b - a > 2.0, "{t}: {size:?}");
+        }
+        // (every 5 s they change places through the middle, one after the other: the first is across before the last sets off, and in
+        // the end each lies opposite to where the ring's turning alone would have put it)
+        let (mut low, was) = ([99.0f32; 6], dots_at(4.99));
+        let mut first = [0.0f32; 6];
+        for i in 0..260 {
+            let t = 5.0 + i as f32 * 0.01;
+            for (j, r) in far(t).iter().enumerate() {
+                if *r < low[j] {
+                    (low[j], first[j]) = (*r, t);
+                }
+            }
+        }
+        assert!(low.iter().all(|r| *r < 1.5), "{low:?}");
+        assert!(first.windows(2).all(|w| (w[1] - w[0] - 0.2).abs() < 0.05), "{first:?}");
+        let now = dots_at(7.9);
+        for j in 0..6 {
+            let turned: f32 = 0.75 * (7.9 - 4.99);
+            let (x, y) =
+                (was[j].0 * turned.cos() - was[j].1 * turned.sin(), was[j].0 * turned.sin() + was[j].1 * turned.cos());
+            assert!((x + now[j].0).hypot(y + now[j].1) < 2.0, "{j}");
+        }
+    }
+
+    /// p633: Siri's panel is one size, 420 by 600 points, whatever the answer; only a screen too low for it gets less.
+    #[test]
+    fn siris_panel_is_one_size() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let was = CARD_ROOM.swap(900.0f32.to_bits(), Relaxed);
+        assert_eq!(card_h(), 600.0);
+        CARD_ROOM.store(480.0f32.to_bits(), Relaxed);
+        assert_eq!(card_h(), 480.0);
+        CARD_ROOM.store(was, Relaxed);
+    }
+
+    /// p633: the launcher's shadow against Apple's, beside its results (415 points high, 245 down) and under them: how dark so many points away.
+    #[test]
+    fn the_launchers_shadow_is_apples() {
+        // (a soft edge is the even part of a bell: beside a tall shape its half, times what the shape's height leaves of it)
+        let erf = |x: f32| {
+            let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+            let y = 1.0
+                - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592)
+                    * t
+                    * (-x * x).exp();
+            y.copysign(x)
+        };
+        let s = SHADE_SOFT * std::f32::consts::SQRT_2;
+        let side = |far: f32| {
+            let up = 0.5 * (erf((245.0 - SHADE_DOWN) / s) - erf((245.0 - SHADE_DOWN - 415.0) / s));
+            SHADE_DARK * 0.5 * (1.0 - erf(far / s)) * up
+        };
+        let under = |far: f32| SHADE_DARK * 0.5 * (1.0 - erf((far - SHADE_DOWN) / s));
+        let there = [
+            (0.5, 0.189, 0.320),
+            (2.0, 0.177, 0.311),
+            (4.0, 0.161, 0.298),
+            (7.0, 0.138, 0.278),
+            (11.0, 0.110, 0.251),
+            (16.0, 0.080, 0.211),
+            (22.0, 0.050, 0.161),
+            (30.0, 0.023, 0.104),
+        ];
+        for (far, beside, below) in there {
+            assert!((side(far) - beside).abs() < 0.02, "{far}: {} for {beside}", side(far));
+            assert!((under(far) - below).abs() < 0.03, "{far}: {} for {below}", under(far));
+        }
+    }
 
     /// p627: on Apple's own curve, picture by picture (60 a second), and never past its mark; the same at any rate of pictures.
     #[test]
@@ -18118,17 +18244,32 @@ mod panel_tests {
         for s in [0.0f32, 0.2, 0.42, 0.5, 0.6, 0.75, 0.9, 1.0] {
             let l = ((s - 0.42) / 0.33).clamp(0.0, 1.0);
             let l = l * l * (3.0 - 2.0 * l);
-            for (u, c) in grey_fall(l, 0.0, clear_grey(0.65)) {
+            for (u, c) in grey_fall(410.0, l, 0.0, clear_grey(0.65)) {
                 let k = 1.05 / (lin(over(c, s)) + 0.05);
                 assert!(k > 4.0, "{s} {u}: {k}");
             }
-            assert!(grey_fall(l, 1.0, clear_grey(0.0)).iter().all(|(_, c)| over(*c, s) < 0.21));
+            assert!(grey_fall(410.0, l, 1.0, clear_grey(0.0)).iter().all(|(_, c)| over(*c, s) < 0.21));
         }
-        let g = grey_fall(0.0, 0.0, 1.0);
-        assert!((g[0].1.a - GREY_COVER[0].1).abs() < 1e-3 && (g[7].1.a - GREY_COVER[4].1).abs() < 1e-3);
-        // p628: never much clearer in its middle than at its foot, and the bar the same: hardly anything shows in its upper half
-        assert!(g.windows(2).all(|w| w[1].1.a <= w[0].1.a) && g[3].1.a > 0.5);
-        assert!(BAR_APPLE.iter().all(|(u, a, _)| *u > 0.5 || *a >= 0.80));
+        let g = grey_fall(410.0, 0.0, 0.0, 1.0);
+        // p633: Apple's own, read off a panel of 410 points and one of 86: (how far down, how much it covers, how light it is)
+        for (tall, y, a, v) in [
+            (410.0f32, 11.0f32, 0.569f32, 24.0f32),
+            (410.0, 92.5, 0.505, 30.0),
+            (410.0, 202.5, 0.444, 44.0),
+            (410.0, 302.5, 0.363, 53.0),
+            (410.0, 377.5, 0.320, 70.0),
+            (86.0, 10.5, 0.547, 27.0),
+            (86.0, 76.0, 0.327, 66.6),
+        ] {
+            let g = grey_fall(tall, 0.0, 0.0, 1.0);
+            let i = g.iter().position(|s| s.0 >= y / tall).unwrap().max(1);
+            let t = (y / tall - g[i - 1].0) / (g[i].0 - g[i - 1].0);
+            let at = |f: fn(&Color) -> f32| f(&g[i - 1].1) + (f(&g[i].1) - f(&g[i - 1].1)) * t;
+            assert!((at(|c| c.a) - a).abs() < 0.03 && (at(|c| c.r) * 255.0 - v).abs() < 8.0, "{tall} {y}");
+        }
+        // (never clearer further up; p628: and in the bar's upper half hardly anything shows)
+        assert!(g.windows(2).all(|w| w[1].1.a <= w[0].1.a && w[1].0 > w[0].0));
+        assert!(BAR_APPLE.iter().all(|(u, a, _)| *u > 0.5 || *a >= 0.77));
         // (its top over a dark blue screen is Apple's 36 to 52 of 255)
         assert!((36.0..52.0).contains(&(over(g[0].1, 0.20) * 255.0)));
     }
@@ -18238,6 +18379,23 @@ mod panel_tests {
         assert_eq!(glass_size(Some(few), (400.0, 300.0), hits, yes), hits);
         assert_eq!(glass_h(420.0, 300.0, 200.0, yes), 420.0);
         assert_eq!(glass_h(420.0, 200.0, 200.0, yes), 200.0);
+    }
+
+    /// p632: the widths of the chips in two of Apple's pictures, from those of their words.
+    #[test]
+    fn chips_share_their_row() {
+        let share = |mut w: Vec<f32>, room: f32| {
+            share_row(&mut w, 16.0, room);
+            w
+        };
+        // (Dictionary, Preview, Siri, Screenshot, Notes, Photos)
+        let six = vec![180.0, 148.0, 83.0, 196.0, 122.0, 136.0];
+        assert_eq!(share(six, 960.0), [180.0, 148.0, 98.0, 196.0, 122.0, 136.0]);
+        // (Dictionary, Preview, Photos, Notes)
+        assert_eq!(share(vec![180.0, 148.0, 136.0, 122.0], 960.0), [228.0; 4]);
+        // (more of them than there is room for: as wide as they are, and scrolled)
+        assert_eq!(share(vec![500.0, 300.0, 200.0], 960.0), [500.0, 300.0, 200.0]);
+        assert!(share(Vec::new(), 960.0).is_empty());
     }
 
     #[test]

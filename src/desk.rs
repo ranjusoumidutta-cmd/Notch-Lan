@@ -3724,7 +3724,7 @@ fn music(p: &mut Painter, size: u8, r: Rect, v: &View) {
 
 /// The window that holds the desktop's icons (Progman, or the WorkerW Windows moves them into): widgets owned by it stay
 /// when "Show desktop" hides every other window.
-fn desktop_owner() -> Option<HWND> {
+pub fn desktop_owner() -> Option<HWND> {
     unsafe {
         let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok()?;
         if FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {

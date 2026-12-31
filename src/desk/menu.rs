@@ -31,11 +31,12 @@ const T_WATCH: usize = 2;
 /// The look of the right-click menus of the dock, of the widgets and of the tray, in one place. p631: as macOS 27's own menus,
 /// measured on them: a row's height, the room round the rows, what a line between two groups of them takes, the corners (dips),
 /// where a row's words begin, and how long (a spring's response, seconds) one takes to come, to go, and its lit row to fade.
-pub(crate) const ROW: f32 = 25.0;
+// (p634: in Apple's own points: 24 a row, corners of 12.5, words of 13; 25, 13.5 and 13.5 before)
+pub(crate) const ROW: f32 = 24.0;
 pub(crate) const PAD: f32 = 5.0;
 pub(crate) const SEP: f32 = 11.0;
-pub(crate) const RAD: f32 = 13.5;
-pub(crate) const WORDS: f32 = 38.0;
+pub(crate) const RAD: f32 = 12.5;
+pub(crate) const WORDS: f32 = 37.0;
 pub(crate) const COME: f32 = 0.26;
 pub(crate) const GO: f32 = 0.20;
 pub(crate) const GLOW: f32 = 0.18;
@@ -57,10 +58,10 @@ pub(crate) fn glass(p: &Painter, r: Rect, rad: f32, clear: bool, solid: bool) {
         if !crate::glasscap::running() {
             p.fill_rounded(r, rad, Color::black(DARK_FLAT));
         }
-        crate::menubar::glass_skin(p, r, rad);
+        crate::gfx::with_edge(crate::gfx::Edge::Menu, || crate::menubar::glass_skin(p, r, rad));
     } else {
         p.fill_rounded(r, rad, Color::rgba(0.08, 0.08, 0.10, if solid { 0.96 } else { DARK_FROST }));
-        crate::menubar::cc_rim(p, r, rad);
+        crate::gfx::with_edge(crate::gfx::Edge::Menu, || crate::menubar::cc_rim(p, r, rad));
     }
 }
 
@@ -85,7 +86,7 @@ pub(crate) fn lit(p: &Painter, r: Rect, k: f32, red: bool) {
 
 /// The words of a row (p631: 85 of 100 of black, or of white over something dark, as Apple's).
 pub(crate) fn words() -> TextStyle {
-    TextStyle::new(13.5, Color::white(0.85))
+    TextStyle::new(13.0, Color::white(0.85))
 }
 
 /// p609: the words of a row, `lit` while it is pointed at: white on its blue or red on any glass.
@@ -385,7 +386,7 @@ impl Menu {
         let (ox, oy) = (card.x + card.w * self.from.0, card.y + card.h * self.from.1);
         let now = Rect::new(ox + (card.x - ox) * grown, oy + (card.y - oy) * grown, w * grown, h * grown);
         let clear = crate::menubar::clear_glass();
-        self.host.set_glass_styles(&[8]);
+        self.host.set_glass_styles(&[9]);
         self.host.set_glass_bend(crate::host::bend_level());
         self.host.set_glass(&[(Rect::new(now.x * sc, now.y * sc, now.w * sc, now.h * sc), RAD * grown * sc, k)]);
         let Ok((dc, _)) = self.host.begin_draw() else { return };
@@ -393,7 +394,7 @@ impl Menu {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             p.smooth = true;
             p.clear();
-            crate::gfx::set_ink(crate::glasscap::ink(self.hwnd.0 as isize));
+            crate::gfx::set_ink(crate::menubar::menu_sheet(self.hwnd.0 as isize));
             p.alpha = k;
             p.push_scale(grown, ox, oy);
             p.shadow(card, RAD, 0.12);

@@ -80,17 +80,23 @@ const SLIDE_SECS: f32 = 0.34;
 const SLIDE_MOST: f32 = 1.2;
 /// The desktops' bar: its height with only the names and with the pictures (shares of the screen's height).
 const BAR_LOW: f32 = 0.071;
-const BAR_HIGH: f32 = 0.187;
+const BAR_HIGH: f32 = 0.193;
 /// The space at the sides and between two windows (dips).
-const SIDE: f32 = 14.0;
+const SIDE: f32 = 18.0;
 const GAP: f32 = 16.0;
 /// A window is always a little smaller than it really is.
 const MOST: f32 = 0.86;
 /// The round corners of a window (Windows 11's own).
 const TILE_R: f32 = 8.0;
+/// p632: macOS 27's own bar, measured on its picture, in heights of the large bar: the desktops' pictures (their height, how far
+/// from the top), and in points the room between two of them. They have square corners there.
+const MINI_H: f32 = 0.529;
+const MINI_Y: f32 = 0.571;
+const MINI_GAP: f32 = 32.0;
+/// The ring round the desktop that is shown and round the window under the pointer (rgb 59, 153, 252 there).
+const RING: Color = Color::rgba(0.231, 0.600, 0.988, 1.0);
 /// What a window is taken to measure when it is minimised (so nothing is known about its size).
 const ASSUMED: (f32, f32) = (960.0, 600.0);
-const BLUE: Color = crate::gfx::WORDS_BLUE;
 
 /// It lies over the menu bar now.
 static COVERS: AtomicBool = AtomicBool::new(false);
@@ -1345,23 +1351,23 @@ impl Mission {
         let (sw, sh) = self.size;
         let (_, high) = self.bars();
         let n = self.spaces.len().max(1) as f32;
-        let gap = 18.0;
-        let h = high * 0.50;
+        let gap = MINI_GAP.min(sw * 0.3 / n);
+        let h = high * MINI_H;
         let w = (h * sw / sh.max(1.0)).min((sw * 0.78 - gap * (n - 1.0)) / n);
         let h = w * sh / sw.max(1.0);
         let all = n * w + (n - 1.0) * gap;
-        Rect::new((sw - all) * 0.5 + i as f32 * (w + gap), high * 0.61 - h * 0.5, w, h)
+        Rect::new((sw - all) * 0.5 + i as f32 * (w + gap), high * MINI_Y - h * 0.5, w, h)
     }
 
     /// The desktop looking in from the right edge with the plus on it (large bar), and the plus's middle.
     fn plus_at(&self) -> (Rect, (f32, f32)) {
         let (low, high) = self.bars();
         let sw = self.size.0;
-        let h = high * 0.50;
+        let h = high * MINI_H;
         let w = h * sw / self.size.1.max(1.0);
-        let r = Rect::new(sw - 46.0, high * 0.61 - h * 0.5, w, h);
+        let r = Rect::new(sw - 52.0, high * MINI_Y - h * 0.5, w, h);
         let b = self.bar.x.clamp(0.0, 1.0);
-        (r, (sw - 23.0, lerp(low * 0.55, r.cy(), b)))
+        (r, (sw - 26.0, lerp(low * 0.55, r.cy(), b)))
     }
 
     /// The live pictures go where their windows are now.
@@ -2088,7 +2094,7 @@ impl Mission {
                     &g,
                     under.y,
                     under.bottom(),
-                    &[(0.0, ink(0.20)), (0.4, ink(0.08)), (1.0, ink(0.0))],
+                    &[(0.0, ink(0.18)), (0.3, ink(0.05)), (1.0, ink(0.0))],
                 );
             }
             match paper {
@@ -2099,7 +2105,8 @@ impl Mission {
             p.fill_rect(bar, over);
             let ink = |a: f32| if light { Color::black(a) } else { Color::white(a) };
             // the names, side by side in the small bar; they go as it grows, and come back under the pictures
-            let st = |c: Color| TextStyle::new(12.0, c).medium().center();
+            // (p632: plain, as Apple's)
+            let st = |c: Color| TextStyle::new(12.0, c).center();
             if names.len() != spaces.len() {
                 *names = spaces.iter().map(|s| p.measure(&s.name, &st(ink(1.0))).0).collect();
             }
@@ -2127,8 +2134,8 @@ impl Mission {
                     p.alpha = veil * b * left(i);
                     p.shadow_wide(*m, 0.26);
                     match paper {
-                        Some(w) => p.image_window(&w.mini, *m, *m, 5.0, 1.0),
-                        None => p.fill_rounded(*m, 5.0, blank(1.0)),
+                        Some(w) => p.image_window(&w.mini, *m, *m, 0.0, 1.0),
+                        None => p.fill_rect(*m, blank(1.0)),
                     }
                     // (a window without a live picture: a plain card)
                     for a in away.iter().filter(|a| a.space == i && a.live.is_none()) {
@@ -2138,25 +2145,28 @@ impl Mission {
                     }
                     let l = lit.get(i).copied().unwrap_or(0.0);
                     if i == now {
-                        p.stroke_rounded(m.expand(1.5), 6.5, 3.0, BLUE);
+                        // (a point of air, then three of blue)
+                        p.stroke_rounded(m.expand(2.5), 2.5, 3.0, RING);
                     } else if l > 0.01 {
-                        p.stroke_rounded(m.expand(1.25), 6.25, 2.5, Color::white(0.85 * l));
+                        p.stroke_rounded(m.expand(2.5), 2.5, 3.0, Color::white(0.85 * l));
                     }
                 }
                 // the desktop that would be next looks in from the right
                 p.alpha = veil * b * (0.55 + 0.25 * plus_lit);
                 let r = peek.translate(8.0 * (1.0 - b) - 4.0 * plus_lit, bar.y - (1.0 - b) * high * 0.34);
                 match paper {
-                    Some(w) => p.image_window(&w.mini, r, r, 5.0, 1.0),
-                    None => p.fill_rounded(r, 5.0, blank(1.0)),
+                    Some(w) => p.image_window(&w.mini, r, r, 0.0, 1.0),
+                    None => p.fill_rect(r, blank(1.0)),
                 }
             }
             p.alpha = veil;
             // (over that picture the plus is white)
             let c = ink(0.62 + 0.38 * plus_lit).lerp(Color::white(0.95), b);
             let (x, y) = (plus.0, plus.1 + bar.y);
-            p.line(x - 6.0, y, x + 6.0, y, 1.8, c);
-            p.line(x, y - 6.0, x, y + 6.0, 1.8, c);
+            // (p632: 20 points across in the large bar)
+            let s = lerp(6.0, 9.0, b);
+            p.line(x - s, y, x + s, y, 2.0, c);
+            p.line(x, y - s, x, y + s, 2.0, c);
         }
     }
 
@@ -2242,7 +2252,7 @@ impl Mission {
             }
             // the ring, and the name in the middle
             p.alpha = e * hov * shown;
-            p.stroke_rounded(r.expand(1.5), TILE_R + 1.5, 3.0, BLUE);
+            p.stroke_rounded(r.expand(1.5), TILE_R + 1.5, 3.0, RING);
             let title = if it.win.title.is_empty() { it.win.app() } else { it.win.title.clone() };
             let st = TextStyle::new(12.5, Color::black(0.88)).medium().center();
             let tw = p.measure(&title, &st).0.min((r.w - 44.0).max(30.0)).min(420.0);

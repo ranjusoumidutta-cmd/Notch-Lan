@@ -28,6 +28,13 @@ pub fn press_scale(side: f32, k: f32) -> f32 {
     1.0 - (3.0 / side.max(1.0)).clamp(0.008, 0.06) * k.clamp(0.0, 1.0)
 }
 
+/// p632: how big a glass button gets while it is held down: it swells under the finger and lights up, as Apple's glass
+/// does in macOS 27 ("interactive glass"; read off its own film: a point or so wider and taller, there in a seventh of a
+/// second and gone as quickly, never past it). `side` is its shorter side. Buttons that are not glass keep their size.
+pub fn glass_press(side: f32, k: f32) -> f32 {
+    1.0 + (1.0 / side.max(1.0)).clamp(0.008, 0.032) * k.clamp(0.0, 1.0)
+}
+
 /// How far a list `dim` tall gives when it is pulled `x` past its end: easily at first, then less and less, as on a Mac.
 pub fn band(x: f32, dim: f32) -> f32 {
     let d = dim.max(1.0);
@@ -446,5 +453,8 @@ mod tests {
     fn a_press_is_as_deep_on_every_button() {
         assert!(press_scale(28.0, 1.0) >= 0.93 && press_scale(300.0, 1.0) >= 0.98);
         assert_eq!(press_scale(100.0, 0.0), 1.0);
+        // p632: a glass button of Apple's Siri panel (34 here) grows by a point, and never by more than one can see
+        let more = 34.0 * (glass_press(34.0, 1.0) - 1.0);
+        assert!((0.9..1.1).contains(&more) && glass_press(5.0, 2.0) <= 1.0321 && glass_press(34.0, 0.0) == 1.0);
     }
 }

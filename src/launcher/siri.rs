@@ -43,6 +43,8 @@ mod text;
 use doc::{row, Do, Doc, Field, Menu, Scroll, Spot};
 
 const CLASS: PCWSTR = w!("DynamicNotch.SiriChat");
+/// p632: how far under a question its answer begins (16 before; 43 in Apple's own window, where nothing else is as close).
+const ANSWER_GAP: f32 = 30.0;
 const WM_AI: u32 = WM_APP + 32;
 const T_BEAT: usize = 7;
 /// The end of the moment a deleted chat can be brought back.
@@ -2962,8 +2964,8 @@ impl Win {
                                     d.paint(&p, dx, y, None, top, bot, None, none);
                                 }
                             } else if let Some(d) = &t.qd {
-                                let b = Rect::new(dx - 15.0, y - 10.0, (d.widest() + 30.0).max(38.0), d.h + 20.0);
-                                super::bubble(&mut p, b, 18.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
+                                let b = Rect::new(dx - 14.0, y - 7.0, (d.widest() + 28.0).max(38.0), d.h + 14.0);
+                                super::bubble(&mut p, b, 16.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
                                 d.paint(&p, dx, y, None, top, bot, None, none);
                             }
                         }
@@ -3021,8 +3023,8 @@ impl Win {
                         };
                         let tall = |t: &Turn, pics: bool| {
                             t.qd.as_ref().map_or(0.0, |d| d.h)
-                                + 20.0
-                                + 16.0
+                                + 14.0
+                                + ANSWER_GAP
                                 + if t.files > 0 { 18.0 } else { 0.0 }
                                 + if pics { PIC_H + 12.0 } else { 0.0 }
                                 + ah_of(t)
@@ -3078,13 +3080,13 @@ impl Win {
                             let up = if i + 1 == self.turns.len() { 1.0 - put_k } else { 0.0 };
                             p.alpha = turn_a * (1.0 - up);
                             if let Some(d) = &t.qd {
-                                let bw = (d.widest() + 30.0).max(38.0);
-                                let b = Rect::new(area.right() - bw - 5.0, y + 22.0 * up, bw, d.h + 20.0);
-                                super::bubble(&mut p, b, 18.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
-                                let (dx, dy) = (b.x + 15.0, b.y + 10.0);
+                                let bw = (d.widest() + 28.0).max(38.0);
+                                let b = Rect::new(area.right() - bw, y + 22.0 * up, bw, d.h + 14.0);
+                                super::bubble(&mut p, b, 16.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
+                                let (dx, dy) = (b.x + 14.0, b.y + 7.0);
                                 d.paint(&p, dx, dy, None, area.y - dy, area.bottom() - dy, part(i as u32 * 2), mark);
                                 self.placed.push((i as u32 * 2, dx + lay, dy));
-                                y += b.h + 16.0;
+                                y += b.h + ANSWER_GAP;
                             }
                             if t.files > 0 {
                                 let word = if t.files == 1 {
@@ -3117,8 +3119,7 @@ impl Win {
                                         y + 24.0,
                                         12.0,
                                         wait_t,
-                                        t_spin(self.born),
-                                        &TextStyle::new(17.0, Color::white(0.50)),
+                                        &TextStyle::new(17.0, Color::white(1.0)),
                                     );
                                 }
                             } else if let Some(d) = &t.ad {
@@ -3160,7 +3161,7 @@ impl Win {
                                 if (t.err || t.stop) && t.files == 0 && !waiting && i + 1 == self.turns.len() {
                                     let r = Rect::new(x, y + 8.0, 88.0, 30.0);
                                     let (hk, dk) = (shov(&p, r), held(&p, r));
-                                    let dip = p.push_scale(crate::motion::press_scale(r.w, dk), r.cx(), r.cy());
+                                    let dip = p.push_scale(crate::motion::glass_press(r.h, dk), r.cx(), r.cy());
                                     glass_pill(&mut p, r, 0.07, hk, dk);
                                     p.text("Try Again", r, &TextStyle::new(13.0, Color::white(0.92)).medium().center());
                                     p.pop_local(dip);
@@ -3332,7 +3333,7 @@ impl Win {
                     p.text("Chat deleted", Rect::new(r.x + 18.0, r.y, 90.0, r.h), &st);
                     let u = Rect::new(r.right() - 64.0, r.y + 4.0, 60.0, 28.0);
                     let (hk, dk) = (shov(&p, u), held(&p, u));
-                    let dip = p.push_scale(crate::motion::press_scale(u.w, dk), u.cx(), u.cy());
+                    let dip = p.push_scale(crate::motion::glass_press(u.h, dk), u.cx(), u.cy());
                     glass_pill(&mut p, u, 0.08, hk, dk);
                     p.text("Undo", u, &TextStyle::new(13.0, Color::white(0.96)).semibold().center());
                     p.pop_local(dip);
@@ -3456,7 +3457,7 @@ impl Win {
                     if !listing && !self.turns.is_empty() {
                         let x = back.right() + 14.0;
                         let room = Rect::new(x, 12.0, (w - 2.0 * x).max(20.0), 36.0);
-                        let st = TextStyle::new(13.5, Color::white(0.50 + 0.40 * look.front)).semibold().center();
+                        let st = TextStyle::new(13.0, Color::white(0.50 + 0.40 * look.front)).semibold().center();
                         p.text(&one_row(&self.turns[0].q), room, &st);
                     }
                 }
@@ -3481,14 +3482,14 @@ impl Win {
                     let mk = super::btn_press(sa);
                     super::sf_search(&mut p, sb.x + 19.0, sb.cy(), 14.0 * mk, Color::white(0.80));
                     let tr = Rect::new(sb.x + 34.0, sb.y, (sb.w - 44.0).max(1.0), sb.h);
-                    let st = TextStyle::new(13.5, Color::white(0.96));
+                    let st = TextStyle::new(13.0, Color::white(0.96));
                     let one = p.measure("Ag", &st).1;
                     let tr = Rect::new(tr.x, tr.cy() - one * 0.5, tr.w, one);
                     self.find.paint(&mut p, tr, &st, "Search", pulse, self.active && finding);
                     // what this chat is about, between the buttons (as a window's title)
                     let room = Rect::new(left, 12.0, sb.x - 16.0 - left, 36.0);
                     if !self.turns.is_empty() && room.w > 90.0 && peek_k < 0.01 {
-                        let st = TextStyle::new(13.5, Color::white(0.50 + 0.40 * look.front)).semibold();
+                        let st = TextStyle::new(13.0, Color::white(0.50 + 0.40 * look.front)).semibold();
                         p.text(&one_row(&self.turns[0].q), room, &st);
                     }
                     hot.side_search = Some(sb.expand(3.0));
@@ -3640,7 +3641,7 @@ fn side_panel(
         p.text(small, Rect::new(area.x, cy + 2.0, area.w, 20.0), &TextStyle::new(12.0, Color::white(0.56)).center());
     }
     let sec_st = TextStyle::new(13.0, Color::white(0.70)).weight(700);
-    let title_st = TextStyle::new(13.5, Color::white(0.96)).weight(700);
+    let title_st = TextStyle::new(13.0, Color::white(0.96)).weight(700);
     let prev_st = TextStyle::new(12.0, Color::white(0.58)).top().wrap();
     // (the rows fade out where there are more above or below)
     let soft = p.push_fade_clip(area, scroll.clamp(0.0, 22.0), (max - scroll).clamp(0.0, 26.0));
@@ -4124,10 +4125,10 @@ fn glass_pill(p: &mut Painter, r: Rect, rest: f32, hk: f32, dk: f32) {
 
 /// A round button of glass (lit while its mode is on).
 fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
-    // (p612: pressed, it gives a little)
+    // (p632: pressed, it swells and lights up, as Apple's glass; it shrank)
     let hk = shov(p, r);
     let dk = held(p, r);
-    let rad = r.w.min(r.h) * 0.5 * (1.0 - 0.06 * dk);
+    let rad = r.w.min(r.h) * 0.5 * crate::motion::glass_press(r.w.min(r.h), dk);
     let (cx, cy) = (r.cx(), r.cy());
     // p565: clear glass that bends what is under it (the window's own picture), as Apple's buttons do: a soft shadow,
     // the bend, a faint tint (lighter while its mode is on), lit like a dome, and the rim. Drawn in its own colours
@@ -4209,7 +4210,7 @@ const COPY_TURN_S: f32 = 0.26;
 fn copy_btn(p: &mut Painter, r: Rect, rest: f32, copied: Option<(usize, Instant)>, tag: usize) {
     let ck = shov(p, r);
     let dk = held(p, r);
-    let dip = p.push_scale(crate::motion::press_scale(r.w.max(r.h), dk), r.cx(), r.cy());
+    let dip = p.push_scale(crate::motion::glass_press(r.w.min(r.h), dk), r.cx(), r.cy());
     if rest > 0.0 {
         glass_pill(p, r, rest, ck, dk);
     } else {
@@ -4279,7 +4280,7 @@ const LIGHTS_X: f32 = 30.0;
 
 /// p566: the window's three lights as macOS draws them: close, minimise and zoom. Their signs show while the pointer is
 /// over them; behind other windows they turn grey.
-/// p567: a touch bigger (14 across, 22 apart; Apple's are 13 and 20), each lit from above as Apple's are (measured on the
+/// p567: a touch bigger (14 across, 23 apart, as in macOS 27), each lit from above as Apple's are (measured on the
 /// video: deeper and richer at the top, lighter toward the bottom) with a fine darker edge. `hk`: how far the signs
 /// show (they fade in and out with the pointer); `ak`: how much colour there is (it comes and goes softly as the window
 /// is brought forward or left).
@@ -4348,7 +4349,7 @@ fn traffic_lights(p: &mut Painter, x0: f32, cy: f32, hk: f32, ak: f32, light: bo
 
 /// p567: how big the lights are (their radius) and how far apart.
 const LIGHTS_R: f32 = 7.0;
-const LIGHTS_GAP: f32 = 22.0;
+const LIGHTS_GAP: f32 = 23.0;
 
 /// p567: where the pointer shows the lights' signs (all three, as macOS).
 fn lights_area() -> Rect {
@@ -4368,11 +4369,6 @@ fn magnifier(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
 thread_local! {
     /// When the Siri window started waiting for the answer (the clock of its thinking words).
     static WAIT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-/// The turn of the dots (0 - 1), from when the question was asked.
-fn t_spin(born: Instant) -> f32 {
-    (born.elapsed().as_secs_f32() * 1.1).fract()
 }
 
 impl Drop for Win {

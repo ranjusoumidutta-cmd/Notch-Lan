@@ -1148,7 +1148,8 @@ impl Dock {
             let (base, mag, gap, pad) = self.sizes();
             let rest = n * base + (n - 1.0).max(0.0) * gap + base * 0.5;
             let room = wide;
-            let win_w = (rest + 2.0 * pad + base * (mag - 1.0) * 2.4 + 24.0).min(room).max(120.0);
+            // (p633: and room for the bar to get wider in)
+            let win_w = (rest + 2.0 * pad + 2.0 * wave(base, mag, gap).0 + 24.0).min(room).max(120.0);
             let win_w = if self.list.is_some() { win_w.max(PICK_W + 16.0).min(room.max(PICK_W + 16.0)) } else { win_w };
             let win_w =
                 if self.dmenu.is_some() { win_w.max(MENU_W + 24.0).min(room.max(MENU_W + 24.0)) } else { win_w };
@@ -1408,8 +1409,8 @@ impl Dock {
         let (base, mag, gap, pad) = self.sizes();
         let (divider, _) = self.divider_flags();
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, self.engage);
-        // BAR_STILL: the bar keeps its resting size and place; only the icons grow (and may reach past its ends)
-        let bar = self.bar_now();
+        // (p633: the bar gets wider with its icons, as Apple's; it stood still before and they reached past its ends)
+        let bar = self.bar_now(&lay);
         let radius = bar.h * ROUND;
         let sc = self.scale;
         let dy = self.hide_t * (bar.h + self.foot() + 6.0);
@@ -1448,7 +1449,9 @@ impl Dock {
         let list_r = self.list.as_ref().map(|_| self.panel_rect());
         let list_at = (self.win_w * 0.5, bar.y);
         let n = if list_r.is_some() { 3 } else { 1 + menu_r.is_some() as usize };
-        self.host.set_glass_styles(if clear { &[8u8; 3][..n] } else { &[][..] });
+        // (p633: its menu and its list of apps are menus: Apple's blur for those)
+        self.host.set_glass_styles(if clear { &[8u8, 9, 9][..n] } else { &[][..] });
+        crate::glasscap::set_dock_blur(self.sizes().0 * sc);
         self.host.set_glass_bend(if clear || crate::host::dock_bend() { crate::host::bend_level() } else { 0.0 });
         let piece = |r: Option<Rect>, rad: f32, k: f32, at: (f32, f32)| {
             let (r, g) = small(r.unwrap_or_default(), k, at);
@@ -1538,7 +1541,10 @@ impl Dock {
             if clear {
                 // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
                 // (p616: with the Control Center's dark sides)
-                crate::gfx::dark_sides(|| crate::menubar::glass_skin(&p, bar, radius));
+                // (p633: and Apple's own rim for a dock)
+                crate::gfx::with_edge(crate::gfx::Edge::Dock, || {
+                    crate::gfx::dark_sides(|| crate::menubar::glass_skin(&p, bar, radius));
+                });
             } else if self.cfg.glass {
                 // cheap liquid glass: Windows' own blur behind, a black wash (the slider), a soft light along the
                 // top and a thin highlight just inside the edge (no screen copy, so it costs next to nothing)
@@ -1573,7 +1579,7 @@ impl Dock {
                     }
                 } else {
                     // p595: the Control Center's rim
-                    crate::menubar::cc_rim(&p, bar, radius);
+                    crate::gfx::with_edge(crate::gfx::Edge::Dock, || crate::menubar::cc_rim(&p, bar, radius));
                 }
             }
             let icon_bottom = bar.bottom() - pad;
@@ -2990,8 +2996,14 @@ impl Dock {
     }
 
     /// The bar as it is drawn: p612: it grows and draws in together with its icons (it changed its size in one step).
-    fn bar_now(&self) -> Rect {
-        self.bar_of((self.bar_rest().w * 0.5 + self.wide.value).max(1.0))
+    /// p633: and with them as they grow under the pointer: its ends stay as far from the first and the last one.
+    fn bar_now(&self, lay: &[(f32, f32)]) -> Rect {
+        let bar = self.bar_of((self.bar_rest().w * 0.5 + self.wide.value).max(1.0));
+        let (Some(a), Some(b)) = (lay.first(), lay.last()) else { return bar };
+        let rest = self.bar_rest();
+        let end = end_pad(self.sizes().0);
+        let (l, r) = (a.0 - end - rest.x, b.0 + b.1 + end - rest.right());
+        Rect::new(bar.x + l, bar.y, (bar.w - l + r).max(1.0), bar.h)
     }
 
     /// The pointer at (x, y) is on the dock: on its bar (down to the edge of the screen) or on an icon grown out of it.
@@ -3152,7 +3164,7 @@ impl Dock {
                 Some((it.key.clone(), l.0 + l.1 * 0.5 - self.win_w * 0.5 + off, it))
             })
             .collect();
-        (at, self.bar_now().w * 0.5)
+        (at, (self.bar_rest().w * 0.5 + self.wide.value).max(1.0))
     }
 
     /// The row changed (an app opened or closed, an icon was moved, added or taken away): every icon glides from where it
@@ -3658,11 +3670,13 @@ const IN_HAND: f32 = 0.14;
 
 /// The words of an icon's name, and how wide its pill is.
 fn name_style() -> TextStyle {
-    TextStyle::new(13.0, Color::white(0.96)).semibold().center()
+    // (p632: Apple's plain weight)
+    TextStyle::new(13.0, Color::white(0.96)).center()
 }
 
 fn name_w(p: &mut Painter, text: &str) -> f32 {
-    p.measure(text, &name_style()).0 + 22.0
+    // (p632: 13 points on each side, as Apple's)
+    p.measure(text, &name_style()).0 + 26.0
 }
 
 /// A name over an icon whose top is at `at` (its middle, its top): `wide` is the width its words need and the one its pill
@@ -3672,17 +3686,41 @@ fn draw_name(p: &mut Painter, win_w: f32, at: (f32, f32), wide: (f32, f32), text
     let was = p.alpha;
     p.alpha = was * seen;
     let x = (at.0 - w * 0.5).clamp(4.0, (win_w - w - 4.0).max(4.0));
-    let pill = Rect::new(x, (at.1 - h - 8.0).max(2.0), w, h);
+    // (p632: with room for its pointer: Apple's name stands 18 points over the icon it can see)
+    let pill = Rect::new(x, (at.1 - h - NAME_UP).max(2.0), w, h);
+    let tip =
+        at.0.clamp(pill.x + h * 0.5 + NAME_TIP, (pill.right() - h * 0.5 - NAME_TIP).max(pill.x + h * 0.5 + NAME_TIP));
+    let tip = if w < h + 2.0 * NAME_TIP { pill.cx() } else { tip };
     let words = if name_w(p, text) > wide.0 + 0.5 {
-        Rect::centered(pill.cx(), pill.cy(), wide.0 - 22.0, h)
+        Rect::centered(pill.cx(), pill.cy(), wide.0 - 26.0, h)
     } else {
         Rect::centered(pill.cx(), pill.cy(), wide.0, h)
     };
     // (dark with white words on any screen)
     crate::gfx::raw(|| {
         // (p627: with the grey tint a grey like the dock's own, always)
-        p.fill_rounded(pill, h * 0.5, crate::menubar::plate());
-        crate::menubar::cc_rim(p, pill, h * 0.5);
+        // (p632: one shape, so where the two meet nothing doubles)
+        let whole = p.path(|b| {
+            b.rounded_rect(pill, h * 0.5, true);
+            name_tip(b, tip, pill.bottom(), 3.0);
+        });
+        if let Some(g) = &whole {
+            p.fill_geometry(g, crate::menubar::plate());
+        }
+        // its rim runs round the pill and round the pointer, not across between them
+        let (l, r) = (tip - NAME_TIP, tip + NAME_TIP);
+        for part in [
+            Rect::new(pill.x - 1.0, pill.y - 1.0, l - pill.x + 1.0, h + 2.0),
+            Rect::new(l, pill.y - 1.0, r - l, h),
+            Rect::new(r, pill.y - 1.0, pill.right() + 1.0 - r, h + 2.0),
+        ] {
+            p.push_clip(part);
+            crate::menubar::cc_rim(p, pill, h * 0.5);
+            p.pop_clip();
+        }
+        if let Some(g) = p.path(|b| name_edge(b, tip, pill.bottom())) {
+            p.fill_geometry(&g, Color::white(0.44));
+        }
         // (its pill still on the way to the width of a longer name: what is over its end does not show yet)
         let tight = w < wide.0 - 0.5;
         if tight {
@@ -3694,6 +3732,41 @@ fn draw_name(p: &mut Painter, win_w: f32, at: (f32, f32), wide: (f32, f32), text
         }
     });
     p.alpha = was;
+}
+
+/// p632: how far a name's pill is over its icon, and half the width of the pointer under it.
+const NAME_UP: f32 = 14.0;
+const NAME_TIP: f32 = 9.2;
+
+/// p632: the small pointer under a name, as Apple's (measured in its own film of the dock: 18 points wide where it flares out of
+/// the pill, 5.6 deep, its tip round), its middle at `x`, out of the edge at `y`; `up`: how far it reaches back into the pill.
+fn name_tip(b: &crate::gfx::PathBuilder, x: f32, y: f32, up: f32) {
+    b.move_to(x - NAME_TIP, y - up);
+    b.line_to(x + NAME_TIP, y - up);
+    b.line_to(x + NAME_TIP, y);
+    b.quad_to(x + 6.2, y, x + 4.7, y + 1.5);
+    b.line_to(x + 1.4, y + 4.8);
+    b.quad_to(x, y + 6.2, x - 1.4, y + 4.8);
+    b.line_to(x - 4.7, y + 1.5);
+    b.quad_to(x - 6.2, y, x - NAME_TIP, y);
+    b.close();
+}
+
+/// The line of light along that pointer's edge, one point wide, inside it.
+fn name_edge(b: &crate::gfx::PathBuilder, x: f32, y: f32) {
+    b.move_to(x + NAME_TIP, y);
+    b.quad_to(x + 6.2, y, x + 4.7, y + 1.5);
+    b.line_to(x + 1.4, y + 4.8);
+    b.quad_to(x, y + 6.2, x - 1.4, y + 4.8);
+    b.line_to(x - 4.7, y + 1.5);
+    b.quad_to(x - 6.2, y, x - NAME_TIP, y);
+    b.line_to(x - NAME_TIP, y - 1.0);
+    b.quad_to(x - 5.8, y - 1.0, x - 4.0, y + 0.8);
+    b.line_to(x - 0.7, y + 4.1);
+    b.quad_to(x, y + 4.7, x + 0.7, y + 4.1);
+    b.line_to(x + 4.0, y + 0.8);
+    b.quad_to(x + 5.8, y - 1.0, x + NAME_TIP, y - 1.0);
+    b.close();
 }
 
 /// An app's icon in `r`, in the look that is set (glass, clear or its own), `seen` (0 - 1) of it; its first letter when
@@ -3906,16 +3979,24 @@ fn end_pad(base: f32) -> f32 {
 
 /// p606: Apple's dock, measured, in icon sizes: the gap between two icons, the room over and under them, and the room at
 /// each end (each a little less than there: Windows' icons have a thin clear edge of their own, which adds to it).
+/// (p633: as high as Apple's again, as asked: 73.5 points round an icon of 44; since p607 the bar was lower)
 const GAP: f32 = 0.20;
-// (p607: less over and under the icons, so the bar fits them; it was 0.27)
-const PAD: f32 = 0.19;
+const PAD: f32 = 0.27;
 const END: f32 = 0.27;
 
 /// p631: the corners of the dock, measured on macOS 27's: 22.5 points at a height of 74.
 const ROUND: f32 = 0.304;
 
-/// How far the magnification reaches to each side of the pointer, in icon sizes.
-const REACH: f32 = 1.7;
+/// How far the magnification reaches to each side of the pointer, in icons (p633: three, as Apple's; 1.4 before).
+const REACH: f32 = 3.0;
+
+/// How strongly the lens over the row pulls (dips: by so much everything outside it moves aside), so that an icon right
+/// under the pointer comes out exactly `mag` as large; and how far it reaches (dips).
+fn wave(base: f32, mag: f32, gap: f32) -> (f32, f32) {
+    let reach = (REACH * (base + gap)).max(1.0);
+    let half = std::f32::consts::FRAC_PI_2 * base * 0.5 / reach;
+    (((mag - 1.0) * base * 0.5 / half.sin().max(0.01)).max(0.0), reach)
+}
 
 /// Where each cell of the dock sits for a pointer at `mx` (x in dips inside the window). `divider[k]` marks a thin
 /// separator; `engage` 0..1 fades the effect in and out. Returns (x, width) per cell; at rest the row is centred.
@@ -3923,22 +4004,19 @@ const REACH: f32 = 1.7;
 /// The magnification is a lens laid over the resting row: it stretches the row under the pointer (most in the middle,
 /// nothing at all past `REACH`) and pushes what lies beyond outward by one fixed distance. So however the pointer moves,
 /// an icon outside the lens does not move by a hair, next to the divider and at the ends of the dock too.
+/// p633: the lens is Apple's, measured on its film: a quarter of a cosine to each side, three icons wide, and the bar gets
+/// wider with the row. Only where the screen has no room for that does the row draw its gaps in.
 fn layout(divider: &[bool], win_w: f32, base: f32, mag: f32, gap: f32, mx: f32, engage: f32) -> Vec<(f32, f32)> {
-    use std::f32::consts::PI;
     let n = divider.len();
     let rest = |k: usize| if divider[k] { 2.0 } else { base };
     let total: f32 = (0..n).map(rest).sum::<f32>() + gap * n.saturating_sub(1) as f32;
     let (x0, mid, half) = ((win_w - total) * 0.5, win_w * 0.5, total * 0.5);
-    let reach = base * REACH;
-    // (so strong that an icon right under the pointer comes out exactly `mag` as large)
-    let amp = (mag - 1.0) * base / (base * 0.5 + reach / PI * (PI * base * 0.5 / reach).sin()) * engage;
-    let push = |u: f32| {
-        let u = u.clamp(-reach, reach);
-        amp * 0.5 * (u + reach / PI * (PI * u / reach).sin())
-    };
-    // the bar keeps its size, so the grown row draws its gaps in just enough to stay on it (the icons keep theirs)
-    let room = half + end_pad(base) - base * 0.06;
-    let snug = (room / (half + amp * reach * 0.5)).min(1.0).max((base + 0.3 * gap) / (base + gap));
+    let (amp, reach) = wave(base, mag, gap);
+    let amp = amp * engage;
+    let push = |u: f32| amp * (std::f32::consts::FRAC_PI_2 * u.clamp(-reach, reach) / reach).sin();
+    // (no room for all of it on a narrow screen: the grown row draws its gaps in just enough; the icons keep their size)
+    let room = mid - end_pad(base) - 8.0;
+    let snug = (room / (half + amp).max(1.0)).min(1.0).max((base + 0.3 * gap) / (base + gap));
     // (the place in the resting row that ends up under the pointer)
     let at = mid + (mx - mid) / snug;
     let mut x = x0;
@@ -5009,6 +5087,34 @@ extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// p633: the wave is Apple's, as measured in seven frames of its dock: three icons to each side, the biggest right under the pointer,
+    /// the others by a quarter of a cosine; and both ends move out, so the bar gets wider and nothing past the wave moves by itself.
+    #[test]
+    fn the_wave_is_apples() {
+        let row = [false; 15];
+        let (base, gap, mag) = (48.0, 9.6, 1.58);
+        let rest = layout(&row, 2000.0, base, mag, gap, 0.0, 0.0);
+        let at = rest[7].0 + base * 0.5;
+        let up = layout(&row, 2000.0, base, mag, gap, at, 1.0);
+        let big = |k: usize| up[k].1 / base;
+        assert!((big(7) - 1.58).abs() < 0.005, "{}", big(7));
+        for (off, there) in [(1usize, 1.50f32), (2, 1.29), (3, 1.03), (4, 1.0)] {
+            assert!(
+                (big(7 - off) - there).abs() < 0.02 && (big(7 + off) - there).abs() < 0.02,
+                "{off}: {}",
+                big(7 + off)
+            );
+        }
+        // (wider by the same to both sides; with half of the wave in, by half)
+        let out = rest[0].0 - up[0].0;
+        assert!(out > base * 0.9 && (up[14].0 - rest[14].0 - out).abs() < 0.01, "{out}");
+        let half = layout(&row, 2000.0, base, mag, gap, at, 0.5);
+        assert!((rest[0].0 - half[0].0 - out * 0.5).abs() < 0.01);
+        // (the pointer a little on: what lies outside the wave stays where it is)
+        let on = layout(&row, 2000.0, base, mag, gap, at + 9.0, 1.0);
+        assert!((on[0].0 - up[0].0).abs() < 0.01 && (on[14].0 - up[14].0).abs() < 0.01);
+    }
 
     /// p621: Settings, the Store's apps and Siri belong to the icons that open them.
     #[test]

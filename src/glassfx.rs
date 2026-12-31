@@ -71,6 +71,7 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
         float4 f = InputTexture2.SampleLevel(InputSampler2, uv2.xy, 0);
         o = f + o * (1.0 - f.a);
     }
+    [branch] if (veil.w > 0.0) { o.rgb *= map.g; }
     [branch] if (veil.x > 0.0) { o.rgb = clamp(lerp(o.rgb, o.aaa * veil.y, veil.x), 0.0, o.a); }
     [branch] if (to_g.w + to_b.w > 0.0)
     {
@@ -142,13 +143,18 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
         deep = max(deep, 0.0);
         heavy = saturate((deep - soft.x) * soft.y);
         heavy *= heavy * (3.0 - 2.0 * heavy);
-        [branch] if (soft.w > 0.0) { heavy *= 1.0 - soft.w * saturate(0.5 + 0.5 * q.y / (area.w + edge.x)); }
+        [branch] if (soft.w + pill.w > 0.0)
+        {
+            float low = saturate(0.5 + 0.5 * q.y / (area.w + edge.x));
+            heavy *= 1.0 - low * (soft.w + pill.w * low);
+        }
         float pull = 1.0 - deep * edge.w;
         [branch] if (pull > 0.0)
         {
             float2 r = max(a + edge.z, 0.0);
             off = (q < 0.0 ? r : -r) * rsqrt(max(dot(r, r), 0.00000001));
-            off *= pull * pull * (1.0 - soft.z * max(-off.y, 0.0));
+            pull *= pull;
+            off *= pull * pull * (1.0 + 1.4 * abs(off.x * off.y)) * (1.0 - soft.z * max(-off.y, 0.0));
         }
     }
     float bent = dot(off, off);
@@ -192,6 +198,8 @@ pub struct Lens {
     pub blur: (f32, f32),
     pub foot: f32,
     pub thin: f32,
+    /// p633: how much of the nearly sharp picture shows at the foot, less and less of it going up (the search bar)
+    pub clear: f32,
 }
 
 impl Lens {
@@ -202,7 +210,10 @@ impl Lens {
         let (p, n) = crate::gfx::smooth_corner_shape(self.rad, short, crate::gfx::SMOOTHING);
         let (k, rad) = crate::gfx::pill_part(short, long, p, n);
         // (everything that is the same for every pixel is worked out here, once)
-        let (band, turn, thin) = (self.band.max(0.5), self.turn.clamp(1.0, short), self.thin.clamp(0.0, 1.0));
+        // (p632: a piece thinner than two of these pixels, on its way out, stopped the app here: the least was more than the most)
+        let (band, turn, thin) =
+            (self.band.max(0.5), self.turn.max(1.0).min(short.max(1.0)), self.thin.clamp(0.0, 1.0));
+        let clear = self.clear.clamp(0.0, 1.0);
         let (from, full) = (self.blur.0, self.blur.1.max(self.blur.0 + 0.5));
         [
             self.mid.0,
@@ -221,14 +232,15 @@ impl Lens {
             4.0 * 0.0173 * k * rad * if hx > hy { 1.0 } else { -1.0 },
             2.0 * std::f32::consts::LOG2_E / (0.213 * rad),
             // (from here in nothing bends and the heavy blur is all there is: one look and done. With a clear foot: nowhere)
-            if thin > 0.0 { -1.0e6 } else { p - band.max(full) },
-            0.0,
+            if thin + clear > 0.0 { -1.0e6 } else { p - band.max(full) },
+            clear,
         ]
     }
 }
 
 /// What the shader is given: how far the colours reach (and whether they part at all), then what each colour is made of, from the
-/// colour matrix as Direct2D has it (a row for each colour that comes in). `scales`' last place: 1 a single bend, + 2 frost.
+/// colour matrix as Direct2D has it (a row for each colour that comes in). `scales`' last place: 1 a single bend, + 2 frost, + 4 (p633)
+/// the map's green says how much of the picture's light is left at each place (the soft shade behind a whole panel; it never bends).
 /// p622: and, last, the tint of the Liquid Glass slider: how much, how light (see `veil_look`).
 fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 20] {
     let single = scales[3] as i32 & 1 == 1;
@@ -243,6 +255,7 @@ fn constants(scales: [f32; 4], m: &[f32; 20]) -> [f32; 20] {
         }
     }
     c[7] = f32::from(u8::from(frost));
+    c[19] = f32::from(u8::from(scales[3] as i32 & 4 == 4));
     // (the matrix's last row adds nothing to the glass's colour: it carries the range, see `shift_look`)
     (c[11], c[15]) = (m[16], m[17]);
     // (p627: a tone past 1 says that the glass is Apple's grey one, see `grey_look`)
@@ -265,8 +278,25 @@ pub const GREY: (f32, f32) = (0.39, 81.0 / 255.0);
 /// list in white could hardly be read there. Over white as dark as before; every colour still comes through.
 pub const GREY_LIST: f32 = 0.60;
 
-/// p628: how much of that same grey the dock has.
-pub const GREY_DOCK: f32 = 0.12;
+/// p628: the dock's grey: how much of its glass it covers and how light it is.
+/// p633: Apple's: a light one, not a breath of the Control Center's dark one. Measured in nine frames of a film where two sharp lines of the
+/// wallpaper run behind the dock, against the same screen without a dock, and along the dock's edges in five stills: three quarters of what is
+/// behind, its colours 1.77 times as rich, and 33 to 42 of 255 more light.
+/// p634: a breath more, and lighter: films show greys some nine steps darker than they are. On the sharp pictures it is .74 of what is behind and
+/// 40 more.
+pub const GREY_DOCK: (f32, f32) = (0.26, 0.60);
+
+/// p634: Apple's menus are one sheet each: a milky one with dark words where the system is light, a dark one with white words where it is dark
+/// (how much of what is behind it covers, and how light it is). The light one was measured in 460,000 places of three pictures of macOS 27
+/// against the very desktop behind each, to 4 of 255, and looked at in a fourth; the dark one in 105,000 places of the one picture there is,
+/// to 5. All the colours behind still come through, 1.8 times as rich.
+pub const SHEET_LIGHT: (f32, f32) = (0.55, 1.03);
+pub const SHEET_DARK: (f32, f32) = (0.59, 0.368);
+
+/// p633: how light the grey is, of which this much covers the glass (the dock's is lighter than everything else's).
+pub fn grey_tone(amount: f32) -> f32 {
+    [GREY_DOCK, SHEET_LIGHT, SHEET_DARK].iter().find(|g| g.0 == amount).map_or(GREY.1, |g| g.1)
+}
 
 /// p627: the grey tint where the glass cannot be kept dark enough for its white words by itself (no one-pass shader, no live glass): more
 /// of a darker grey. The same as Apple's over black, and never lighter than white words can be read on.
@@ -277,8 +307,8 @@ pub const GREY_SAFE: (f32, f32) = (0.55, 0.236);
 pub fn seen(behind: [f32; 3], grey: f32) -> [f32; 3] {
     let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
     let l = luma(behind);
-    let c = behind.map(|v| ((l + (v - l) * 1.8) * (1.0 - grey) + grey * GREY.1).clamp(0.0, 1.0));
-    if grey >= GREY.0 {
+    let c = behind.map(|v| ((l + (v - l) * 1.8) * (1.0 - grey) + grey * grey_tone(grey)).clamp(0.0, 1.0));
+    if grey != SHEET_DARK.0 && (grey >= GREY.0 || grey == GREY_DOCK.0) {
         return c;
     }
     let y = luma(c);
@@ -304,7 +334,7 @@ pub fn grey_look(look: &mut [u8], amount: f32, tone: f32) {
         b.fill(0);
     }
     if let Some(b) = look.get_mut(76..80) {
-        b.copy_from_slice(&(tone.clamp(0.0, 1.0) + GREY_MARK).to_le_bytes());
+        b.copy_from_slice(&(tone.clamp(0.0, 1.2) + GREY_MARK).to_le_bytes());
     }
 }
 
@@ -331,7 +361,7 @@ pub fn veil_look(look: &mut [u8], amount: f32, tone: f32) {
 
 /// p622: the same tint worked into a colour matrix of Direct2D's own (for a PC without the one-pass shader).
 pub fn veil_plain(look: &mut [u8], amount: f32, tone: f32) {
-    let (k, add) = (1.0 - amount.clamp(0.0, 1.0), amount.clamp(0.0, 1.0) * tone.clamp(0.0, 1.0));
+    let (k, add) = (1.0 - amount.clamp(0.0, 1.0), amount.clamp(0.0, 1.0) * tone.clamp(0.0, 1.2));
     if look.len() != 80 || amount <= 0.0 {
         return;
     }
@@ -766,9 +796,9 @@ pub fn set_look_on(fx: &ID2D1Effect, look: &[u8]) {
 }
 
 /// Sets how far the three bends reach (red, green, blue; pixels at full strength), whether only the first is used, and whether
-/// there is frost to lay over.
-pub fn set_scales_on(fx: &ID2D1Effect, s: [f32; 3], single: bool, frost: bool) {
-    let v = [s[0], s[1], s[2], f32::from(u8::from(single)) + 2.0 * f32::from(u8::from(frost))];
+/// there is frost to lay over. (p633: and whether the map shades instead of bending, see `constants`.)
+pub fn set_scales_on(fx: &ID2D1Effect, s: [f32; 3], single: bool, frost: bool, shade: bool) {
+    let v = [s[0], s[1], s[2], f32::from(u8::from(single) + 2 * u8::from(frost) + 4 * u8::from(shade))];
     let mut bytes = [0u8; 16];
     for (b, x) in bytes.chunks_exact_mut(4).zip(v) {
         b.copy_from_slice(&x.to_le_bytes());
@@ -800,6 +830,26 @@ mod tests {
         let (lo, hi) = (-c[18] * p[3], (1.0 + c[18]) * p[3]);
         let d = |i: usize| (p[0] * c[i] + p[1] * c[i + 1] + p[2] * c[i + 2]).clamp(lo, hi);
         [d(4), d(8), d(12), p[3]]
+    }
+
+    /// p634: the menus' light sheet gives Apple's colours (what is behind, softened, and what its menu shows there: three pictures of it), and the
+    /// dark one stays dark over anything.
+    #[test]
+    fn the_menus_sheets_are_apples() {
+        for (behind, apple) in [
+            ([239.0f32, 235.0, 234.0], [253.0f32, 243.0, 246.0]),
+            ([188.0, 164.0, 141.0], [243.0, 219.0, 200.0]),
+            ([152.0, 126.0, 107.0], [225.0, 200.0, 185.0]),
+            ([53.0, 57.0, 77.0], [165.0, 167.0, 186.0]),
+            ([72.0, 20.0, 149.0], [189.0, 140.0, 255.0]),
+        ] {
+            let c = seen(behind.map(|v| v / 255.0), SHEET_LIGHT.0).map(|v| v * 255.0);
+            assert!(c.iter().zip(apple).all(|(a, b)| (a - b).abs() < 13.0), "{behind:?}: {c:?}, not {apple:?}");
+        }
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let c = seen([v; 3], SHEET_DARK.0);
+            assert!((0.18..0.60).contains(&c[0]), "{v}: {c:?}");
+        }
     }
 
     /// p627: the lens' shape is the outline everything else is drawn with, to a hundredth of a pixel, and its colour the other shader's.
@@ -842,7 +892,13 @@ mod tests {
                 blur: (4.0, 27.0),
                 foot: 1.0,
                 thin: 0.0,
+                clear: 0.0,
             };
+            // (p632: a piece on its way in or out may be next to nothing: that stopped the app)
+            for thin in [0.0, 0.3, 1.9] {
+                let gone = Lens { half: (w * 0.5, thin * 0.5), rad: thin, ..of };
+                assert!(gone.numbers().iter().all(|v| v.is_finite()));
+            }
             let c = of.numbers();
             assert!(c.iter().all(|v| v.is_finite()) && c[6] + c[4] <= w.min(h) * 0.5 && c[9] > 0.0);
             let (p, n) = crate::gfx::smooth_corner_shape(rad, w.min(h) * 0.5, crate::gfx::SMOOTHING);

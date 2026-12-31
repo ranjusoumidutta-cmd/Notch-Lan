@@ -110,6 +110,66 @@ pub fn draw(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
 /// An icon in exactly the colour given, also in the monochrome look (for a symbol whose colour means something, like
 /// the blue Wi-Fi on its white circle).
 pub fn draw_keep(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
+    glyph(p, icon, r, c, &[]);
+}
+
+/// p633: a symbol filled in, as Apple's Control Center has them (the sun, the speaker and the moon, on seven pictures of it): the same
+/// drawing without the holes inside it.
+pub fn draw_solid(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
+    let holes: &[usize] = match icon {
+        Icon::Volume | Icon::Mute => &[1, 2],
+        Icon::Brightness => &[2],
+        Icon::Moon => &[1],
+        Icon::Wifi => return wifi_solid(p, r, c),
+        _ => return draw(p, icon, r, c),
+    };
+    glyph(p, icon, r, c, holes);
+}
+
+/// p634: Wi-Fi as macOS 27's Control Center has it: two broad bands with round ends over a wedge, in exactly the colour given (measured on
+/// four pictures: 19.5 points across in a circle of 36; the bands 2.8 points wide, 13.3 and 8.3 from the foot of the wedge).
+fn wifi_solid(p: &mut Painter, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let b = r.center_square(s);
+    p.fill_cached((151, q(s), 0, 0, 0), b.x, b.y, c, |pb| {
+        // (`s` is 0.61 of the circle: 22 points)
+        let k = uq(q(s)) / 22.0;
+        let (cx, cy) = (10.85 * k, 18.75 * k);
+        let shape = |pts: Vec<(f32, f32)>| {
+            pb.move_to(pts[0].0, pts[0].1);
+            pts[1..].iter().for_each(|t| pb.line_to(t.0, t.1));
+            pb.close();
+        };
+        let at = |rad: f32, a: f32| (cx + rad * k * a.sin(), cy - rad * k * a.cos());
+        for (mid, half) in [(13.35f32, 0.685f32), (8.35, 0.66)] {
+            let w = 1.4f32;
+            let round = |a: f32, way: f32| {
+                let (ex, ey) = at(mid, a);
+                (1..12).map(move |i| {
+                    // (from the band's outer side to its inner one, round its end)
+                    let t = a + way * std::f32::consts::PI * i as f32 / 12.0;
+                    (ex + w * k * t.sin(), ey - w * k * t.cos())
+                })
+            };
+            let arc = |rad: f32, from: f32, to: f32| {
+                (0..=32).map(move |i| at(rad, from + (to - from) * i as f32 / 32.0)).collect::<Vec<_>>()
+            };
+            let mut pts = arc(mid + w, -half, half);
+            pts.extend(round(half, 1.0));
+            pts.extend(arc(mid - w, half, -half));
+            pts.extend(round(-half, -1.0).collect::<Vec<_>>().into_iter().rev());
+            shape(pts);
+        }
+        // (the wedge, its corners rounded off)
+        let mut pts: Vec<_> = (0..=12).map(|i| at(4.9, -0.58 + 1.16 * i as f32 / 12.0)).collect();
+        pts.extend([at(4.5, 0.74), at(3.8, 0.80), at(3.0, 0.74), at(0.35, 0.60)]);
+        pts.extend([at(0.0, 0.0), at(0.35, -0.60), at(3.0, -0.74), at(3.8, -0.80), at(4.5, -0.74)]);
+        shape(pts);
+    });
+}
+
+/// (`without`: the parts of the drawing left out)
+fn glyph(p: &mut Painter, icon: Icon, r: Rect, c: Color, without: &[usize]) {
     if icon == Icon::CapsLock {
         caps_lock(p, r, c);
         return;
@@ -117,12 +177,18 @@ pub fn draw_keep(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
     // the Phosphor glyphs fill more of their box than the old hand-drawn set did
     let s = r.w.min(r.h) * 0.94;
     let b = r.center_square(s);
-    let key = (150u8, icon as i32, q(s), 0, 0);
+    let key = (150u8, icon as i32, q(s), i32::from(!without.is_empty()), 0);
     p.fill_cached(key, b.x, b.y, c, |pb| {
         let k = uq(key.2) / super::pack::GRID;
         let d = super::pack::data(icon);
-        let mut i = 0;
+        let (mut i, mut part) = (0, 0);
         while i < d.len() {
+            if without.contains(&part) {
+                let op = d[i] as i32;
+                i += [3, 3, 7, 1][op.clamp(0, 3) as usize];
+                part += usize::from(op == 3);
+                continue;
+            }
             match d[i] as i32 {
                 0 => {
                     pb.move_to(d[i + 1] * k, d[i + 2] * k);
@@ -139,6 +205,7 @@ pub fn draw_keep(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
                 _ => {
                     pb.close();
                     i += 1;
+                    part += 1;
                 }
             }
         }

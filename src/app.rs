@@ -6668,7 +6668,7 @@ fn bt_pill(p: &Peek) -> bool {
 /// as tall as 2.6 notches.
 fn bt_pill_size(cfg: &Config) -> (f32, f32) {
     let h = (cfg.appearance.notch_height * 2.6).max(76.0);
-    ((h * 3.9).clamp(300.0, cfg.appearance.expanded_width), h)
+    ((h * 3.9).clamp(300.0, cfg.appearance.expanded_width.max(300.0)), h)
 }
 
 /// Caps lock and the other lock keys, the microphone, and USB drives (Alcove look): no bar,
