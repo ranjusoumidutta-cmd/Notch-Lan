@@ -108,7 +108,10 @@ const PAD: f32 = 28.0;
 const BOTTOM_PAD: f32 = 28.0;
 const MARGIN: f32 = 48.0;
 const WIN_H: f32 = 600.0;
-const HOME: ModuleId = "home";
+pub(crate) const HOME: ModuleId = "home";
+
+#[path = "droppy/shell.rs"]
+mod droppy_shell;
 const TIMER_WAKE: usize = 1;
 /// Puts the notch back on top of other topmost windows now and then.
 const TIMER_TOP: usize = 0x7A12;
@@ -307,6 +310,9 @@ fn page_content_h(cfg: &Config, modules: &[Box<dyn Module>], started: &[bool], i
 /// The size of the open notch showing a page: (width, height). Every page is laid out at its own
 /// size, also while another page is sliding in or out, so nothing reflows to the wrong width.
 fn page_size(cfg: &Config, modules: &[Box<dyn Module>], started: &[bool], id: ModuleId) -> (f32, f32) {
+    if crate::ui::look_droppy() {
+        return crate::droppy::page_size(cfg, modules, started, id);
+    }
     let w = page_width_of(cfg, id);
     (w, top_h() + page_content_h(cfg, modules, started, id, w - side_pad() - right_pad()) + bottom_pad())
 }
@@ -713,6 +719,8 @@ enum Swipe {
 pub struct App {
     hwnd: HWND,
     cfg: Config,
+    /// p636: the Droppy look's island.
+    drop: droppy_shell::Isle,
     gfx: Gfx,
     res: Res,
     host: Host,
@@ -953,6 +961,7 @@ impl App {
             gfx,
             res,
             host,
+            drop: droppy_shell::Isle::new(),
             snap_all: None,
             snap_pages: None,
             snap_band: None,
@@ -1112,6 +1121,8 @@ impl App {
         crate::glasscap::set_siri_blur(self.cfg.launcher.siri_blur());
         crate::glasscap::set_tinted(self.cfg.launcher.glass_tinted);
         crate::menubar::set_grey_tint(self.cfg.menubar.grey_tint);
+        crate::gfx::set_accent(&self.cfg.appearance.accent);
+        crate::gfx::set_accent_light(crate::menubar::light_now());
         crate::glasscap::set_group_blur(
             self.cfg.launcher.lg_blur_dock,
             self.cfg.launcher.lg_blur_bar,
@@ -1241,6 +1252,13 @@ impl App {
             }
             WM_APP_BUS => {
                 self.drain_bus();
+                Some(LRESULT(0))
+            }
+            // p636: what is behind the open Droppy look has become light or dark
+            crate::glasscap::WM_INK => {
+                if crate::ui::look_droppy() && self.drop.glass {
+                    self.request_frame();
+                }
                 Some(LRESULT(0))
             }
             WM_APP_GLASS => {
@@ -1459,6 +1477,9 @@ impl App {
                 if wp.0 as u32 == SPI_SETWORKAREA.0 {
                     self.place();
                 }
+                // (p635: light or dark mode: the menus, the dock and the app switcher follow)
+                crate::menubar::theme_changed();
+                crate::gfx::set_accent_light(crate::menubar::light_now());
                 // (Windows' transparency or contrast setting: the glass turns solid, or clear again)
                 if crate::host::access_changed() {
                     self.dock_apply();
@@ -1654,7 +1675,8 @@ impl App {
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
         }
         let (x, y) = (pt.x as f32 / self.scale, pt.y as f32 / self.scale);
-        if !self.hover_zone().contains(x, y) {
+        let over = if crate::ui::look_droppy() { self.droppy_zone(x, y) } else { self.hover_zone().contains(x, y) };
+        if !over {
             self.tracking = false;
             self.input.mouse = None;
             self.set_hover(false);
@@ -1807,7 +1829,13 @@ impl App {
     }
 
     fn page_available(&self, page: ModuleId) -> bool {
-        page == HOME || self.modules.iter().enumerate().any(|(i, m)| self.started[i] && m.id() == page && m.has_page())
+        page == HOME
+            || (page == crate::droppy::WIDGETS && crate::ui::look_droppy())
+            || self.modules.iter().enumerate().any(|(i, m)| {
+                self.started[i]
+                    && m.id() == page
+                    && (m.has_page() || (crate::ui::look_droppy() && crate::droppy::opens(&**m)))
+            })
     }
 
     /// Change the open page with a soft slide and cross-fade.
@@ -2402,6 +2430,9 @@ impl App {
 
     /// The secondary activity bubble slides out from under the right edge.
     fn bubble_rect(&self) -> Rect {
+        if crate::ui::look_droppy() {
+            return self.droppy_bubble();
+        }
         let s = self.cfg.appearance.notch_height;
         let b = self.body_rect();
         let k = self.anim.sec.value;
@@ -2413,6 +2444,10 @@ impl App {
     /// caller keeps its usual choice of page.
     fn media_target(&self, at: Option<(f32, f32)>) -> Option<ModuleId> {
         let a = self.activity.as_ref().filter(|a| a.page == Some("media"))?;
+        if crate::ui::look_droppy() {
+            // (its first page has the player on it, unless that was taken off)
+            return Some(if self.cfg.droppy.home.iter().any(|h| h == "media") { HOME } else { "media" });
+        }
         let on_media = at.is_some_and(|(x, y)| {
             if self.anim.split.value > 0.5 {
                 let (l, r) = self.split_rects();
@@ -2484,7 +2519,8 @@ impl App {
             }
             self.tracking = true;
         }
-        let inside = self.hover_zone().contains(x, y) && !self.fs_hidden;
+        let inside = !self.fs_hidden
+            && if crate::ui::look_droppy() { self.droppy_zone(x, y) } else { self.hover_zone().contains(x, y) };
         if !self.captured {
             self.set_hover(inside);
         }
@@ -2546,7 +2582,11 @@ impl App {
             self.request_frame();
             return;
         }
-        let inside = self.body_rect().contains(p.0, p.1);
+        let inside = if crate::ui::look_droppy() && self.mode == Mode::Expanded {
+            self.droppy_inside(p.0, p.1)
+        } else {
+            self.body_rect().contains(p.0, p.1)
+        };
         match self.mode {
             Mode::Expanded => {
                 if held && !inside {
@@ -2583,7 +2623,8 @@ impl App {
                     }
                     // the volume text of the volume peek opens the mixer
                     let on_volume = self.peek.as_ref().is_some_and(|a| a.peek.key == Some("osd-volume"))
-                        && HUD_TEXT.with(|z| z.get()).is_some_and(|z| z.contains(p.0, p.1));
+                        && (crate::ui::look_droppy()
+                            || HUD_TEXT.with(|z| z.get()).is_some_and(|z| z.contains(p.0, p.1)));
                     let page =
                         if on_volume { Some(modules::mixer::ID) } else { self.peek.as_ref().and_then(|a| a.peek.page) };
                     self.expand(page);
@@ -2845,6 +2886,8 @@ impl App {
                 crate::glasscap::set_siri_blur(self.cfg.launcher.siri_blur());
                 crate::glasscap::set_tinted(self.cfg.launcher.glass_tinted);
                 crate::menubar::set_grey_tint(self.cfg.menubar.grey_tint);
+                crate::gfx::set_accent(&self.cfg.appearance.accent);
+                crate::gfx::set_accent_light(crate::menubar::light_now());
                 crate::glasscap::set_group_blur(
                     self.cfg.launcher.lg_blur_dock,
                     self.cfg.launcher.lg_blur_bar,
@@ -2964,9 +3007,15 @@ impl App {
             }
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            let scale = dx as f32 / 96.0 * self.cfg.appearance.scale;
-            let win_w = self.cfg.appearance.expanded_width * 1.4 + 2.0 * MARGIN;
-            let win_h = WIN_H;
+            let mut scale = dx as f32 / 96.0 * self.cfg.appearance.scale;
+            let mut win_w = self.cfg.appearance.expanded_width * 1.4 + 2.0 * MARGIN;
+            let mut win_h = WIN_H;
+            let mut float = 10.0;
+            if crate::ui::look_droppy() {
+                // (p636: all of it is laid out in its own points, which are as large as its setting says)
+                scale *= self.cfg.droppy.size;
+                (win_w, win_h, float) = (crate::droppy::WIN_W, crate::droppy::WIN_H, crate::droppy::FLOAT);
+            }
             let wpx = (win_w * scale).ceil() as i32;
             let hpx = (win_h * scale).ceil() as i32;
             let m = mi.rcMonitor;
@@ -2974,7 +3023,7 @@ impl App {
             let work_top = mi.rcWork.top - crate::menubar::reserved_px();
             let top = if work_top > m.top { work_top } else { m.top };
             // the island floats a little below the top edge
-            let top = top + if self.island_now() { (10.0 * scale).round() as i32 } else { 0 };
+            let top = top + if self.island_now() { (float * scale).round() as i32 } else { 0 };
             let x = (m.left + m.right) / 2 - wpx / 2 + (self.cfg.appearance.offset_x * scale).round() as i32;
             let top = top + (self.cfg.appearance.offset_y * scale).round() as i32;
             let geom = (x, top, wpx, hpx);
@@ -3095,6 +3144,9 @@ impl App {
     }
 
     fn targets(&self) -> Targets {
+        if crate::ui::look_droppy() {
+            return self.droppy_targets();
+        }
         let ap = &self.cfg.appearance;
         let base_w = ap.notch_width;
         let base_h = ap.notch_height;
@@ -3310,10 +3362,16 @@ impl App {
 
     /// Island shape: the setting, or just for now while the launcher is open as an island.
     fn island_now(&self) -> bool {
+        if crate::ui::look_droppy() {
+            return !self.cfg.droppy.is_notch() || self.cfg.appearance.offset_y > 0.5;
+        }
         self.cfg.appearance.island || self.launcher_island || self.cfg.appearance.offset_y > 0.5
     }
 
     fn retarget(&mut self) {
+        if crate::ui::look_droppy() {
+            return self.droppy_retarget();
+        }
         // the launcher island ends once the notch has folded away again
         if self.launcher_island && self.mode != Mode::Expanded && self.anim.exp.value < 0.04 {
             self.launcher_island = false;
@@ -3520,9 +3578,13 @@ impl App {
     /// it was lost before.
     fn keep_early_click(&mut self, now: Instant) {
         let veils = crate::ui::look_alcove() && self.cfg.appearance.motion_cache;
-        let coming = self.vf.exp.is_some()
-            || self.anim.exp.value < 0.88
-            || (self.page_from.is_some() && (veils || self.anim.page.value < 0.7));
+        let coming = if crate::ui::look_droppy() {
+            self.droppy_coming(now)
+        } else {
+            self.vf.exp.is_some()
+                || self.anim.exp.value < 0.88
+                || (self.page_from.is_some() && (veils || self.anim.page.value < 0.7))
+        };
         if self.mode != Mode::Expanded {
             self.early_click = None;
         } else if coming {
@@ -3588,10 +3650,12 @@ impl App {
         }
         self.refresh_activity();
         self.retarget();
-        let moving = self.anim.step(dt);
+        let moving = self.anim.step(dt) | self.drop.waits();
         self.tail = moving && self.anim.creeping();
         if self.page_from.is_some() {
-            let done = if crate::ui::look_alcove() && self.cfg.appearance.motion_cache {
+            let done = if crate::ui::look_droppy() {
+                self.droppy_turned(now)
+            } else if crate::ui::look_alcove() && self.cfg.appearance.motion_cache {
                 now.saturating_duration_since(self.page_at).as_secs_f32()
                     * self.cfg.appearance.animation_speed.max(0.25)
                     >= PAGE_SECS * self.cfg.appearance.page_time
@@ -3675,6 +3739,9 @@ impl App {
     }
 
     fn update_region(&mut self, settled: bool) {
+        if crate::ui::look_droppy() {
+            return self.droppy_region(settled);
+        }
         let ear = self.anim.ear.target.max(self.anim.ear.value);
         let t = self.targets();
         let shown = t.shown;
@@ -4635,6 +4702,10 @@ impl App {
     }
 
     fn render(&mut self, now: Instant) -> Effects {
+        if crate::ui::look_droppy() {
+            return self.render_droppy(now);
+        }
+        self.droppy_leave();
         let mut fx = Effects::default();
         self.res.set_true_blur(self.cfg.appearance.true_blur);
         self.prepare_snapshots(now);
@@ -5487,6 +5558,8 @@ impl App {
         // (the Glass clock's own settings, before the widgets are sized)
         crate::desk::set_clock(&self.cfg.desk);
         crate::desk::set_weather_city(!self.cfg.weather.city.trim().is_empty());
+        crate::desk::set_air_city(&self.cfg.weather.city);
+        crate::desk::set_cities(&self.cfg.desk.cities);
         if let Some(d) = self.desk.as_mut() {
             d.sync(&self.gfx, &comp, specs, scale);
         }

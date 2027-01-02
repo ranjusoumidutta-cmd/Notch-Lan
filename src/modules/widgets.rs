@@ -185,7 +185,10 @@ impl TextField {
         }
         if focused {
             let a = caret_light(&before, &shown);
-            ui.p.fill_rect(Rect::new(r.x + cx - shift, r.cy() - size * 0.6, 2.0, size * 1.2), GLASS_BLUE.with_a(a));
+            ui.p.fill_rect(
+                Rect::new(r.x + cx - shift, r.cy() - size * 0.6, 2.0, size * 1.2),
+                crate::gfx::accent().with_a(a),
+            );
         }
         ui.p.pop_clip();
         clicked
@@ -200,7 +203,7 @@ impl TextField {
             ui.p.stroke_rounded(r.inset(0.5), radius, 1.0, Color::white(0.08));
             let ring = ui.glide(rect_key(r, "field-ring"), if focused { 1.0 } else { 0.0 });
             if ring > 0.01 {
-                ui.p.stroke_rounded(r.expand(1.5), radius + 1.5, 3.0, GLASS_BLUE.with_a(0.5 * ring));
+                ui.p.stroke_rounded(r.expand(1.5), radius + 1.5, 3.0, crate::gfx::accent().with_a(0.5 * ring));
             }
         }
         if ui.hovered(r) {
@@ -229,7 +232,7 @@ impl TextField {
         }
         if focused {
             let a = caret_light(&before, &shown);
-            ui.p.fill_rect(Rect::new(tr.x + cx - shift, r.cy() - 8.0, 2.0, 16.0), GLASS_BLUE.with_a(a));
+            ui.p.fill_rect(Rect::new(tr.x + cx - shift, r.cy() - 8.0, 2.0, 16.0), crate::gfx::accent().with_a(a));
         }
         ui.p.pop_clip();
         clicked
@@ -265,7 +268,7 @@ pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
     let pos = ui.spring(key, target, 0.28, 1.0);
     let t = pos.clamp(0.0, 1.0);
     // the same blue as the top bar's switches
-    let on_col = GLASS_BLUE;
+    let on_col = crate::gfx::accent();
     // (p631: in a light window as pale as Apple's, with no line round it)
     let pale = crate::gfx::grey_flip();
     let off_col = Color::white(if pale { 0.105 } else { 0.20 });
@@ -735,9 +738,6 @@ pub fn held_value(key: u64, real: f32) -> f32 {
 /// The grey of the sliders' line (the volume mixer, the Control Center, the big player).
 pub const GLASS_GREY: Color = Color::rgba(0.84, 0.84, 0.86, 0.95);
 
-/// The blue of the switches and sliders when on / filled.
-/// (p631: macOS 27's own, the same everywhere: see `gfx::WORDS_BLUE`)
-pub const GLASS_BLUE: Color = crate::gfx::WORDS_BLUE;
 /// Roughly what the notch's and the settings' dark panels look like behind a switch or a slider.
 pub const PANEL_BEHIND: Color = Color::rgba(0.07, 0.07, 0.08, 1.0);
 
@@ -765,7 +765,7 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
     }
     if pos.is_some() {
         let pill = Rect::new(r.x + slide * w, r.y, w, r.h);
-        ui.p.fill_rounded(pill, RAD, GLASS_BLUE);
+        ui.p.fill_rounded(pill, RAD, crate::gfx::accent());
     }
     stop(r, RAD, StopKind::Pick(labels.len(), selected));
     let mut hit = None;
@@ -856,7 +856,7 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
     // (the empty part of the line lights up a little while the knob is held)
     let rest = rest.with_a(rest.a + 0.07 * lift.clamp(0.0, 1.0));
     crate::gfx::set_grey_flip(false);
-    glass_slider(ui.p, track, shown, lift, GLASS_BLUE, rest, (24.0, 20.0), behind);
+    glass_slider(ui.p, track, shown, lift, crate::gfx::accent(), rest, (24.0, 20.0), behind);
     crate::gfx::set_grey_flip(flip);
     stop(r, 12.0, StopKind::Slide(shown));
     let clicked = ui.clicked(r);

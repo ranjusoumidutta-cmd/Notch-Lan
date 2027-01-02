@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
 use crate::anim::{lerp, Spring};
-use crate::gfx::{Gfx, ImageData, Painter, Res, TextStyle, WORDS_BLUE, WORDS_BLUE_HELD, WORDS_BLUE_LIT};
+use crate::gfx::{accent, accent_held, accent_lit, Gfx, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
 use crate::motion::{Scroll, LEAVE, QUICK, SMOOTH};
 use crate::util::{Color, Rect};
@@ -176,6 +176,7 @@ struct Alert {
     letters: bool,
     /// the words scrolled (dips)
     scroll: Scroll,
+    bar: crate::motion::BarShow,
     /// the box's words changed: they are read again at the next look
     stale: bool,
     /// Windows' notices about this box while it is open
@@ -342,7 +343,7 @@ pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bo
     let (rest, lit, held) = if dark { (0.09, 0.04, 0.05) } else { (0.08, 0.04, 0.05) };
     // p606: one that loses something is a wash of red, as Apple's
     let red = if dark { Color::rgba(1.0, 0.259, 0.271, 1.0) } else { Color::rgba(1.0, 0.22, 0.235, 1.0) };
-    let blue = WORDS_BLUE.lerp(WORDS_BLUE_LIT, k.lit).lerp(WORDS_BLUE_HELD, k.held);
+    let blue = accent().lerp(accent_lit(), k.lit).lerp(accent_held(), k.held);
     let own = if danger {
         red.with_a(if dark { 0.25 } else { 0.21 } + 0.07 * k.lit + 0.08 * k.held)
     } else {
@@ -353,7 +354,7 @@ pub(crate) fn draw_button(p: &mut Painter, r: Rect, label: &str, k: Look, on: bo
     if k.ring > 0.01 {
         // (it closes in on the button as it comes)
         let d = 2.5 + 2.0 * (1.0 - k.ring);
-        p.stroke_rounded(r.expand(d), rad + d, 3.0, Color::rgba(0.16, 0.56, 1.0, 0.75 * k.ring));
+        p.stroke_rounded(r.expand(d), rad + d, 3.0, accent().with_a(0.75 * k.ring));
     }
     let ink = match (danger, dark) {
         // (a touch lighter dark, a touch deeper light than Apple's red, so the small word is easy to read)
@@ -1089,21 +1090,31 @@ fn app_icon(h: HWND) -> Option<ImageData> {
     crate::dock::icon_for_path(&path, &name)
 }
 
+/// Windows is in light mode. p635: only when both of its settings say so, the one for apps and the one for Windows itself (the taskbar): with
+/// either of them dark people have a dark PC, and the menus and boxes of the app stayed light on it.
 pub(crate) fn light_mode() -> bool {
-    let (mut d, mut sz) = (1u32, 4u32);
-    let ok = unsafe {
-        windows::Win32::System::Registry::RegGetValueW(
-            windows::Win32::System::Registry::HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            windows::Win32::System::Registry::RRF_RT_REG_DWORD,
-            None,
-            Some(&mut d as *mut u32 as *mut _),
-            Some(&mut sz),
-        )
-        .is_ok()
+    let read = |name: windows::core::PCWSTR| {
+        let (mut d, mut sz) = (1u32, 4u32);
+        let ok = unsafe {
+            windows::Win32::System::Registry::RegGetValueW(
+                windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                name,
+                windows::Win32::System::Registry::RRF_RT_REG_DWORD,
+                None,
+                Some(&mut d as *mut u32 as *mut _),
+                Some(&mut sz),
+            )
+            .is_ok()
+        };
+        ok.then_some(d == 1)
     };
-    ok && d == 1
+    both_light(read(w!("AppsUseLightTheme")), read(w!("SystemUsesLightTheme")))
+}
+
+/// (Without either setting Windows counts as dark, as before; an older Windows only has the one for apps.)
+fn both_light(apps: Option<bool>, system: Option<bool>) -> bool {
+    apps == Some(true) && system != Some(false)
 }
 
 /// Hide the Windows box (fully see-through and click-through; it keeps the keyboard). Its old style, or None if
@@ -1292,6 +1303,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         front: true,
         letters: false,
         scroll: Scroll::new(),
+        bar: Default::default(),
         stale: false,
         hooks: watch_box(oh),
         task: task.is_some(),
@@ -1625,8 +1637,22 @@ impl Alert {
         let room = self.room();
         let (ink, grey) = inks(dark);
         {
-            let Self { res, head, title, body, btns, icon, looks, plan, scroll, scale, orig_ex, letters, .. } =
-                &mut *self;
+            let Self {
+                res,
+                head,
+                title,
+                body,
+                btns,
+                icon,
+                looks,
+                plan,
+                scroll,
+                bar: show,
+                scale,
+                orig_ex,
+                letters,
+                ..
+            } = &mut *self;
             let mut p = Painter::new(dc, gfx, res, *scale, 0.0, 0.0);
             p.clear();
             p.set_local(s, card.cx(), card.cy(), 0.0, 0.0);
@@ -1666,7 +1692,9 @@ impl Alert {
                 let bh = (view.h * view.h / plan.text_h).max(28.0);
                 let along = (scroll / room).clamp(0.0, 1.0);
                 let bar = Rect::new(card.right() - 9.0, view.y + (view.h - bh) * along, 5.0, bh);
-                p.fill_rounded(bar, bar.w * 0.5, if dark { Color::white(0.50) } else { Color::black(0.50) });
+                // (p635: only while the pointer is over the words, or they move)
+                let a = show.at();
+                p.fill_rounded(bar, bar.w * 0.5, if dark { Color::white(0.44 * a) } else { Color::black(0.30 * a) });
             }
             for (i, b) in btns.iter().enumerate() {
                 let Some(r) = plan.btns.get(i).map(|r| r.translate(card.x, card.y)) else { continue };
@@ -1863,6 +1891,7 @@ impl Alert {
                     moving |= self.looks[i].step(to, dt);
                 }
                 moving |= self.scroll.step(dt);
+                moving |= self.bar.step(dt);
                 self.draw(gfx);
                 crate::pacer::drawn(self.hwnd);
                 if !moving {
@@ -1907,7 +1936,8 @@ impl Alert {
                 let (x, y) = self.at(lp);
                 // (while a button is held only that one answers: off it, it lets go; back on it, it is held again)
                 let h = self.hit(x, y).filter(|h| self.down.is_none_or(|d| d == *h));
-                if h != self.hot {
+                let words = Rect::new(MARGIN, MARGIN + self.plan.view.y, self.plan.w, self.plan.view.h);
+                if (self.room() > 0.5 && self.bar.over(words.contains(x, y))) | (h != self.hot) {
                     self.hot = h;
                     self.tick();
                 }
@@ -1915,7 +1945,7 @@ impl Alert {
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                if self.hot.take().is_some() {
+                if self.hot.take().is_some() | self.bar.over(false) {
                     self.tick();
                 }
                 ok
@@ -1970,6 +2000,7 @@ impl Alert {
                 let room = self.room();
                 if room > 0.5 {
                     self.scroll.turn(-d / 120.0 * 48.0, d % 120.0 != 0.0, room);
+                    self.bar.moved();
                     self.tick();
                 }
                 ok
@@ -2152,5 +2183,19 @@ extern "system" fn alert_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     match r {
         Ok(Some(v)) => v,
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod light_or_dark {
+    use super::both_light;
+
+    /// p635: dark as soon as either of Windows' two settings is dark; an older Windows only has the one for apps.
+    #[test]
+    fn a_dark_pc_is_dark_everywhere() {
+        assert!(both_light(Some(true), Some(true)) && both_light(Some(true), None));
+        assert!(
+            !both_light(Some(true), Some(false)) && !both_light(Some(false), Some(true)) && !both_light(None, None)
+        );
     }
 }

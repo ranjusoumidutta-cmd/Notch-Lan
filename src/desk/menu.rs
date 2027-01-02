@@ -34,6 +34,24 @@ const T_WATCH: usize = 2;
 // (p634: in Apple's own points: 24 a row, corners of 12.5, words of 13; 25, 13.5 and 13.5 before)
 pub(crate) const ROW: f32 = 24.0;
 pub(crate) const PAD: f32 = 5.0;
+
+/// p635: the soft shadow of a menu, only round it (its glass is not darkened): Apple's, measured on ten menus over a white window and on nine dark
+/// ones, within a quarter of a step of 255: a quarter black, 8 points soft, 4 points down.
+pub(crate) const SHADE: (f32, f32, f32) = (0.25, 8.0 * 1.377, 4.0 * 1.377);
+
+pub(crate) fn shade(p: &mut Painter, r: Rect, rad: f32) {
+    let big = r.expand(SHADE.1 * 3.0 + SHADE.2);
+    let Some(g) = p.path(|b| {
+        b.rounded_rect(big, 0.0, true);
+        b.smooth_rounded_rect_ccw(r, rad);
+    }) else {
+        return;
+    };
+    p.push_geo_clip(&g, big);
+    p.shadow_soft(r.translate(0.0, SHADE.2), rad, SHADE.1, SHADE.0);
+    p.pop_round_clip();
+}
+
 pub(crate) const SEP: f32 = 11.0;
 pub(crate) const RAD: f32 = 12.5;
 pub(crate) const WORDS: f32 = 37.0;
@@ -78,9 +96,9 @@ pub(crate) fn line(p: &Painter, r: Rect, y: f32) {
     p.fill_rect(crate::modules::widgets::px_snap(l, p.scale), c);
 }
 
-/// The row that is pointed at, `k` (0 - 1) of its light: Apple's blue, `red` for one that can lose something.
+/// The row that is pointed at, `k` (0 - 1) of its light: the accent, `red` for one that can lose something.
 pub(crate) fn lit(p: &Painter, r: Rect, k: f32, red: bool) {
-    let c = if red { Color::rgba(0.80, 0.20, 0.20, 1.0) } else { crate::gfx::WORDS_BLUE };
+    let c = if red { Color::rgba(0.80, 0.20, 0.20, 1.0) } else { crate::gfx::accent() };
     p.fill_rounded(r, RAD_ROW, c.alpha(k));
 }
 
@@ -397,7 +415,7 @@ impl Menu {
             crate::gfx::set_ink(crate::menubar::menu_sheet(self.hwnd.0 as isize));
             p.alpha = k;
             p.push_scale(grown, ox, oy);
-            p.shadow(card, RAD, 0.12);
+            shade(&mut p, card, RAD);
             glass(&p, card, RAD, clear, false);
             line(&p, card, card.y + row_rect(FIRST).y - SEP);
             let dark = self.picked.is_some_and(|t| t.elapsed().as_secs_f32() < crate::popmenu::BLINK);

@@ -46,7 +46,8 @@ pub fn grab(x: i32, y: i32, w: i32, h: i32) -> Option<Shot> {
 
 /// Copy a piece of the screen that sits at (`ox`, `oy`) in the notch window.
 fn grab_at(x: i32, y: i32, w: i32, h: i32, ox: i32, oy: i32) -> Option<Shot> {
-    if !(8..=4096).contains(&w) || !(8..=2400).contains(&h) {
+    // (p635: 5K and 8K screens too: Siri saw nothing of them)
+    if !(8..=7680).contains(&w) || !(8..=4320).contains(&h) {
         return None;
     }
     unsafe {

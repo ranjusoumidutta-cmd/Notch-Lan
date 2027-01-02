@@ -202,12 +202,14 @@ impl Module for Downloads {
         let all = self.all();
         let first = all.first()?;
         let (left, right) = match first.progress {
-            Some(p) => {
-                (Slot::Ring(Some(p), palette::BLUE), Slot::Text(format!("{:.0}%", p * 100.0), palette::BLUE_TEXT))
-            }
-            None => {
-                (Slot::Icon(Icon::Download, palette::BLUE), Slot::Text(speed_text(first.speed), palette::BLUE_TEXT))
-            }
+            Some(p) => (
+                Slot::Ring(Some(p), crate::gfx::accent()),
+                Slot::Text(format!("{:.0}%", p * 100.0), crate::gfx::accent_words()),
+            ),
+            None => (
+                Slot::Icon(Icon::Download, crate::gfx::accent()),
+                Slot::Text(speed_text(first.speed), crate::gfx::accent_words()),
+            ),
         };
         Some(Activity { priority: 30, left, right, wing: 2.1, page: Some(ID) })
     }
@@ -223,7 +225,7 @@ impl Module for Downloads {
         }
         let inner = r.inset_xy(12.0, 0.0);
         let is = 18.0;
-        ui.p.icon(Icon::Download, Rect::new(inner.x, r.cy() - is * 0.5, is, is), palette::BLUE);
+        ui.p.icon(Icon::Download, Rect::new(inner.x, r.cy() - is * 0.5, is, is), crate::gfx::accent());
         let tx = inner.x + 28.0;
         let tw = inner.right() - tx;
         if let Some(a) = self.all().first() {
@@ -237,8 +239,8 @@ impl Module for Downloads {
                 Rect::new(tx, r.cy() + 6.0, tw, 4.0)
             };
             match a.progress {
-                Some(p) => ui.progress(bar, p, palette::BLUE),
-                None => ui.progress_indeterminate(bar, palette::BLUE),
+                Some(p) => ui.progress(bar, p, crate::gfx::accent()),
+                None => ui.progress_indeterminate(bar, crate::gfx::accent()),
             }
         } else if let Some(d) = self.recent.first().cloned() {
             let open = Rect::new(inner.right() - 26.0, r.cy() - 13.0, 26.0, 26.0);
@@ -282,7 +284,7 @@ impl Module for Downloads {
         for (ai, a) in active.iter().take(6).enumerate() {
             let row = Rect::new(body.x, y, body.w, 42.0);
             ui.row_bg(row, false, None);
-            ui.p.icon(Icon::Download, Rect::new(row.x + 10.0, row.cy() - 9.0, 18.0, 18.0), palette::BLUE);
+            ui.p.icon(Icon::Download, Rect::new(row.x + 10.0, row.cy() - 9.0, 18.0, 18.0), crate::gfx::accent());
             let tx = row.x + 38.0;
             let status = match a.progress {
                 Some(p) => format!("{:.0}%", ui.glide(gkey("download", ai), p) * 100.0),
@@ -294,8 +296,8 @@ impl Module for Downloads {
             ui.p.text(&status, Rect::new(row.right() - 150.0, row.y + 5.0, 140.0, 18.0), &sst);
             let bar = Rect::new(tx, row.y + 28.0, row.right() - tx - 12.0, 4.0);
             match a.progress {
-                Some(p) => ui.progress(bar, p, palette::BLUE),
-                None => ui.progress_indeterminate(bar, palette::BLUE),
+                Some(p) => ui.progress(bar, p, crate::gfx::accent()),
+                None => ui.progress_indeterminate(bar, crate::gfx::accent()),
             }
             y += 46.0;
         }
@@ -336,7 +338,7 @@ impl Downloads {
     fn draw_alcove(&mut self, ui: &mut Ui, r: Rect) {
         let (head, body) = r.split_top(32.0, 12.0);
         let active = self.all();
-        crate::alcove::title(ui, head, Icon::Download, palette::BLUE, "Downloads", "");
+        crate::alcove::title(ui, head, Icon::Download, crate::gfx::accent(), "Downloads", "");
         if active.is_empty() && self.recent.is_empty() {
             crate::alcove::empty(
                 ui,
@@ -384,9 +386,9 @@ impl Downloads {
                 match a.progress {
                     Some(p) => {
                         let shown = ui.glide(gkey("download", ai), p);
-                        ui.ring(cx, cy, 58.0, 4.0, shown, palette::BLUE);
+                        ui.ring(cx, cy, 58.0, 4.0, shown, crate::gfx::accent());
                     }
-                    None => ui.ring_spin(cx, cy, 58.0, 4.0, palette::BLUE),
+                    None => ui.ring_spin(cx, cy, 58.0, 4.0, crate::gfx::accent()),
                 }
                 ui.p.icon(Icon::Download, Rect::centered(cx, cy, 22.0, 22.0), Color::white(0.92));
                 let status = match a.progress {

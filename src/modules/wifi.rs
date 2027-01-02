@@ -268,7 +268,7 @@ impl Module for Wifi {
         if self.last_scan.is_none_or(|t| t.elapsed() > RESCAN_AFTER) && !self.scanning && self.radio_on != Some(false) {
             self.scan();
         }
-        let accent = palette::BLUE;
+        let accent = crate::gfx::accent();
         if crate::ui::look_alcove() {
             let area = self.draw_alcove(ui, r);
             self.draw_prompt(ui, r, area);
@@ -374,7 +374,7 @@ impl Module for Wifi {
                     // no buttons: the whole row is the control, its state is a quiet word on the right
                     let (word, col) = match (is_conn, rh) {
                         (true, true) => ("Disconnect", palette::TEXT_DIM),
-                        (true, false) => ("Connected", palette::BLUE_TEXT),
+                        (true, false) => ("Connected", crate::gfx::accent_words()),
                         (false, true) => ("Connect", palette::TEXT_DIM),
                         (false, false) => ("", palette::TEXT_FAINT),
                     };
@@ -642,7 +642,7 @@ impl Wifi {
             self.status = None;
         }
         let head = Rect::new(r.x, r.y, r.w, 32.0);
-        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { palette::BLUE };
+        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { crate::gfx::accent() };
         let (refresh, toggled, _) = crate::alcove::net_head(
             ui,
             head,
@@ -750,7 +750,7 @@ impl Wifi {
 
     /// The password line under the cards.
     fn draw_prompt(&mut self, ui: &mut Ui, r: Rect, area: Rect) {
-        let accent = palette::BLUE;
+        let accent = crate::gfx::accent();
         let Some(ssid) = self.prompt.clone() else { return };
         let bar = Rect::new(r.x, area.bottom() + 12.0, r.w, 36.0);
         let cancel = Rect::new(bar.right() - 34.0, bar.y + 2.0, 32.0, 32.0);

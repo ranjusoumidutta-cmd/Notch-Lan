@@ -216,7 +216,7 @@ fn connect_peek(d: &Device) -> Peek {
         Some(b) => format!("Connected · {b}%"),
         None => "Connected".to_string(),
     };
-    let p = Peek::new(d.kind.icon(), palette::BLUE, &d.name, sub).key("bluetooth").duration_ms(3500);
+    let p = Peek::new(d.kind.icon(), crate::gfx::accent(), &d.name, sub).key("bluetooth").duration_ms(3500);
     match d.battery {
         Some(b) => p.trailing(Trailing::Battery { level: b as f32 / 100.0, charging: false }),
         None => p,
@@ -294,7 +294,7 @@ impl Module for Bluetooth {
         ui.p.icon(
             icon,
             Rect::new(inner.x, r.cy() - 9.0, 18.0, 18.0),
-            if names.is_empty() { palette::TEXT_FAINT } else { palette::BLUE },
+            if names.is_empty() { palette::TEXT_FAINT } else { crate::gfx::accent() },
         );
         ui.p.text(&text, Rect::new(inner.x + 26.0, r.y, inner.w - 26.0, r.h), &TextStyle::new(12.0, col).medium());
     }
@@ -314,7 +314,7 @@ impl Module for Bluetooth {
         if self.last_scan.is_none_or(|t| t.elapsed() > RESCAN_AFTER) && !self.scanning && self.radio_on != Some(false) {
             self.scan();
         }
-        let accent = palette::BLUE;
+        let accent = crate::gfx::accent();
         let al = crate::ui::look_alcove();
         if al {
             return self.draw_alcove(ui, r);
@@ -1267,7 +1267,7 @@ impl Bluetooth {
             self.settings_hint = false;
         }
         let head = Rect::new(r.x, r.y, r.w, 32.0);
-        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { palette::BLUE };
+        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { crate::gfx::accent() };
         let (refresh, toggled, note) = crate::alcove::net_head(
             ui,
             head,

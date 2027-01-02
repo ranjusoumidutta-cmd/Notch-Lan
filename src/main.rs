@@ -18,6 +18,7 @@ mod config;
 mod corners;
 mod desk;
 mod dock;
+mod droppy;
 mod genie;
 mod gfx;
 mod glasscap;

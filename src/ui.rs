@@ -279,7 +279,7 @@ thread_local! {
     static LIST_MOVED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// Overall look: 3 = nothing, 5 = alcove, 6 = tuna (the default; the other numbers are the retired looks).
+/// Overall look: 3 = nothing, 5 = alcove, 7 = droppy (p636), 6 = tuna (the default; the other numbers are the retired looks).
 static LOOK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(6);
 
 /// Applies `[appearance] look`. Called when the settings load or change.
@@ -287,6 +287,7 @@ pub fn set_look(name: &str) {
     let v = match name.trim().to_ascii_lowercase().as_str() {
         "nothing" => 3,
         "alcove" => 5,
+        "droppy" => 7,
         // tuna, and the retired beams, calm, minimal and bloom
         _ => 6,
     };
@@ -306,6 +307,12 @@ pub fn look_bloom() -> bool {
 /// True in the Alcove look: Bloom's capsule gauges inside Alcove's island layouts.
 pub fn look_alcove() -> bool {
     LOOK.load(std::sync::atomic::Ordering::Relaxed) == 5
+}
+
+/// p636: True in the Droppy look: a black island that melts into glass toward its foot, with a pill of pages under it. Drawn from
+/// scratch in `droppy/`, after what its films show; it shares no layout with the other three.
+pub fn look_droppy() -> bool {
+    LOOK.load(std::sync::atomic::Ordering::Relaxed) == 7
 }
 
 /// True where the liquid glass edge is drawn (Alcove and Tuna).
@@ -1533,6 +1540,9 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// Gauge without beams: pill segments for a small meter and a glow bar for anything wider.
     /// The lit part shines white at its leading edge and swells a little there.
     fn line_bar(&mut self, r: Rect, frac: f32, color: Color) {
+        if look_droppy() {
+            return crate::droppy::gauge(self, r, 0.0, frac, color);
+        }
         if look_nothing() {
             return self.glyph_bar(r, 0.0, frac, color);
         }
@@ -1547,6 +1557,9 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// "Working on it" without beams: a soft shimmer sliding along a rail, whitest and largest in
     /// the middle of the stretch.
     fn line_sweep(&mut self, r: Rect, _color: Color) {
+        if look_droppy() {
+            return self.progress_indeterminate(r, _color);
+        }
         if look_nothing() {
             return self.glyph_sweep(r);
         }
@@ -1560,6 +1573,9 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     /// A range without beams: a glow range with a white, swollen leading end.
     fn line_range(&mut self, r: Rect, from: f32, to: f32, color: Color) {
+        if look_droppy() {
+            return crate::droppy::gauge(self, r, from, to, color);
+        }
         if look_nothing() {
             return self.glyph_bar(r, from, to, color);
         }
@@ -1574,6 +1590,9 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// Ring without beams: a circle of dots that light up clockwise from 12 o'clock. The leading
     /// dots brighten toward white.
     fn line_ring(&mut self, cx: f32, cy: f32, diameter: f32, _stroke: f32, frac: f32, color: Color) {
+        if look_droppy() {
+            return crate::droppy::ring(self, cx, cy, diameter, frac, color);
+        }
         if look_nothing() {
             return self.glyph_ring(cx, cy, diameter, frac, color);
         }
@@ -1596,6 +1615,9 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     /// Spinning ring without beams: a dot ring with a bright head and a fading tail, circling.
     fn line_ring_spin(&mut self, cx: f32, cy: f32, diameter: f32, _stroke: f32, _color: Color) {
+        if look_droppy() {
+            return crate::droppy::ring_spin(self, cx, cy, diameter);
+        }
         if look_nothing() {
             return self.glyph_ring_spin(cx, cy, diameter);
         }
@@ -1638,6 +1660,9 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// sample, taller for higher values, older ones fading out. New values
     /// glide into place.
     pub fn tick_graph(&mut self, r: Rect, values: &[f32], color: Color) {
+        if look_droppy() {
+            return crate::droppy::dots(self, r, values, color);
+        }
         if look_nothing() {
             // columns of LED dots, one per sample, newest in red at the top of its column
             let n = values.len().max(1);
@@ -1760,7 +1785,7 @@ impl<'p, 'a> Ui<'p, 'a> {
         let t = r.h.clamp(4.0, 6.0);
         let track = Rect::new(r.x, r.cy() - t * 0.5, r.w, t);
         self.p.fill_rounded_live(track, t * 0.5, Color::white(0.10));
-        let blue = palette::BLUE;
+        let blue = crate::gfx::accent();
         let len = r.w * 0.45;
         let head = r.x + (epoch_secs() % 1.4) as f32 / 1.4 * (r.w + len);
         let (x0, x1) = ((head - len).max(r.x), head.min(r.right()));
@@ -1817,6 +1842,9 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// Scrubber for the media player: a row of ticks that fills as the track
     /// plays (the last few warm towards yellow), with a tall playhead on the edge.
     pub fn scrubber(&mut self, r: Rect, frac: f32, hover: bool) {
+        if look_droppy() {
+            return crate::droppy::scrub_bar(self, r, frac, hover);
+        }
         if look_nothing() {
             let frac = self.glide(rect_key(r, "scrub"), frac.clamp(0.0, 1.0));
             let grow = self.glide(rect_key(r, "scrub-hover"), if hover { 1.0 } else { 0.0 });
@@ -1868,6 +1896,10 @@ impl<'p, 'a> Ui<'p, 'a> {
         } else {
             0.0
         };
+        if look_droppy() {
+            self.p.fill_rounded(r, 12.0, Color::white(0.08 + 0.05 * h));
+            return interactive && self.clicked(r);
+        }
         if look_alcove() {
             // a soft grey tile, no border
             self.p.fill_rounded(r, 20.0, Color::white(0.07 + 0.04 * h));
@@ -1900,6 +1932,10 @@ impl<'p, 'a> Ui<'p, 'a> {
     pub fn row_bg(&mut self, row: Rect, hover: bool, tint: Option<Color>) {
         let p = self.pressed(row);
         let h = self.light(rect_key(row, "row-bg"), hover) + self.press_light(row, rect_key(row, "row-down"), p) * 0.9;
+        if look_droppy() {
+            self.p.fill_rounded(row, 11.0, tint.unwrap_or(Color::white(0.08 + 0.05 * h)));
+            return;
+        }
         if look_alcove() {
             let fill = match tint {
                 Some(t) => t,

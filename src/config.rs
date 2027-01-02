@@ -35,6 +35,7 @@ pub struct Config {
     pub greeting: GreetingCfg,
     pub update: UpdateCfg,
     pub notch: NotchCfg,
+    pub droppy: DroppyCfg,
     pub tabs: TabsCfg,
     pub glass: GlassCfg,
     pub dock: DockCfg,
@@ -493,6 +494,8 @@ impl Default for ShelfCfg {
 #[serde(default)]
 pub struct DeskCfg {
     pub items: Vec<String>,
+    /// p635: the World Clock's cities, in order ("Local" is this computer's time); a click on one in the widget changes it.
+    pub cities: Vec<String>,
     /// The Glass clock widget: its font (an id from `desk::CLOCK_FONTS`), how thin or bold its digits are (100 - 900), its size
     /// on top of small / medium / large (0.5 - 2), 24-hour time, the date line, glass-style digits (off: solid white), how dense
     /// the glass behind it is (0 - 1), its tint's colour (degrees) and strength (0 - 1) and its colour saturation (0 - 3).
@@ -512,6 +515,7 @@ impl Default for DeskCfg {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            cities: Vec::new(),
             clock_font: "modern".into(),
             clock_weight: 400.0,
             clock_scale: 1.0,
@@ -1244,6 +1248,44 @@ pub struct NotchCfg {
     pub widgets: Vec<String>,
 }
 
+/// p636: the Droppy look (Settings → Droppy).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DroppyCfg {
+    /// "island" (floats a little under the top edge) or "notch" (hangs from it).
+    pub shape: String,
+    /// How large all of it is drawn (1.0: as many points as on a Mac).
+    pub size: f32,
+    /// How much of the screen behind shows through the foot of the open island (0: black, 1: clear glass).
+    pub glass: f32,
+    /// The pill with the pages under the open island.
+    pub pages: bool,
+    /// The widgets side by side on its first page (media, calendar, weather, timer, stats, notes, clipboard, mixer).
+    pub home: Vec<String>,
+    /// Up to four pages pinned in the pill.
+    pub pins: Vec<String>,
+}
+
+impl Default for DroppyCfg {
+    fn default() -> Self {
+        Self {
+            shape: "island".into(),
+            size: 1.2,
+            glass: 1.0,
+            pages: true,
+            home: vec!["media".into(), "calendar".into()],
+            pins: vec!["media".into()],
+        }
+    }
+}
+
+impl DroppyCfg {
+    /// It hangs from the top edge instead of floating under it.
+    pub fn is_notch(&self) -> bool {
+        self.shape.trim().eq_ignore_ascii_case("notch")
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabsCfg {
@@ -1490,6 +1532,11 @@ pub fn set_value(section: &str, key: &str, value: &str) {
 
 impl Config {
     fn sanitized(mut self) -> Self {
+        let d = &mut self.droppy;
+        d.size = if d.size.is_finite() { d.size.clamp(0.8, 1.8) } else { 1.2 };
+        d.glass = if d.glass.is_finite() { d.glass.clamp(0.0, 1.0) } else { 0.85 };
+        d.home.truncate(crate::droppy::MOST_HOME);
+        d.pins.truncate(crate::droppy::MOST_PINS);
         let a = &mut self.appearance;
         a.notch_width = a.notch_width.clamp(80.0, 600.0);
         a.notch_height = a.notch_height.clamp(18.0, 64.0);
@@ -1568,7 +1615,8 @@ page_spring = 0.4
 close_time = 1.0
 open_time = 1.0
 # "tuna" (liquid glass, capsule gauges, control center, the launcher's deep blue), "alcove" (island layouts,
-# clock and weather home, page dots) or "nothing" (dot-matrix glyph lights, red accent)
+# clock and weather home, page dots), "nothing" (dot-matrix glyph lights, red accent) or "droppy" (a black island that
+# melts into glass, see [droppy])
 look = "tuna"
 # false = blue beams with a hint of white, true = white beams with a hint of blue
 white_beams = false
@@ -1958,13 +2006,26 @@ readable = 0.4
 
 [desk]
 # Desktop widgets (Settings → Widgets). Each one is "widget|size|x|y": size s, m or l; x and y (where it
-# is on the screen) can be left out. Widgets: clock, digital, calendar, progress, weather, music, battery, cpu, memory, disk
+# is on the screen) can be left out. Widgets: clock, digital, calendar, progress, weather, music, battery, cpu, memory, disk,
+# glassclock, roundclock, worldclock, month, reminders, air, photos, screentime, siri
 items = []
 
 [tabs]
 # Order of the header tabs (Settings → Tabs). Empty = default order.
 # ids: timer, stats, voice, clipboard, downloads, shelf, ports, ai, gemini, weather, control, notes, notifications, mirror
 order = []
+
+[droppy]
+# The Droppy look (Settings → Droppy). "island" floats a little under the top edge, "notch" hangs from it
+shape = "island"
+size = 1.2
+# How much of the screen behind shows through the foot of the open island (0 = black, 1 = clear glass)
+glass = 1.0
+# The pill with the pages under the open island, and up to four pages pinned in it
+pages = true
+pins = ["media"]
+# Widgets side by side on the first page: media, calendar, weather, timer, stats, notes, clipboard, mixer
+home = ["media", "calendar"]
 
 [notch]
 # Up to 3 small widgets on the closed notch (Settings → Notch):

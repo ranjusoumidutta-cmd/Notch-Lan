@@ -263,11 +263,26 @@ pub struct TextStyle {
     pub align: Align,
     pub valign: Align,
     pub wrap: bool,
+    /// p635: from one line to the next (0: as the letters have it).
+    pub lead: f32,
 }
 
 impl TextStyle {
     pub fn new(size: f32, color: Color) -> Self {
-        Self { size, weight: 400, color, font: Font::Text, align: Align::Start, valign: Align::Center, wrap: false }
+        Self {
+            size,
+            weight: 400,
+            color,
+            font: Font::Text,
+            align: Align::Start,
+            valign: Align::Center,
+            wrap: false,
+            lead: 0.0,
+        }
+    }
+    pub fn lead(mut self, line: f32) -> Self {
+        self.lead = line;
+        self
     }
     pub fn weight(mut self, w: u16) -> Self {
         self.weight = w;
@@ -1877,7 +1892,7 @@ impl<'a> Painter<'a> {
                 align: style.align as u8,
                 valign: style.valign as u8,
                 wrap: style.wrap,
-                space: (space * 1000.0) as i32,
+                space: (space * 1000.0) as i32 * 1000 + (style.lead * 10.0) as i32,
             }
         };
         let frame = self.res.frame;
@@ -1890,6 +1905,10 @@ impl<'a> Painter<'a> {
         let text = utf16(s);
         unsafe {
             let layout = gfx.dwrite.CreateTextLayout(&text, &form, max_w.max(1.0), max_h.max(1.0)).ok()?;
+            if style.lead > 0.0 {
+                let (line, size) = (style.lead, style.size);
+                let _ = layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, line * 0.5 + size * 0.37);
+            }
             let _ = layout.SetTextAlignment(match style.align {
                 Align::Start => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2002,8 +2021,20 @@ impl<'a> Painter<'a> {
         let line = |y: f32| {
             let (mut after, mut inside) = (BOOL(0), BOOL(0));
             let mut m = DWRITE_HIT_TEST_METRICS::default();
-            unsafe { l.layout.HitTestPoint(r.w + 1000.0, y, &mut after, &mut inside, &mut m) }.ok()?;
-            Some((m.top, m.height, m.left + m.width))
+            if unsafe { l.layout.HitTestPoint(r.w + 1000.0, y, &mut after, &mut inside, &mut m) }.is_ok() {
+                return Some((m.top, m.height, m.left + m.width));
+            }
+            // (p635: where that cannot be asked: the lines' heights alone, each taken to go all the way across)
+            let (mut rows, mut n) = (vec![DWRITE_LINE_METRICS::default(); 400], 0);
+            unsafe { l.layout.GetLineMetrics(Some(&mut rows), &mut n) }.ok()?;
+            let mut top = 0.0;
+            for m in &rows[..(n as usize).min(400)] {
+                if y < top + m.height {
+                    return Some((top, m.height, r.w));
+                }
+                top += m.height;
+            }
+            None
         };
         let Some(mut last) = line(r.h - 0.5) else { return };
         // (a line whose tails only just reach past the box is whole enough)
@@ -2160,6 +2191,7 @@ impl<'a> Painter<'a> {
             align: Align::Center,
             valign: Align::Center,
             wrap: false,
+            lead: 0.0,
         };
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
@@ -3009,6 +3041,10 @@ pub enum Edge {
     /// p634: the round buttons and the "Ask Siri" box on Siri's panel: far fainter than the Control Center's buttons (ten of them on five
     /// pictures and films: 12 to 24 of 255 along the top and the foot), with a dark line at the sides that shows over something light.
     Key,
+    /// p635: the buttons and boxes on a window (Siri's): a dark one, a light one. Read off Apple's: dark on nine pictures of Notes (half a point
+    /// of light along the top, 49 of 255 over the button's own grey, 36 along the foot, a dark half point beside it), light on five of Siri's window.
+    Tool,
+    ToolLight,
 }
 
 /// What such a rim is made of. The light, as a share of full brightness on the outermost half point: along the top, the foot, round the
@@ -3033,7 +3069,7 @@ struct EdgeOf {
 /// p633: that glow: how far in its measure is taken, in how many points it falls to a third, and where nothing is left of it.
 const GLOW_FALL: (f32, f32, f32) = (1.25, 1.8, 8.0);
 
-const EDGES: [EdgeOf; 8] = [
+const EDGES: [EdgeOf; 10] = [
     // the dock (6: over something very dark)
     EdgeOf {
         top: 0.29,
@@ -3135,6 +3171,31 @@ const EDGES: [EdgeOf; 8] = [
         beside: 0.0,
         hair: 0.0,
         paint: false,
+        glow: (0.0, 0.0),
+    },
+    // a window's buttons and boxes, dark and light
+    EdgeOf {
+        top: 0.19,
+        foot: 0.14,
+        corner: 0.06,
+        side: 0.0,
+        fall: [0.50, 0.12],
+        shade: 0.0,
+        beside: 0.55,
+        hair: 0.0,
+        paint: false,
+        glow: (0.0, 0.0),
+    },
+    EdgeOf {
+        top: 0.80,
+        foot: 0.60,
+        corner: 0.25,
+        side: 0.0,
+        fall: [0.80, 0.50],
+        shade: 0.0,
+        beside: 0.19,
+        hair: 0.08,
+        paint: true,
         glow: (0.0, 0.0),
     },
 ];
@@ -3333,6 +3394,8 @@ impl<'a> Painter<'a> {
         let two = match e {
             Edge::Bar => [(2, 1.0), (0, 0.0)],
             Edge::Key => [(8, 1.0), (0, 0.0)],
+            Edge::Tool => [(9, 1.0), (0, 0.0)],
+            Edge::ToolLight => [(10, 1.0), (0, 0.0)],
             Edge::Menu => [(4, ink()), (5, 1.0 - ink())],
             Edge::Dock => [(1, 1.0 - deep), (6, deep)],
             Edge::Results => [(3, 1.0 - deep), (7, deep)],
@@ -4568,15 +4631,36 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Text blurred by `sigma`, worked out only inside `area` (the rest of it is not drawn): cheap enough to blur
-    /// one strip of a long text at a time.
-    pub fn text_blurred_in(&mut self, s: &str, r: Rect, style: &TextStyle, sigma: f32, area: Rect) {
-        if s.is_empty() || style.color.a * self.alpha <= 0.001 || area.w <= 0.5 || area.h <= 0.5 {
-            return;
+    /// p635: what `f` draws, set aside as a list to be drawn later (in this painter's pixels, from its own corner). It is made on the spare
+    /// context, so it can be made with clips in force here.
+    pub fn aside(&mut self, f: impl FnOnce(&mut Painter)) -> Option<ID2D1CommandList> {
+        let (dc, sc) = (self.res.dc.clone(), self.scale);
+        unsafe {
+            let list = dc.CreateCommandList().ok()?;
+            dc.SetTarget(&list);
+            dc.BeginDraw();
+            f(&mut Painter::new(dc.clone(), self.gfx, &mut *self.res, sc, 0.0, 0.0));
+            let ok = dc.EndDraw(None, None).is_ok();
+            dc.SetTarget(None);
+            (ok && list.Close().is_ok()).then_some(list)
         }
-        if sigma * self.scale < 0.6 || !self.blur_text(s, r, style, sigma, area) {
-            self.text(s, r, style);
+    }
+
+    /// p635: where a point of what is drawn now is in the picture (pixels).
+    pub fn px_of(&self, x: f32, y: f32) -> (f32, f32) {
+        let m = self.local * self.base;
+        (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
+    }
+
+    /// p635: laid-out words on glass: light ones with the thin edge under them that `text` gives them over something light.
+    pub fn words(&self, l: &TextLayout, x: f32, y: f32, c: Color) {
+        let drop = self.drop.max(light_edge());
+        if drop > 0.01 && c.r.min(c.g).min(c.b) > 0.6 {
+            for (dy, a) in [(1.5, 0.16), (0.7, 0.30)] {
+                self.draw_layout(l, x, y + dy, Color::black(a * drop * c.a));
+            }
         }
+        self.draw_layout(l, x, y, c);
     }
 
     /// Text as glass lettering: a clear body with only a faint white in it, a bright rim just inside its upper left edges and a
@@ -4847,8 +4931,81 @@ fn lens_map(w: u32, h: u32, ox: f32, oy: f32, dr: f32) -> Vec<u8> {
 /// p631: 0, 122, 255: the one blue of macOS 27, the same in its menus, dialogs, switches and Control Center, light and dark (as
 /// measured there; the app had four that were nearly alike).
 pub const WORDS_BLUE: Color = Color::rgba(0.0, 0.478, 1.0, 1.0);
-pub const WORDS_BLUE_LIT: Color = Color::rgba(0.0, 0.454, 0.95, 1.0);
-pub const WORDS_BLUE_HELD: Color = Color::rgba(0.0, 0.431, 0.902, 1.0);
+
+/// p635: the accents a Mac offers: the name, the colour while the screen is light and while it is dark (read off nineteen pictures of
+/// macOS 27, each with a menu open: the row that is pointed at has exactly this colour, its words are white on every one of them).
+pub const ACCENTS: [(&str, u32, u32); 8] = [
+    ("Blue", 0x007AFF, 0x007AFF),
+    ("Purple", 0x953D96, 0xA550A7),
+    ("Pink", 0xF74F9E, 0xF74F9E),
+    ("Red", 0xE0383E, 0xFF5257),
+    ("Orange", 0xF7821B, 0xF7821B),
+    ("Yellow", 0xFFC726, 0xFFC600),
+    ("Green", 0x62BA46, 0x62BA46),
+    ("Graphite", 0x989898, 0x8C8C8C),
+];
+/// The one in use, for a light screen and for a dark one, and whether the screen is light.
+static ACCENT: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0x007AFF) }; 2];
+static ACCENT_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which of `ACCENTS` the setting `s` ("#RRGGBB") is. The six the app offered before count as their neighbours here.
+pub fn accent_of(s: &str) -> Option<usize> {
+    let v = u32::from_str_radix(s.trim().trim_start_matches('#'), 16).ok()?;
+    let v = match v {
+        0x0A84FF => 0x007AFF,
+        0xBF5AF2 => 0x953D96,
+        0xFF375F => 0xE0383E,
+        0xFF9F0A => 0xF7821B,
+        0x34C759 => 0x62BA46,
+        v => v,
+    };
+    ACCENTS.iter().position(|a| a.1 == v || a.2 == v)
+}
+
+/// The accent of the settings: "auto" is blue, as "Multicolour" on a Mac, a colour that is none of Apple's is taken as it is.
+pub fn set_accent(s: &str) {
+    let (light, dark) = match (accent_of(s), Color::parse(s)) {
+        (Some(i), _) => (ACCENTS[i].1, ACCENTS[i].2),
+        (None, Some(c)) => {
+            let of = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let v = of(c.r) << 16 | of(c.g) << 8 | of(c.b);
+            (v, v)
+        }
+        _ => (0x007AFF, 0x007AFF),
+    };
+    ACCENT[0].store(light, std::sync::atomic::Ordering::Relaxed);
+    ACCENT[1].store(dark, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether Windows' apps are light: purple, red, yellow and graphite are a little different then.
+pub fn set_accent_light(on: bool) {
+    ACCENT_LIGHT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// p635: the accent colour, for what follows it on a Mac: the row of a menu that is pointed at, main buttons, switches and lines that are
+/// on, the ring round a field, the caret, chosen words, and Wi-Fi's, Bluetooth's and AirDrop's symbols. Never for glass, words or the dock.
+pub fn accent() -> Color {
+    match ACCENT[usize::from(!ACCENT_LIGHT.load(std::sync::atomic::Ordering::Relaxed))]
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        0x007AFF => WORDS_BLUE,
+        v => Color::hex(v),
+    }
+}
+
+/// The accent under the pointer, and held down (as much darker as the blue).
+pub fn accent_lit() -> Color {
+    let c = accent();
+    Color::rgba(c.r * 0.95, c.g * 0.95, c.b * 0.95, c.a)
+}
+pub fn accent_held() -> Color {
+    let c = accent();
+    Color::rgba(c.r * 0.902, c.g * 0.902, c.b * 0.902, c.a)
+}
+/// The accent for small words on something dark.
+pub fn accent_words() -> Color {
+    accent().lerp(Color::white(1.0), 0.42)
+}
 
 /// How dark the shade behind small words on clear glass is: over a white page it brings them from about 3.8:1 to 4.5:1.
 pub const TEXT_SHADE: f32 = 0.14;
@@ -5523,7 +5680,9 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
     // bubbles, stays a circle)
     if r * 2.0 < body.w - 0.5 {
         let (pr, cn) = notch_corner(body.w, h, bottom_radius, ear);
-        let pts = notch_outline(x0, x1, h, pr, e, e, 0.0, cn, EAR_SMOOTH_N, 24);
+        // (p636: the Droppy look's are plain quarter circles, as in its films)
+        let en = if crate::ui::look_droppy() { 2.05 } else { EAR_SMOOTH_N };
+        let pts = notch_outline(x0, x1, h, pr, e, e, 0.0, cn, en, 24);
         if let Some(g) = p.path(|b| {
             b.move_to(pts[0].0, pts[0].1);
             for &(x, y) in &pts[1..] {
@@ -6014,6 +6173,8 @@ pub(crate) fn bevel_of(
                     0.0
                 };
                 let lit = lit.max(glow).clamp(0.0, 1.0);
+                // (p635: a window's buttons: where a pixel is more than Apple's half point, the line is so much the fainter)
+                let out_by = if e.beside > 0.0 && e.glow.0 == 0.0 { out_by * (half / hair).min(1.0) } else { out_by };
                 let shade = (dark * e.shade + out_by * e.beside) * rim_shade(nx.abs().min(1.0)) + out_by * e.hair;
                 let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 out[yy * n + xx] = (to8(shade + if e.paint { lit } else { 0.0 }) << 24) | (to8(lit) * 0x01_01_01);
@@ -6388,6 +6549,19 @@ pub(crate) fn bevel_pixels_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// p635: a Mac's eight accents, today's names of the colours the app offered before, and a colour of one's own.
+    #[test]
+    fn the_accent_is_one_of_apples_or_ones_own() {
+        assert_eq!(accent_of("#0A84FF"), Some(0));
+        assert_eq!(accent_of("#34C759").map(|i| ACCENTS[i].0), Some("Green"));
+        assert_eq!(accent_of("#FF5257").map(|i| ACCENTS[i].0), Some("Red"));
+        assert!(accent_of("auto").is_none() && accent_of("#123456").is_none());
+        for (i, a) in ACCENTS.iter().enumerate() {
+            assert_eq!(accent_of(&format!("#{:06X}", a.1)), Some(i));
+            assert_eq!(accent_of(&format!("#{:06X}", a.2)), Some(i));
+        }
+    }
 
     /// p633: the panels' rims against Apple's own, read off its pictures at two pixels to the point: how much of full brightness each line of
     /// pixels gets, from the edge inwards (the dock's in seven pictures, the bar's, the results' in three).

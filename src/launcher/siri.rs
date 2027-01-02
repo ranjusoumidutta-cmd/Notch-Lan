@@ -36,11 +36,19 @@ use crate::util::{Color, Rect, SendHwnd};
 use super::super::AiShared;
 
 #[path = "siri_doc.rs"]
-mod doc;
+pub(super) mod doc;
 #[path = "siri_text.rs"]
-mod text;
+pub(super) mod text;
 
+use super::siri_more as more;
 use doc::{row, Do, Doc, Field, Menu, Scroll, Spot};
+
+/// p635: is the window there (its answers' pictures are needed)?
+static THERE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_open() -> bool {
+    THERE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 const CLASS: PCWSTR = w!("DynamicNotch.SiriChat");
 /// p632: how far under a question its answer begins (16 before; 43 in Apple's own window, where nothing else is as close).
@@ -55,15 +63,20 @@ const EASY: u32 = 33;
 /// How long the window takes to grow out of the card, and to fade as it closes.
 const GROW_S: f32 = 0.50;
 const SHUT_S: f32 = 0.15;
-/// The window, in dips. (p627: Apple's shape, as Siri's panel: 504 wide, times the setting; 560 before.)
-const WIN_W: f32 = super::mac27::SIRI_SHAPE * WIN_H;
-const WIN_H: f32 = 720.0;
-// (p608: 38 before)
-const RADIUS: f32 = 26.0;
-const HEAD: f32 = 58.0;
-/// The box while it holds one line, and the room round it.
-const BOX_H: f32 = 52.0;
-const BOX_PAD: f32 = 32.0;
+/// The window, in dips. p635: Apple's own, read off five pictures of it on macOS 27 (a point there is a dip here): 900 by 625, the chats'
+/// 336 of it, a corner of 16.5, its buttons 37 across with their middles 26 from the edges. (Before: 504 by 720 and 280 for the chats, 26, 36, 30.)
+const WIN_W: f32 = 564.0;
+const WIN_H: f32 = 625.0;
+const RADIUS: f32 = 16.5;
+const HEAD: f32 = 52.0;
+/// Where the middles of the buttons at the top are (from the top, and from the side they are at), and how large they are.
+const TOP_Y: f32 = 26.0;
+const TOP_BTN: f32 = 37.0;
+/// The box while it holds one line, and the room round it. (p635: a field of 33, 10 above the foot, a round button at each side of it.)
+const BOX_H: f32 = 33.0;
+const BOX_PAD: f32 = 22.0;
+/// Between the field and the round button at each side of it.
+const FIELD_GAP: f32 = 10.5;
 /// The most lines the box shows (more scroll in it), and the most letters it takes.
 const BOX_LINES: f32 = 8.0;
 const BOX_MOST: usize = 8000;
@@ -77,11 +90,10 @@ const BIN_S: f32 = 8.0;
 /// The row of file chips over the box, when there are files.
 const CHIPS: f32 = 44.0;
 /// The height of the pictures that go with an answer.
-const PIC_H: f32 = 104.0;
 /// p561: the side list: how wide a screen it needs, and the list's own width (in dips). (p627: the window with it is the chat's width and
 /// the list's: 784 in all, 940 before.)
 const SPLIT_FROM: f32 = 1000.0;
-const SIDE_W: f32 = 280.0;
+const SIDE_W: f32 = 336.0;
 /// p563: the side list's narrowest and widest (dragged by its edge), and how it slides in and out: the pace
 /// of a spring with no bounce (p612: it keeps its speed when it is turned round half way, and goes quicker than it comes).
 const SIDE_MIN: f32 = 250.0;
@@ -181,6 +193,12 @@ struct Hot {
     /// A code box's copy button (its turn, and which piece of the answer), and "Try Again" (its turn).
     codes: Vec<(Rect, usize, usize)>,
     again: Vec<(Rect, usize)>,
+    /// p635: in the answers: links, pictures (turn, and its picture line), the capsules with the sites, the thumbs (up or not) and "more".
+    links: Vec<(Rect, String)>,
+    pics: Vec<(Rect, usize, String)>,
+    caps: Vec<(Rect, usize)>,
+    thumbs: Vec<(Rect, usize, bool)>,
+    mores: Vec<(Rect, usize)>,
     /// To the end of the conversation; the deleted chat back; the ideas of an empty chat.
     down: Option<Rect>,
     undo: Option<Rect>,
@@ -213,6 +231,16 @@ impl Hot {
             || self.codes.iter().any(|(r, _, _)| r.contains(x, y))
             || self.ideas.iter().any(|(r, _)| r.contains(x, y))
             || self.chips.iter().any(|r| r.contains(x, y))
+            || self.hand(x, y)
+            || self.thumbs.iter().any(|(r, _, _)| r.contains(x, y))
+            || self.mores.iter().any(|(r, _)| r.contains(x, y))
+    }
+
+    /// Something that leads somewhere (the pointer is a hand over it)?
+    fn hand(&self, x: f32, y: f32) -> bool {
+        self.links.iter().any(|(r, _)| r.contains(x, y))
+            || self.caps.iter().any(|(r, _)| r.contains(x, y))
+            || self.pics.iter().any(|(r, _, _)| r.contains(x, y))
     }
 }
 
@@ -260,7 +288,13 @@ struct Win {
     click: Option<(Instant, f32, f32, u32)>,
     /// Where the mouse went down (a button only does its job when the mouse is let go on it too).
     press: Option<(f32, f32)>,
+    /// p635: it listens (what is said is written into the box and sent).
+    voice: Option<super::Voice>,
     menu: Option<Menu>,
+    /// p635: the small sheet with the sites of an answer, a picture shown large, and the answer whose row of buttons shows (how much of it).
+    pop: Option<more::Pop>,
+    big: Option<more::Big>,
+    row_of: Option<(usize, f32)>,
     /// The chat deleted last (it can be brought back for a moment), and whether it was the open one.
     bin: Option<(super::SavedChat, Instant, bool)>,
     /// When the card that asks "allow this?" came up, which clicks on it count, and how far its box is scrolled.
@@ -447,7 +481,7 @@ pub fn open(
         }
         return;
     };
-    host.renew_glass(false);
+    host.plain_glass(2.0);
     read_calm();
     let mut ask = Field::new(true, BOX_MOST);
     ask.ed.set(&DRAFT.with(|d| d.take()));
@@ -484,7 +518,11 @@ pub fn open(
         drag: None,
         click: None,
         press: None,
+        voice: None,
         menu: None,
+        pop: None,
+        big: None,
+        row_of: None,
         bin: None,
         ask_at: None,
         ask_gate: Default::default(),
@@ -522,6 +560,7 @@ pub fn open(
         zoom_from: None,
         edge: None,
     };
+    THERE.store(true, std::sync::atomic::Ordering::Relaxed);
     if chats {
         win.show_list();
     }
@@ -684,7 +723,12 @@ impl Win {
                 let side = self.near_div(x, y) || (self.peek_on && x < self.side_w && y > HEAD);
                 // p576: the edges and corners size the window (its own, not the handle)
                 // (while the menu is open a click anywhere is the window's: it puts the menu away)
-                if self.edge.is_some() || self.edge_at(x, y) != 0 || self.menu.as_ref().is_some_and(|m| m.open()) {
+                let over = self.pop.as_ref().is_some_and(|q| q.open()) || self.big.as_ref().is_some_and(|b| b.open());
+                if self.edge.is_some()
+                    || self.edge_at(x, y) != 0
+                    || over
+                    || self.menu.as_ref().is_some_and(|m| m.open())
+                {
                     return (Some(LRESULT(1)), false);
                 }
                 // the header is a handle: Windows moves the window itself
@@ -743,6 +787,10 @@ impl Win {
                 }
                 (Some(LRESULT(0)), shut)
             }
+            WM_RBUTTONUP if self.over_all(0.0, 0.0, false) => {
+                self.draw(gfx);
+                DONE
+            }
             WM_RBUTTONUP => {
                 let (x, y) = self.pt(lp);
                 self.open_menu(x, y);
@@ -777,6 +825,8 @@ impl Win {
                 if let Some(m) = self.menu.as_mut() {
                     m.close();
                 }
+                self.pop.iter_mut().for_each(|q| q.close());
+                self.big.iter_mut().for_each(|b| b.close());
                 self.quick();
                 self.draw(gfx);
                 DONE
@@ -817,6 +867,12 @@ impl Win {
                 self.draw(gfx);
                 DONE
             }
+            super::super::WM_VOICE => {
+                self.heard();
+                self.quick();
+                self.draw(gfx);
+                DONE
+            }
             WM_TIMER if wp.0 == T_BIN => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_BIN);
@@ -835,6 +891,10 @@ impl Win {
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = self.pt(lp);
+                if self.over_all(x, y, true) {
+                    self.draw(gfx);
+                    return DONE;
+                }
                 if let Some(m) = self.menu.as_mut().filter(|m| m.open()) {
                     if !m.r.contains(x, y) {
                         m.close();
@@ -961,11 +1021,13 @@ impl Win {
                 let e = self.edge.map_or_else(|| self.edge_at(x, y), |d| d.0);
                 let which = match e {
                     _ if self.menu.as_ref().is_some_and(|m| m.open()) => IDC_ARROW,
+                    _ if self.pop.is_some() || self.big.is_some() => IDC_ARROW,
                     5 | 10 => IDC_SIZENWSE,
                     6 | 9 => IDC_SIZENESW,
                     1 | 2 => IDC_SIZEWE,
                     4 | 8 => IDC_SIZENS,
                     _ if self.side_drag || self.near_div(x, y) => IDC_SIZEWE,
+                    _ if self.drag.is_none() && self.in_chat(x, y) && self.hot.hand(x, y) => IDC_HAND,
                     _ if self.drag.is_some() || self.over_text(x, y) => IDC_IBEAM,
                     _ => IDC_ARROW,
                 };
@@ -1022,6 +1084,61 @@ impl Win {
             WM_CLOSE => (Some(LRESULT(0)), self.close_soft()),
             _ => (None, false),
         }
+    }
+
+    /// p635: the small sheet or the large picture is over the window: a click (`on`) is theirs, anything else puts them away. False when neither
+    /// is there.
+    fn over_all(&mut self, x: f32, y: f32, on: bool) -> bool {
+        self.quick();
+        if let Some(b) = self.big.as_mut().filter(|b| b.open()) {
+            if let Some(url) = b.press(x, y).filter(|_| on) {
+                crate::sys::shell_open(&url);
+            }
+            return true;
+        }
+        let Some(q) = self.pop.as_mut().filter(|q| q.open()) else { return false };
+        if !on {
+            q.close();
+            return true;
+        }
+        let of = q.of;
+        match q.press(x, y) {
+            more::Hit::Site(url) => crate::sys::shell_open(&url),
+            more::Hit::Do(more::Act::Copy) => self.copy_answer(of),
+            more::Hit::Do(more::Act::Again) => self.again(of),
+            more::Hit::Beside | more::Hit::Nothing => {}
+        }
+        true
+    }
+
+    /// p635: a click on something in the answers. True when it was one of them.
+    fn in_answer(&mut self, hot: &Hot, both: impl Fn(&Rect) -> bool) -> bool {
+        if let Some((_, i, up)) = hot.thumbs.iter().find(|t| both(&t.0)) {
+            if let Some(t) = self.turns.get(*i) {
+                more::rate(&t.a, *up);
+            }
+        } else if let Some((r, i)) = hot.mores.iter().find(|m| both(&m.0)) {
+            let mut lines = vec![more::Line::Do("Copy", more::Act::Copy)];
+            if self.pending.is_none() && self.turns.get(*i).is_some_and(|t| t.files == 0) {
+                lines.push(more::Line::Do("Ask Again", more::Act::Again));
+            }
+            self.pop = Some(more::Pop::new(lines, *r, *i));
+        } else if let Some((_, url)) = hot.links.iter().find(|l| both(&l.0)) {
+            crate::sys::shell_open(url);
+        } else if let Some((r, i)) = hot.caps.iter().find(|c| both(&c.0)) {
+            let srcs = self.turns.get(*i).and_then(|t| t.ad.as_ref()).map(|d| d.srcs.clone()).unwrap_or_default();
+            match srcs.as_slice() {
+                [one] if text::is_web(&one.url) => crate::sys::shell_open(&one.url),
+                [] | [_] => {}
+                _ => self.pop = Some(more::Pop::new(srcs.into_iter().map(more::Line::Site).collect(), *r, *i)),
+            }
+        } else if let Some((r, _, tag)) = hot.pics.iter().find(|c| both(&c.0)) {
+            self.big = super::pic_ready(tag).map(|img| more::Big::new(img, tag, *r));
+        } else {
+            return false;
+        }
+        self.quick();
+        true
     }
 
     /// The window fades and goes (at once when Windows' animations are off, or when it is asked again): true when it is
@@ -1259,6 +1376,14 @@ impl Win {
             return Some(false);
         }
         self.quick();
+        // p635: Esc puts the large picture or the small sheet away; another key does too, and then does what it does
+        if self.big.as_ref().is_some_and(|b| b.open()) || self.pop.as_ref().is_some_and(|q| q.open()) {
+            self.big.iter_mut().for_each(|b| b.close());
+            self.pop.iter_mut().for_each(|q| q.close());
+            if is(VK_ESCAPE) {
+                return Some(false);
+            }
+        }
         if let Some(m) = self.menu.as_mut().filter(|m| m.open()) {
             if is(VK_UP) || is(VK_DOWN) {
                 m.step(is(VK_DOWN));
@@ -1589,7 +1714,10 @@ impl Win {
         } else if on(&hot.send) {
             if self.pending.is_some() {
                 self.stop();
+            } else if self.ask.ed.text.trim().is_empty() && self.atts.is_empty() {
+                self.listen();
             } else {
+                self.voice = None;
                 self.send();
             }
         } else if on(&hot.plus) {
@@ -1610,7 +1738,9 @@ impl Win {
             self.ask.ed.insert(words);
             self.typed(false);
         } else if y > HEAD && y < self.h - self.foot_h {
-            if let Some((_, i)) = hot.copies.iter().find(|(r, _)| both(r)) {
+            if self.in_answer(&hot, &both) {
+                // (done there)
+            } else if let Some((_, i)) = hot.copies.iter().find(|(r, _)| both(r)) {
                 self.copy_answer(*i);
             } else if let Some((_, i)) = hot.again.iter().find(|(r, _)| both(r)) {
                 self.again(*i);
@@ -1629,7 +1759,7 @@ impl Win {
     /// Copies an answer as it reads (no markdown marks); its button shows a tick for a moment.
     fn copy_answer(&mut self, i: usize) {
         if let Some(t) = self.turns.get(i) {
-            if clip::set_text(self.hwnd, super::plain(&t.a).trim()) {
+            if clip::set_text(self.hwnd, super::plain_with_sites(&t.a).trim()) {
                 self.copied = Some((i, Instant::now()));
             }
         }
@@ -1851,7 +1981,10 @@ impl Win {
     /// Something moves and needs frames as they come.
     fn moving(&self) -> bool {
         self.reveal.is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 2.8)
+            || self.pop.as_ref().is_some_and(|q| q.moving())
+            || self.big.as_ref().is_some_and(|b| b.moving())
             || self.from.is_some()
+            || self.voice.is_some()
             || self.shut.is_some()
             || self.old.is_some()
             || self.swap_at.is_some_and(|t| t.elapsed().as_secs_f32() < SWAP_S + 0.03)
@@ -2376,6 +2509,40 @@ impl Win {
         self.put(q, atts);
     }
 
+    /// p635: the microphone: it starts listening; pressed again, what was said so far is written down.
+    fn listen(&mut self) {
+        if let Some(v) = self.voice.as_mut() {
+            if !v.finish() {
+                self.voice = None;
+            }
+            return;
+        }
+        self.note.clear();
+        match super::voice_begin(&self.cfg, self.hwnd, &self.ask.ed.text) {
+            Ok(v) => self.voice = Some(v),
+            Err(e) => self.note = e.into(),
+        }
+    }
+
+    /// Words (or trouble) from the microphone.
+    fn heard(&mut self) {
+        let Some(v) = self.voice.as_mut() else { return };
+        let (words, all, gone, note) = v.news();
+        if let Some(n) = note {
+            self.note = n;
+        }
+        if let Some(t) = words {
+            self.ask.ed.set(&t.chars().take(BOX_MOST).collect::<String>());
+            self.typed(false);
+        }
+        if gone || all {
+            self.voice = None;
+        }
+        if all {
+            self.send();
+        }
+    }
+
     /// Puts a question to Siri.
     fn put(&mut self, q: String, atts: Vec<super::Att>) {
         crate::haptic::tick();
@@ -2509,6 +2676,8 @@ impl Win {
         if self.menu.as_ref().is_some_and(|m| m.over(calm())) {
             self.menu = None;
         }
+        self.pop = self.pop.take().filter(|q| !q.over(calm()));
+        self.big = self.big.take().filter(|b| !b.over(calm()));
         // p588: deleted chats whose going has played out leave the lists
         self.reap();
         // (p612: and the chat left before this one, once it has faded, whatever shows now)
@@ -2556,17 +2725,25 @@ impl Win {
             _ => Rect::new(0.0, 0.0, w, h),
         };
         let body_r = RADIUS;
-        // p565: the Siri window is a real window: solid (dark grey, or white in light mode), with no glass or blur
-        // behind it; its round buttons bend the window's own picture (see `glass_btn`)
+        // p565: the Siri window is a real window: solid (dark grey, or white in light mode); its round buttons bend the window's own
+        // picture (see `glass_btn`). p635: its list of chats is glass, as asked and as Apple's: what is behind the window, blurred, glows
+        // through it
         S_LENS.with(|l| l.borrow_mut().clear());
         let _ = s_lens_step(false);
-        // p608: the side list is solid, as the window: no blur of what is behind the window
-        let pan = Rect::new(lay - side_w + 8.0, body.y + 8.0, (side_w - 12.0).max(1.0), (body.h - 16.0).max(1.0));
-        let pan_r = (body_r - 8.0).max(12.0);
+        // (p635: the list goes from edge to edge, as Apple's: a panel of its own inside the window before)
         // (closing: all of it fades)
         let fade = self.shut.map_or(1.0, |t| 1.0 - side_ease(t.elapsed().as_secs_f32() / SHUT_S));
-        // (p621: solid all the way down: the clear foot belongs to Siri's panel in the launcher only)
-        self.host.set_glass(&[]);
+        // (the blur behind the list, its round corners at the right hidden behind the chat; p621: the clear foot belongs to Siri's panel in
+        // the launcher only)
+        let sc = self.scale;
+        let cut = if self.split && open_k > 0.001 { (lay * sc).round() / sc } else { 0.0 };
+        SIDE_TO.with(|c| c.set(cut));
+        if cut > body.x + 1.0 {
+            let r = Rect::new(body.x, body.y, (cut - body.x + body_r + 2.0).min(body.w), body.h);
+            self.host.set_glass(&[(Rect::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc), body_r * sc, fade)]);
+        } else {
+            self.host.set_glass(&[]);
+        }
         // the contents come in once the glass has mostly grown
         // (p608: over more of the way, so they arrive with the window and not after it)
         let ca = ((gt - 0.20) / 0.70).clamp(0.0, 1.0);
@@ -2607,11 +2784,12 @@ impl Win {
                 super::pic_request(&g, self.hwnd);
             }
         }
+        // (each answer's pictures that have come, with their picture lines)
         let pics = self
             .turns
             .iter()
-            .map(|t| super::pic_tags(&t.a).iter().filter_map(|g| super::pic_ready(g)).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
+            .map(|t| super::pic_tags(&t.a).into_iter().filter_map(|g| super::pic_ready(&g).map(|i| (g, i))).unzip())
+            .collect::<Vec<(Vec<String>, Vec<_>)>>();
         {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             p.smooth = true;
@@ -2622,10 +2800,12 @@ impl Win {
             // -- how wide the conversation is, and how tall its box: worked out before anything is drawn
             // (while the side list slides in, the words are laid out once, for the room there will be)
             let to = if self.split && !hid { side_w } else { 0.0 };
-            let col_w = COLUMN.min(w - lay.max(to) - 48.0).max(120.0);
-            let box_w = (col_w + 32.0).min(w - lay - 32.0).max(120.0);
-            let text_w = (box_w - 110.0 - if self.cfg.see_screen { 36.0 } else { 0.0 }).max(40.0);
-            let ist = TextStyle::new(15.0, Color::white(0.96));
+            // (p635: the words 30.5 in from both sides; the box all but 26 of the width, with its two round buttons)
+            let col_w = COLUMN.min(w - lay.max(to) - 61.0).max(120.0);
+            let box_w = (col_w + 27.5).min(w - lay - 32.0).max(120.0);
+            let field_w = (box_w - 2.0 * (BOX_H + FIELD_GAP)).max(60.0);
+            let text_w = (field_w - 29.0 - if self.cfg.see_screen { 28.0 } else { 0.0 }).max(40.0);
+            let ist = TextStyle::new(13.0, Color::white(0.96));
             let cmd_st = TextStyle::new(12.0, Color::white(0.88)).mono().top().wrap();
             let (tall, box_one) = self.ask.tall(&mut p, &ist, text_w);
             let box_to = BOX_H + tall.min(box_one * BOX_LINES) - box_one;
@@ -2643,15 +2823,29 @@ impl Win {
                 self.box_h = super::super::logic::follow(self.box_h, box_to, dt, 20.0, 0.3);
             }
             if self.list.is_none() {
-                for t in self.turns.iter_mut() {
+                for (t, (tags, v)) in self.turns.iter_mut().zip(&pics) {
                     // (a question's bubble takes three quarters of the width at most)
-                    let bw = col_w * 0.78 - 30.0;
-                    if !t.qd.as_ref().is_some_and(|d| d.fits(bw)) {
+                    let bw = col_w * 0.78 - 26.0;
+                    if !t.qd.as_ref().is_some_and(|d| d.fits(bw, &[])) {
                         t.qd = Some(Doc::plain(gfx, &t.q, bw));
                     }
-                    if !t.a.is_empty() && !t.ad.as_ref().is_some_and(|d| d.fits(col_w)) {
-                        t.ad = Some(Doc::answer(gfx, &t.a, col_w));
+                    let sizes: Vec<(u32, u32)> = v.iter().map(|i| (i.width, i.height)).collect();
+                    if !t.a.is_empty() && !t.ad.as_ref().is_some_and(|d| d.fits(col_w, &sizes)) {
+                        let name = tags.first().map_or(String::new(), |t| more::pic_about(t).0);
+                        t.ad = Some(Doc::answer(gfx, &t.a, col_w, &sizes, &name));
                     }
+                }
+                // (the newest answer's pictures make room for themselves softly as they come)
+                let has = pics.last().is_some_and(|v| !v.1.is_empty());
+                let k = S_HOV.with(|h| {
+                    let mut h = h.borrow_mut();
+                    if !has {
+                        h.vals.retain(|v| v.0 != 41);
+                    }
+                    h.ease(41, if has { 1.0 } else { 0.0 }, if calm() { 0.01 } else { 0.45 })
+                });
+                if let Some(d) = self.turns.last_mut().and_then(|t| t.ad.as_mut()) {
+                    d.open(k * k * (3.0 - 2.0 * k));
                 }
             }
             let light = apps_light();
@@ -2670,7 +2864,29 @@ impl Win {
             }) {
                 // p565: solid, as Windows' apps are set (dark grey, or white), and a hairline edge
                 let solid = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(DB, DB, DB, 1.0) };
-                p.fill_geometry(&g, solid);
+                if cut > body.x + 1.0 {
+                    // p635: the list's glass: Apple's own greys over the blur (light 223 to 235 of 255 over four desktops; dark 43, over nine
+                    // pictures of Notes), thinner toward the window's edge, where what is beside the window glows in as in Apple's (its
+                    // colour is twice as strong there as 130 further in)
+                    let t = if light { 0.920 } else { 0.140 };
+                    let c = |a: f32| Color::rgba(t, t * 0.997, t * 1.004, a);
+                    let stops = [
+                        (0.0, c(0.74)),
+                        (0.03, c(0.79)),
+                        (0.09, c(0.845)),
+                        (0.20, c(0.88)),
+                        (0.36, c(0.90)),
+                        (1.0, c(0.915)),
+                    ];
+                    p.push_clip(Rect::new(body.x, body.y, cut - body.x, body.h));
+                    p.fill_geometry_hgrad(&g, body.x, body.x + side_w.max(1.0), &stops);
+                    p.pop_clip();
+                    p.push_clip(Rect::new(cut, body.y, (body.right() - cut).max(0.0), body.h));
+                    p.fill_geometry(&g, solid);
+                    p.pop_clip();
+                } else {
+                    p.fill_geometry(&g, solid);
+                }
             }
             // p602: no rim round the window
             // (in light mode everything drawn on it from here on has its greys turned round: black words on white)
@@ -2678,13 +2894,11 @@ impl Win {
             // the newest answer coming in: its words set aside, to be drawn out of a soft blur (before anything is clipped)
             let coming = self.reveal.and_then(|(i, t0)| {
                 let d = self.turns.get(i).filter(|t| !t.err)?.ad.as_ref()?;
-                let shown = super::wipe_px(d.h, t0.elapsed().as_secs_f32());
+                let shown = super::wipe_px(t0.elapsed().as_secs_f32());
                 if shown >= d.h + super::REVEAL_EDGE - 0.5 || self.list.is_some() {
                     return None;
                 }
-                let a = std::mem::replace(&mut p.alpha, 1.0);
-                let list = d.front(&p, shown, super::REVEAL_EDGE);
-                p.alpha = a;
+                let list = d.front(&mut p, shown, super::REVEAL_EDGE);
                 Some((i, shown, list?))
             });
             if coming.is_none() {
@@ -2694,15 +2908,6 @@ impl Win {
             if self.split && open_k > 0.001 {
                 p.push_clip(body);
                 let rc = p.push_round_clip(body, body_r);
-                let base = p.alpha;
-                p.alpha = base * open_k;
-                let tint = if light { Color::rgba(0.95, 0.95, 0.96, 1.0) } else { Color::rgba(0.15, 0.15, 0.17, 1.0) };
-                crate::gfx::set_grey_flip(false);
-                p.fill_rounded(pan, pan_r, tint);
-                crate::gfx::set_grey_flip(light);
-                // p608: the chat history has the rim again
-                chat_rim(&p, pan, pan_r);
-                p.alpha = base;
                 // (p563: the edge can be dragged: a line shows while the pointer is on it)
                 if body.right() > lay && lay > 1.0 && (self.side_drag || self.div_hot) {
                     p.line(lay - 2.0, body.y + 22.0, lay - 2.0, body.bottom() - 22.0, 2.0, Color::white(0.28));
@@ -2964,7 +3169,7 @@ impl Win {
                                     d.paint(&p, dx, y, None, top, bot, None, none);
                                 }
                             } else if let Some(d) = &t.qd {
-                                let b = Rect::new(dx - 14.0, y - 7.0, (d.widest() + 28.0).max(38.0), d.h + 14.0);
+                                let b = Rect::new(dx - 13.0, y - 6.9, (d.widest() + 26.0).max(38.0), d.h + 13.8);
                                 super::bubble(&mut p, b, 16.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
                                 d.paint(&p, dx, y, None, top, bot, None, none);
                             }
@@ -3021,20 +3226,19 @@ impl Win {
                             _ if t.stop => 20.0,
                             _ => 48.0,
                         };
-                        let tall = |t: &Turn, pics: bool| {
+                        let tall = |t: &Turn| {
                             t.qd.as_ref().map_or(0.0, |d| d.h)
-                                + 14.0
+                                + 13.8
                                 + ANSWER_GAP
                                 + if t.files > 0 { 18.0 } else { 0.0 }
-                                + if pics { PIC_H + 12.0 } else { 0.0 }
                                 + ah_of(t)
                                 + if t.a.is_empty() && !t.stop { 0.0 } else { 42.0 }
                                 + 22.0
                         };
-                        let (mut total, mut newest) = (12.0, 0.0);
-                        for (t, v) in self.turns.iter().zip(&pics) {
-                            newest = total - 12.0;
-                            total += tall(t, !v.is_empty());
+                        let (mut total, mut newest) = (0.0, 0.0);
+                        for t in &self.turns {
+                            newest = total;
+                            total += tall(t);
                         }
                         self.sc.fit(total - area.h);
                         if self.stick {
@@ -3054,7 +3258,8 @@ impl Win {
                         let off = self.sc.shown();
                         let (above, below) = self.sc.fades(30.0);
                         // (room at the sides for the thinking dots' glow and a bubble's tail)
-                        let view = area.inset_xy(-24.0, 0.0);
+                        // (p635: and up to the window's top edge, under the buttons there, as Apple's)
+                        let view = Rect::new(area.x - 24.0, 0.0, area.w + 48.0, area.bottom());
                         let faded = (above > 0.5 || below > 0.5) && p.push_fade_clip(view, above, below);
                         if !faded {
                             p.push_clip(view);
@@ -3065,11 +3270,11 @@ impl Win {
                                 (if a.0 == id { a.1 } else { (0, 0) }, if b.0 == id { b.1 } else { (u32::MAX, 0) })
                             })
                         };
-                        let mark = if self.active { doc::BLUE.alpha(0.50) } else { Color::white(0.16) };
-                        let mut y = area.y + 12.0 - off + rise;
+                        let mark = if self.active { crate::gfx::accent().alpha(0.50) } else { Color::white(0.16) };
+                        let mut y = area.y - off + rise;
                         let turn_a = p.alpha;
                         for (i, (t, pv)) in self.turns.iter().zip(&pics).enumerate() {
-                            let th = tall(t, !pv.is_empty());
+                            let th = tall(t);
                             // only what shows is drawn (a long conversation stays cheap)
                             if y > area.bottom() || y + th < area.y {
                                 y += th;
@@ -3080,10 +3285,11 @@ impl Win {
                             let up = if i + 1 == self.turns.len() { 1.0 - put_k } else { 0.0 };
                             p.alpha = turn_a * (1.0 - up);
                             if let Some(d) = &t.qd {
-                                let bw = (d.widest() + 28.0).max(38.0);
-                                let b = Rect::new(area.right() - bw, y + 22.0 * up, bw, d.h + 14.0);
+                                // (p635: 13 points of room beside the words, a line of them 30 tall, as Apple's)
+                                let bw = (d.widest() + 26.0).max(38.0);
+                                let b = Rect::new(area.right() - bw, y + 22.0 * up, bw, d.h + 13.8);
                                 super::bubble(&mut p, b, 16.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
-                                let (dx, dy) = (b.x + 14.0, b.y + 7.0);
+                                let (dx, dy) = (b.x + 13.0, b.y + 6.9);
                                 d.paint(&p, dx, dy, None, area.y - dy, area.bottom() - dy, part(i as u32 * 2), mark);
                                 self.placed.push((i as u32 * 2, dx + lay, dy));
                                 y += b.h + ANSWER_GAP;
@@ -3100,10 +3306,6 @@ impl Win {
                                     &TextStyle::new(11.0, Color::white(0.56)).right(),
                                 );
                                 y += 18.0;
-                            }
-                            if !pv.is_empty() {
-                                super::draw_pic_strip(&mut p, pv, area.x, y, area.w, PIC_H);
-                                y += PIC_H + 12.0;
                             }
                             let ah = ah_of(t);
                             if t.a.is_empty() {
@@ -3138,6 +3340,16 @@ impl Win {
                                         let id = i as u32 * 2 + 1;
                                         d.paint(&p, area.x, y, col, area.y - y, area.bottom() - y, part(id), mark);
                                         self.placed.push((id, area.x + lay, y));
+                                        // p635: its links, and the capsule with its sites
+                                        let put = |r: &Rect| r.translate(area.x, y);
+                                        let seen = |r: &Rect| r.bottom() > area.y && r.y < area.bottom();
+                                        let links = d.links.iter().map(|l| (put(&l.0), l.1.clone()));
+                                        hot.links.extend(links.filter(|l| seen(&l.0)));
+                                        if let Some(r) = d.cap.map(|c| put(&c.0)).filter(seen) {
+                                            let (lit, down) = (shov(&p, r), held(&p, r));
+                                            p.fill_rounded(r, r.h * 0.5, Color::white(0.05 * lit + 0.06 * down));
+                                            hot.caps.push((r.expand(3.0), i));
+                                        }
                                         // each code box has its own copy button
                                         for &(cr, n) in &d.codes {
                                             let r = Rect::new(area.x + cr.right() - 38.0, y + cr.y + 6.0, 30.0, 28.0);
@@ -3147,12 +3359,44 @@ impl Win {
                                     }
                                 }
                             }
+                            // p635: its pictures, in their place among the words
+                            if let Some((d, at)) = t.ad.as_ref().and_then(|d| Some((d, d.pics.as_ref()?))) {
+                                if !d.is_empty() && !t.a.is_empty() {
+                                    let drawn = more::pictures(&mut p, at, &pv.1, area.x, y);
+                                    hot.pics.extend(drawn.into_iter().zip(&pv.0).map(|(r, g)| (r, i, g.clone())));
+                                }
+                            }
                             y += ah;
                             if !t.a.is_empty() || t.stop {
                                 let mut x = area.x;
-                                if !t.a.is_empty() {
-                                    // p566: in a faint capsule that starts where the answer's words do (as macOS 27
-                                    // has it; it was cut off at the left), and a tick for a moment once it is copied
+                                if !t.a.is_empty() && !t.err {
+                                    // p635: good, bad, copy and more, while the pointer is over this answer, as on macOS 27
+                                    let whole = Rect::new(area.x - 20.0, after - th, area.w + 40.0, th);
+                                    let top = whole.y.max(area.y);
+                                    let whole =
+                                        Rect::new(whole.x, top, whole.w, (after.min(area.bottom()) - top).max(0.0));
+                                    shov(&p, whole);
+                                    let here = p.placed(whole);
+                                    let on = crate::gfx::pointer().is_some_and(|(x, y)| here.contains(x, y));
+                                    let was = self.row_of.filter(|r| r.0 == i).map_or(0.0, |r| r.1);
+                                    let k = if on { was + dt / 0.15 } else { was - dt / 0.20 }.clamp(0.0, 1.0);
+                                    if on || was > 0.0 {
+                                        self.row_of = Some((i, k));
+                                    }
+                                    let age =
+                                        self.copied.filter(|c| c.0 == i).map_or(99.0, |c| c.1.elapsed().as_secs_f32());
+                                    let feel = |p: &Painter, r: Rect| (shov(p, r), held(p, r));
+                                    let mid = y - 4.0 + more::ROW_AT;
+                                    let [up, down, copy, rest] =
+                                        more::row(&mut p, area.x, mid, k, more::rated(&t.a), age, feel);
+                                    if k > 0.3 {
+                                        hot.thumbs.extend([(up, i, true), (down, i, false)]);
+                                        hot.copies.push((copy, i));
+                                        hot.mores.push((rest, i));
+                                    }
+                                }
+                                if t.err {
+                                    // (what went wrong can be copied too)
                                     let cap = Rect::new(x, y + 8.0, 42.0, 30.0);
                                     copy_btn(&mut p, cap, 0.07, self.copied, i);
                                     hot.copies.push((cap.expand(1.0), i));
@@ -3182,14 +3426,14 @@ impl Win {
 
                     // -- the box at the bottom: a capsule of glass, + at the left, send at the right -----------------
                     // (it grows with its lines; its buttons stay at its last one)
-                    let inp = Rect::new((w - box_w) * 0.5, h - 16.0 - self.box_h, box_w, self.box_h);
+                    // p635: as Apple's: a round +, the field, and a round button (the microphone; what sends, once there is something to send)
+                    let whole = Rect::new((w - box_w) * 0.5, h - 10.0 - self.box_h, box_w, self.box_h);
+                    let inp = Rect::new(whole.x + BOX_H + FIELD_GAP, whole.y, field_w, whole.h);
                     let by = inp.bottom() - BOX_H * 0.5;
-                    glass_bar(&mut p, inp, 26.0);
-                    let plus = Rect::centered(inp.x + 26.0, by, 30.0, 30.0);
-                    // p617: a round button of glass on the box's glass (p567: only a light behind it under the pointer)
-                    let (ph, pd) = (shov(&p, plus), held(&p, plus));
-                    glass_pill(&mut p, plus, 0.07, ph, pd);
-                    p.icon(Icon::Plus, plus.inset(7.5), Color::white(0.94));
+                    glass_bar(&mut p, inp, BOX_H * 0.5);
+                    let plus = Rect::centered(whole.x + BOX_H * 0.5, by, BOX_H, BOX_H);
+                    glass_btn(&mut p, plus, false);
+                    p.icon(Icon::Plus, plus.inset(9.0), Color::white(0.94));
                     hot.plus = Some(plus.expand(4.0));
                     // the files that go with the next question
                     let mut cx0 = inp.x + 6.0;
@@ -3220,48 +3464,56 @@ impl Win {
                         self.note.as_str()
                     } else if !self.atts.is_empty() {
                         "Ask about the files"
+                    } else if let Some(v) = &self.voice {
+                        if v.busy {
+                            "Writing it down\u{2026}"
+                        } else {
+                            "Listening\u{2026}"
+                        }
                     } else if waiting {
                         "Ask something else next"
                     } else {
                         "Ask Siri"
                     };
                     let pad = (BOX_H - box_one) * 0.5;
-                    let ir = Rect::new(inp.x + 50.0, inp.y + pad, text_w, (inp.h - 2.0 * pad).max(1.0));
+                    let ir = Rect::new(inp.x + 14.5, inp.y + pad, text_w, (inp.h - 2.0 * pad).max(1.0));
                     let typing = self.active && !finding;
                     self.ask.paint(&mut p, ir, &ist, hint, pulse, typing);
                     // the send button: a white circle with a dark arrow once there is something to send; while an answer is
                     // on its way it stops it
-                    let sbr = Rect::centered(inp.right() - 28.0, by, 34.0, 34.0);
-                    // (nothing behind the arrow until there is something to send: then Apple's white circle)
-                    // p567: the white circle grows in (a small spring) as there is something to send, and goes again; the
-                    // arrow turns dark with it
-                    let rk = ready_k;
-                    // (pressed, it gives a little)
-                    let dip = p.push_scale(1.0 - 0.06 * held(&p, sbr), sbr.cx(), sbr.cy());
+                    let sbr = Rect::centered(whole.right() - BOX_H * 0.5, by, BOX_H, BOX_H);
+                    // p567: the white circle grows in (a small spring) as there is something to send, and goes again; the arrow turns dark with
+                    // it. p635: with nothing to send it is the microphone, as Apple's; while it listens a light round it moves with the voice
+                    let (rk, sk) = (ready_k.clamp(0.0, 1.0), stop_k);
+                    let dip = p.push_scale(1.0 - 0.06 * held(&p, sbr) * rk, sbr.cx(), sbr.cy());
+                    let (ax, ay) = (sbr.cx(), sbr.cy());
+                    if let Some(v) = self.voice.as_ref().filter(|v| v.ready && !v.busy) {
+                        let l = f32::from_bits(v.lvl.load(std::sync::atomic::Ordering::Relaxed));
+                        let l = if l.is_finite() { l.clamp(0.0, 1.0) } else { 0.0 };
+                        p.fill_circle(ax, ay, 17.0 + 5.0 * l, crate::gfx::accent().alpha(0.25 + 0.25 * l));
+                    }
                     if rk < 0.999 {
-                        // (p617: glass, as the +, until there is something to send)
                         let a0 = p.alpha;
-                        p.alpha = a0 * (1.0 - rk.clamp(0.0, 1.0));
-                        let (sh, sd) = (shov(&p, sbr), held(&p, sbr));
-                        glass_pill(&mut p, Rect::centered(sbr.cx(), sbr.cy(), 30.0, 30.0), 0.07, sh, sd);
+                        p.alpha = a0 * (1.0 - rk);
+                        glass_btn(&mut p, sbr, false);
+                        let on = self.voice.is_some();
+                        super::sf_mic(&mut p, ax, ay, 15.5, if on { crate::gfx::accent() } else { Color::white(0.94) });
                         p.alpha = a0;
                     }
                     if rk > 0.001 {
                         p.fill_circle(
-                            sbr.cx(),
-                            sbr.cy(),
-                            15.0 * (0.55 + 0.45 * super::pop(rk)),
-                            Color::white((0.90 + 0.06 * shov(&p, sbr)) * rk.min(1.0)),
+                            ax,
+                            ay,
+                            BOX_H * 0.5 * (0.55 + 0.45 * super::pop(ready_k)),
+                            Color::white((0.90 + 0.06 * shov(&p, sbr)) * rk),
                         );
                     }
                     let ink = |a: f32| {
-                        let l = 1.0 - rk.clamp(0.0, 1.0);
-                        Color::rgba(l, l, l, (0.50 + 0.45 * rk.clamp(0.0, 1.0)) * a)
+                        let l = 1.0 - rk;
+                        Color::rgba(l, l, l, 0.95 * rk * a)
                     };
-                    let (ax, ay) = (sbr.cx(), sbr.cy());
                     // (the arrow lifts away as the square of "stop" grows in its place, and comes back)
-                    let sk = stop_k;
-                    if sk < 0.99 {
+                    if sk < 0.99 && rk > 0.01 {
                         let (c, ay) = (ink(1.0 - sk), ay - 5.0 * side_ease(sk));
                         p.line(ax, ay + 6.5, ax, ay - 6.0, 2.2, c);
                         p.line(ax, ay - 6.5, ax - 5.5, ay - 1.0, 2.2, c);
@@ -3276,7 +3528,7 @@ impl Win {
                     // the screen button: pressed, the picture of the screen goes with the next question for sure
                     S_SCREEN_BTN.with(|b| b.set(None));
                     if self.cfg.see_screen {
-                        let bx = inp.right() - 66.0;
+                        let bx = inp.right() - 19.0;
                         super::screen_btn_draw_bare(
                             &mut p,
                             bx,
@@ -3309,6 +3561,10 @@ impl Win {
                         hot.chips.iter_mut().for_each(|r| *r = sh(*r));
                         hot.copies.iter_mut().chain(hot.again.iter_mut()).for_each(|c| c.0 = sh(c.0));
                         hot.codes.iter_mut().for_each(|c| c.0 = sh(c.0));
+                        hot.links.iter_mut().for_each(|c| c.0 = sh(c.0));
+                        hot.pics.iter_mut().for_each(|c| c.0 = sh(c.0));
+                        hot.thumbs.iter_mut().for_each(|c| c.0 = sh(c.0));
+                        hot.caps.iter_mut().chain(hot.mores.iter_mut()).for_each(|c| c.0 = sh(c.0));
                         hot.ideas.iter_mut().for_each(|c| c.0 = sh(c.0));
                         S_SCREEN_BTN.with(|b| b.set(b.get().map(sh)));
                     }
@@ -3364,8 +3620,8 @@ impl Win {
                     // (p563: right of the side list's button while the list is put away)
                     // (p566: right of the side list's button, which is right of the window lights, while the list is put
                     // away)
-                    let nb =
-                        Rect::centered(lay + 34.0 + (LIGHTS_X + 78.0 + 46.0 - 34.0) * (1.0 - open_k), 30.0, 36.0, 36.0);
+                    let nx = lay + TOP_Y + (LIGHTS_X + 78.0 + 46.0 - TOP_Y) * (1.0 - open_k);
+                    let nb = Rect::centered(nx, TOP_Y, TOP_BTN, TOP_BTN);
                     glass_btn(&mut p, nb, false);
                     let na = super::btn_age("s-new");
                     let wig = if na < 0.6 { 14.0 * (na * 30.0).sin() * (1.0 - na / 0.6) } else { 0.0 };
@@ -3417,8 +3673,8 @@ impl Win {
                     // p563: the side list's button: puts it away, or brings it back
                     // p566: at the side list's top right while it shows (where Apple's Siri app has its round button),
                     // sliding to just right of the window lights as the list goes
-                    let tb_x = LIGHTS_X + 78.0 + (side_w - 34.0 - LIGHTS_X - 78.0) * open_k;
-                    let tb = Rect::centered(tb_x, 30.0, 36.0, 36.0);
+                    let tb_x = LIGHTS_X + 78.0 + (side_w - TOP_Y - LIGHTS_X - 78.0) * open_k;
+                    let tb = Rect::centered(tb_x, TOP_Y, TOP_BTN, TOP_BTN);
                     glass_btn(&mut p, tb, false);
                     // (p588: Apple's three lines, each shorter)
                     super::sf_filter(
@@ -3432,7 +3688,7 @@ impl Win {
                     // p589: beside it, the button that shows the chats as rows or as squircle cards (it shows what it
                     // turns them into); it comes and goes with the side list
                     if open_k > 0.02 {
-                        let mb = Rect::centered(tb.cx() - 44.0, 30.0, 36.0, 36.0);
+                        let mb = Rect::centered(tb.cx() - 44.0, TOP_Y, TOP_BTN, TOP_BTN);
                         let base = p.alpha;
                         p.alpha = base * open_k;
                         glass_btn(&mut p, mb, false);
@@ -3450,13 +3706,13 @@ impl Win {
                 }
                 if !self.split && (!listing || !self.turns.is_empty()) {
                     // (p566: right of the window lights)
-                    let back = Rect::centered(LIGHTS_X + 78.0, 30.0, 36.0, 36.0);
+                    let back = Rect::centered(LIGHTS_X + 78.0, TOP_Y, TOP_BTN, TOP_BTN);
                     glass_btn(&mut p, back, false);
                     chevron_left(&mut p, back.cx(), back.cy(), white);
                     hot.back = Some(back.expand(4.0));
                     if !listing && !self.turns.is_empty() {
                         let x = back.right() + 14.0;
-                        let room = Rect::new(x, 12.0, (w - 2.0 * x).max(20.0), 36.0);
+                        let room = Rect::new(x, TOP_Y - 18.0, (w - 2.0 * x).max(20.0), 36.0);
                         let st = TextStyle::new(13.0, Color::white(0.50 + 0.40 * look.front)).semibold().center();
                         p.text(&one_row(&self.turns[0].q), room, &st);
                     }
@@ -3467,30 +3723,30 @@ impl Win {
                 if self.split {
                     let sk = S_HOV.with(|h| h.borrow_mut().ease(5, if self.side_search { 1.0 } else { 0.0 }, 0.30));
                     let sp = if self.side_search { super::pop(sk) } else { sk * sk * (3.0 - 2.0 * sk) };
-                    let left = lay + 34.0 + (LIGHTS_X + 78.0 + 46.0 - 34.0) * (1.0 - open_k) + 18.0 + 14.0;
-                    let room = (w - 16.0 - left).max(96.0);
-                    let rest_w = 176.0f32.min(room);
-                    let open_w = 300.0f32.min(room).max(rest_w);
-                    let bw = (rest_w + (open_w - rest_w) * sp).max(60.0);
-                    let sb = Rect::new(w - 16.0 - bw, 30.0 - 17.0, bw, 34.0);
-                    glass_bar(&mut p, sb, 17.0);
-                    let hk = shov(&p, sb).max(sk);
-                    if hk > 0.001 {
-                        p.fill_rounded(sb, 17.0, Color::white(0.05 * hk));
-                    }
+                    // p635: a round button, as Apple's, until it is pressed
+                    let left = lay + TOP_Y + (LIGHTS_X + 78.0 + 46.0 - TOP_Y) * (1.0 - open_k) + 18.0 + 14.0;
+                    let edge = w - TOP_Y + TOP_BTN * 0.5;
+                    let open_w = 300.0f32.min(edge - left).max(96.0);
+                    let bw = (TOP_BTN + (open_w - TOP_BTN) * sp).max(TOP_BTN);
+                    let sb = Rect::new(edge - bw, TOP_Y - TOP_BTN * 0.5, bw, TOP_BTN);
                     let sa = super::btn_age("s-search");
                     let mk = super::btn_press(sa);
-                    super::sf_search(&mut p, sb.x + 19.0, sb.cy(), 14.0 * mk, Color::white(0.80));
-                    let tr = Rect::new(sb.x + 34.0, sb.y, (sb.w - 44.0).max(1.0), sb.h);
-                    let st = TextStyle::new(13.0, Color::white(0.96));
-                    let one = p.measure("Ag", &st).1;
-                    let tr = Rect::new(tr.x, tr.cy() - one * 0.5, tr.w, one);
-                    self.find.paint(&mut p, tr, &st, "Search", pulse, self.active && finding);
-                    // what this chat is about, between the buttons (as a window's title)
-                    let room = Rect::new(left, 12.0, sb.x - 16.0 - left, 36.0);
-                    if !self.turns.is_empty() && room.w > 90.0 && peek_k < 0.01 {
-                        let st = TextStyle::new(13.0, Color::white(0.50 + 0.40 * look.front)).semibold();
-                        p.text(&one_row(&self.turns[0].q), room, &st);
+                    if sk < 0.01 {
+                        glass_btn(&mut p, sb, false);
+                    } else {
+                        glass_bar(&mut p, sb, TOP_BTN * 0.5);
+                        p.fill_rounded(sb, TOP_BTN * 0.5, Color::white(0.05 * sk));
+                    }
+                    super::sf_search(&mut p, sb.x + TOP_BTN * 0.5, sb.cy(), (17.0 - 3.0 * sk) * mk, Color::white(0.90));
+                    if sk > 0.01 {
+                        let base = p.alpha;
+                        p.alpha = base * sk.min(1.0);
+                        let tr = Rect::new(sb.x + 34.0, sb.y, (sb.w - 46.0).max(1.0), sb.h);
+                        let st = TextStyle::new(13.0, Color::white(0.96));
+                        let one = p.measure("Ag", &st).1;
+                        let tr = Rect::new(tr.x, tr.cy() - one * 0.5, tr.w, one);
+                        self.find.paint(&mut p, tr, &st, "Search", pulse, self.active && finding);
+                        p.alpha = base;
                     }
                     hot.side_search = Some(sb.expand(3.0));
                 }
@@ -3500,11 +3756,11 @@ impl Win {
                 // p567: the signs fade in and out with the pointer; the colour comes and goes softly
                 let lhk = shov(&p, lights_area());
                 let lak = look.front;
-                traffic_lights(&mut p, LIGHTS_X, 30.0, lhk, lak, apps_light());
+                traffic_lights(&mut p, LIGHTS_X, TOP_Y, lhk, lak, apps_light());
                 crate::gfx::set_grey_flip(flip);
-                hot.close = Some(Rect::centered(LIGHTS_X, 30.0, LIGHTS_GAP - 1.0, 24.0));
-                hot.min = Some(Rect::centered(LIGHTS_X + LIGHTS_GAP, 30.0, LIGHTS_GAP - 1.0, 24.0));
-                hot.zoom = Some(Rect::centered(LIGHTS_X + 2.0 * LIGHTS_GAP, 30.0, LIGHTS_GAP - 1.0, 24.0));
+                hot.close = Some(Rect::centered(LIGHTS_X, TOP_Y, LIGHTS_GAP - 1.0, 24.0));
+                hot.min = Some(Rect::centered(LIGHTS_X + LIGHTS_GAP, TOP_Y, LIGHTS_GAP - 1.0, 24.0));
+                hot.zoom = Some(Rect::centered(LIGHTS_X + 2.0 * LIGHTS_GAP, TOP_Y, LIGHTS_GAP - 1.0, 24.0));
                 // p591: what Siri wants to be allowed to do, as in the launcher: all of it to read, Don't Allow and Allow. It
                 // lies over the box, the list of chats and the side list, whatever shows
                 if let Some(c) = &asked {
@@ -3528,6 +3784,16 @@ impl Win {
                 }
                 if let Some(m) = &self.menu {
                     m.paint(&mut p);
+                }
+                // p635: the sites of an answer, and a picture shown large
+                let feel = |p: &Painter, r: Rect| (shov(p, r), held(p, r));
+                if let Some(q) = &mut self.pop {
+                    q.paint(&mut p, Rect::new(lay, HEAD, w - lay, h - HEAD - 8.0), feel, calm());
+                }
+                if let Some(b) = &mut self.big {
+                    crate::gfx::set_grey_flip(false);
+                    b.paint(&mut p, body, sc, feel, calm());
+                    crate::gfx::set_grey_flip(light);
                 }
                 if rounded {
                     p.pop_round_clip();
@@ -3602,10 +3868,13 @@ fn side_panel(
     // p588: as Apple's Siri app: the chats as rows under "Today", "Yesterday" and so on (a bold title, then two lines
     // of the answer in grey, a hairline between them), the open one on a soft lighter rounded strip; a deleted one fades,
     // slides a little to the left and folds away, the rows under it sliding up. Its search is the box at the top right.
-    const SEC: f32 = 30.0;
-    const ROW: f32 = 64.0;
-    let top = HEAD + 4.0;
-    let area = Rect::new(12.0, top, (sw - 22.0).max(10.0), (h - top - 22.0).max(10.0));
+    // p635: measured on Apple's: a row is 80 tall from 10 to 326 of 336, its corners 6, the words 8 in, the first picture of the chat 48 large at
+    // its right; a day's name stands 21.5 into its 33. No lines between the rows, no rim round the open one.
+    const SEC: f32 = 33.0;
+    const ROW: f32 = 80.0;
+    const PIC: f32 = 48.0;
+    let top = HEAD - 13.0;
+    let area = Rect::new(10.0, top, (sw - 20.0).max(10.0), (h - top).max(10.0));
     // (where each section's title and each row lie, and how far each row has gone)
     let mut lay: Vec<(f32, f32, Result<&'static str, usize>, f32)> = Vec::with_capacity(shown.len() + 8);
     let mut y = 0.0f32;
@@ -3623,7 +3892,7 @@ fn side_panel(
         lay.push((y, rh, Err(i), k));
         y += rh;
     }
-    let total = y + 24.0;
+    let total = y + 10.0;
     let max = (total - area.h).max(0.0);
     let scroll = ss.shown().min(max);
     if shown.is_empty() {
@@ -3640,9 +3909,9 @@ fn side_panel(
         );
         p.text(small, Rect::new(area.x, cy + 2.0, area.w, 20.0), &TextStyle::new(12.0, Color::white(0.56)).center());
     }
-    let sec_st = TextStyle::new(13.0, Color::white(0.70)).weight(700);
-    let title_st = TextStyle::new(13.0, Color::white(0.96)).weight(700);
-    let prev_st = TextStyle::new(12.0, Color::white(0.58)).top().wrap();
+    let sec_st = TextStyle::new(13.0, Color::white(0.58)).semibold();
+    let title_st = TextStyle::new(13.0, Color::white(1.0)).weight(700);
+    let prev_st = TextStyle::new(12.0, Color::white(0.62)).top().wrap().lead(13.0);
     // (the rows fade out where there are more above or below)
     let soft = p.push_fade_clip(area, scroll.clamp(0.0, 22.0), (max - scroll).clamp(0.0, 26.0));
     if !soft {
@@ -3654,13 +3923,13 @@ fn side_panel(
         s.extend(lay.iter().filter(|l| l.2.is_err()).map(|l| (l.0, l.1)));
     });
     let picked = look.pick.and_then(|n| shown.get(n)).map(|&i| side[i].id);
-    for (n, (ly, rh, what, k)) in lay.iter().enumerate() {
+    for (ly, rh, what, k) in lay.iter() {
         let r = Rect::new(area.x, area.y + ly - scroll, area.w, *rh);
         if *rh < 0.5 || r.y > area.bottom() || r.bottom() < area.y {
             continue;
         }
         match what {
-            Ok(sec) => p.text(sec, Rect::new(r.x + 10.0, r.y + 9.0, r.w - 20.0, 18.0), &sec_st),
+            Ok(sec) => p.text(sec, Rect::new(r.x + 5.0, r.y + 12.5, r.w - 20.0, 18.0), &sec_st),
             Err(i) => {
                 let c = &side[*i];
                 let e = side_ease(*k);
@@ -3672,34 +3941,36 @@ fn side_panel(
                 let sel = c.id == open_id;
                 // (p612: brighter while it is pressed)
                 let (hk, dk) = if *k > 0.0 { (0.0, 0.0) } else { (shov(p, r), held(p, r)) };
-                let strip = Rect::new(rr.x, rr.y + 2.0, rr.w, ROW - 4.0);
                 if picked == Some(c.id) {
-                    p.fill_rounded(strip, 11.0, doc::BLUE.alpha(0.55));
+                    p.fill_rounded(rr, 6.0, crate::gfx::accent().alpha(0.55));
                 } else if sel {
                     // (fainter behind other windows)
-                    p.fill_rounded(strip, 11.0, Color::white(0.08 + 0.06 * look.front + 0.03 * hk + 0.05 * dk));
-                    // p608: (the open chat's strip: the rim)
-                    chat_rim(p, strip, 11.0);
+                    p.fill_rounded(rr, 6.0, Color::white(0.06 + 0.045 * look.front + 0.02 * hk + 0.05 * dk));
                 } else if hk > 0.001 || dk > 0.001 {
-                    p.fill_rounded(strip, 11.0, Color::white(0.06 * hk + 0.06 * dk));
+                    p.fill_rounded(rr, 6.0, Color::white(0.045 * hk + 0.05 * dk));
                 }
-                let trash = if hk > 0.02 { 26.0 } else { 0.0 };
-                let tr = Rect::new(rr.x + 12.0, rr.y + 10.0, (rr.w - 24.0 - trash).max(1.0), 19.0);
+                // (the first picture of the chat)
+                let tag = c.turns.iter().find_map(|(_, a)| super::pic_tags(a).into_iter().next());
+                let img = tag.and_then(|g| super::thumb(&g, hwnd));
+                let mut right = rr.right() - 8.0;
+                if let Some(img) = img {
+                    let b = Rect::new(right - PIC, rr.y + 16.0, PIC, PIC);
+                    let (iw, ih) = (img.width.max(1) as f32, img.height.max(1) as f32);
+                    let k = (PIC / iw).max(PIC / ih);
+                    let whole = Rect::new(b.cx() - iw * k * 0.5, b.y - (ih * k - PIC) * 0.33, iw * k, ih * k);
+                    p.image_window(&img, whole, b, 8.0, 1.0);
+                    right = b.x - 8.0;
+                }
+                let trash = if hk > 0.02 { 22.0 } else { 0.0 };
+                let tr = Rect::new(rr.x + 8.0, rr.y + 17.0, (right - trash - rr.x - 8.0).max(1.0), 19.0);
                 p.text(&one_row(&c.title), tr, &title_st);
                 if let Some((_, a)) = c.turns.first() {
-                    let pr = Rect::new(rr.x + 12.0, rr.y + 30.0, (rr.w - 24.0).max(1.0), 30.0);
+                    // (two lines, 13 apart as Apple's; the second one fades out where there is more)
+                    let pr = Rect::new(rr.x + 8.0, rr.y + 36.0, (right - rr.x - 8.0).max(1.0), 30.0);
                     p.text_fit(&preview(a), pr, &prev_st);
                 }
-                // (a hairline under it, unless it or the next one is on its strip)
-                let next_sel = match lay.get(n + 1) {
-                    Some((_, _, Err(j), _)) => side[*j].id == open_id,
-                    _ => true,
-                };
-                if !sel && !next_sel && hk < 0.5 {
-                    p.line(rr.x + 12.0, rr.y + ROW - 0.5, rr.right() - 12.0, rr.y + ROW - 0.5, 1.0, Color::white(0.08));
-                }
                 // the bin shows while the pointer is on the row
-                let del = Rect::centered(rr.right() - 19.0, rr.y + 19.0, 22.0, 22.0);
+                let del = Rect::centered(right - 9.0, rr.y + 26.5, 22.0, 22.0);
                 if hk > 0.01 {
                     p.icon(Icon::Trash, del.inset(5.0), Color::white((0.32 + 0.55 * shov(p, del)) * hk));
                 }
@@ -3742,39 +4013,25 @@ fn side_cards(
     hot: &mut Hot,
     die: &[(u64, f32)],
 ) -> f32 {
-    const GAP: f32 = 10.0;
-    const PAD: f32 = 14.0;
-    // p566: the side list's top holds the window lights at the left and its own button at the right, as Apple's Siri
-    // app (no title; its search is at the top right of the chat now)
-    let top = HEAD + 4.0;
-    let area = Rect::new(PAD, top, sw - PAD * 2.0 - 2.0, (h - top - 20.0).max(10.0));
-    // (p563: one column of cards once the list is narrow)
-    let two = area.w >= 300.0;
-    let cw = if two { ((area.w - GAP) * 0.5).floor() } else { area.w };
-    // p568: the cards' heights come from their titles as they really wrap (measured once each and kept) and from how
-    // long their first words are
-    let title_st = TextStyle::new(15.0, Color::white(0.96)).weight(700).top().wrap();
+    // p635: Apple's cards, read off two pictures: every one 144 by 192, 16 apart, in two columns of which the second begins 50 lower (see
+    // `more::CARD`); in a narrower or wider list they keep that shape. (Before: as tall as their words, with a rim that stood out.)
+    const PAD: f32 = 16.0;
+    let area = Rect::new(PAD, HEAD, (sw - PAD * 2.0).max(10.0), (h - HEAD).max(10.0));
+    let two = area.w >= 210.0;
+    let cw = if two { (area.w - more::CARD_GAP) * 0.5 } else { area.w.min(200.0) };
+    let (k, ch) = (cw / more::CARD.0, cw / more::CARD.0 * more::CARD.1);
+    // (the words keep their size but where the cards are much smaller or larger)
+    let f = k.clamp(0.78, 1.15);
+    let edge = more::CARD_IN * k;
+    let tw = cw - 2.0 * edge + 2.0;
+    let title_st = TextStyle::new(18.0 * f, Color::white(1.0)).weight(700).top().wrap().lead(18.15 * f);
     let mut lay: Vec<(Rect, usize, Option<String>)> = Vec::with_capacity(shown.len());
-    let mut col_y = [0.0f32, 0.0];
+    let mut col_y = [0.0f32, if two && shown.len() > 1 { more::CARD_LOWER } else { 0.0 }];
     for &i in shown {
-        let c = &side[i];
-        let tag = c.turns.iter().find_map(|(_, a)| super::pic_tags(a).into_iter().next());
-        let th = title_h(p, &c.title, &title_st, cw - 24.0, 4.0);
-        let extra = if tag.is_some() {
-            8.0 + cw * 0.78
-        } else {
-            let n = c.turns.first().map(|(_, a)| a.chars().count().min(150)).unwrap_or(0);
-            let pl = ((n as f32 * 6.2 / (cw - 24.0).max(20.0)).ceil()).clamp(0.0, 5.0);
-            if pl > 0.0 {
-                8.0 + pl * 15.0
-            } else {
-                0.0
-            }
-        };
-        let ch = (36.0 + th + extra + 14.0).max(if two { cw * 0.9 } else { 120.0 });
-        let k = if two && col_y[1] < col_y[0] { 1 } else { 0 };
-        lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), i, tag));
-        col_y[k] += ch + GAP;
+        let tag = side[i].turns.iter().find_map(|(_, a)| super::pic_tags(a).into_iter().next());
+        let n = if two && col_y[1] < col_y[0] { 1 } else { 0 };
+        lay.push((Rect::new(n as f32 * (cw + more::CARD_GAP), col_y[n], cw, ch), i, tag));
+        col_y[n] += ch + more::CARD_GAP;
     }
     let total = col_y[0].max(col_y[1]) + 28.0;
     let max = (total - area.h).max(0.0);
@@ -3793,8 +4050,9 @@ fn side_cards(
         );
         p.text(small, Rect::new(area.x, cy + 2.0, area.w, 20.0), &TextStyle::new(12.0, Color::white(0.56)).center());
     }
-    let prev_st = TextStyle::new(12.0, Color::white(0.58)).top().wrap();
-    let when_st = TextStyle::new(11.0, Color::white(0.56)).semibold();
+    let prev_st = TextStyle::new(11.0 * f, Color::white(0.52)).top().wrap().lead(11.7 * f);
+    let when_st = TextStyle::new(11.0 * f, Color::white(0.52)).semibold();
+    let (light, rad) = (crate::gfx::grey_flip(), more::CARD_R * k);
     // (the rows fade out where there are more above or below)
     let soft = p.push_fade_clip(area, scroll.clamp(0.0, 22.0), (max - scroll).clamp(0.0, 26.0));
     if !soft {
@@ -3806,8 +4064,6 @@ fn side_cards(
         s.extend(lay.iter().map(|l| (l.0.y, l.0.h)));
     });
     let picked = look.pick.and_then(|n| shown.get(n)).map(|&i| side[i].id);
-    // (pictures are only asked for while their card shows, a few at a time)
-    let mut asked = 0;
     for (lr, i, tag) in &lay {
         let r = Rect::new(area.x + lr.x, area.y + lr.y - scroll, lr.w, lr.h);
         // only what shows is drawn (a long list stays cheap)
@@ -3824,45 +4080,48 @@ fn side_cards(
         let small = (1.0 - 0.18 * dk) * crate::motion::press_scale(r.w.max(r.h), press);
         let shrink = p.push_scale(small, r.cx(), r.cy());
         // p567: a little lighter while the pointer is on it
-        p.fill_rounded(r, 22.0, Color::white(0.075 + 0.04 * hk + 0.03 * press));
+        // (p635: nearly white glass in a light window, as Apple's; in a dark one the light of its dark buttons)
+        crate::gfx::set_grey_flip(false);
+        let fill = if light { 0.76 + 0.14 * hk } else { 0.095 + 0.035 * hk + 0.03 * press };
+        p.fill_rounded(r, rad, Color::white(fill));
+        if light && press > 0.001 {
+            p.fill_rounded(r, rad, Color::black(0.04 * press));
+        }
+        crate::gfx::set_grey_flip(light);
         if picked == Some(c.id) {
-            p.fill_rounded(r, 22.0, doc::BLUE.alpha(0.30));
+            p.fill_rounded(r, rad, crate::gfx::accent().alpha(0.30));
         }
-        // p608: the chat cards have the rim again (the open one has its blue outline)
-        if c.id != open_id {
-            chat_rim(p, r, 22.0);
-        }
-        if c.id == open_id {
-            p.stroke_rounded(r.inset(0.5), 21.5, 1.0, Color::rgba(0.26, 0.53, 1.0, 0.45 + 0.55 * look.front));
-        }
-        p.text(&super::chat_when(c.at), Rect::new(r.x + 12.0, r.y + 11.0, r.w - 40.0, 15.0), &when_st);
-        // p568: the title's real height, so the picture or the words under it never cover it (and a title longer than
-        // its four lines stops cleanly at the last one)
-        let th = title_h(p, &c.title, &title_st, r.w - 24.0, 4.0);
-        let inner = Rect::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, (th + 1.0).min((r.h - 40.0).max(1.0)));
+        p.text(&card_when(c.at), Rect::new(r.x + edge, r.y + 30.3 * k - 7.5, tw - 16.0, 15.0), &when_st);
+        // (the title's lines are 18 apart, the first one's foot 55.6 down; what comes after it begins 11 under the last one's)
+        let th = title_h(p, &c.title, &title_st, tw, 3.0);
+        let foot = 55.6 * k + th - 18.15 * f;
+        let inner = Rect::new(r.x + edge, r.y + 55.6 * k - 15.7 * f, tw, th + 1.0);
         p.text_fit(&c.title, inner, &title_st);
-        let by = r.y + 30.0 + th + 8.0;
-        let below = Rect::new(r.x + 8.0, by, r.w - 16.0, (r.bottom() - 8.0 - by).max(0.0));
-        match tag {
-            Some(g) => {
-                if asked < 6 {
-                    super::pic_request(g, hwnd);
-                    asked += 1;
-                }
-                match super::pic_ready(g) {
-                    Some(img) => p.image(&img, below, 16.0, 1.0),
-                    None => p.fill_rounded(below, 16.0, Color::white(0.05)),
-                }
-            }
+        match tag.as_ref().and_then(|g| super::thumb(g, hwnd)) {
+            // (the picture goes down to the card's foot, and the card's glass bends it round its corners)
+            Some(img) => more::card_pic(p, &img, r, foot + 11.0 * k, p.scale, k),
             None => {
                 if let Some((_, a)) = c.turns.first() {
-                    let pv = preview(a);
-                    p.text_fit(&pv, Rect::new(below.x + 4.0, below.y, below.w - 8.0, below.h), &prev_st);
+                    let y = r.y + foot + 10.0 * f;
+                    let lines = ((r.bottom() - 22.0 * k - y) / (11.7 * f)).floor().clamp(0.0, 6.0);
+                    if lines >= 1.0 {
+                        p.text_fit(&preview(a), Rect::new(r.x + edge, y, tw, lines * 11.7 * f), &prev_st);
+                    }
                 }
             }
         }
-        let del = Rect::centered(r.right() - 17.0, r.y + 18.0, 22.0, 22.0);
-        p.icon(Icon::Trash, del.inset(5.5), Color::white(0.28 + 0.5 * shov(p, del)));
+        // (over the picture: the card's hairline, and the open one's ring, in the chosen accent colour)
+        crate::gfx::set_grey_flip(false);
+        if c.id == open_id {
+            p.stroke_rounded(r, rad, 2.0, crate::gfx::accent().alpha(0.45 + 0.55 * look.front));
+        } else {
+            tool_rim(p, r, rad, light);
+        }
+        crate::gfx::set_grey_flip(light);
+        let del = Rect::centered(r.right() - edge - 4.0, r.y + 30.3 * k, 22.0, 22.0);
+        if hk > 0.01 {
+            p.icon(Icon::Trash, del.inset(5.5), Color::white((0.34 + 0.5 * shov(p, del)) * hk));
+        }
         p.pop_local(shrink);
         p.alpha = a_card;
         if dk <= 0.0 {
@@ -3875,7 +4134,7 @@ fn side_cards(
     } else {
         p.pop_clip();
     }
-    ss.bar(p, area.right() + 5.0, area.y + 2.0, area.h - 4.0);
+    ss.bar(p, area.right() + 12.0, area.y + 2.0, area.h - 6.0);
     max
 }
 
@@ -3965,6 +4224,31 @@ fn section_of(at: u64) -> &'static str {
         8..=30 => "Previous 30 Days",
         _ => "Older",
     }
+}
+
+/// p635: when a card's chat was, as Apple's cards say it: the clock's time for one of today ("1:39 PM"), else how long ago.
+fn card_when(at: u64) -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let today = ((t.wHour as u64 * 60 + t.wMinute as u64) * 60 + t.wSecond as u64) * 1000 + t.wMilliseconds as u64;
+    let ago = super::chat_now().saturating_sub(at);
+    if days_ago(ago, today) > 0 {
+        return super::chat_when(at);
+    }
+    clock_words((today - ago) / 60_000)
+}
+
+thread_local! {
+    /// Whether Windows' clock goes to 24 (asked once for each time the window opens).
+    static H24: RefCell<Option<bool>> = const { RefCell::new(None) };
+}
+
+/// The minutes since midnight as the clock says them.
+fn clock_words(mins: u64) -> String {
+    let (h, m) = (mins / 60 % 24, mins % 60);
+    if H24.with(|c| *c.borrow_mut().get_or_insert_with(crate::winnative::clock_24h)) {
+        return format!("{h}:{m:02}");
+    }
+    format!("{}:{m:02} {}", (h + 11) % 12 + 1, if h < 12 { "AM" } else { "PM" })
 }
 
 /// How many midnights ago something was: `ago` ms before now, `today` ms since the last midnight.
@@ -4093,6 +4377,17 @@ thread_local! {
 /// Said once in notch.log when the glass buttons could not blur what is under them.
 static FROST_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    /// p635: how far the window's list of chats goes, in dips (0: it is away): up to there the window is glass.
+    static SIDE_TO: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// p635: the rim of the window's buttons and boxes: Apple's, half a point of light that hardly shows (see `Edge::Tool`). It was the Control
+/// Center's, which is made for glass over a picture: on a plain window it stood out.
+fn tool_rim(p: &Painter, r: Rect, rad: f32, light: bool) {
+    p.panel_rim(r, rad, if light { crate::gfx::Edge::ToolLight } else { crate::gfx::Edge::Tool });
+}
+
 /// A box of the window's glass (the "Ask Siri" box): the dark smoky glass of its buttons, a soft shadow under it, a
 /// touch of light across its top half and the glass rim; lighter than the buttons, so the window still shows faintly
 /// through it.
@@ -4101,9 +4396,9 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
     // with the buttons' fine edge (brightest at the top and the bottom) and no gloss
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
-    p.fill_rounded(r, rad, if light { Color::black(0.03) } else { Color::white(0.075) });
-    // p617: the window's boxes are glass too, with a rim (p602: they had none; p627: the Control Center's)
-    crate::menubar::cc_rim_on(p, r, rad, light);
+    p.fill_rounded(r, rad, if light { Color::black(0.035) } else { Color::white(0.10) });
+    // p617: the window's boxes are glass too, with a rim (p602: they had none; p627: the Control Center's; p635: Apple's window's)
+    tool_rim(p, r, rad, light);
     crate::gfx::set_grey_flip(light);
 }
 
@@ -4112,7 +4407,7 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
 fn chat_rim(p: &Painter, r: Rect, rad: f32) {
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
-    crate::menubar::cc_rim_on(p, r, rad, light);
+    tool_rim(p, r, rad, light);
     crate::gfx::set_grey_flip(light);
 }
 
@@ -4141,16 +4436,22 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     // under) the lens would bend nothing: the tint goes straight over the window there, which looks the same and saves
     // the graphics card a copy and a bend per button each frame
     // p585: every button is liquid glass now, the header's too (it bends the window under it)
-    if !p.lens_under(cx, cy, rad, 1.0) {
+    // (p635: on the list's glass there is nothing to bend: a light one is nearly white there, as Apple's)
+    let on_glass = p.placed(r).cx() < SIDE_TO.with(|c| c.get());
+    if on_glass {
+        if light {
+            p.fill_circle(cx, cy, rad, Color::white(0.66));
+        }
+    } else if !p.lens_under(cx, cy, rad, 1.0) {
         let db = WIN_DB;
         let plain = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(db, db, db, 1.0) };
         p.fill_circle(cx, cy, rad, plain);
     }
     let tint = match (light, lit) {
-        (true, false) => Color::black(0.03),
+        (true, false) => Color::black(if on_glass { 0.0 } else { 0.035 }),
         (true, true) => Color::black(0.085),
-        (false, false) => Color::white(0.10),
-        (false, true) => Color::white(0.20),
+        (false, false) => Color::white(0.13),
+        (false, true) => Color::white(0.22),
     };
     p.fill_circle(cx, cy, rad, tint);
     // p567: lit a little while the pointer is on it (eased in and out)
@@ -4161,9 +4462,9 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     if dk > 0.001 {
         p.fill_circle(cx, cy, rad, if light { Color::black(0.07 * dk) } else { Color::white(0.10 * dk) });
     }
-    // p617: a rim again (p602: none; p627: the Control Center's)
-    crate::menubar::cc_rim_on(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad, light);
-    super::glass_shadow(p, cx, cy, rad, if light { 0.04 } else { 0.16 });
+    // p617: a rim again (p602: none; p627: the Control Center's; p635: Apple's window's, and its fainter shadow)
+    tool_rim(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad, light);
+    super::glass_shadow(p, cx, cy, rad, if light { 0.04 } else { 0.08 });
     crate::gfx::set_grey_flip(light);
 }
 
@@ -4248,20 +4549,7 @@ fn apps_light() -> bool {
         if at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
             return v;
         }
-        let (mut d, mut sz) = (1u32, 4u32);
-        let ok = unsafe {
-            windows::Win32::System::Registry::RegGetValueW(
-                windows::Win32::System::Registry::HKEY_CURRENT_USER,
-                windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                windows::core::w!("AppsUseLightTheme"),
-                windows::Win32::System::Registry::RRF_RT_REG_DWORD,
-                None,
-                Some(&mut d as *mut u32 as *mut _),
-                Some(&mut sz),
-            )
-            .is_ok()
-        };
-        let v = ok && d == 1;
+        let v = crate::alerts::light_mode();
         c.set((v, Some(Instant::now())));
         v
     })
@@ -4276,7 +4564,7 @@ fn chevron_left(p: &mut Painter, cx: f32, cy: f32, c: Color) {
 /// A magnifying glass, `k` times its usual size.
 /// p566: where the first of the three window lights sits (its middle): as far in from the side as the header's buttons
 /// are from the top, as in Apple's Siri app.
-const LIGHTS_X: f32 = 30.0;
+const LIGHTS_X: f32 = 26.0;
 
 /// p566: the window's three lights as macOS draws them: close, minimise and zoom. Their signs show while the pointer is
 /// over them; behind other windows they turn grey.
@@ -4355,7 +4643,7 @@ const LIGHTS_GAP: f32 = 23.0;
 fn lights_area() -> Rect {
     Rect::new(
         LIGHTS_X - LIGHTS_R - 3.0,
-        30.0 - LIGHTS_R - 5.0,
+        TOP_Y - LIGHTS_R - 5.0,
         2.0 * LIGHTS_GAP + 2.0 * LIGHTS_R + 6.0,
         2.0 * LIGHTS_R + 10.0,
     )
@@ -4380,5 +4668,28 @@ impl Drop for Win {
             let _ = KillTimer(Some(self.hwnd), T_BIN);
             let _ = DestroyWindow(self.hwnd);
         }
+        THERE.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::pics_free();
+        super::thumbs_free();
+        more::bent_free();
+        H24.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cards_time_is_the_clocks() {
+        H24.with(|c| *c.borrow_mut() = Some(false));
+        let say = |h: u64, m: u64| clock_words(h * 60 + m);
+        assert_eq!(
+            (say(0, 5), say(12, 0), say(13, 39), say(23, 59)),
+            ("12:05 AM".into(), "12:00 PM".into(), "1:39 PM".into(), "11:59 PM".into())
+        );
+        H24.with(|c| *c.borrow_mut() = Some(true));
+        assert_eq!((say(0, 5), say(13, 39)), ("0:05".to_string(), "13:39".to_string()));
+        H24.take();
     }
 }

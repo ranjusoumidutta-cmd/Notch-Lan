@@ -20,7 +20,7 @@ use crate::sys::{self, dragdrop};
 use crate::ui::{gkey, ButtonStyle, Ui};
 use crate::util::{app_dir, palette, Color, Rect};
 
-const ID: ModuleId = "shelf";
+pub const ID: ModuleId = "shelf";
 const MAX_ITEMS: usize = 24;
 const TILE_W: f32 = 84.0;
 const TILE_H: f32 = 86.0;
@@ -439,6 +439,8 @@ fn short(s: &str) -> String {
 }
 
 pub struct Shelf {
+    /// p636: what its Droppy page remembers.
+    drop: droppy_look::Extra,
     items: Vec<Item>,
     drop_hover: bool,
     /// Counts the drags: each one starts with its Converter menu closed.
@@ -464,6 +466,7 @@ pub struct Shelf {
 impl Shelf {
     pub fn new() -> Self {
         Self {
+            drop: Default::default(),
             items: Vec::new(),
             drop_hover: false,
             drag_n: 0,
@@ -584,7 +587,20 @@ fn drag_started(ui: &Ui, r: Rect) -> bool {
     }
 }
 
+#[path = "../droppy/shelf.rs"]
+mod droppy_look;
+
 impl Module for Shelf {
+    fn count(&self) -> usize {
+        self.items.len()
+    }
+    fn droplet(&self, alone: bool) -> Option<(f32, f32)> {
+        self.droppy_size(alone)
+    }
+    fn draw_droplet(&mut self, ui: &mut Ui, r: Rect, alone: bool) {
+        self.droppy_draw(ui, r, alone)
+    }
+
     fn id(&self) -> ModuleId {
         ID
     }

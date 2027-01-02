@@ -667,24 +667,36 @@ pub(crate) fn grey_here(hwnd: isize) {
     crate::glasscap::set_greyed(hwnd, on);
 }
 
+/// p635: Windows is in light mode, looked up at most every two seconds while something is drawn (and at once when Windows says it changed,
+/// see `theme_changed`).
+pub(crate) fn light_now() -> bool {
+    let mut at = LIGHT_NOW.lock().unwrap_or_else(|p| p.into_inner());
+    match *at {
+        Some((t, v)) if t.elapsed().as_secs_f32() < 2.0 => v,
+        _ => {
+            let v = crate::alerts::light_mode();
+            *at = Some((std::time::Instant::now(), v));
+            v
+        }
+    }
+}
+
+static LIGHT_NOW: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+
+/// p635: Windows went to light or dark mode (or something else of its settings changed): the menus, the dock and the app switcher follow at once.
+pub(crate) fn theme_changed() {
+    *LIGHT_NOW.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    crate::glasscap::set_dark(!light_now());
+}
+
 /// p634: the sheet every menu is now (see `glasscap::set_sheet`): it goes by Windows' own light or dark, as Apple's by its appearance (looked
 /// up while a menu shows, at most every two seconds). Returns how dark its words are (`hwnd`: its window, for a look without a sheet).
 pub(crate) fn menu_sheet(hwnd: isize) -> f32 {
-    thread_local! {
-        static LIGHT: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
-    }
     if !GREY_TINT.load(Ordering::Relaxed) {
         crate::glasscap::set_sheet(0);
         return crate::glasscap::ink(hwnd);
     }
-    let light = LIGHT.with(|c| match c.get() {
-        Some((t, v)) if t.elapsed().as_secs_f32() < 2.0 => v,
-        _ => {
-            let v = crate::alerts::light_mode();
-            c.set(Some((std::time::Instant::now(), v)));
-            v
-        }
-    });
+    let light = light_now();
     crate::glasscap::set_sheet(if light { 2 } else { 1 });
     // (words are dark on live glass alone: anything else under them is dark, whatever Windows is)
     f32::from(u8::from(light && clear_glass() && crate::glasscap::running()))
@@ -694,11 +706,13 @@ pub(crate) fn menu_sheet(hwnd: isize) -> f32 {
 pub(crate) fn dock_here(hwnd: isize) {
     let on = GREY_TINT.load(Ordering::Relaxed);
     GREY_HERE.with(|g| g.set(if on { hwnd } else { 0 }));
+    crate::glasscap::set_dark(!light_now());
     crate::glasscap::set_dock_grey(hwnd, on);
 }
 
 /// p634: and for the app switcher, whose glass is the dock's.
 pub(crate) fn switch_here(hwnd: isize) {
+    crate::glasscap::set_dark(!light_now());
     crate::glasscap::set_switch_grey(hwnd, GREY_TINT.load(Ordering::Relaxed));
 }
 
@@ -1173,7 +1187,6 @@ pub(crate) fn cc26() -> bool {
 }
 
 /// The symbol on a switched-on control. p634: macOS 27's blue, as on every picture and film of it (the yellow was macOS 26's video).
-const ACCENT26: Color = Color::rgba(0.0, 0.478, 1.0, 1.0);
 
 /// The size a control has in the macOS 26 gallery (as it would come into the Control Center).
 /// (p621: the ones with words on them are wide, one is a large square, as in Apple's.)
@@ -1585,7 +1598,7 @@ fn gal_window(
     let (typing, q) = GAL_FIND.lock().map(|g| g.clone()).unwrap_or_default();
     p.fill_rounded(f, 9.0, gal_soft(if hot == Some(Hit::GalFind) && !typing { 0.15 } else { 0.11 }));
     if typing {
-        p.stroke_rounded(f.expand(0.75), 9.75, 2.5, crate::gfx::keep(BLUE.alpha(0.90)));
+        p.stroke_rounded(f.expand(0.75), 9.75, 2.5, crate::gfx::keep(blue().alpha(0.90)));
     }
     let dim = Color::white(0.62);
     p.stroke_circle(f.x + 14.0, f.cy() - 1.0, 4.4, 1.5, dim);
@@ -1601,7 +1614,7 @@ fn gal_window(
         let x = words.x + if q.is_empty() { 0.0 } else { p.measure(&q, &st).0.min(words.w) + 0.5 };
         let lit = crate::ui::caret_level(crate::ui::caret_clock(FIND_ID, &q));
         let line = Rect::new(x - 0.75, f.cy() - 8.0, 1.5, 16.0);
-        p.fill_rounded(line, 0.75, crate::gfx::keep(BLUE.alpha(lit)));
+        p.fill_rounded(line, 0.75, crate::gfx::keep(blue().alpha(lit)));
     }
     lay.hits.push((f, Hit::GalFind));
     // the kinds
@@ -1669,7 +1682,7 @@ fn gal_window(
     p.fill_rounded(Rect::new(view.x, fy, view.w, 1.0), 0.0, Color::white(0.10));
     let btn = Rect::new(r.right() - 16.0 - 66.0, fy + 12.0, 66.0, 27.0);
     p.text(foot, Rect::new(area.x, fy, btn.x - area.x - 10.0, 51.0), &TextStyle::new(12.0, Color::white(0.80)));
-    let back = if hot == Some(done) { Color::rgba(0.22, 0.60, 1.0, 1.0) } else { BLUE };
+    let back = if hot == Some(done) { blue().lerp(Color::white(1.0), 0.22) } else { blue() };
     p.fill_rounded(btn, 13.5, crate::gfx::keep(back));
     p.text("Done", btn, &TextStyle::new(13.0, crate::gfx::keep(Color::white(1.0))).semibold().center());
     lay.hits.push((btn, done));
@@ -1725,7 +1738,7 @@ fn thin_slider(p: &mut Painter, track: Rect, v: f32, held: f32) {
 /// p609: a slider's fill and its track: `c` over something dark, Apple's blue on a light grey over something light.
 fn slider_ink(c: Color) -> (Color, Color) {
     use crate::gfx::either;
-    (either(c, crate::modules::widgets::GLASS_BLUE), either(c, Color::black(0.13)))
+    (either(c, blue()), either(c, Color::black(0.13)))
 }
 
 /// p629: the empty part of the Control Center's sliders: the dark groove they had. On light glass there is less of it: over yellow or white
@@ -1781,7 +1794,7 @@ fn draw_size_menu(p: &mut Painter, lay: &mut Lay, tr: Rect, c: Ctl, cur: Sz, hot
         let row = Rect::new(r.x + 6.0, y, r.w - 12.0, row_h);
         let hk = Hit::SizePick(k);
         if hot == Some(hk) {
-            p.fill_rounded(row, 7.0, BLUE);
+            p.fill_rounded(row, 7.0, blue());
         }
         if *sz == cur {
             p.icon(Icon::Check, Rect::centered(row.x + 13.0, row.cy(), 12.0, 12.0), Color::white(0.95));
@@ -1880,7 +1893,7 @@ fn draw_gallery(
         &TextStyle::new(12.0, cc_soft(0.55)),
     );
     let done = Rect::new(r.right() - 18.0 - 86.0, foot + 1.0, 86.0, 30.0);
-    p.fill_rounded(done, 15.0, if hot == Some(Hit::DoneC) { Color::rgba(0.25, 0.60, 1.0, 1.0) } else { BLUE });
+    p.fill_rounded(done, 15.0, if hot == Some(Hit::DoneC) { blue().lerp(Color::white(1.0), 0.22) } else { blue() });
     p.text("Done", done, &TextStyle::new(13.5, white).semibold().center());
     lay.hits.push((done, Hit::DoneC));
     r
@@ -2531,7 +2544,10 @@ const CC_COLW: f32 = 79.5;
 const CC_COLG: f32 = 44.5 / 3.0;
 const CC_ROWH: f32 = 79.5;
 const CC_ROWG: f32 = 15.0;
-const BLUE: Color = crate::gfx::WORDS_BLUE;
+/// (p635: the accent of the settings)
+fn blue() -> Color {
+    crate::gfx::accent()
+}
 
 /// Where each thing goes: the first free spot, reading left to right and top to bottom (None: no room).
 fn pack(sizes: &[(usize, usize)], cols: usize, rows: usize) -> Vec<Option<(usize, usize)>> {
@@ -3281,6 +3297,17 @@ enum Bar {
 const PAN_IN: f32 = 0.14;
 const PAN_OUT: f32 = 0.16;
 const PAN_QUICK: f32 = 0.09;
+/// p635: a list of the menu bar (a menu, Wi-Fi, Bluetooth ...) is Apple's: it does not open, it is there, whole, in one picture (nine openings and
+/// hops along the bar in two films of macOS 27: never a second picture on the way), and it goes in this long, only fading, quickly at first
+/// (five closings, a thirtieth of a second apart: 100, 68, 40, 20, 8, 3, 0 %). It faded in and out as the Control Center does before.
+const LIST_OUT: f32 = 0.20;
+
+/// p635: how much of a list that is closing shows `dt` seconds after `was` of it did.
+fn list_fade(was: f32, dt: f32) -> f32 {
+    let gone = 1.0 - was.clamp(0.0, 1.0).sqrt() + dt / LIST_OUT;
+    (1.0 - gone).max(0.0).powi(2)
+}
+
 /// p612: a control's page growing out of its button, and going back into it (quicker).
 const GROW_IN: f32 = 0.26;
 const GROW_OUT: f32 = 0.21;
@@ -4116,6 +4143,7 @@ impl MenuBar {
                 WIFI_ON.store(f(crate::sys::radio::is_on(RadioKind::WiFi)), Ordering::Relaxed);
                 BT_ON.store(f(crate::sys::radio::is_on(RadioKind::Bluetooth)), Ordering::Relaxed);
                 if let Some(light) = apps_light_theme() {
+                    crate::gfx::set_accent_light(light);
                     DARK_ON.store(!light as i8, Ordering::Relaxed);
                 }
             }
@@ -5248,13 +5276,25 @@ impl MenuBar {
         // fade in together, from nothing (p626: from this very picture on: there was an empty one first)
         let held = OPEN_GATE.with(|g| g.get()) && self.pan_to > 0.5 && self.pan_next.is_none();
         let wait = held.then(|| !open_ready(self.pan, self.host.glass_waiting()));
+        let shown = self.pan_t;
         // (p629: a row that was picked blinks first)
         if self.pan_to > 0.5 || !picked_blinks() {
             self.pan_t = pan_step(&mut self.pan_s, dt, wait);
         }
-        if menu && wait != Some(true) && self.pan_next.is_none() && STILL.load(Ordering::Relaxed) {
-            self.pan_t = self.pan_to;
-            self.pan_s.value = self.pan_to;
+        if menu && self.pan_next.is_none() && !quick {
+            // p635: a list is there at once, whole, with its glass; it only fades as it goes (`shown`: how much of it did before this step)
+            let still = STILL.load(Ordering::Relaxed);
+            if self.pan_to > 0.5 {
+                if wait != Some(true) {
+                    self.pan_t = 1.0;
+                }
+            } else if !picked_blinks() {
+                self.pan_t = if still { 0.0 } else { list_fade(shown, dt.min(1.0 / 30.0)) };
+                if self.pan_t < 0.002 {
+                    self.pan_t = 0.0;
+                }
+            }
+            self.pan_s.value = self.pan_t;
             self.pan_s.velocity = 0.0;
         }
         // the old panel has gone: the next one comes in
@@ -8150,13 +8190,11 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
                 Rect::new(r.right() - (ROW_IN - PANEL_PAD) - 54.0, r.cy() - 13.0, 54.0, 26.0),
                 p.scale,
             );
-            let mix = |a: f32, b: f32| a + (b - a) * kc;
-            let dark = Color::rgba(mix(1.0, 0.0), mix(1.0, 0.569), 1.0, mix(0.20, 1.0));
-            let light = Color::rgba(0.0, mix(0.0, 0.569), mix(0.0, 1.0), mix(0.16, 1.0));
+            let (dark, light) = (Color::white(0.20).lerp(blue(), kc), Color::black(0.16).lerp(blue(), kc));
             p.fill_rounded(tr, tr.h * 0.5, crate::gfx::either(dark, light));
             // Liquid Glass: the knob lifts into a glass lens as it springs across, then settles back
             let off = Color::rgba(0.27, 0.27, 0.29, 1.0).lerp(Color::rgba(0.80, 0.80, 0.82, 1.0), crate::gfx::ink());
-            let under = crate::gfx::keep(off.lerp(crate::modules::widgets::GLASS_BLUE, kc));
+            let under = crate::gfx::keep(off.lerp(blue(), kc));
             crate::modules::widgets::glass_knob(
                 p,
                 tr,
@@ -8176,13 +8214,13 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             let (cx, cy) = (x + 39.0, r.cy());
             let here = m.check == Some(true);
             // (the one in use: a white circle with a blue symbol, so it stands out)
-            let on = crate::gfx::either(Color::white(0.97), BLUE);
+            let on = crate::gfx::either(Color::white(0.97), blue());
             let ring = if here { on } else { soft_circle(0.16) };
             p.fill_circle(cx, cy, 17.0, ring);
             p.icon_keep(
                 if m.style == 5 { Icon::Bluetooth } else { Icon::Wifi },
                 Rect::centered(cx, cy, 19.0, 19.0),
-                if here { crate::gfx::either(BLUE, Color::white(0.97)) } else { Color::white(0.97) },
+                if here { crate::gfx::either(blue(), Color::white(0.97)) } else { Color::white(0.97) },
             );
             p.text(&m.label, Rect::new(x + ROW_IN_ROUND, r.y - 4.0, r.w - ROW_IN_ROUND - 30.0, r.h + 8.0), &st.item);
             if m.hint == "lock" {
@@ -8193,7 +8231,7 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             // the password being typed: a field with a dot for each letter and the caret after them
             let f = Rect::new(r.x + 10.0, r.y + 5.0, r.w - 16.0, r.h - 10.0);
             p.fill_rounded(f, 8.0, Color::white(0.10));
-            p.stroke_rounded(f.inset(0.75), 7.25, 1.5, BLUE);
+            p.stroke_rounded(f.inset(0.75), 7.25, 1.5, blue());
             let n = m.label.chars().count();
             let dots = "\u{2022}".repeat(n.min(32));
             let tr = Rect::new(f.x + 12.0, f.y - 4.0, f.w - 24.0, f.h + 8.0);
@@ -8206,7 +8244,7 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             let cx = (f.x + 12.0 + w + 1.0).min(f.right() - 10.0);
             // (it fades softly in and out, as every caret of the app, and stays lit while typing)
             let lit = crate::ui::caret_level(crate::ui::caret_clock(CARET_ID, &m.label));
-            p.fill_rounded(Rect::new(cx, f.cy() - 8.0, 1.6, 16.0), 0.8, BLUE.alpha(lit));
+            p.fill_rounded(Rect::new(cx, f.cy() - 8.0, 1.6, 16.0), 0.8, blue().alpha(lit));
         }
         7 => {
             // a title with its value at the right (the battery and its charge)
@@ -8295,6 +8333,7 @@ fn dropdown(
     let panel = crate::modules::widgets::px_snap(Rect::new(x, top, w, h), p.scale);
     let menu_r = LIST_R;
     if clear_glass() {
+        crate::desk::menu::shade(p, panel, menu_r);
         // (the clear look: clear liquid glass; p610: no tint of its own)
         crate::gfx::with_edge_of(crate::gfx::Edge::Menu, APPLE_PT, || glass_skin_bare(p, panel, menu_r));
     } else {
@@ -8362,7 +8401,7 @@ fn dropdown(
         }
         let r = Rect::new(x + PANEL_PAD, ry, w - 2.0 * PANEL_PAD, rh);
         let on = hot == Some(Hit::Row(k)) && !picked_dark(k);
-        menu_row(p, &st, x, r, m, k, on, armed, BLUE, ROW_R, checks);
+        menu_row(p, &st, x, r, m, k, on, armed, blue(), ROW_R, checks);
         if !m.dim {
             // (only the part in view can be clicked)
             let (a, b) = (r.y.max(panel.y), r.bottom().min(panel.bottom()));
@@ -8566,11 +8605,11 @@ fn dark_glyph(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
 
 /// p609: a control that is on: its circle and its symbol. Over something light a blue circle with a white symbol, as in the
 /// light Control Center (a white circle would not show on light glass); the ones without a colour turn dark.
-fn on_inks(blue: bool) -> (Color, Color) {
+fn on_inks(tinted: bool) -> (Color, Color) {
     use crate::gfx::either;
     let white = Color::white(1.0);
-    if blue {
-        (either(white, BLUE), either(if cc26() { ACCENT26 } else { BLUE }, white))
+    if tinted {
+        (either(white, blue()), either(blue(), white))
     } else {
         let dark = Color::rgba(0.10, 0.10, 0.12, 1.0);
         (either(white, dark), either(dark, white))
@@ -8656,7 +8695,7 @@ fn ios_slider(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, v: f32, sound: 
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
             let f = 1.0 - v;
             // (p609: on light glass the level is blue: white would not show on it)
-            let of = |a: f32| crate::gfx::either(Color::white(a), crate::modules::widgets::GLASS_BLUE.with_a(a));
+            let of = |a: f32| crate::gfx::either(Color::white(a), blue().with_a(a));
             let (clear, white) = (of(0.0), of(0.96));
             p.fill_geometry_vgrad(
                 &g,
@@ -9701,7 +9740,7 @@ fn page_level(p: &mut Painter, lay: &mut Lay, r: Rect, v: f32, sound: bool) {
     let big = if sound { Icon::Volume } else { Icon::Brightness };
     p.icon_solid(big, Rect::centered(r.right() - 29.0, track.cy(), 23.0, 23.0), c);
     crate::modules::widgets::knob_show(1.0);
-    let (fill, empty) = (crate::modules::widgets::GLASS_BLUE, slider_ink(Color::white(0.24)).1);
+    let (fill, empty) = (blue(), slider_ink(Color::white(0.24)).1);
     crate::modules::widgets::glass_slider(p, track, v, cc_lift(h), fill, empty, (28.0, 20.0), TILE_BEHIND);
     lay.tracks.push((track.inset_xy(0.0, -14.0), h));
     lay.hits.push((Rect::new(r.x, track.y - 16.0, r.w, 40.0), h));
@@ -9738,7 +9777,7 @@ fn look(p: &mut Painter, r: Rect, name: &str, dark: bool, on: bool, lit: bool) {
         p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, row_lit(2.0));
     }
     if pick > 0.004 {
-        p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, BLUE.with_a(pick));
+        p.stroke_rounded(pic.inset(-3.5), 17.5, 3.0, blue().with_a(pick));
     }
     let st = TextStyle::new(15.0, Color::white(0.97)).center();
     let words = Rect::new(r.x, r.bottom() - 26.0, r.w, 24.0);
@@ -9754,7 +9793,7 @@ fn round_btn(p: &mut Painter, r: Rect, icon: Icon, name: &str, on: bool, lit: bo
     let (ring, glyph) = if sure {
         (Color::rgba(0.86, 0.20, 0.18, 1.0), crate::gfx::keep(Color::white(1.0)))
     } else if on {
-        (BLUE, crate::gfx::keep(Color::white(1.0)))
+        (blue(), crate::gfx::keep(Color::white(1.0)))
     } else {
         (row_lit(if lit { 2.4 } else { 1.35 }), c)
     };
@@ -9762,7 +9801,7 @@ fn round_btn(p: &mut Painter, r: Rect, icon: Icon, name: &str, on: bool, lit: bo
     let pick = motion::soft(Who::Bar, ("round", name_key(name)), f32::from(u8::from(on)), motion::SNAPPY);
     if pick > 0.0 && pick < 1.0 && !sure {
         let a0 = p.alpha;
-        for (ring, glyph, a) in [(row_lit(1.35), c, 1.0 - pick), (BLUE, crate::gfx::keep(Color::white(1.0)), pick)] {
+        for (ring, glyph, a) in [(row_lit(1.35), c, 1.0 - pick), (blue(), crate::gfx::keep(Color::white(1.0)), pick)] {
             p.alpha = a0 * a;
             p.fill_circle(cx, cy, d * 0.5, ring);
             p.icon(icon, Rect::centered(cx, cy, d * 0.44, d * 0.44), glyph);
@@ -9793,7 +9832,7 @@ fn round_act(p: &mut Painter, r: Rect, much: &str, unit: &str, lit: bool, dim: b
 fn capsule(p: &mut Painter, r: Rect, label: &str, main: u8, lit: bool, dim: bool) {
     use crate::gfx::{either, keep};
     let (fill, words) = match main {
-        0 => (if lit { Color::rgba(0.16, 0.64, 1.0, 1.0) } else { BLUE }, keep(Color::white(1.0))),
+        0 => (if lit { blue().lerp(Color::white(1.0), 0.22) } else { blue() }, keep(Color::white(1.0))),
         1 => (
             Color::rgba(1.0, 0.26, 0.22, if lit { 0.34 } else { 0.24 }),
             either(Color::rgba(1.0, 0.56, 0.52, 1.0), Color::rgba(0.76, 0.06, 0.05, 1.0)),
@@ -11298,6 +11337,26 @@ mod gal_tests {
         // (without that trace of it this very test finds the old fault)
         let (times, seen) = run(60.0, 5, false);
         assert!(times > 1 || seen.iter().any(|(w, g)| (w - g).abs() > 0.3), "{times}");
+    }
+
+    /// p635: a menu fades away as Apple's in five films, whatever the screen's speed.
+    #[test]
+    fn a_list_goes_as_apples() {
+        for hz in [30.0f32, 60.0, 144.0] {
+            let mut v = 1.0f32;
+            let mut at = Vec::new();
+            for n in 1..=(hz * 0.25) as usize {
+                v = list_fade(v, 1.0 / hz);
+                at.push((n as f32 / hz, v));
+            }
+            for (t, there) in
+                [(1.0 / 30.0, 0.68f32), (2.0 / 30.0, 0.40), (0.1, 0.21), (4.0 / 30.0, 0.09), (5.0 / 30.0, 0.03)]
+            {
+                let near = at.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).unwrap();
+                assert!((near.1 - there).abs() < 0.075, "{hz}, {t}: {near:?}");
+            }
+            assert!(at.last().unwrap().1 == 0.0 && at.windows(2).all(|w| w[1].1 <= w[0].1));
+        }
     }
 
     #[test]

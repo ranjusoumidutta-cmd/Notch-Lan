@@ -267,6 +267,69 @@ pub const CODE: u8 = 4;
 pub struct Rich {
     pub text: String,
     pub spans: Vec<(u32, u32, u8)>,
+    /// p635: the parts that are links, with their addresses.
+    pub links: Vec<(u32, u32, String)>,
+}
+
+/// p635: a site an answer is from: its address, its name ("Wikipedia", "usnews.com") and the title of the page.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Src {
+    pub url: String,
+    pub name: String,
+    pub title: String,
+}
+
+/// An address that may be opened in the browser with a click: a web page's, whole, with nothing hidden in it.
+pub fn is_web(url: &str) -> bool {
+    let ok = |c: char| !c.is_control() && !c.is_whitespace() && !matches!(c, '"' | '<' | '>' | '|' | '`' | '\\' | '^');
+    (url.starts_with("https://") || url.starts_with("http://")) && url.len() < 2000 && url.chars().all(ok)
+}
+
+/// The site an address belongs to, without "www.".
+pub fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |x| x.1);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_start_matches("www.").to_ascii_lowercase()
+}
+
+/// Is this line of an answer not words but a picture, or a site it is from?
+pub fn is_extra(line: &str) -> bool {
+    let t = line.trim_start().to_ascii_lowercase();
+    t.starts_with("[[image") || t.starts_with("[image:") || t.starts_with("[[source:")
+}
+
+/// The sites an answer is from: its `[[source: address | name | title]]` lines, or (an older chat) its "Sources: a \u{b7} b" line.
+pub fn sources(answer: &str) -> Vec<Src> {
+    let mut out: Vec<Src> = Vec::new();
+    for l in answer.lines() {
+        let Some(inner) = l.trim().strip_prefix("[[source:").and_then(|r| r.strip_suffix("]]")) else { continue };
+        let mut part = inner.splitn(3, " | ").map(|p| p.trim().to_string());
+        let (url, name, title) =
+            (part.next().unwrap_or_default(), part.next().unwrap_or_default(), part.next().unwrap_or_default());
+        if is_web(&url) {
+            let name = if name.is_empty() { host_of(&url) } else { name };
+            out.push(Src { url, name, title });
+        }
+    }
+    if out.is_empty() {
+        if let Some(old) = answer.lines().rev().find_map(|l| l.trim().strip_prefix("Sources: ")) {
+            for name in old.split(" \u{b7} ").map(str::trim).filter(|n| !n.is_empty()) {
+                let site = name.contains('.') && !name.contains(' ');
+                let url = if site { format!("https://{name}") } else { String::new() };
+                out.push(Src { url, name: name.to_string(), title: String::new() });
+            }
+        }
+    }
+    out.truncate(12);
+    out
+}
+
+/// An answer without the lines about its sites (what Siri is told of the conversation so far).
+pub fn without_sources(answer: &str) -> String {
+    let own = |l: &&str| !(l.trim_start().starts_with("[[source:") || l.trim_start().starts_with("Sources: "));
+    answer.lines().filter(own).collect::<Vec<_>>().join("\n").trim_end().to_string()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -286,13 +349,7 @@ pub enum Block {
 /// An answer taken apart into its blocks (the picture lines are left out: they are shown as pictures).
 pub fn blocks(answer: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
-    let lines: Vec<&str> = answer
-        .lines()
-        .filter(|l| {
-            let t = l.trim_start().to_ascii_lowercase();
-            !(t.starts_with("[[image") || t.starts_with("[image:"))
-        })
-        .collect();
+    let lines: Vec<&str> = answer.lines().filter(|l| !is_extra(l)).collect();
     let mut i = 0;
     // (the block the next line of plain words goes on with)
     let mut open = false;
@@ -387,6 +444,7 @@ fn join(a: &mut Rich, b: Rich) {
     let n = a.text.encode_utf16().count() as u32;
     a.text.push_str(&b.text);
     a.spans.extend(b.spans.into_iter().map(|(s, l, w)| (s + n, l, w)));
+    a.links.extend(b.links.into_iter().map(|(s, l, u)| (s + n, l, u)));
 }
 
 /// "- words", "* words", "1. words": the mark as it is shown, and the words.
@@ -439,6 +497,9 @@ fn rich(s: &str) -> Rich {
     run(&ch, 0, &mut out);
     out
 }
+
+const HTTPS: [char; 8] = ['h', 't', 't', 'p', 's', ':', '/', '/'];
+const HTTP: [char; 7] = ['h', 't', 't', 'p', ':', '/', '/'];
 
 fn run(ch: &[char], look: u8, out: &mut Rich) {
     let put = |out: &mut Rich, s: &str, look: u8| {
@@ -506,10 +567,20 @@ fn run(ch: &[char], look: u8, out: &mut Rich) {
                     let (words, url) = (&ch[i + 1..e], ch[e + 2..z].iter().collect::<String>());
                     if url.starts_with("http") && !words.contains(&'[') {
                         put(out, &std::mem::take(&mut plain), look);
+                        let from = out.text.len();
+                        let at = out.text.encode_utf16().count() as u32;
                         run(words, look, out);
-                        let host = url.split("//").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-                        let host = host.trim_start_matches("www.");
-                        if !host.is_empty() && !out.text.ends_with(host) {
+                        // p635: the words are the link, as Apple's. (Where they name a site themselves and it is another one, the real one is
+                        // written out behind them: nobody is sent somewhere else than they read)
+                        out.links.retain(|l| l.0 < at);
+                        let (host, said) = (host_of(&url), out.text[from..].to_lowercase());
+                        let len = out.text[from..].encode_utf16().count() as u32;
+                        if is_web(&url) && len > 0 {
+                            out.links.push((at, len, url.clone()));
+                        }
+                        let named =
+                            said.contains("://") || said.split_whitespace().any(|w| w.trim_matches('.').contains('.'));
+                        if !host.is_empty() && !said.contains(&host) && (named || !is_web(&url)) {
                             put(out, &format!(" ({host})"), look);
                         }
                         i = z + 1;
@@ -518,8 +589,77 @@ fn run(ch: &[char], look: u8, out: &mut Rich) {
                 }
             }
         }
+        // p635: an address written out as it is: a link too, shown without what comes before the site
+        let fresh = i == 0 || !ch[i - 1].is_alphanumeric();
+        if c == 'h' && fresh && (ch[i..].starts_with(&HTTPS) || ch[i..].starts_with(&HTTP)) {
+            let stop = |c: &char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '|' | ']' | '*');
+            let mut e = (i..ch.len()).find(|&k| stop(&ch[k])).unwrap_or(ch.len());
+            let open = ch[i..e].contains(&'(');
+            while e > i && (matches!(ch[e - 1], '.' | ',' | ';' | ':' | '!' | '?' | '\'') || ch[e - 1] == ')' && !open)
+            {
+                e -= 1;
+            }
+            let url: String = ch[i..e].iter().collect();
+            let host = host_of(&url);
+            if is_web(&url) && host.contains('.') {
+                put(out, &std::mem::take(&mut plain), look);
+                let at = out.text.encode_utf16().count() as u32;
+                let shown = url.split_once("://").map_or(url.as_str(), |u| u.1).trim_start_matches("www.");
+                let shown = shown.trim_end_matches('/').to_string();
+                put(out, &shown, look);
+                out.links.push((at, shown.encode_utf16().count() as u32, url));
+                i = e;
+                continue;
+            }
+        }
         plain.push(c);
         i += 1;
     }
     put(out, &plain, look);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rich_of(b: &Block) -> Vec<&Rich> {
+        match b {
+            Block::Text(r) | Block::Head(_, r) | Block::Item(_, _, r) | Block::Quote(r) => vec![r],
+            Block::Table(t) => t.iter().flatten().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// p635: links, addresses, and the sites an answer is from.
+    #[test]
+    fn links_and_sites() {
+        let b = blocks("See [the park's page](https://www.sinac.go.cr/es) or https://www.nasa.gov/x. [bank.com](https://evil.example/a)");
+        let all: Vec<(String, String)> = b
+            .iter()
+            .flat_map(|b| rich_of(b))
+            .flat_map(|r| {
+                let t: Vec<u16> = r.text.encode_utf16().collect();
+                let cut = |a: u32, n: u32| String::from_utf16_lossy(&t[a as usize..(a + n) as usize]);
+                r.links.iter().map(|(a, n, u)| (cut(*a, *n), u.clone())).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(all[0], ("the park's page".into(), "https://www.sinac.go.cr/es".into()));
+        assert_eq!(all[1], ("nasa.gov/x".into(), "https://www.nasa.gov/x".into()));
+        // (words that name another site than the one they lead to: the real one is written out behind them)
+        assert_eq!(all[2].1, "https://evil.example/a");
+        let whole: String = b.iter().flat_map(|b| rich_of(b)).map(|r| r.text.clone()).collect();
+        assert!(whole.contains("bank.com (evil.example)"), "{whole}");
+        assert!(
+            !is_web("javascript:alert(1)") && !is_web("file:///c:/x") && !is_web("https://a b") && is_web("http://a.b")
+        );
+        let a =
+            "Yes.\n\n[[source: https://a.b/c | A | The title]]\n[[source: file:///c:/x | B | ]]\n[[image: auto:Rome]]";
+        let s = sources(a);
+        assert!(s[0].url == "https://a.b/c" && s[0].name == "A" && s[0].title == "The title");
+        assert!(s.iter().all(|s| s.url.is_empty() || is_web(&s.url)));
+        assert_eq!(without_sources(a).lines().next(), Some("Yes."));
+        assert!(!without_sources(a).contains("source"));
+        let old = sources("Yes.\n\nSources: a.com \u{b7} b.org");
+        assert!(old.len() == 2 && old[1].name == "b.org");
+    }
 }

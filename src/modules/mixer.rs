@@ -57,13 +57,17 @@ enum Cmd {
     Scan,
     Set(String, f32),
     Mute(String, bool),
+    /// p636: the whole PC's sound (false) or its microphone (true), and whether it is off.
+    MuteAll(bool, bool),
     Quit,
 }
 
 /// The worker's answer to a scan.
-struct Scanned(Vec<AppRow>);
+struct Scanned(Vec<AppRow>, [Option<bool>; 2]);
 
 pub struct Mixer {
+    /// p636: whether all sound and the microphone are muted (None: there is none)
+    off_all: [Option<bool>; 2],
     tx: Option<Sender<Cmd>>,
     rows: Vec<AppRow>,
     /// A list has arrived at least once (so "nothing is playing" is not shown too early).
@@ -83,6 +87,7 @@ impl Mixer {
         let now = Instant::now();
         Self {
             tx: None,
+            off_all: [None; 2],
             rows: Vec::new(),
             loaded: false,
             asked: None,
@@ -108,7 +113,17 @@ impl Mixer {
     }
 }
 
+#[path = "../droppy/mixer.rs"]
+mod droppy_look;
+
 impl Module for Mixer {
+    fn droplet(&self, alone: bool) -> Option<(f32, f32)> {
+        self.droppy_size(alone)
+    }
+    fn draw_droplet(&mut self, ui: &mut Ui, r: Rect, alone: bool) {
+        self.droppy_draw(ui, r, alone)
+    }
+
     fn id(&self) -> ModuleId {
         ID
     }
@@ -136,6 +151,7 @@ impl Module for Mixer {
             }
         }
         self.rows = rows;
+        self.off_all = m.1;
         self.loaded = true;
         cx.fx.redraw = true;
     }
@@ -416,13 +432,21 @@ fn worker(rx: Receiver<Cmd>, bus: Bus) {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 Cmd::Quit => break,
-                Cmd::Scan => bus.to_module(ID, Scanned(scan(&en, &mut icons))),
+                Cmd::Scan => {
+                    let off = [false, true].map(|mic| crate::sys::audio::endpoint_muted(&en, mic));
+                    bus.to_module(ID, Scanned(scan(&en, &mut icons), off))
+                }
                 Cmd::Set(key, v) => {
                     for (k, _, vol) in sessions(&en) {
                         if k == key {
                             let _ = vol.SetMute(false, std::ptr::null());
                             let _ = vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
                         }
+                    }
+                }
+                Cmd::MuteAll(mic, off) => {
+                    if let Err(e) = crate::sys::audio::endpoint_set(mic, Some(off), None) {
+                        crate::log!("mixer: {e}");
                     }
                 }
                 Cmd::Mute(key, m) => {

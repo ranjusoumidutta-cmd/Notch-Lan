@@ -38,7 +38,7 @@ const CLASS: PCWSTR = w!("DynamicNotch.PopMenu");
 /// While it is open: has something else been pressed, and is a sub-menu due?
 const T_WATCH: usize = 1;
 /// The room round a menu for its shadow (dips).
-const ROOM: f32 = 22.0;
+const ROOM: f32 = 36.0;
 /// How long the pointer rests on a row before its sub-menu opens, and how long a sub-menu waits for a pointer on its way
 /// to it (seconds).
 const OPEN_AFTER: f32 = 0.09;
@@ -754,7 +754,7 @@ impl Level {
             crate::gfx::set_ink(crate::menubar::menu_sheet(self.hwnd.0 as isize));
             p.alpha = k;
             p.push_scale(grown, ox, oy);
-            p.shadow(card, RAD, 0.12);
+            look::shade(&mut p, card, RAD);
             glass(&p, card, RAD, clear, false);
             let off = self.scroll.at(self.view);
             let long = self.plan.h > self.view + 0.5;

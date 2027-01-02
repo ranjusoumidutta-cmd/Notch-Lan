@@ -73,7 +73,12 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     }
     [branch] if (veil.w > 0.0) { o.rgb *= map.g; }
     [branch] if (veil.x > 0.0) { o.rgb = clamp(lerp(o.rgb, o.aaa * veil.y, veil.x), 0.0, o.a); }
-    [branch] if (to_g.w + to_b.w > 0.0)
+    [branch] if (to_g.w > 1.5)
+    {
+        float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722));
+        o.rgb = clamp(o.rgb + (0.251 + 0.247 / (1.0 + exp((0.3425 - y) * 44.4)) - y) * o.a, 0.0, o.a);
+    }
+    else if (to_g.w + to_b.w > 0.0)
     {
         float y = dot(o.rgb, float3(0.2126, 0.7152, 0.0722)) / max(o.a, 0.0001);
         float over = max(y - 0.40, 0.0);
@@ -102,13 +107,15 @@ Texture2D InputTexture1 : register(t1);
 SamplerState InputSampler1 : register(s1);
 Texture2D InputTexture2 : register(t2);
 SamplerState InputSampler2 : register(s2);
+Texture2D InputTexture3 : register(t3);
+SamplerState InputSampler3 : register(s3);
 cbuffer constants : register(b0)
 {
     float4 scales; float4 to_r; float4 to_g; float4 to_b; float4 veil; float4 area; float4 edge; float4 soft; float4 pill;
 };
 
 float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 : TEXCOORD0, float4 uv1 : TEXCOORD1,
-            float4 uv2 : TEXCOORD2) : SV_Target
+            float4 uv2 : TEXCOORD2, float4 uv3 : TEXCOORD3) : SV_Target
 {
     float2 q = InputTexture2.SampleLevel(InputSampler2, uv2.xy, 0).rg * 2048.0 - area.xy;
     float2 a = abs(q) - area.zw;
@@ -116,6 +123,7 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     float3 map = float3(0.0, 0.0, 1.0);
     float2 off = float2(0.0, 0.0);
     float heavy = 1.0;
+    float raw = 0.0;
     [branch] if (m > pill.z || min(a.x, a.y) > 0.0)
     {
         float deep = edge.x - m;
@@ -143,6 +151,11 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
         deep = max(deep, 0.0);
         heavy = saturate((deep - soft.x) * soft.y);
         heavy *= heavy * (3.0 - 2.0 * heavy);
+        [branch] if (pill.w < 0.0)
+        {
+            raw = saturate(1.0 + deep * pill.w);
+            raw *= raw * (3.0 - 2.0 * raw);
+        }
         [branch] if (soft.w + pill.w > 0.0)
         {
             float low = saturate(0.5 + 0.5 * q.y / (area.w + edge.x));
@@ -166,6 +179,7 @@ float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 
     {
         float light = 1.0 - heavy;
         float4 mid = InputTexture1.SampleLevel(InputSampler1, uv1.xy + off * scales.y * uv1.zw, 0) * light;
+        [branch] if (raw > 0.0) { mid += (InputTexture3.SampleLevel(InputSampler3, uv3.xy, 0) * light - mid) * raw; }
         g += mid;
         [branch] if (scales.w * bent > 0.0)
         {
@@ -200,6 +214,9 @@ pub struct Lens {
     pub thin: f32,
     /// p633: how much of the nearly sharp picture shows at the foot, less and less of it going up (the search bar)
     pub clear: f32,
+    /// p635: how deep in the picture as it is has gone over into the lighter of the two blurs (0: it shows nowhere; Siri's panel, whose blur
+    /// grows from its edge inwards, and which bends nothing)
+    pub near: f32,
 }
 
 impl Lens {
@@ -233,7 +250,7 @@ impl Lens {
             2.0 * std::f32::consts::LOG2_E / (0.213 * rad),
             // (from here in nothing bends and the heavy blur is all there is: one look and done. With a clear foot: nowhere)
             if thin + clear > 0.0 { -1.0e6 } else { p - band.max(full) },
-            clear,
+            if self.near > 0.0 { -1.0 / self.near.max(0.5) } else { clear },
         ]
     }
 }
@@ -285,17 +302,41 @@ pub const GREY_LIST: f32 = 0.60;
 /// p634: a breath more, and lighter: films show greys some nine steps darker than they are. On the sharp pictures it is .74 of what is behind and
 /// 40 more.
 pub const GREY_DOCK: (f32, f32) = (0.26, 0.60);
+/// p635: and in dark mode, where Apple's dock has another one: 0.936 of what the light one shows there, less 17 of 255, to within half a step in
+/// 2,500 places of eleven sharp pictures against two of the light one over the very same desktop. (Ours stayed light in dark mode.)
+pub const GREY_DOCK_DARK: (f32, f32) = (0.307, 0.26);
 
 /// p634: Apple's menus are one sheet each: a milky one with dark words where the system is light, a dark one with white words where it is dark
 /// (how much of what is behind it covers, and how light it is). The light one was measured in 460,000 places of three pictures of macOS 27
 /// against the very desktop behind each, to 4 of 255, and looked at in a fourth; the dark one in 105,000 places of the one picture there is,
 /// to 5. All the colours behind still come through, 1.8 times as rich.
-pub const SHEET_LIGHT: (f32, f32) = (0.55, 1.03);
+///
+/// p635: measured again with the wide veil (see `sheet_veil`) in it: the light one a little thinner. The dark one goes along a curve of its own
+/// (see `dark_sheet`): ten pictures of the same dark menu over ten different colours.
+pub const SHEET_LIGHT: (f32, f32) = (0.47, 1.118);
 pub const SHEET_DARK: (f32, f32) = (0.59, 0.368);
+
+/// p635: a menu's glass has two blurs, not one: a tight one, through which shapes still show, and under it a veil of everything round them.
+/// Read off eighteen pictures of one screen that differ in a single row of colour behind the menu: how that row's edge fades is exactly the
+/// blur. How much of the glass the veil is, how wide it blurs and how wide the tight one does, in points (the light sheet, the dark one). On
+/// the three light menus over a wallpaper it brings 97 of 100 places within 10 of 255, one blur 90.
+pub fn sheet_veil(grey: f32) -> Option<(f32, f32, f32)> {
+    match grey {
+        g if g == SHEET_LIGHT.0 => Some((0.42, 60.0, 9.5)),
+        g if g == SHEET_DARK.0 => Some((0.43, 35.0, 5.5)),
+        _ => None,
+    }
+}
+
+/// p635: how light the dark sheet is where the plain sum of glass and tint gives `y` (0 - 1; the shader has the same line): dark things are
+/// lifted off black, and from a middling grey on it hardly gets any lighter, so white words are read on it over anything.
+pub fn dark_sheet(y: f32) -> f32 {
+    0.251 + 0.247 / (1.0 + ((0.3425 - y) * 44.4).exp())
+}
 
 /// p633: how light the grey is, of which this much covers the glass (the dock's is lighter than everything else's).
 pub fn grey_tone(amount: f32) -> f32 {
-    [GREY_DOCK, SHEET_LIGHT, SHEET_DARK].iter().find(|g| g.0 == amount).map_or(GREY.1, |g| g.1)
+    [GREY_DOCK, GREY_DOCK_DARK, SHEET_LIGHT, SHEET_DARK].iter().find(|g| g.0 == amount).map_or(GREY.1, |g| g.1)
 }
 
 /// p627: the grey tint where the glass cannot be kept dark enough for its white words by itself (no one-pass shader, no live glass): more
@@ -308,7 +349,12 @@ pub fn seen(behind: [f32; 3], grey: f32) -> [f32; 3] {
     let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
     let l = luma(behind);
     let c = behind.map(|v| ((l + (v - l) * 1.8) * (1.0 - grey) + grey * grey_tone(grey)).clamp(0.0, 1.0));
-    if grey != SHEET_DARK.0 && (grey >= GREY.0 || grey == GREY_DOCK.0) {
+    if grey == SHEET_DARK.0 {
+        let c = behind.map(|v| (l + (v - l) * 1.8) * (1.0 - grey) + grey * SHEET_DARK.1);
+        let y = luma(c);
+        return c.map(|v| (v + dark_sheet(y) - y).clamp(0.0, 1.0));
+    }
+    if grey >= GREY.0 || grey == GREY_DOCK.0 || grey == GREY_DOCK_DARK.0 {
         return c;
     }
     let y = luma(c);
@@ -349,10 +395,30 @@ pub fn shift_look(look: &mut [u8], ink: f32) {
     }
 }
 
+/// p635: the glass goes along the dark sheet's own curve (see `dark_sheet`).
+pub fn dark_look(look: &mut [u8]) {
+    shift_look(look, 0.0);
+    if let Some(b) = look.get_mut(64..68) {
+        b.copy_from_slice(&2.0f32.to_le_bytes());
+    }
+}
+
 /// p622: puts into the glass's colour (its bytes, see `set_look_on`) how much of it a plain tint covers (0 - 1) and how light that tint
 /// is (0 black - 1 white).
 pub fn veil_look(look: &mut [u8], amount: f32, tone: f32) {
     for (at, v) in [(72, amount.clamp(0.0, 1.0)), (76, tone.clamp(0.0, 1.0))] {
+        if let Some(b) = look.get_mut(at..at + 4) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// p636: puts into the glass's colour that it is lighter than what is behind it, never more than white: a little of a tint (0.08) that is
+/// lighter than white itself, so the shader has nothing new to do. `lift`: how light black becomes (0 - 0.15; the tint has to stay under
+/// `GREY_MARK`, past which it is taken for the grey glass).
+pub fn lift_look(look: &mut [u8], lift: f32) {
+    const PART: f32 = 0.08;
+    for (at, v) in [(72, PART), (76, lift.clamp(0.0, 0.15) / PART)] {
         if let Some(b) = look.get_mut(at..at + 4) {
             b.copy_from_slice(&v.to_le_bytes());
         }
@@ -462,6 +528,14 @@ impl GlassFx {
             None => (&SHADER_ID, bytecode()),
         }
     }
+    /// p635: the lens has the picture as it is as well (its last one).
+    fn inputs(&self) -> u32 {
+        if self.lens.get().is_some() {
+            4
+        } else {
+            3
+        }
+    }
     /// How far the bends reach at most (pixels), with a little to spare: the blurred picture is asked for that much further
     /// round each side.
     fn reach(&self) -> i32 {
@@ -499,13 +573,13 @@ impl ID2D1EffectImpl_Impl for GlassFx_Impl {
 
 impl ID2D1TransformNode_Impl for GlassFx_Impl {
     fn GetInputCount(&self) -> u32 {
-        3
+        self.inputs()
     }
 }
 
 impl ID2D1Transform_Impl for GlassFx_Impl {
     fn MapOutputRectToInputRects(&self, out: *const RECT, inputs: *mut RECT, count: u32) -> Result<()> {
-        if out.is_null() || inputs.is_null() || count != 3 {
+        if out.is_null() || inputs.is_null() || count != self.inputs() {
             return Err(E_INVALIDARG.into());
         }
         unsafe {
@@ -520,8 +594,8 @@ impl ID2D1Transform_Impl for GlassFx_Impl {
             };
             // (p627: the lens has two blurred pictures)
             let blurred = if self.lens.get().is_some() { 2 } else { 1 };
-            for i in 0..3 {
-                *inputs.add(i) = if i < blurred { far } else { o };
+            for i in 0..count as usize {
+                *inputs.add(i) = if i < blurred || i == 3 { far } else { o };
             }
         }
         Ok(())
@@ -534,7 +608,7 @@ impl ID2D1Transform_Impl for GlassFx_Impl {
         out: *mut RECT,
         out_opaque: *mut RECT,
     ) -> Result<()> {
-        if inputs.is_null() || out.is_null() || out_opaque.is_null() || count != 3 {
+        if inputs.is_null() || out.is_null() || out_opaque.is_null() || count != self.inputs() {
             return Err(E_INVALIDARG.into());
         }
         unsafe {
@@ -545,7 +619,7 @@ impl ID2D1Transform_Impl for GlassFx_Impl {
         Ok(())
     }
     fn MapInvalidRect(&self, index: u32, rect: &RECT) -> Result<RECT> {
-        let k = if index == 0 || (index == 1 && self.lens.get().is_some()) { self.reach() } else { 0 };
+        let k = if index == 0 || (index != 2 && self.lens.get().is_some()) { self.reach() } else { 0 };
         Ok(RECT {
             left: rect.left.saturating_sub(k),
             top: rect.top.saturating_sub(k),
@@ -563,7 +637,7 @@ impl ID2D1DrawTransform_Impl for GlassFx_Impl {
             // (the blurred picture is sampled between pixels, so the bend is smooth)
             // (p627: but not the lens' ruler: each pixel reads just its own place there)
             let ruler = if self.lens.get().is_some() { 2 } else { 3 };
-            for i in 0..3 {
+            for i in 0..self.inputs() {
                 let filter = if i == ruler { D2D1_FILTER_MIN_MAG_MIP_POINT } else { D2D1_FILTER_MIN_MAG_MIP_LINEAR };
                 info.SetInputDescription(i, D2D1_INPUT_DESCRIPTION { filter, levelOfDetailCount: 0 })?;
             }
@@ -746,7 +820,12 @@ pub fn make_lens(factory: &ID2D1Factory1, dc: &ID2D1DeviceContext) -> Option<ID2
         "<Property name='Lens' type='matrix4x4'><Property name='DisplayName' type='string' value='Lens'/>\
          <Property name='Default' type='matrix4x4' value='({ones})'/></Property></Effect>"
     );
-    let xml: Vec<u16> = XML.replace("</Effect>", &more).encode_utf16().chain(std::iter::once(0)).collect();
+    let xml: Vec<u16> = XML
+        .replace("</Effect>", &more)
+        .replace("</Inputs>", "<Input name='Sharp'/></Inputs>")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let bindings = [
         D2D1_PROPERTY_BINDING {
             propertyName: w!("Scales"),
@@ -893,7 +972,11 @@ mod tests {
                 foot: 1.0,
                 thin: 0.0,
                 clear: 0.0,
+                near: 0.0,
             };
+            // (p635: Siri's panel tells the shader how deep the picture shows as it is where the others say how clear their foot is)
+            let siri = Lens { near: 11.0, ..of }.numbers();
+            assert!((siri[15] + 1.0 / 11.0).abs() < 1e-6 && siri[..15] == of.numbers()[..15]);
             // (p632: a piece on its way in or out may be next to nothing: that stopped the app)
             for thin in [0.0, 0.3, 1.9] {
                 let gone = Lens { half: (w * 0.5, thin * 0.5), rad: thin, ..of };
@@ -1081,6 +1164,25 @@ mod tests {
         let tinted = constants([1.0, 2.0, 3.0, 2.0], &read(&look));
         assert_eq!((tinted[16], tinted[17]), (0.26, 0.975));
         assert!((0..16).all(|i| tinted[i] == moved[i]));
+    }
+
+    /// p636: the Droppy look's glass is lighter than what is behind it, and is not taken for the grey glass.
+    #[test]
+    fn a_lifted_glass_is_lighter_and_never_grey() {
+        for lift in [0.0, 0.13, 0.15, 3.0] {
+            let mut look = crate::glasscap::look_bytes(1.15, 0.0, 0.0);
+            lift_look(&mut look, lift);
+            let mut m = [0f32; 20];
+            for (v, b) in m.iter_mut().zip(look.chunks_exact(4)) {
+                *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            let c = constants([1.0, 2.0, 3.0, 2.0], &m);
+            assert_eq!(c[18], 0.0);
+            // what the shader makes of a spot of the glass
+            let seen = |v: f32| (v + (c[17] - v) * c[16]).clamp(0.0, 1.0);
+            assert!((seen(0.0) - lift.min(0.15)).abs() < 0.001);
+            assert!(seen(0.84) >= 0.84 * 0.92 && seen(0.3) > seen(0.1));
+        }
     }
 
     /// p622: the tint is the same with Direct2D's own colour matrix as with the one-pass shader.

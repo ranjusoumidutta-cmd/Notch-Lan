@@ -28,12 +28,15 @@ const ROW_GAP: f32 = 2.0;
 const LIQUID_ROWS: f32 = 1.4;
 const TAB_H: f32 = 32.0;
 const FOOT_H: f32 = 22.0;
+/// p635: the ring round what the keys are on: the accent colour (it was always blue).
+fn ring() -> Color {
+    crate::gfx::accent().alpha(0.9)
+}
 /// Small helping words: grey, and still readable (at least 4.8:1 on this window's boxes, dark and light).
 const FAINT: Color = Color::white(0.56);
 /// The words of a page (see `sys_pages::TEXT`).
 const TEXT: Color = Color::white(0.85);
 /// Whatever the keyboard is on has a ring of this colour (at least 3:1 on the window, dark and light).
-const RING: Color = Color::rgba(0.039, 0.518, 1.0, 0.9);
 const MAX_HOME: usize = 4;
 const MAX_NOTCH: usize = 3;
 
@@ -102,8 +105,6 @@ const TAB_CHOICES: [(&str, &str); 13] = [
     ("notifications", "Notifications"),
     ("mirror", "Mirror"),
 ];
-
-const SWATCHES: [u32; 6] = [0x0A84FF, 0xBF5AF2, 0xFF375F, 0xFF9F0A, 0x34C759, 0x64D2FF];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -662,10 +663,12 @@ fn tab_rows(tab: usize) -> f32 {
         9 => 51.5 + LIQUID_ROWS,
         10 => 14.0,
         11 => 22.0,
-        12 => 28.0,
+        // (p635: the widgets, then the glass clock's own rows)
+        12 => crate::desk::CHOICES.len() as f32 + 14.0,
         13 => 27.5,
         14 => dock_rows(2).max(5.5),
         15 => 5.5,
+        16 => 14.5,
         _ => 25.0,
     }
 }
@@ -829,7 +832,7 @@ fn field_box(ui: &mut Ui, f: &mut TextField, r: Rect, hint: &str, focused: bool)
     // (no caret, and nothing to draw for it, while the window is behind others)
     let focused = focused && ACTIVE.with(|a| a.get());
     // (p606: the ring round it is the field's own now)
-    f.draw_round(ui, b, hint, RING, focused, 6.0)
+    f.draw_round(ui, b, hint, ring(), focused, 6.0)
 }
 
 fn label_row(ui: &mut Ui, row: Rect, text: &str) {
@@ -1454,6 +1457,7 @@ impl Settings {
             15 => self.dock(ui, body, 4),
             10 => self.combos(ui, body),
             11 => self.radial(ui, body),
+            16 => self.droppy(ui, body),
             _ => self.desk_tab(ui, body),
         }
     }
@@ -1664,7 +1668,7 @@ impl Settings {
         let row = row_rect(body, 7);
         label(ui, row, "Accent color");
         let auto_sel = a.accent.eq_ignore_ascii_case("auto");
-        let mut x = row.right() - 12.0 - 6.0 * 26.0 - 64.0;
+        let mut x = row.right() - 12.0 - 8.0 * 26.0 - 64.0;
         let auto = Rect::new(x, row.y + 4.0, 56.0, row.h - 8.0);
         let style = if auto_sel {
             ButtonStyle::inverted()
@@ -1675,11 +1679,13 @@ impl Settings {
             put(ui, "appearance", "accent", toml_str("auto"));
         }
         x += 64.0;
-        for hex in SWATCHES {
+        // (p635: the eight of a Mac, in its order and with its colours)
+        let chosen = crate::gfx::accent_of(&a.accent);
+        for (i, (_, hex, _)) in crate::gfx::ACCENTS.into_iter().enumerate() {
             let c = Color::hex(hex);
             let cr = Rect::new(x, row.cy() - 10.0, 20.0, 20.0);
             let value = format!("#{hex:06X}");
-            let sel = a.accent.eq_ignore_ascii_case(&value);
+            let sel = chosen == Some(i);
             if ui.hovered(cr) {
                 ui.hot = true;
             }
@@ -1693,17 +1699,18 @@ impl Settings {
             x += 26.0;
         }
 
-        // overall look: Tuna, Alcove or Nothing
+        // overall look: Tuna, Alcove, Nothing or Droppy
         let row = row_rect(body, 8);
         label(ui, row, "Look");
         let sel = match a.look.trim().to_ascii_lowercase().as_str() {
             "alcove" => 1,
             "nothing" => 2,
+            "droppy" => 3,
             _ => 0,
         };
-        let seg = Rect::new(row.right() - 298.0, row.y + 3.0, 288.0, row.h - 6.0);
-        if let Some(i) = segmented(ui, seg, &["Tuna", "Alcove", "Nothing"], Some(sel), accent) {
-            put(ui, "appearance", "look", toml_str(["tuna", "alcove", "nothing"][i]));
+        let seg = Rect::new(row.right() - 334.0, row.y + 3.0, 324.0, row.h - 6.0);
+        if let Some(i) = segmented(ui, seg, &["Tuna", "Alcove", "Nothing", "Droppy"], Some(sel), accent) {
+            put(ui, "appearance", "look", toml_str(["tuna", "alcove", "nothing", "droppy"][i]));
         }
         toggle_row(ui, row_rect(body, 9), "White beams (a hint of blue)", a.white_beams, "appearance", "white_beams");
 
@@ -1956,6 +1963,71 @@ impl Settings {
             if let Some(next) = order_row(ui, Rect::new(body.x, oy + 20.0, body.w, 32.0), &chosen, &HOME_CHOICES, 4) {
                 put(ui, "home", "widgets", list_value(&next));
             }
+        }
+    }
+
+    /// p636: the Droppy look's own page.
+    fn droppy(&mut self, ui: &mut Ui, body: Rect) {
+        use crate::droppy;
+        let accent = ui.accent;
+        let d = self.cfg.droppy.clone();
+        let on = self.cfg.appearance.look.trim().eq_ignore_ascii_case("droppy");
+        let row = row_rect(body, 0);
+        label(ui, row, "Use the Droppy look");
+        if switch(ui, Rect::new(row.right() - 46.0, row.y, 36.0, row.h), on, accent) {
+            put(ui, "appearance", "look", toml_str(if on { "tuna" } else { "droppy" }));
+        }
+        let row = row_rect(body, 1);
+        label(ui, row, "Shape");
+        let seg = Rect::new(row.right() - 234.0, row.y + 3.0, 224.0, row.h - 6.0);
+        if let Some(i) = segmented(ui, seg, &["Island", "Notch"], Some(usize::from(d.is_notch())), accent) {
+            put(ui, "droppy", "shape", toml_str(["island", "notch"][i]));
+        }
+        let shown = format!("{:.0} %", d.size * 100.0);
+        slider_row(ui, row_rect(body, 2), "Size", d.size, (0.8, 1.8), shown, "droppy", "size");
+        let shown = format!("{:.0} %", d.glass * 100.0);
+        slider_row(ui, row_rect(body, 3), "Clear glass at the bottom", d.glass, (0.0, 1.0), shown, "droppy", "glass");
+        toggle_row(ui, row_rect(body, 4), "Page buttons under the open island", d.pages, "droppy", "pages");
+
+        let cols = 4;
+        let gap = 8.0;
+        let cw = (body.w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let ch = 36.0;
+        let mut y = row_rect(body, 5).y + 6.0;
+        let head = TextStyle::new(12.0, palette::TEXT_DIM);
+        let lists: [(&str, &[(&str, &str)], &Vec<String>, usize, &str); 2] = [
+            (
+                "On the first page, side by side (one alone is drawn larger)",
+                &droppy::HOME_CHOICES,
+                &d.home,
+                droppy::MOST_HOME,
+                "home",
+            ),
+            ("More page buttons", &droppy::PAGES, &d.pins, droppy::MOST_PINS, "pins"),
+        ];
+        for (title, all, chosen, most, key) in lists {
+            ui.p.text(title, Rect::new(body.x + 10.0, y, body.w - 20.0, 18.0), &head);
+            y += 24.0;
+            for (i, (id, name)) in all.iter().filter(|a| a.0 != "settings").enumerate() {
+                let (cx, cy) = (i % cols, i / cols);
+                let cr = Rect::new(body.x + cx as f32 * (cw + gap), y + cy as f32 * (ch + gap), cw, ch);
+                let pos = chosen.iter().position(|w| w == *id);
+                if chip(ui, cr, name, pos.is_some(), pos.map(|p| p + 1), accent) {
+                    let mut next = chosen.clone();
+                    match pos {
+                        Some(p) => {
+                            next.remove(p);
+                        }
+                        None if next.len() < most => next.push(id.to_string()),
+                        None => {
+                            self.say(&format!("Only {most} fit. Remove one first."), false);
+                            continue;
+                        }
+                    }
+                    put(ui, "droppy", key, list_value(&next));
+                }
+            }
+            y += all.iter().filter(|a| a.0 != "settings").count().div_ceil(cols) as f32 * (ch + gap) + 8.0;
         }
     }
 

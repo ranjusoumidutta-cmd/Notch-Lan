@@ -183,9 +183,19 @@ fn smaller(px: &[u8], w: usize, h: usize, nw: usize) -> (Vec<u8>, usize, usize) 
     (out, nw, nh)
 }
 
-/// The picture softened (a box of 5 x 5, three times over).
+/// How much stronger the colours are under the bar's glass.
+const VIVID: f32 = 2.1;
+
+/// The picture softened (a box of 7 x 7, four times over: near enough a bell curve, a twenty-fourth of its width soft, as the glass of a Mac's
+/// desktops' bar) and its colours made stronger, which that glass does too (p635: measured in four places of one picture).
 fn soften(px: &mut Vec<u8>, w: usize, h: usize) {
-    for _ in 0..3 {
+    for p in px.chunks_exact_mut(4) {
+        let l = 0.0722 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.2126 * p[2] as f32;
+        for c in &mut p[..3] {
+            *c = (l + VIVID * (*c as f32 - l)).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    for _ in 0..4 {
         let from = px.clone();
         let at = |x: i64, y: i64, c: usize| {
             from[(y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize) * 4 + c] as u32
@@ -194,12 +204,12 @@ fn soften(px: &mut Vec<u8>, w: usize, h: usize) {
             for x in 0..w {
                 for c in 0..3 {
                     let mut s = 0;
-                    for dy in -2..=2 {
-                        for dx in -2..=2 {
+                    for dy in -3..=3 {
+                        for dx in -3..=3 {
                             s += at(x as i64 + dx, y as i64 + dy, c);
                         }
                     }
-                    px[(y * w + x) * 4 + c] = (s / 25) as u8;
+                    px[(y * w + x) * 4 + c] = ((s + 24) / 49) as u8;
                 }
             }
         }
@@ -310,6 +320,12 @@ mod tests {
         let (mut s, nw, nh) = smaller(&px, w, h, 8);
         assert_eq!((nw, nh, &s[..4], &s[28..32]), (8, 4, &[200, 10, 0, 255][..], &[0, 10, 200, 255][..]));
         soften(&mut s, nw, nh);
-        assert!(s[12] < 200 && s[12] > 0 && s[3] == 255 && s[1] == 10);
+        // (the two sides run into each other; p635: a grey stays the grey it is, a colour gets stronger)
+        assert!(s[12] < 255 && s[12] > 0 && s[3] == 255 && s[0] > s[28]);
+        let (mut grey, mut warm) = ([90u8, 90, 90, 255].repeat(32), [80u8, 90, 110, 255].repeat(32));
+        soften(&mut grey, 8, 4);
+        soften(&mut warm, 8, 4);
+        assert_eq!(&grey[..4], &[90, 90, 90, 255]);
+        assert!(warm[2] > 118 && warm[0] < 72, "{:?}", &warm[..4]);
     }
 }

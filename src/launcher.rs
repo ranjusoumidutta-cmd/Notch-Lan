@@ -1318,6 +1318,7 @@ impl Launcher {
         }
         // (p618: what was worked out beforehand for its glass is let go)
         crate::glasscap::drop_ready();
+        mac27::card_free();
     }
 
     // -- animation ---------------------------------------------------------------------------------------
@@ -5729,6 +5730,8 @@ fn save_usage(m: &HashMap<String, u32>) {
 // Conversions typed into the search box: units (`5 km in miles`), money (`20 usd in eur`), the time
 // somewhere (`time in tokyo`, `3pm london in la`) and the system commands (`restart`, `shut down`).
 // Pure text in, text out: nothing here touches the system.
+pub(crate) use conv::{city_names, city_offset};
+
 mod conv {
     /// What a conversion came to.
     #[derive(Debug, PartialEq)]
@@ -5945,6 +5948,15 @@ mod conv {
     fn zone(name: &str) -> Option<&'static (i32, Dst, &'static str, &'static str)> {
         let n = name.trim();
         ZONES.iter().find(|z| z.3.split('|').any(|a| a == n))
+    }
+
+    /// p635: a city's difference from UTC at `utc` (seconds), in minutes, and the names there are (the World Clock widget).
+    pub fn city_offset(name: &str, utc: i64) -> Option<i32> {
+        ZONES.iter().find(|z| z.2 == name).map(|z| offset(z, utc))
+    }
+
+    pub fn city_names() -> impl Iterator<Item = &'static str> {
+        ZONES.iter().map(|z| z.2)
     }
 
     fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {

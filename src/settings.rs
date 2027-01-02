@@ -95,7 +95,6 @@ const TAB_CHOICES: [(&str, &str); 13] = [
     ("mirror", "Mirror"),
 ];
 
-const SWATCHES: [u32; 6] = [0x0A84FF, 0xBF5AF2, 0xFF375F, 0xFF9F0A, 0x34C759, 0x64D2FF];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -323,7 +322,7 @@ fn tab_rows(tab: usize) -> f32 {
         9 => 33.0,
         10 => 14.0,
         11 => 22.0,
-        12 => 12.0,
+        12 => crate::desk::CHOICES.len() as f32 + 2.0,
         _ => 25.0,
     }
 }
@@ -786,7 +785,7 @@ impl Settings {
         let row = row_rect(body, 7);
         label(ui, row, "Accent color");
         let auto_sel = a.accent.eq_ignore_ascii_case("auto");
-        let mut x = row.right() - 12.0 - 6.0 * 26.0 - 64.0;
+        let mut x = row.right() - 12.0 - 8.0 * 26.0 - 64.0;
         let auto = Rect::new(x, row.y + 4.0, 56.0, row.h - 8.0);
         let style = if auto_sel {
             ButtonStyle::inverted()
@@ -797,11 +796,13 @@ impl Settings {
             put(ui, "appearance", "accent", toml_str("auto"));
         }
         x += 64.0;
-        for hex in SWATCHES {
+        // (p635: the eight of a Mac, in its order and with its colours)
+        let chosen = crate::gfx::accent_of(&a.accent);
+        for (i, (_, hex, _)) in crate::gfx::ACCENTS.into_iter().enumerate() {
             let c = Color::hex(hex);
             let cr = Rect::new(x, row.cy() - 10.0, 20.0, 20.0);
             let value = format!("#{hex:06X}");
-            let sel = a.accent.eq_ignore_ascii_case(&value);
+            let sel = chosen == Some(i);
             if ui.hovered(cr) {
                 ui.hot = true;
             }
@@ -821,11 +822,12 @@ impl Settings {
         let sel = match a.look.trim().to_ascii_lowercase().as_str() {
             "alcove" => 1,
             "nothing" => 2,
+            "droppy" => 3,
             _ => 0,
         };
         let seg = Rect::new(row.right() - 296.0, row.y + 3.0, 288.0, row.h - 6.0);
-        if let Some(i) = segmented(ui, seg, &["Tuna", "Alcove", "Nothing"], Some(sel), accent) {
-            put(ui, "appearance", "look", toml_str(["tuna", "alcove", "nothing"][i]));
+        if let Some(i) = segmented(ui, seg, &["Tuna", "Alcove", "Nothing", "Droppy"], Some(sel), accent) {
+            put(ui, "appearance", "look", toml_str(["tuna", "alcove", "nothing", "droppy"][i]));
         }
         toggle_row(ui, row_rect(body, 9), "White beams (a hint of blue)", a.white_beams, "appearance", "white_beams");
 

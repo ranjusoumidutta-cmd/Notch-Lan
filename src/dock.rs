@@ -3400,7 +3400,9 @@ impl Dock {
             && self.gone.is_empty()
             && self.dots.is_empty()
             && self.dmenu.as_ref().is_none_or(|m| at_rest(&m.glow))
-            && self.list.as_ref().is_none_or(|l| l.scroll.rests() && at_rest(&l.glow) && at_rest(&l.press) && !l.more)
+            && self.list.as_ref().is_none_or(|l| {
+                l.scroll.rests() && list_bar_rests(l) && at_rest(&l.glow) && at_rest(&l.press) && !l.more
+            })
             && !starts
         {
             if self.tracking && self.engage_to > 0.5 && self.ptr_at.elapsed() < crate::pacer::TAIL {
@@ -3578,6 +3580,19 @@ fn list_bar(pw: Rect, l: &AppList) -> Option<Rect> {
     Some(Rect::new(pw.right() - 10.0, y, 5.0, h))
 }
 
+/// p635: how much of the list's scroll bar the pointer brings up, and how much its scrolling does (0 - 1), softly.
+fn list_bar_k(l: &AppList) -> (f32, f32) {
+    let on = matches!(l.held, Some(Spot::Bar(_))) || (l.held.is_none() && matches!(l.hot, Some(Spot::Bar(_))));
+    let k = |of, on| motion::soft(motion::Who::Dock, (of, 0), f32::from(u8::from(on)), motion::SNAPPY).clamp(0.0, 1.0);
+    (k("list bar", on), k("list runs", !l.scroll.rests()))
+}
+
+/// It does not come or go any more.
+fn list_bar_rests(l: &AppList) -> bool {
+    list_bar_k(l);
+    !motion::turning(motion::Who::Dock)
+}
+
 /// What is on the glass of the list of apps.
 fn draw_list(p: &mut Painter, pw: Rect, l: &AppList, icons: &HashMap<String, Option<ImageData>>, pinned: &[Item]) {
     let white = Color::white(1.0);
@@ -3651,10 +3666,17 @@ fn draw_list(p: &mut Painter, pw: Rect, l: &AppList, icons: &HashMap<String, Opt
         p.pop_round_clip();
     }
     if let Some(b) = list_bar(pw, l) {
-        // (wider and brighter while the pointer is on it)
-        let on = matches!(l.held, Some(Spot::Bar(_))) || (l.held.is_none() && matches!(l.hot, Some(Spot::Bar(_))));
-        let b = if on { Rect::new(b.x - 2.0, b.y, 6.0, b.h) } else { b };
-        p.fill_rounded(b, b.w * 0.5, Color::white(if on { 0.80 } else { 0.50 }));
+        // (p635: not there until the pointer is at it or the list moves, as the launcher's; under the pointer it is as wide as its groove, a
+        // breath of white on the list's own glass)
+        let (near, runs) = list_bar_k(l);
+        let a = near.max(runs);
+        if a > 0.004 {
+            let w = 5.0 + 3.0 * near;
+            let x = b.right() - w + 2.0 * near;
+            let whole = Rect::new(b.right() - 6.0, pw.y + LIST_TOP, 8.0, pw.h - LIST_TOP - LIST_END);
+            p.fill_rounded(whole, 4.0, Color::white(0.10 * near));
+            p.fill_rounded(Rect::new(x, b.y, w, b.h), w * 0.5, Color::white((0.46 + 0.14 * near) * a));
+        }
     }
 }
 

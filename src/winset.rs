@@ -289,14 +289,15 @@ thread_local! {
     static LIGHT: std::cell::Cell<Option<(bool, std::time::Instant)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Windows' apps are light now (asked of the registry at most every two seconds, so drawing stays cheap).
+/// Windows is light now (asked of the registry at most every two seconds, so drawing stays cheap). p635: by the rule all of the app's windows
+/// go by (`alerts::light_mode`): dark as soon as either of Windows' two settings says so.
 pub fn light_now() -> bool {
     if let Some((v, at)) = LIGHT.with(|c| c.get()) {
         if at.elapsed().as_secs_f32() < 2.0 {
             return v;
         }
     }
-    let v = apps_light();
+    let v = crate::alerts::light_mode();
     LIGHT.with(|c| c.set(Some((v, std::time::Instant::now()))));
     v
 }

@@ -53,14 +53,19 @@ const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// The widgets: (id, name, icon for Settings).
-pub const CHOICES: [(&str, &str, Icon); 14] = [
+pub const CHOICES: [(&str, &str, Icon); 19] = [
     ("clock", "Analog clock", Icon::Timer),
     ("digital", "Digital clock", Icon::Info),
     ("glassclock", "Glass clock", Icon::Timer),
+    ("roundclock", "Clock with numbers", Icon::Timer),
+    ("worldclock", "World Clock", Icon::Globe),
     ("calendar", "Up next", Icon::Grid),
     ("month", "Month", Icon::Grid),
+    ("reminders", "Reminders", Icon::Check),
     ("progress", "Day, month and year", Icon::Pulse),
     ("weather", "Weather", Icon::Cloud),
+    ("air", "Air Quality", Icon::Cloud),
+    ("photos", "Photos", Icon::Image),
     ("music", "Now playing", Icon::Music),
     ("battery", "Batteries", Icon::Bolt),
     ("screentime", "Screen Time", Icon::Timer),
@@ -637,6 +642,25 @@ impl Desk {
             11 => w.turn_to(w.month.target as i32 + 1),
             12 => w.turn_to(0),
             20 => w.play_pause(),
+            30..=35 => {
+                let i = (act - 30) as usize;
+                next_city(if w.spec.size == 0 { cities().iter().position(|c| c != "Local").unwrap_or(0) } else { i });
+                w.wake();
+            }
+            40..=45 => {
+                if let Some((secs, what)) = crate::remind::upcoming(6).into_iter().nth((act - 40) as usize) {
+                    crate::remind::done(secs, &what);
+                }
+                w.wake();
+            }
+            50 => {
+                PHOTO_BY.fetch_add(1, Ordering::Relaxed);
+                photo_now(PHOTO.lock().ok().and_then(|s| s.as_ref().map(|s| s.of.2)).unwrap_or(900));
+                unsafe {
+                    SetTimer(Some(w.hwnd), T_TICK, 250, None);
+                }
+                w.wake();
+            }
             _ => {
                 let mut wr = RECT::default();
                 unsafe {
@@ -1483,7 +1507,18 @@ impl Wd {
         }
         // what shows minutes or days is drawn again just as they change, not at some moment in between
         let next = match self.spec.id.as_str() {
-            "glassclock" | "calendar" | "month" => Some(ms_to_next_minute()),
+            "glassclock" | "calendar" | "month" | "worldclock" => Some(ms_to_next_minute()),
+            // (p635: these ask for what they show: looked at a little more often until it is there)
+            "air" => Some(if AIR.lock().is_ok_and(|a| a.as_ref().is_some_and(|a| !a.busy)) {
+                interval("air")
+            } else {
+                1_000
+            }),
+            "photos" => Some(if PHOTO.lock().is_ok_and(|s| s.as_ref().is_some_and(|s| !s.busy)) {
+                interval("photos")
+            } else {
+                700
+            }),
             "digital" => Some(if self.spec.size < 2 { ms_to_next_minute() } else { 1000 }),
             // (still waiting for the first forecast: it is looked for a little more often)
             "weather" => {
@@ -1655,6 +1690,12 @@ impl Drop for Wd {
             WAITING.with(|v| v.borrow_mut().retain(|h| *h != me));
             watch_cover();
         }
+        // (p635: nor is the photo)
+        if self.spec.id == "photos" {
+            if let Ok(mut g) = PHOTO.lock() {
+                *g = None;
+            }
+        }
         // (the cover is not kept with nobody to show it)
         if self.spec.id == "music" {
             if let Ok(mut g) = PLAYING.lock() {
@@ -1825,6 +1866,27 @@ fn face_of(id: &str) -> Option<u64> {
         }
         "disk" => disk_status().map(|(free, total)| (gb(free), gb(total.saturating_sub(free)))).hash(&mut h),
         "battery" => battery_cells().hash(&mut h),
+        "worldclock" => {
+            let t = now();
+            (t.d, t.h, t.mi, cities()).hash(&mut h)
+        }
+        "reminders" => {
+            let t = now();
+            let start = (t.h * 3600 + t.mi * 60 + t.s) as i64;
+            crate::remind::upcoming(200)
+                .into_iter()
+                .for_each(|(s, what)| ((start + s as i64 + 30) / 60, what).hash(&mut h));
+            t.d.hash(&mut h)
+        }
+        "air" => {
+            let a = air_now();
+            (a.city, a.aqi, a.busy).hash(&mut h)
+        }
+        "photos" => {
+            let (hour, by) = (crate::remind::now() / 3600, PHOTO_BY.load(Ordering::Relaxed));
+            PHOTO.lock().ok()?.as_ref().map(|s| (s.of, s.busy, s.none)).hash(&mut h);
+            (hour, by).hash(&mut h)
+        }
         // (the rings move by the minute, so do the words)
         "progress" => {
             let t = now();
@@ -1846,7 +1908,8 @@ fn face_of(id: &str) -> Option<u64> {
 /// How often a widget redraws (ms).
 fn interval(id: &str) -> u32 {
     match id {
-        "clock" | "digital" | "glassclock" => 1000,
+        "clock" | "digital" | "glassclock" | "roundclock" => 1000,
+        "reminders" => 15_000,
         "cpu" => 2000,
         "music" => 2500,
         "memory" => 3000,
@@ -2068,7 +2131,7 @@ struct View<'a> {
 }
 
 /// The most buttons a widget has.
-const BUTTONS: usize = 5;
+const BUTTONS: usize = 6;
 
 fn paint(p: &mut Painter, id: &str, size: u8, r: Rect, v: &View) {
     match id {
@@ -2082,6 +2145,11 @@ fn paint(p: &mut Painter, id: &str, size: u8, r: Rect, v: &View) {
         "battery" => battery(p, size, r),
         "month" => month(p, size, r, v),
         "screentime" => screentime(p, size, r),
+        "roundclock" => roundclock(p, size, r),
+        "worldclock" => worldclock(p, size, r, v),
+        "reminders" => todo(p, size, r, v),
+        "air" => air(p, size, r),
+        "photos" => photos(p, size, r),
         "siri" => siri(p, size, r, v),
         "cpu" => {
             let cpu = crate::modules::stats::cpu_percent();
@@ -2160,25 +2228,11 @@ fn gauge(
     icon: Icon,
 ) {
     match size {
-        0 => {
-            let rad = r.w.min(r.h) * 0.5 - 26.0;
-            let (cx, cy) = (r.cx(), r.y + 14.0 + rad + 6.0);
-            ring(p, cx, cy, rad, 9.0, frac);
-            txt(p, main, Rect::centered(cx, cy, rad * 1.7, 34.0), 24.0, 1.0, true, true);
-            txt(p, title, Rect::new(r.x, r.bottom() - 30.0, r.w, 20.0), 12.5, DIM, false, true);
-        }
+        // (p635: laid out as Apple's widgets with one number: its name, the number, two dim lines and a bar)
+        0 => level_face(p, r, title, main, [sub1, sub2], frac, false),
         1 => {
-            let rad = r.h * 0.5 - 22.0;
-            let (cx, cy) = (r.x + 22.0 + rad, r.cy());
-            ring(p, cx, cy, rad, 10.0, frac);
-            // (the number stands beside the ring once: inside it is what it measures)
-            p.icon(icon, Rect::centered(cx, cy, rad * 0.78, rad * 0.78), wa(0.95));
-            let x = cx + rad + 24.0;
-            let w = r.right() - x - MARGIN;
-            txt(p, title, Rect::new(x, r.y + 26.0, w, 20.0), 14.0, DIM, false, false);
-            txt(p, main, Rect::new(x - 1.0, r.y + 47.0, w, 42.0), 34.0, 1.0, true, false);
-            txt(p, sub1, Rect::new(x, r.y + 93.0, w, 18.0), 12.5, 0.95, false, false);
-            txt(p, sub2, Rect::new(x, r.y + 111.0, w, 18.0), 12.5, DIM, false, false);
+            level_face(p, r, title, main, [sub1, sub2], frac, false);
+            p.icon(icon, Rect::centered(r.right() - 27.0, r.y + 25.0, 17.0, 17.0), wa(0.95));
         }
         _ => {
             let rad = 98.0;
@@ -2371,7 +2425,7 @@ fn hour_name(h: i32) -> String {
 }
 
 /// The day the week starts with, as set in Windows (0 = Sunday).
-fn week_start() -> i32 {
+pub(crate) fn week_start() -> i32 {
     // (LOCALE_IFIRSTDAYOFWEEK: "0" is Monday, "6" Sunday)
     let mut b = [0u16; 4];
     let n = unsafe { windows::Win32::Globalization::GetLocaleInfoEx(PCWSTR::null(), 0x100C, Some(&mut b)) };
@@ -2407,12 +2461,20 @@ fn zones(id: &str, size: u8, r: Rect) -> Vec<(Rect, u8)> {
             let f = month_face_rect(size, r);
             let k = f.w / 158.0;
             vec![
-                (Rect::centered(f.x + 18.6 * k, f.y + 19.2 * k, 28.0 * k, 28.0 * k), 10),
-                (Rect::centered(f.x + 138.4 * k, f.y + 19.2 * k, 28.0 * k, 28.0 * k), 11),
-                (Rect::centered(f.x + 78.5 * k, f.y + 19.2 * k, 88.0 * k, 24.0 * k), 12),
+                (Rect::centered(f.x + 116.0 * k, f.y + 23.0 * k, 24.0 * k, 26.0 * k), 10),
+                (Rect::centered(f.x + 139.0 * k, f.y + 23.0 * k, 22.0 * k, 26.0 * k), 11),
+                (Rect::centered(f.x + 56.0 * k, f.y + 23.0 * k, 92.0 * k, 26.0 * k), 12),
             ]
         }
         "music" => vec![(music_parts(size, r).3, 20)],
+        // p635: a city (another one takes its place), a reminder's circle (it is done), the photo (the next one)
+        "worldclock" => city_rows(size, r).into_iter().zip(30..).collect(),
+        "reminders" => {
+            let n = crate::remind::upcoming(6).len();
+            let at = todo_rows(size, r).into_iter().take(n);
+            at.zip(40..).map(|((cx, cy), a)| (Rect::centered(cx, cy, 26.0, 26.0), a)).collect()
+        }
+        "photos" => vec![(r.inset(34.0), 50)],
         _ => Vec::new(),
     }
 }
@@ -2702,46 +2764,51 @@ fn weather(p: &mut Painter, size: u8, r: Rect) {
     let old = forecast_age();
     if size == 0 {
         if let Some(t) = &old {
-            tl_in(p, t, x + 17.0, y + 84.0, 11.0, DIM, 500, 0, r.w - 30.0);
+            tl_in(p, t, x + 17.0, y + 82.0, 10.6, DIM, 500, 0, r.w - 30.0);
         }
-        place_line(p, &b.place, x + 17.1, y + 22.7, 14.6, r.w - 52.0);
-        tl(p, &deg(b.temp), x + 15.6, y + 55.2, 42.0, 1.0, 400, 0);
-        sym(p, kind, night, Rect::centered(x + 25.4, y + 102.6, 17.5, 17.5), 1.0);
-        tl_in(p, b.label, x + 17.0, y + 120.0, 13.5, 1.0, 600, 0, r.w - 30.0);
-        tl(p, &format!("L:{} H:{}", deg(lo), deg(hi)), x + 17.0, y + 135.9, 13.5, 1.0, 600, 0);
+        // (p635: macOS 27's, measured on nine pictures: the temperature is thin, the high comes before the low)
+        place_line(p, &b.place, x + 17.0, y + 22.0, 14.5, r.w - 52.0);
+        tl(p, &deg(b.temp), x + 15.6, y + 53.4, 43.5, 1.0, 300, 0);
+        sym(p, kind, night, Rect::centered(x + 25.8, y + 99.5, 16.0, 16.0), 1.0);
+        tl_in(p, b.label, x + 17.0, y + 119.0, 13.0, 1.0, 600, 0, r.w - 30.0);
+        tl(p, &format!("H:{} L:{}", deg(hi), deg(lo)), x + 17.0, y + 135.6, 13.0, 1.0, 600, 0);
         return;
     }
     // the top: the place and the temperature; the sky, its name and today's highs and lows on the right
-    place_line(p, &b.place, x + 15.5, y + 22.3, 14.6, r.w - 90.0);
-    tl(p, &deg(b.temp), x + 14.2, y + 52.7, 35.5, 1.0, 400, 0);
+    // (p635: macOS 27's: a larger, thinner temperature, no line under it, the hours evenly apart from edge to edge)
+    place_line(p, &b.place, x + 17.3, y + 23.1, 14.5, r.w - 90.0);
+    tl(p, &deg(b.temp), x + 16.0, y + 53.5, 42.5, 1.0, 300, 0);
     if let Some(t) = &old {
-        tl_in(p, &format!("Updated {t}"), x + 92.0, y + 59.8, 11.0, DIM, 500, 0, r.w - 210.0);
+        tl_in(p, &format!("Updated {t}"), x + 104.0, y + 64.0, 10.6, DIM, 500, 0, r.w - 224.0);
     }
-    sym(p, kind, night, Rect::centered(r.right() - 25.5, y + 22.3, 18.0, 18.0), 1.0);
-    tl(p, b.label, r.right() - 17.1, y + 45.0, 13.3, 1.0, 600, 2);
-    tl(p, &format!("H:{} L:{}", deg(hi), deg(lo)), r.right() - 17.1, y + 59.8, 13.3, 1.0, 600, 2);
-    p.fill_rect(Rect::new(x + 15.5, y + 79.2, r.w - 31.0, 1.0), wa(0.25));
+    sym(p, kind, night, Rect::centered(r.right() - 25.8, y + 27.0, 16.6, 16.6), 1.0);
+    tl(p, b.label, r.right() - 17.5, y + 49.0, 13.0, 1.0, 600, 2);
+    tl(p, &format!("H:{} L:{}", deg(hi), deg(lo)), r.right() - 17.5, y + 64.6, 13.0, 1.0, 600, 2);
     // the coming hours, with the sunset (or sunrise) among them
     let mut cols: Vec<(String, u8, bool, String)> = Vec::new();
     for (i, h) in b.hours.iter().enumerate() {
         let (k, n) = h.sym();
-        cols.push((ampm(h.hour, None), k, n, deg(h.temp)));
+        cols.push((hour_label(h.hour, None), k, n, deg(h.temp)));
         let next = b.hours.get(i + 1).map(|n| n.temp).unwrap_or(h.temp);
         for (edge, up) in [(b.sun.1, false), (b.sun.0, true)] {
             if let Some((eh, em)) = edge {
                 if eh == h.hour && em > 0 {
-                    cols.push((ampm(eh, Some(em)), if up { 9 } else { 8 }, false, deg((h.temp + next) * 0.5)));
+                    cols.push((hour_label(eh, Some(em)), if up { 9 } else { 8 }, false, deg((h.temp + next) * 0.5)));
                 }
             }
         }
     }
     cols.truncate(6);
-    let step = (r.w - 56.0) / 5.0;
-    for (i, (t, k, n, temp)) in cols.iter().enumerate() {
-        let cx = x + 28.0 + i as f32 * step;
-        tl(p, t, cx, y + 95.5, 11.0, 1.0, 600, 1);
-        sym(p, *k, *n, Rect::centered(cx, y + 118.8, 18.6, 18.6), 1.0);
-        tl(p, temp, cx, y + 143.3, 13.3, 1.0, 600, 1);
+    let st = TextStyle::new(10.8, wa(1.0)).weight(600);
+    let wide: Vec<f32> = cols.iter().map(|c| p.measure(&c.0, &st).0).collect();
+    let gap = (r.w - 35.0 - wide.iter().sum::<f32>()) / (cols.len().max(2) - 1) as f32;
+    let mut left = x + 17.5;
+    for ((t, k, n, temp), w) in cols.iter().zip(&wide) {
+        let cx = left + w * 0.5;
+        left += w + gap;
+        tl(p, t, cx, y + 89.6, 10.8, 0.80, 600, 1);
+        sym(p, *k, *n, Rect::centered(cx, y + 112.4, 18.0, 18.0), 1.0);
+        tl(p, temp, cx + 1.4, y + 135.8, 13.0, 1.0, 600, 1);
     }
     if size < 2 {
         return;
@@ -2923,31 +2990,38 @@ fn month(p: &mut Painter, size: u8, r: Rect, v: &View) {
         p.push_scale(1.0 - 0.08 * v.push[b], z.cx(), z.cy())
     };
     // the arrows and the month's name
-    for (b, cx, dir) in [(0, x + 18.6 * k, -1.0f32), (1, x + 138.4 * k, 1.0)] {
-        let cy = y + 19.2 * k;
-        let (ex, ey) = (2.4 * k, 4.7 * k);
-        let was = lit(p, b, Rect::centered(cx, cy, 24.0 * k, 24.0 * k));
-        p.line(cx - dir * ex, cy - ey, cx + dir * ex, cy, 1.7 * k, wa(0.95));
-        p.line(cx + dir * ex, cy, cx - dir * ex, cy + ey, 1.7 * k, wa(0.95));
+    // (p635: Apple's has none: they show while the pointer is at the top)
+    let near = v.heat[..3].iter().copied().fold(0.0f32, f32::max);
+    for (b, cx, dir) in [(0, x + 116.0 * k, -1.0f32), (1, x + 138.0 * k, 1.0)] {
+        if near < 0.004 {
+            break;
+        }
+        let cy = y + 23.4 * k;
+        let (ex, ey) = (1.9 * k, 3.8 * k);
+        let was = lit(p, b, Rect::centered(cx, cy, 20.0 * k, 20.0 * k));
+        p.line(cx - dir * ex, cy - ey, cx + dir * ex, cy, 1.5 * k, wa(0.95 * near));
+        p.line(cx + dir * ex, cy, cx - dir * ex, cy + ey, 1.5 * k, wa(0.95 * near));
         p.pop_local(was);
     }
     let start = week_start();
     for i in 0..7 {
-        let l = &DAYS[(start as usize + i) % 7][..1];
-        tl(p, l, x + (20.2 + i as f32 * 19.45) * k, y + 40.7 * k, 11.0 * k, DIM, 500, 1);
+        let day = (start as usize + i) % 7;
+        let a = if day == 0 || day == 6 { WEEKEND } else { 1.0 };
+        tl(p, &DAYS[day][..1], x + (21.9 + i as f32 * 18.97) * k, y + 40.9 * k, 9.7 * k, a, 600, 1);
     }
-    p.fill_rect(Rect::new(x + 11.5 * k, y + 49.0 * k, 135.0 * k, k.max(1.0)), wa(0.15));
     // the month, or the two it is turning between: the days slide by, one name gives way to the other
-    let was = lit(p, 2, Rect::centered(x + 78.5 * k, y + 19.2 * k, 88.0 * k, 22.0 * k));
+    let was = lit(p, 2, Rect::centered(x + 52.0 * k, y + 23.4 * k, 84.0 * k, 20.0 * k));
     let (first, part) = (v.month.floor(), v.month - v.month.floor());
     let pages = [(first as i32, 1.0 - part), (first as i32 + 1, part)];
     for (off, a) in pages.into_iter().filter(|q| q.1 > 0.001) {
         let (yy, mm) = month_of(&t, off);
-        let words = format!("{} {}", MONTHS[(mm - 1) as usize], yy);
-        tl(p, &words, x + 78.5 * k, y + 19.2 * k, 14.0 * k, smoothstep(0.25, 1.0, a), 600, 1);
+        // (p635: the month alone, in capitals; another year is told)
+        let name = MONTHS[(mm - 1) as usize].to_uppercase();
+        let words = if yy == t.y { name } else { format!("{} {yy}", &name[..3]) };
+        tl(p, &words, x + 17.8 * k, y + 23.4 * k, 10.8 * k, smoothstep(0.25, 1.0, a), 700, 0);
     }
     p.pop_local(was);
-    let days = Rect::new(x + 8.0 * k, y + 49.0 * k + 1.0, 142.0 * k, 158.0 * k - 49.0 * k - 1.0);
+    let days = Rect::new(x + 8.0 * k, y + 48.0 * k, 142.0 * k, 110.0 * k);
     let turning = part > 0.001;
     if turning {
         p.push_clip(days);
@@ -2971,37 +3045,491 @@ fn month_of(t: &Tm, off: i32) -> (i32, i32) {
     (m0.div_euclid(12), m0.rem_euclid(12) + 1)
 }
 
-/// The days of one month on the Month widget's face at (`x`, `y`), `k` as big as the small one.
+/// How bright a Saturday or a Sunday is, beside a day of the week.
+const WEEKEND: f32 = 0.60;
+
+/// The days of one month on the Month widget's face at (`x`, `y`), `k` as big as the small one. (p635: macOS 27's: only its own days, the
+/// weekends dimmer, today in a disc.)
 fn month_days(p: &mut Painter, t: &Tm, (yy, mm): (i32, i32), x: f32, y: f32, k: f32) {
-    let col = |i: i32| x + (20.2 + i as f32 * 19.45) * k;
     let first = (weekday(yy, mm, 1) - week_start()).rem_euclid(7);
     let n = days_in_month(yy, mm);
-    let rows = (first + n + 6) / 7;
-    let (py, pm) = if mm == 1 { (yy - 1, 12) } else { (yy, mm - 1) };
-    let prev_n = days_in_month(py, pm);
-    let (y0, step) = if rows > 5 { (58.0, 16.6) } else { (59.9, 19.4) };
-    let this_month = yy == t.y && mm == t.mo;
-    for cell in 0..rows * 7 {
-        let (c, rw) = (cell % 7, cell / 7);
-        let (cx, cy) = (col(c), y + (y0 + rw as f32 * step) * k);
-        let d = cell - first + 1;
-        let (num, inside) = if d < 1 {
-            (prev_n + d, false)
-        } else if d > n {
-            (d - n, false)
-        } else {
-            (d, true)
-        };
-        let today = inside && this_month && d == t.d;
+    let step = if first + n > 35 { 15.6 } else { 18.43 };
+    for d in 1..=n {
+        let cell = first + d - 1;
+        let (cx, cy) = (x + (21.9 + (cell % 7) as f32 * 18.97) * k, y + (60.0 + (cell / 7) as f32 * step) * k);
+        let today = yy == t.y && mm == t.mo && d == t.d;
         if today {
-            let h = if rows > 5 { 16.4 } else { 18.6 };
-            p.fill_rounded(Rect::new(x + 10.6 * k, cy - h * 0.5 * k, 135.9 * k, h * k), 6.0 * k, wa(0.14));
-            p.fill_rounded(Rect::centered(cx, cy, 18.6 * k, h * k), 6.0 * k, wa(0.92));
+            p.fill_circle(cx, cy, (step * 0.5).min(8.65) * k, wa(0.95));
         }
-        let st = TextStyle::new(11.5 * k, if today { Color::black(0.85) } else { wa(if inside { 1.0 } else { 0.50 }) })
-            .weight(600)
-            .center();
-        p.text(&num.to_string(), Rect::centered(cx, cy + 11.5 * k * 0.09, 19.0 * k, 24.0 * k), &st);
+        let dow = weekday(yy, mm, d);
+        let a = if dow == 0 || dow == 6 { WEEKEND } else { 1.0 };
+        let st = TextStyle::new(10.8 * k, if today { Color::black(0.85) } else { wa(a) }).weight(600).center();
+        p.text(&d.to_string(), Rect::centered(cx, cy + 10.8 * k * 0.09, 19.0 * k, 24.0 * k), &st);
+    }
+}
+
+// -- p635: the widgets of macOS 27 ------------------------------------------------------------------------
+// Measured on Apple's own widgets in pictures of its desktop (512 Pixels, 9to5Mac, MacStories), 1 pt = 0.9634 dips: a small one is 158.
+
+/// A label of an hour: "8 PM" with a thin gap, "8:40PM", "20:00" with 24 hours.
+fn hour_label(h: u32, m: Option<u32>) -> String {
+    let s = ampm(h, m);
+    match (h24(), m) {
+        (true, None) => s,
+        (false, None) => s.replace("AM", "\u{2009}AM").replace("PM", "\u{2009}PM"),
+        _ => s,
+    }
+}
+
+/// The face of what has one number: its name, the number, two dim lines and a bar at the foot, as Apple's Air Quality. With `knob` a knob on
+/// a light bar says where it is; without, the bar fills up.
+#[allow(clippy::too_many_arguments)]
+fn level_face(p: &mut Painter, r: Rect, title: &str, main: &str, lines: [&str; 2], frac: Option<f32>, knob: bool) {
+    let (x, y, w) = (r.x + 17.3, r.y, r.w - 34.6);
+    tl_in(p, title, x, y + 23.6, 12.5, 1.0, 600, 0, w);
+    tl_in(p, main, x - 0.8, y + 52.0, 34.0, 1.0, 400, 0, w);
+    for (l, cy) in lines.into_iter().zip([106.5, 118.6]) {
+        tl_in(p, l, x, y + cy, 10.8, 0.72, 500, 0, w);
+    }
+    let bar = Rect::new(x, y + 131.6, w, 7.7);
+    let f = frac.unwrap_or(0.0).clamp(0.0, 1.0);
+    if knob {
+        p.fill_rounded(bar, bar.h * 0.5, wa(0.62));
+        if frac.is_some() {
+            let cx = bar.x + 5.8 + (bar.w - 11.6) * f;
+            p.fill_circle(cx, bar.cy(), 7.0, Color::black(0.16));
+            p.fill_circle(cx, bar.cy(), 5.8, wa(1.0));
+        }
+        return;
+    }
+    p.fill_rounded(bar, bar.h * 0.5, wa(0.24));
+    if f > 0.004 {
+        p.fill_rounded(Rect::new(bar.x, bar.y, (bar.w * f).max(bar.h), bar.h), bar.h * 0.5, wa(0.95));
+    }
+}
+
+/// A battery lying down, about 20 wide, `f` full.
+fn cell_glyph(p: &mut Painter, right: f32, cy: f32, f: f32, charging: bool) {
+    let body = Rect::new(right - 19.3, cy - 4.6, 17.4, 9.2);
+    p.stroke_rounded(body.inset(0.5), 2.7, 1.0, wa(0.55));
+    p.fill_rounded(Rect::new(body.right() + 0.7, cy - 1.6, 1.3, 3.2), 0.6, wa(0.55));
+    let inner = body.inset(1.9);
+    p.fill_rounded(Rect::new(inner.x, inner.y, (inner.w * f.clamp(0.0, 1.0)).max(1.8), inner.h), 1.3, wa(0.95));
+    if charging {
+        bolt(p, body.cx(), cy - 5.8, 26.0, Color::black(0.45));
+        bolt(p, body.cx(), cy - 4.8, 21.0, wa(1.0));
+    }
+}
+
+/// What a battery belongs to, `s` wide.
+fn device_icon(p: &mut Painter, kind: u8, cx: f32, cy: f32, s: f32) {
+    let box_ = Rect::centered(cx, cy, s, s);
+    match kind {
+        255 => laptop(p, cx, cy, s * 0.92),
+        0 => p.icon(Icon::Headphones, box_, wa(0.95)),
+        1 => p.icon(Icon::Mouse, box_, wa(0.95)),
+        2 => p.icon(Icon::Keyboard, box_, wa(0.95)),
+        3 => p.icon(Icon::Gamepad, box_, wa(0.95)),
+        4 => p.icon(Icon::Phone, box_, wa(0.95)),
+        _ => p.icon(Icon::Bluetooth, box_, wa(0.95)),
+    }
+}
+
+/// The round clock: a pale disc with the twelve numbers, black hands on a Mac and white ones here (the words of the desktop are always
+/// white), and a thin orange hand for the seconds.
+fn roundclock(p: &mut Painter, size: u8, r: Rect) {
+    let t = now();
+    let side = r.w.min(r.h);
+    let f = if size == 1 { Rect::new(r.x, r.y, r.h, r.h) } else { r.center_square(side) };
+    let k = f.w / 158.0;
+    let (cx, cy) = (f.cx(), f.cy());
+    p.fill_circle(cx, cy, 67.6 * k, wa(0.16));
+    let at = |frac: f32| {
+        let a = frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        (a.cos(), a.sin())
+    };
+    for i in 0..60 {
+        let (dx, dy) = at(i as f32 / 60.0);
+        let major = i % 5 == 0;
+        let (a, b, w) = if major { (65.6, 60.2, 1.9) } else { (65.6, 61.6, 0.9) };
+        p.line(
+            cx + dx * a * k,
+            cy + dy * a * k,
+            cx + dx * b * k,
+            cy + dy * b * k,
+            w * k,
+            wa(if major { 0.95 } else { 0.55 }),
+        );
+    }
+    for h in 1..=12 {
+        let (dx, dy) = at(h as f32 / 12.0);
+        tl(p, &h.to_string(), cx + dx * 50.2 * k, cy + dy * 50.2 * k, 14.6 * k, 1.0, 600, 1);
+    }
+    let hand = |frac: f32, len: f32| {
+        let (dx, dy) = at(frac);
+        p.line(cx, cy, cx + dx * 9.0 * k, cy + dy * 9.0 * k, 1.7 * k, wa(1.0));
+        p.line(cx + dx * 10.5 * k, cy + dy * 10.5 * k, cx + dx * len * k, cy + dy * len * k, 4.6 * k, wa(1.0));
+    };
+    let (hh, mi, s) = (t.h as f32, t.mi as f32, t.s as f32);
+    hand(((hh % 12.0) + mi / 60.0) / 12.0, 35.0);
+    hand((mi + s / 60.0) / 60.0, 61.0);
+    let (dx, dy) = at(s / 60.0);
+    let orange = Color::hex(0xFF9F0A);
+    p.line(cx - dx * 9.5 * k, cy - dy * 9.5 * k, cx + dx * 64.0 * k, cy + dy * 64.0 * k, 1.2 * k, orange);
+    p.fill_circle(cx, cy, 3.4 * k, wa(1.0));
+    p.fill_circle(cx, cy, 2.4 * k, orange);
+    if size == 1 {
+        let x = r.x + r.h + 10.0;
+        tl(p, &hm(t.h, t.mi), x, r.y + 62.0, 40.0, 1.0, 300, 0);
+        tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 2.0, r.y + 98.0, 11.0, 1.0, 600, 0);
+        tl(p, &format!("{} {}", MONTHS[(t.mo - 1) as usize], t.d), x + 2.0, r.y + 116.0, 12.5, DIM, 500, 0);
+    }
+}
+
+/// The cities of the World Clock, in order ("Local" is this computer's own time).
+static CITIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const CITIES_AT_FIRST: [&str; 6] = ["Local", "New York", "London", "Tokyo", "Sydney", "Los Angeles"];
+
+/// The cities from the settings (none, or one that is not known: the usual ones in their place).
+pub fn set_cities(list: &[String]) {
+    let known = |c: &String| c == "Local" || crate::launcher::city_offset(c, 0).is_some();
+    let v = (0..CITIES_AT_FIRST.len())
+        .map(|i| list.get(i).filter(|c| known(c)).cloned().unwrap_or_else(|| CITIES_AT_FIRST[i].to_string()))
+        .collect();
+    if let Ok(mut c) = CITIES.lock() {
+        *c = v;
+    }
+}
+
+fn cities() -> Vec<String> {
+    let c = CITIES.lock().map(|c| c.clone()).unwrap_or_default();
+    if c.len() == CITIES_AT_FIRST.len() {
+        c
+    } else {
+        CITIES_AT_FIRST.iter().map(|s| s.to_string()).collect()
+    }
+}
+
+/// A click on city `i`: the next one of the list takes its place, and is kept.
+fn next_city(i: usize) {
+    let mut v = cities();
+    let all: Vec<&str> = std::iter::once("Local").chain(crate::launcher::city_names()).collect();
+    let Some(c) = v.get_mut(i) else { return };
+    let at = all.iter().position(|n| *n == c.as_str()).unwrap_or(0);
+    *c = all[(at + 1) % all.len()].to_string();
+    let words = format!("[{}]", v.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "));
+    if let Ok(mut g) = CITIES.lock() {
+        *g = v;
+    }
+    crate::config::set_value("desk", "cities", &words);
+}
+
+/// What time it is in a city: the hour, the minute, by how many days it is on (or back) from here, and by how many minutes.
+fn city_time(name: &str, t: &Tm, utc: i64) -> (i32, i32, i32, i32) {
+    let here = (t.h * 60 + t.mi) as i64;
+    // (this computer's own difference from UTC, to the quarter of an hour)
+    let own = (here - utc.div_euclid(60).rem_euclid(1440) + 720).rem_euclid(1440) - 720;
+    let own = ((own as f32 / 15.0).round() * 15.0) as i64;
+    let Some(off) = crate::launcher::city_offset(name, utc) else { return (t.h, t.mi, 0, 0) };
+    let by = off as i64 - own;
+    // (across the date line: 23 hours behind is 1 ahead the day before, told as it is)
+    let by = if by > 26 * 60 { by - 1440 } else { by };
+    let at = here + by;
+    let m = at.rem_euclid(1440);
+    ((m / 60) as i32, (m % 60) as i32, at.div_euclid(1440) as i32, by as i32)
+}
+
+/// "Today, +5:00".
+fn city_line(day: i32, by: i32) -> String {
+    let d = match day {
+        0 => "Today",
+        1 => "Tomorrow",
+        _ => "Yesterday",
+    };
+    match by {
+        0 => d.to_string(),
+        _ => format!("{d}, {}{}:{:02}", if by < 0 { "\u{2212}" } else { "+" }, by.abs() / 60, by.abs() % 60),
+    }
+}
+
+/// Where the rows of the World Clock are: their middle.
+fn city_rows(size: u8, r: Rect) -> Vec<Rect> {
+    match size {
+        0 => vec![Rect::new(r.x + 6.0, r.y + 6.0, r.w - 12.0, r.h - 12.0)],
+        1 => (0..3).map(|i| Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 50.0, r.w - 12.0, 47.6)).collect(),
+        _ => (0..6).map(|i| Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 54.4, r.w - 12.0, 52.0)).collect(),
+    }
+}
+
+/// A clock's big light time, its half of the day small beside it, the whole ending at `right` (or beginning at it, `left`).
+fn big_time(p: &mut Painter, h: i32, mi: i32, at: f32, cy: f32, size: f32, left: bool) {
+    let time = hm(h, mi);
+    let half = if h24() {
+        ""
+    } else if h >= 12 {
+        "PM"
+    } else {
+        "AM"
+    };
+    let hs = size * 0.34;
+    let room =
+        if half.is_empty() { 0.0 } else { size * 0.12 + p.measure(half, &TextStyle::new(hs, wa(1.0)).weight(600)).0 };
+    // (both stand on one line: a capital is 0.72 of its size)
+    let low = cy + (size - hs) * 0.36;
+    let w = p.measure(&time, &TextStyle::new(size, wa(1.0)).weight(300)).0;
+    let end = if left { at + w + room } else { at };
+    tl(p, half, end, low, hs, 0.86, 600, 2);
+    tl(p, &time, end - room, cy, size, 1.0, 300, 2);
+}
+
+fn worldclock(p: &mut Painter, size: u8, r: Rect, v: &View) {
+    let t = now();
+    let utc = crate::remind::now() as i64;
+    let all = cities();
+    for (i, z) in city_rows(size, r).into_iter().enumerate() {
+        // (the small one shows the first that is not here)
+        let n = if size == 0 { all.iter().position(|c| c != "Local").unwrap_or(0) } else { i };
+        let Some(name) = all.get(n) else { break };
+        let lit = 0.08 * v.heat[i] + 0.08 * v.push[i];
+        if lit > 0.002 {
+            p.fill_rounded(z, if size == 0 { CORNER - 6.0 } else { 14.0 }, wa(lit));
+        }
+        let (h, mi, day, by) = city_time(name, &t, utc);
+        let night = !(6..18).contains(&h);
+        if size == 0 {
+            let (x, y) = (r.x + 17.3, r.y);
+            tl_in(p, name, x, y + 23.6, 12.5, 1.0, 600, 0, r.w - 62.0);
+            sym(p, 0, night, Rect::centered(r.right() - 25.5, y + 23.6, 17.0, 17.0), 1.0);
+            big_time(p, h, mi, x - 1.5, y + 78.0, 38.0, true);
+            tl_in(p, &city_line(day, by), x, y + 130.0, 11.5, 0.78, 500, 0, r.w - 34.6);
+            continue;
+        }
+        let cy = z.cy();
+        p.fill_circle(r.x + 28.6, cy, 15.1, wa(0.22));
+        sym(p, 0, night, Rect::centered(r.x + 28.6, cy, 17.0, 17.0), 1.0);
+        tl_in(p, name, r.x + 55.7, cy - 6.9, 12.5, 1.0, 600, 0, 120.0);
+        tl_in(p, &city_line(day, by), r.x + 55.7, cy + 8.3, 10.6, 0.72, 500, 0, 130.0);
+        big_time(p, h, mi, r.right() - 16.2, cy, 34.0, false);
+    }
+}
+
+/// The list's own sign: three dots with a line each, `s` wide.
+fn list_sign(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    for i in -1..=1 {
+        let y = cy + i as f32 * s * 0.36;
+        p.fill_circle(cx - s * 0.42, y, s * 0.085, c);
+        p.line(cx - s * 0.16, y, cx + s * 0.46, y, s * 0.12, c);
+    }
+}
+
+/// Where the rows of the Reminders are: the circle to tick, and the words.
+fn todo_rows(size: u8, r: Rect) -> Vec<(f32, f32)> {
+    match size {
+        0 => Vec::new(),
+        1 => (0..4).map(|i| (r.x + 127.7, r.y + 23.1 + i as f32 * 36.65)).collect(),
+        _ => (0..6).map(|i| (r.x + 28.0, r.y + 118.0 + i as f32 * 36.65)).collect(),
+    }
+}
+
+/// The reminders that wait: how many, the list's name, and the next of them with a circle each: a click on it, and it is done.
+fn todo(p: &mut Painter, size: u8, r: Rect, v: &View) {
+    let t = now();
+    let list = crate::remind::upcoming(200);
+    let (x, y) = (r.x, r.y);
+    p.fill_circle(x + 33.4, y + 33.4, 16.4, wa(0.95));
+    list_sign(p, x + 33.4, y + 33.4, 15.4, Color::black(0.72));
+    let n = list.len().to_string();
+    if size == 2 {
+        tl(p, &n, r.right() - 19.0, y + 33.4, 30.0, 1.0, 700, 2);
+        tl(p, "Reminders", x + 17.3, y + 76.0, 17.0, 1.0, 700, 0);
+    } else {
+        tl(p, &n, x + 16.6, y + 106.0, 30.0, 1.0, 700, 0);
+        tl(p, "Reminders", x + 17.3, y + 131.4, 14.2, 1.0, 700, 0);
+    }
+    let start = (t.h * 3600 + t.mi * 60 + t.s) as i64;
+    let rows = todo_rows(size, r);
+    if list.is_empty() && !rows.is_empty() {
+        let (cx, cy) = if size == 1 { (x + 226.0, r.cy()) } else { (r.cx(), y + 206.0) };
+        tl_in(p, "All Done", cx, cy - 7.0, 13.0, 1.0, 600, 1, 180.0);
+        tl_in(p, "Ask for one in the launcher", cx, cy + 9.0, 10.8, 0.72, 500, 1, 190.0);
+        return;
+    }
+    for (i, ((cx, cy), (secs, what))) in rows.into_iter().zip(&list).enumerate() {
+        let at = start + *secs as i64;
+        let (day, h, mi) = (at / 86400, (at % 86400 / 3600) as i32, (at % 3600 / 60) as i32);
+        p.stroke_circle(cx, cy, 9.4, 1.5, wa(0.55 + 0.4 * v.heat[i]));
+        if v.push[i] > 0.01 {
+            p.fill_circle(cx, cy, 6.6 * v.push[i], wa(0.95));
+        }
+        let w = r.right() - 14.0 - (cx + 20.7);
+        tl_in(p, what, cx + 20.7, cy - 7.0, 12.5, 1.0, 500, 0, w);
+        let on = match day {
+            0 => when(h, mi),
+            1 => format!("Tomorrow, {}", when(h, mi)),
+            d => format!("In {d} days, {}", when(h, mi)),
+        };
+        tl_in(p, &on, cx + 20.7, cy + 7.4, 10.6, 0.72, 500, 0, w);
+    }
+}
+
+/// The air of the city the forecast is for: the US index, and when it was asked for.
+#[derive(Clone, Default)]
+struct Air {
+    city: String,
+    aqi: Option<u32>,
+    asked: Option<Instant>,
+    busy: bool,
+}
+
+static AIR: Mutex<Option<Air>> = Mutex::new(None);
+static AIR_CITY: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_air_city(city: &str) {
+    if let Ok(mut c) = AIR_CITY.lock() {
+        if *c != city.trim() {
+            *c = city.trim().to_string();
+        }
+    }
+}
+
+/// The air as it is known now; asked for again when it is an hour old (or five minutes after it could not be had). Only the Air Quality
+/// widget calls this: without it nothing is ever asked.
+fn air_now() -> Air {
+    let city = AIR_CITY.lock().map(|c| c.clone()).unwrap_or_default();
+    let Ok(mut g) = AIR.lock() else { return Air::default() };
+    if g.as_ref().is_none_or(|a| a.city != city && !a.busy) {
+        *g = Some(Air { city: city.clone(), ..Air::default() });
+    }
+    let a = g.as_mut().unwrap();
+    let old = a.asked.is_none_or(|t| t.elapsed().as_secs() > if a.aqi.is_some() { 3600 } else { 300 });
+    if old && !a.busy && !city.is_empty() {
+        a.busy = true;
+        a.asked = Some(Instant::now());
+        let _ = std::thread::Builder::new().name("air".into()).spawn(move || {
+            let got = crate::modules::weather::air(&city);
+            if let Ok(mut g) = AIR.lock() {
+                if let Some(a) = g.as_mut() {
+                    a.busy = false;
+                    if let Ok(v) = got {
+                        a.aqi = Some(v);
+                    }
+                }
+            }
+        });
+    }
+    a.clone()
+}
+
+/// What the index means.
+fn air_words(aqi: u32) -> &'static str {
+    match aqi {
+        0..=50 => "Good",
+        51..=100 => "Moderate",
+        101..=150 => "Unhealthy for some",
+        151..=200 => "Unhealthy",
+        201..=300 => "Very unhealthy",
+        _ => "Hazardous",
+    }
+}
+
+fn air(p: &mut Painter, size: u8, r: Rect) {
+    let a = air_now();
+    if a.city.is_empty() {
+        empty(p, r, Icon::Cloud, "No City Set", ["Set one in Settings,", "under Weather"]);
+        return;
+    }
+    let place = a.city.split(',').next().unwrap_or("").to_string();
+    let (num, words) = match a.aqi {
+        Some(v) => (v.to_string(), air_words(v)),
+        None => ("\u{2014}".to_string(), if a.busy { "Loading\u{2026}" } else { "No answer yet" }),
+    };
+    let r = if size == 2 { Rect::new(r.x, r.cy() - 79.0, r.w, 158.0) } else { r };
+    level_face(p, r, "Air Quality", &num, [words, &place], a.aqi.map(|v| v as f32 / 300.0), true);
+}
+
+/// The Photos widget: a picture of the Pictures folder, another one each hour (or at a click).
+#[derive(Default)]
+struct Photo {
+    img: Option<crate::gfx::ImageData>,
+    /// which hour and which click it is for, and how large it was made
+    of: (i64, i64, u32),
+    busy: bool,
+    none: bool,
+}
+
+static PHOTO: Mutex<Option<Photo>> = Mutex::new(None);
+static PHOTO_BY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The pictures there are: in the folder, and in the folders in it.
+fn photo_files(dir: &std::path::Path, deep: u8, out: &mut Vec<std::path::PathBuf>) {
+    use std::os::windows::fs::MetadataExt;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten().take(4000) {
+        let Ok(m) = e.metadata() else { continue };
+        // (one that is only in the cloud is left there: opening it would fetch it)
+        if out.len() >= 4000 || m.file_attributes() & (0x1000 | 0x40_0000 | 0x2) != 0 {
+            continue;
+        }
+        let path = e.path();
+        if m.is_dir() {
+            if deep > 0 {
+                photo_files(&path, deep - 1, out);
+            }
+        } else if m.len() < 40 << 20 {
+            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp") && m.len() > 40 << 10 {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// The picture for now, as large as `side` pixels; read by a thread of its own when there is none for this hour yet.
+fn photo_now(side: u32) -> (Option<crate::gfx::ImageData>, bool) {
+    let of = ((crate::remind::now() / 3600) as i64, PHOTO_BY.load(Ordering::Relaxed), side);
+    let Ok(mut g) = PHOTO.lock() else { return (None, false) };
+    let s = g.get_or_insert_with(Photo::default);
+    if s.of != of && !s.busy {
+        s.busy = true;
+        let _ = std::thread::Builder::new().name("photo".into()).spawn(move || {
+            let mut all = Vec::new();
+            if let Some(dir) = pictures_folder() {
+                photo_files(&dir, 2, &mut all);
+            }
+            all.sort();
+            // (a step that goes through all of them, and looks like none)
+            let first = (of.0 * 7919 + of.1).rem_euclid(all.len().max(1) as i64) as usize;
+            let img = (0..all.len().min(6)).find_map(|k| {
+                let bytes = std::fs::read(&all[(first + k) % all.len()]).ok()?;
+                crate::gfx::image::decode(&bytes, side)
+            });
+            if let Ok(mut g) = PHOTO.lock() {
+                // (the widget went meanwhile: the picture is not kept)
+                if let Some(s) = g.as_mut() {
+                    *s = Photo { none: img.is_none(), img, of, busy: false };
+                }
+            }
+        });
+    }
+    (s.img.clone(), s.none)
+}
+
+fn pictures_folder() -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s.map(std::path::PathBuf::from)
+    }
+}
+
+fn photos(p: &mut Painter, size: u8, r: Rect) {
+    // (twice as many dots as dips: sharp on a dense screen, and still small)
+    let (img, none) = photo_now(if size == 0 { 480 } else { 900 });
+    match img {
+        Some(i) => p.image(&i, r, CORNER, 1.0),
+        None if none => empty(p, r, Icon::Image, "No Photos", ["Pictures from your", "Pictures folder show here"]),
+        None => p.icon(Icon::Image, Rect::centered(r.cx(), r.cy(), 30.0, 30.0), wa(0.5)),
     }
 }
 
@@ -3102,16 +3630,7 @@ fn battery_ring(p: &mut Painter, cell: Option<&(u8, u8, bool, String)>, cx: f32,
     } else if f > 0.004 {
         p.arc(cx, cy, rad, 0.0, f * std::f32::consts::TAU, w + 0.6, wa(0.95));
     }
-    let box_ = Rect::centered(cx, cy, rad * 0.95, rad * 0.95);
-    match *kind {
-        255 => laptop(p, cx, cy, rad * 1.02),
-        0 => p.icon(Icon::Headphones, box_, wa(0.95)),
-        1 => p.icon(Icon::Mouse, box_, wa(0.95)),
-        2 => p.icon(Icon::Keyboard, box_, wa(0.95)),
-        3 => p.icon(Icon::Gamepad, box_, wa(0.95)),
-        4 => p.icon(Icon::Phone, box_, wa(0.95)),
-        _ => p.icon(Icon::Bluetooth, box_, wa(0.95)),
-    }
+    device_icon(p, *kind, cx, cy, rad * if *kind == 255 { 1.1 } else { 0.95 });
 }
 
 fn battery(p: &mut Painter, size: u8, r: Rect) {
@@ -3125,8 +3644,8 @@ fn battery(p: &mut Painter, size: u8, r: Rect) {
     match size {
         0 => {
             for i in 0..4 {
-                let (cx, cy) = (r.x + 42.0 + (i % 2) as f32 * 74.0, r.y + 42.0 + (i / 2) as f32 * 74.0);
-                battery_ring(p, cells.get(i), cx, cy, 26.0, 3.7);
+                let (cx, cy) = (r.x + 42.7 + (i % 2) as f32 * 72.6, r.y + 42.7 + (i / 2) as f32 * 72.6);
+                battery_ring(p, cells.get(i), cx, cy, 28.2, 4.3);
             }
         }
         1 => {
@@ -3138,14 +3657,19 @@ fn battery(p: &mut Painter, size: u8, r: Rect) {
                 }
             }
         }
+        // (p635: macOS 27's list: a row for each, what it is, its name, how full, and a small battery; a hairline under each row, down to
+        // the foot of the card)
         _ => {
-            for i in 0..4 {
-                let cy = r.y + 44.0 + i as f32 * 82.0;
-                battery_ring(p, cells.get(i), r.x + 50.0, cy, 28.1, 3.9);
-                if let Some(c) = cells.get(i) {
-                    tl_in(p, &c.3, r.x + 96.0, cy, 14.0, 1.0, 600, 0, r.w - 96.0 - 78.0);
-                    tl(p, &format!("{}%", c.1), r.right() - 20.0, cy, 20.0, 1.0, 500, 2);
+            for i in 0..6 {
+                let cy = r.y + 27.0 + i as f32 * 55.4;
+                if i < 5 {
+                    p.fill_rect(Rect::new(r.x + 48.2, cy + 27.4, r.w - 48.2, 0.8), wa(0.22));
                 }
+                let Some((kind, level, charging, name)) = cells.get(i) else { continue };
+                device_icon(p, *kind, r.x + 24.0, cy, 18.6);
+                tl_in(p, name, r.x + 48.2, cy, 12.8, 1.0, 500, 0, r.w - 48.2 - 88.0);
+                tl(p, &format!("{level}%"), r.right() - 79.0, cy, 12.8, 1.0, 500, 0);
+                cell_glyph(p, r.right() - 19.0, cy, *level as f32 / 100.0, *charging);
             }
         }
     }

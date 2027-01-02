@@ -20,6 +20,8 @@ enum Mode {
 }
 
 pub struct Timer {
+    /// p636: what its Droppy page remembers.
+    drop: droppy_look::Extra,
     mode: Mode,
     total: Duration,
     /// Set while the countdown runs.
@@ -39,6 +41,7 @@ pub struct Timer {
 impl Timer {
     pub fn new() -> Self {
         Self {
+            drop: Default::default(),
             mode: Mode::Timer,
             total: Duration::from_secs(5 * 60),
             end: None,
@@ -198,7 +201,17 @@ fn fmt_stopwatch(d: Duration, tenths: bool) -> String {
     }
 }
 
+#[path = "../droppy/timer.rs"]
+mod droppy_look;
+
 impl Module for Timer {
+    fn droplet(&self, alone: bool) -> Option<(f32, f32)> {
+        self.droppy_size(alone)
+    }
+    fn draw_droplet(&mut self, ui: &mut Ui, r: Rect, alone: bool) {
+        self.droppy_draw(ui, r, alone)
+    }
+
     fn id(&self) -> ModuleId {
         ID
     }

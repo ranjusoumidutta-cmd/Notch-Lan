@@ -112,7 +112,7 @@ thread_local! {
 static SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CONTRAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn solid() -> bool {
+pub(crate) fn solid() -> bool {
     SOLID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -185,7 +185,7 @@ impl Skins {
     }
 
     fn solid_brush(&self, c: &Compositor) -> Result<CompositionColorBrush> {
-        let (r, g, b) = if self.themed && crate::winset::apps_light() { (246, 246, 248) } else { (30u8, 30u8, 32u8) };
+        let (r, g, b) = if self.themed && crate::winset::light_now() { (246, 246, 248) } else { (30u8, 30u8, 32u8) };
         let col = windows::UI::Color { A: 255, R: r, G: g, B: b };
         let mut s = self.solid.borrow_mut();
         if let Some(b) = s.as_ref() {
@@ -768,13 +768,19 @@ unsafe fn create_swapchain(gfx: &Gfx, w: i32, h: i32) -> Result<IDXGISwapChain1>
 // ---------------------------------------------------------------------------
 
 const BAR_COUNT: usize = 4;
+/// p636: the Droppy look's wave has six.
+const BAR_MOST: usize = 6;
 
 pub struct Bars {
     compositor: Compositor,
     pub root: ContainerVisual,
     shape: ShapeVisual,
     geoms: Vec<CompositionRoundedRectangleGeometry>,
-    brush: CompositionColorBrush,
+    /// One brush a bar: the Droppy look's go from one colour to another.
+    brushes: Vec<CompositionColorBrush>,
+    /// How many bars there are, and the two colours (the same one twice for the other looks).
+    count: usize,
+    far: Color,
     playing: bool,
     dims: (f32, f32),
     color: Color,
@@ -785,14 +791,16 @@ impl Bars {
     fn new(c: &Compositor) -> Result<Self> {
         let root = c.CreateContainerVisual()?;
         let shape = c.CreateShapeVisual()?;
-        let brush = c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })?;
+        let mut brushes = Vec::new();
         let mut geoms = Vec::new();
-        for _ in 0..BAR_COUNT {
+        for _ in 0..BAR_MOST {
+            let brush = c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 255, G: 255, B: 255 })?;
             let g = c.CreateRoundedRectangleGeometry()?;
             let s = c.CreateSpriteShapeWithGeometry(&g)?;
             s.SetFillBrush(&brush)?;
             shape.Shapes()?.Append(&s)?;
             geoms.push(g);
+            brushes.push(brush);
         }
         root.Children()?.InsertAtTop(&shape)?;
         root.SetIsVisible(false)?;
@@ -801,7 +809,9 @@ impl Bars {
             root,
             shape,
             geoms,
-            brush,
+            brushes,
+            count: BAR_COUNT,
+            far: Color::white(1.0),
             playing: false,
             dims: (0.0, 0.0),
             color: Color::white(1.0),
@@ -818,6 +828,15 @@ impl Bars {
 
     /// Place the bars inside `r` (pixels) with the given opacity.
     pub fn update(&mut self, r: Rect, color: Color, opacity: f32, playing: bool) {
+        self.place(r, (color, color), BAR_COUNT, opacity, playing);
+    }
+
+    /// p636: the Droppy look's wave: six thin bars whose colours go from `a` (left) to `b`.
+    pub fn update_wave(&mut self, r: Rect, a: Color, b: Color, opacity: f32, playing: bool) {
+        self.place(r, (a, b), BAR_MOST, opacity, playing);
+    }
+
+    fn place(&mut self, r: Rect, (color, far): (Color, Color), count: usize, opacity: f32, playing: bool) {
         if opacity <= 0.003 || r.w < 2.0 {
             self.hide();
             return;
@@ -828,14 +847,18 @@ impl Bars {
         }
         let _ = self.root.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 });
         let _ = self.root.SetOpacity(opacity);
-        if color != self.color {
+        if color != self.color || far != self.far {
             self.color = color;
+            self.far = far;
             let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let _ =
-                self.brush.SetColor(windows::UI::Color { A: 255, R: to8(color.r), G: to8(color.g), B: to8(color.b) });
+            for (i, b) in self.brushes.iter().enumerate() {
+                let c = color.lerp(far, i as f32 / (BAR_MOST - 1) as f32);
+                let _ = b.SetColor(windows::UI::Color { A: 255, R: to8(c.r), G: to8(c.g), B: to8(c.b) });
+            }
         }
         let dims = ((r.w * 2.0).round() / 2.0, (r.h * 2.0).round() / 2.0);
-        if dims != self.dims || playing != self.playing {
+        if dims != self.dims || playing != self.playing || count != self.count {
+            self.count = count;
             self.dims = dims;
             self.playing = playing;
             let _ = self.shape.SetSize(Vector2 { X: dims.0, Y: dims.1 });
@@ -845,28 +868,35 @@ impl Bars {
 
     fn rebuild(&self) -> Result<()> {
         let (w, h) = self.dims;
-        let n = BAR_COUNT as f32;
-        let bw = (w / (n * 1.9)).max(1.0);
+        let n = self.count as f32;
+        let bw = (w / (n * if self.count > BAR_COUNT { 1.62 } else { 1.9 })).max(1.0);
         let gap = (w - bw * n) / (n - 1.0);
         let min_h = bw.max(h * 0.18);
         // Pseudo-random but stable patterns per bar.
-        const PATTERNS: [[f32; 6]; BAR_COUNT] = [
+        const PATTERNS: [[f32; 6]; BAR_MOST] = [
             [0.35, 0.90, 0.50, 1.00, 0.40, 0.75],
             [0.80, 0.40, 1.00, 0.55, 0.95, 0.45],
             [0.50, 1.00, 0.35, 0.85, 0.60, 0.95],
             [0.95, 0.55, 0.75, 0.40, 1.00, 0.60],
+            [0.45, 0.80, 0.55, 0.95, 0.35, 0.85],
+            [0.70, 0.35, 0.90, 0.50, 0.80, 0.40],
         ];
-        const DURATIONS: [i64; BAR_COUNT] = [1150, 950, 1250, 1050];
+        const DURATIONS: [i64; BAR_MOST] = [1150, 950, 1250, 1050, 1200, 1000];
         let size_name = HSTRING::from("Size");
         let off_name = HSTRING::from("Offset");
         for (i, g) in self.geoms.iter().enumerate() {
             let x = i as f32 * (bw + gap);
+            if i >= self.count {
+                let _ = g.StopAnimation(&size_name);
+                g.SetSize(v2(0.0, 0.0))?;
+                continue;
+            }
             g.SetCornerRadius(v2(bw * 0.5, bw * 0.5))?;
             let _ = g.StopAnimation(&size_name);
             let _ = g.StopAnimation(&off_name);
             // (Windows' animation effects off: bars of uneven height that stand still say "playing")
             if !self.playing || crate::anim::still() {
-                let bh = if self.playing { (h * [0.55, 0.9, 0.7, 0.45][i]).max(min_h) } else { min_h };
+                let bh = if self.playing { (h * [0.55, 0.9, 0.7, 0.45, 0.8, 0.5][i]).max(min_h) } else { min_h };
                 g.SetSize(v2(bw, bh))?;
                 g.SetOffset(v2(x, (h - bh) * 0.5))?;
                 continue;
@@ -1694,6 +1724,21 @@ impl Host {
                 Some(b) => b.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
                 None => hb.cast().and_then(|b| self.skins.dress(&g.sprite, &b)),
             };
+        }
+    }
+}
+
+impl Host {
+    /// p635: this window's pieces of glass are Windows' own blur of what is behind the window, its colours made `amount` times as strong, and
+    /// nothing more: no bend, and nothing filmed for it, so a window left open costs nothing (Siri's list of chats).
+    pub fn plain_glass(&mut self, amount: f32) {
+        self.piece_amt = Some(0.0);
+        self.prewarm_glass(1);
+        let c = self.compositor.clone();
+        for g in self.glass.iter_mut() {
+            let Ok(hb) = c.CreateHostBackdropBrush() else { return };
+            let rich = glassfx::saturate_brush(&c, &hb, amount).and_then(|b| b.cast::<CompositionBrush>());
+            let _ = rich.or_else(|_| hb.cast()).and_then(|b| self.skins.dress(&g.sprite, &b));
         }
     }
 }

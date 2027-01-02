@@ -103,6 +103,7 @@ struct Picker {
     sel: usize,
     /// how far the list is scrolled (dips)
     scroll: Scroll,
+    bar: crate::motion::BarShow,
     hot: Option<Hit>,
     down: Option<Hit>,
     tracking: bool,
@@ -688,6 +689,7 @@ pub fn open(gfx: &Gfx, comp: Compositor, orig: isize) {
         h,
         sel: 0,
         scroll: Scroll::new(),
+        bar: Default::default(),
         hot: None,
         down: None,
         tracking: false,
@@ -794,7 +796,7 @@ impl Picker {
         let list_r;
         {
             let scale = self.scale;
-            let Self { res, apps, rows, file_icon, hot, down, sel, scroll, w, looks, .. } = &mut *self;
+            let Self { res, apps, rows, file_icon, hot, down, sel, scroll, bar, w, looks, .. } = &mut *self;
             let mut p = Painter::new(dc, gfx, res, scale, 0.0, 0.0);
             p.clear();
             let tw = CARD_W - 2.0 * TEXT_IN;
@@ -844,9 +846,9 @@ impl Picker {
                         let lit = *hot == Some(Hit::App(ai));
                         if picked {
                             let blue = if *down == Some(Hit::App(ai)) {
-                                Color::rgba(0.0, 0.34, 0.73, 1.0)
+                                crate::gfx::accent_held()
                             } else {
-                                Color::rgba(0.0, 0.443, 0.925, 1.0)
+                                crate::gfx::accent()
                             };
                             p.fill_rounded(r.inset_xy(0.0, 1.0), CARD_R - EDGE - LIST_IN, blue);
                         } else if lit {
@@ -879,15 +881,16 @@ impl Picker {
                 }
             }
             p.pop_clip();
-            // (a thin scroll bar while there is more than fits)
-            if max_scroll > 0.5 {
+            // (a thin scroll bar while there is more than fits; p635: and the pointer is over the list, or the list moves)
+            let a = bar.at();
+            if max_scroll > 0.5 && a > 0.004 {
                 let total = list_h + max_scroll;
                 let bh = (list_h * list_h / total).max(24.0);
                 let by = rows_box.y + (list_h - bh) * (scroll / max_scroll).clamp(0.0, 1.0);
                 p.fill_rounded(
                     Rect::new(list_r.right() - 8.0, by, 5.0, bh),
                     2.5,
-                    if dark { Color::white(0.50) } else { Color::rgba(0.0, 0.0, 0.0, 0.50) },
+                    if dark { Color::white(0.44 * a) } else { Color::black(0.30 * a) },
                 );
             }
             y = list_r.bottom() + 12.0;
@@ -1002,6 +1005,7 @@ impl Picker {
                     moving |= self.looks[i].step(to, dt);
                 }
                 moving |= self.scroll.step(dt);
+                moving |= self.bar.step(dt);
                 self.draw(gfx);
                 crate::pacer::drawn(self.hwnd);
                 if !moving {
@@ -1059,6 +1063,7 @@ impl Picker {
                 let (_, max) = self.list_room();
                 if max > 0.5 {
                     self.scroll.turn(-d / 120.0 * ROW_H * 2.0, d % 120.0 != 0.0, max);
+                    self.bar.moved();
                     self.tick();
                 }
                 (Some(LRESULT(0)), false)
@@ -1080,7 +1085,9 @@ impl Picker {
                 let h = self.hit(x, y);
                 // (while something is held only that answers: off it, it lets go; back on it, it is held again)
                 let h = h.filter(|h| self.down.is_none_or(|d| d == *h));
-                if h != self.hot {
+                // (over one of the apps, or the other way round: the list's scroll bar comes and goes with the pointer)
+                let list = self.list_room().1 > 0.5 && matches!(h, Some(Hit::App(_)));
+                if self.bar.over(list) | (h != self.hot) {
                     self.hot = h;
                     self.tick();
                 }
@@ -1088,7 +1095,7 @@ impl Picker {
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                if self.hot.take().is_some() {
+                if self.hot.take().is_some() | self.bar.over(false) {
                     self.tick();
                 }
                 (Some(LRESULT(0)), false)

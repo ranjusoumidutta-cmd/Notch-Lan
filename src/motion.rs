@@ -143,6 +143,44 @@ impl Scroll {
     }
 }
 
+/// p635: how much of a small window's scroll bar shows: nothing of it until the pointer is over the list or the list moves, and nothing
+/// again a moment after, as on a Mac.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BarShow {
+    k: f32,
+    stay: f32,
+    over: bool,
+}
+
+impl BarShow {
+    /// How long it stays after the list has moved, and how long it takes to come and to go (seconds).
+    const STAY: f32 = 0.8;
+    const FADE: f32 = 0.25;
+
+    /// The pointer is over the list, or not any more. True when that is new.
+    pub fn over(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.over, on) != on
+    }
+
+    /// The list moves.
+    pub fn moved(&mut self) {
+        self.stay = Self::STAY;
+    }
+
+    /// One frame. True while there is something to come.
+    pub fn step(&mut self, dt: f32) -> bool {
+        let to = if self.over || self.stay > 0.0 { 1.0 } else { 0.0 };
+        self.stay = (self.stay - dt).max(0.0);
+        let by = if still() { 1.0 } else { dt / Self::FADE };
+        self.k += (to - self.k).clamp(-by, by);
+        self.k != to || self.stay > 0.0
+    }
+
+    pub fn at(&self) -> f32 {
+        self.k
+    }
+}
+
 // ---- p629: what changes in place: a symbol that turns into another, a control that goes on, a name that is another one now. It used to be
 // simply something else in the next picture; now the old one makes way and the new one comes up, as in Apple's own panels. Each window
 // asks with its own name (`Who`), so only the window with the change draws; a window at rest keeps nothing running.
@@ -152,6 +190,7 @@ impl Scroll {
 pub enum Who {
     Bar,
     Notch,
+    Dock,
 }
 
 /// Which one of its things: what it is and its number (a tile, a row).
@@ -338,6 +377,27 @@ pub fn forget(who: Who) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scroll_bar_comes_and_goes() {
+        let mut b = BarShow::default();
+        assert!(!b.step(0.1) && b.at() == 0.0);
+        // the pointer comes: it is there a moment later, and then nothing runs
+        assert!(b.over(true) && !b.over(true));
+        for _ in 0..20 {
+            b.step(0.05);
+        }
+        assert!(b.at() == 1.0 && !b.step(0.05));
+        // the list moved and the pointer left: it stays a moment, goes, and rests
+        b.over(false);
+        b.moved();
+        b.step(0.1);
+        assert!(b.at() == 1.0);
+        for _ in 0..40 {
+            b.step(0.05);
+        }
+        assert!(b.at() == 0.0 && !b.step(0.05));
+    }
 
     /// p629: a symbol that turns into another is there at first, goes there without running past, and can turn back half way; at rest
     /// nothing asks for another picture.

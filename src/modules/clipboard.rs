@@ -59,6 +59,8 @@ impl Item {
 struct Thumb(u64, Option<ImageData>);
 
 pub struct Clipboard {
+    /// p636: what its Droppy page remembers.
+    drop: droppy_look::Extra,
     items: Vec<Item>,
     next_id: u64,
     max: usize,
@@ -77,6 +79,7 @@ pub struct Clipboard {
 impl Clipboard {
     pub fn new() -> Self {
         Self {
+            drop: Default::default(),
             items: Vec::new(),
             next_id: 1,
             max: 8,
@@ -141,7 +144,17 @@ impl Clipboard {
     }
 }
 
+#[path = "../droppy/clipboard.rs"]
+mod droppy_look;
+
 impl Module for Clipboard {
+    fn droplet(&self, alone: bool) -> Option<(f32, f32)> {
+        self.droppy_size(alone)
+    }
+    fn draw_droplet(&mut self, ui: &mut Ui, r: Rect, alone: bool) {
+        self.droppy_draw(ui, r, alone)
+    }
+
     fn id(&self) -> ModuleId {
         ID
     }

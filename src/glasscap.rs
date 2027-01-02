@@ -99,6 +99,14 @@ struct Piece {
 /// p607: the next number for a shape (0: none).
 static NEXT_MAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+/// p635: a menu's wide blur: the small picture of what is behind it, the same blurred, and the blur between them.
+struct Veil {
+    small: ID2D1Bitmap1,
+    soft: ID2D1Bitmap1,
+    img: ID2D1Image,
+    blur: ID2D1Effect,
+}
+
 struct Maps {
     /// p607: its own number, never used twice (its picture's address can come again once it is let go)
     id: usize,
@@ -125,6 +133,8 @@ struct Maps {
     /// p615: how much of the middle's stronger blur shows (made the first time there is text behind the piece), and how wide the
     /// edge is in which the glass bends (small pixels).
     mid: RefCell<Option<ID2D1Image>>,
+    /// p635: what its wide veil is made with (a menu, see `veil`).
+    veil: RefCell<Option<Veil>>,
     /// p627: only the room for the picture under a piece of lens glass (see `LENS`): all else is worked out as it is drawn
     lens: bool,
     band: f32,
@@ -631,8 +641,8 @@ impl Ink {
 /// p609: how dark the words on this window's glass are now (0 white, 1 dark). Without the live clear glass always white: nothing
 /// is known of the screen then.
 pub fn ink(hwnd: isize) -> f32 {
-    // (p624: always white with the grey tint)
-    if greyed(hwnd) {
+    // (p624: always white with the grey tint; p635: and on the dock and the app switcher in dark mode)
+    if greyed(hwnd) || (DARK.load(std::sync::atomic::Ordering::Relaxed) && dock_like(hwnd)) {
         return 0.0;
     }
     look(hwnd, None, |i| i.light.now()).unwrap_or(0.0)
@@ -1031,11 +1041,22 @@ const LENS_TURN: f32 = 92.0;
 /// Its blur (points; how far a sharp edge spreads): one true Gaussian for the whole piece (p633: 8.2 before, and lighter at the edges, which
 /// Apple's is not).
 const LENS_BLUR: f32 = 12.0;
-/// p633: Apple's search bar goes over into the nearly sharp picture toward its foot, up to this much of it, and does not bend it there; and
-/// how sharp that is, as a share of the blur (0x20, the results that clear toward their foot: a setting: a little less sharp).
-const LENS_CLEAR: f32 = 0.45;
-const LENS_SHARP: f32 = 0.09;
-const LENS_FOOT_BLUR: f32 = 0.18;
+/// p633: Apple's search bar goes over into a sharper picture toward its foot, up to this much of it, and does not bend it there; and
+/// how sharp that is, as a share of the blur (0x20: the results that clear toward their foot, a setting).
+/// p635: read off three films of it over pages of text: 3 to 5 points soft, a fifth to a third of it. 633 had measured it over a photo, where a
+/// sharp picture looks the same as a soft one: words behind the bar could be read at its foot.
+const LENS_CLEAR: f32 = 0.35;
+const LENS_SHARP: f32 = 0.33;
+const LENS_FOOT_BLUR: f32 = 0.33;
+/// p635: Siri's panel is the same glass, but its blur grows from its edge inwards and it bends nothing: right at the edge the words behind it
+/// can be read, 14 points in they are 3 to 4 points soft, 30 in 5, 50 in 8, and from 60 on it is all there is, 9.5 points. Measured in a sharp
+/// picture of it over a page of text (two lines of words) and in a film over a row of a list (its two long edges), which agree to within half
+/// a point. (22 to 36 pixels everywhere before: so much that nothing showed any more what it was, and no edge.) What share of the blur the
+/// lighter picture has, how deep in the picture as it is has gone over into that, and from where to where the full blur takes over (points).
+const CARD_BLUR: f32 = 9.5;
+const CARD_MID: f32 = 0.47;
+const CARD_NEAR: f32 = 22.0;
+const CARD_FULL: (f32, f32) = (20.0, 65.0);
 /// How much richer its colours are than those behind it.
 const LENS_SAT: f32 = 1.4;
 
@@ -1043,6 +1064,33 @@ const LENS_SAT: f32 = 1.4;
 static LENS_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 /// This PC can make the lens (known once the glass has started).
 static LENS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// p636: the Droppy look's open island and the pill under it: the same lens with a narrower, steeper edge and hardly any blur. Fitted to
+/// two moments of its film (760 by 350 pixels each, over a drawing with fine lines): with these numbers the picture worked out is 4 levels
+/// of 255 off the filmed one, without any bend 6.6 to 11. Its bend begins 19 points in and looks 37 points in at the very edge.
+pub const DROP: u8 = LENS | 0x40;
+const DROP_BAND: f32 = 18.0;
+const DROP_REACH: f32 = 39.4;
+const DROP_BLUR: f32 = 0.77;
+const DROP_SAT: f32 = 1.15;
+/// How much lighter it is than what is behind it (0 - 1). Its newest films (weather, stats, tray and widgets, all of 16 December 2026)
+/// lift a wall of (16, 20, 215) to (45, 51, 250); the ones before them had no lift and a little black instead.
+const DROP_LIFT: f32 = 0.13;
+/// A piece at least this high (points) has all of that bend; a lower one (the pill) as much less of it.
+const DROP_FULL: f32 = 58.0;
+/// The Droppy look is drawn with this many pixels to a point.
+static DROP_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+pub fn set_drop_scale(scale: f32) {
+    let k = if scale.is_finite() { scale.clamp(0.5, 8.0) } else { 1.0 };
+    if DROP_SCALE.swap(k.to_bits(), std::sync::atomic::Ordering::Relaxed) != k.to_bits() {
+        moved();
+    }
+}
+
+fn is_drop(style: u8) -> bool {
+    style & 0x4F == DROP
+}
 
 /// The launcher is drawn with this many pixels to a point.
 pub fn set_lens_scale(scale: f32) {
@@ -1073,10 +1121,37 @@ fn without_lens(style: u8) -> u8 {
 
 /// The lens of a piece `half` its size and `rad` round (small pixels) with its middle at `mid`, and how far its edge looks in.
 fn lens_of(mid: (f32, f32), half: (f32, f32), rad: f32, style: u8) -> (crate::glassfx::Lens, f32) {
+    if is_drop(style) {
+        let pt = f32::from_bits(DROP_SCALE.load(std::sync::atomic::Ordering::Relaxed)) / DOWN;
+        let k = (half.0.min(half.1) * 2.0 / (DROP_FULL * pt)).min(1.0) * pt;
+        let lens = crate::glassfx::Lens {
+            mid,
+            half,
+            rad,
+            turn: LENS_TURN * pt,
+            band: DROP_BAND * k,
+            blur: (-2.0, -1.0),
+            foot: 1.0,
+            thin: 0.0,
+            clear: 0.0,
+            near: 0.0,
+        };
+        return (lens, DROP_REACH * k);
+    }
     let pt = lens_scale() / DOWN;
     let short = half.0.min(half.1);
     let bar = style & 0x30 == 0x30;
     let deep = (short * 2.0).min(LENS_DEEP * pt);
+    if style & 0x30 == 0 {
+        // (p635: Siri's panel; a small one, as it opens, has all of its blur in its middle too)
+        let k = (short / (CARD_FULL.1 * pt)).min(1.0) * pt;
+        let blur = (CARD_FULL.0 * k, CARD_FULL.1 * k);
+        let (turn, near) = (LENS_TURN * pt, CARD_NEAR * k);
+        return (
+            crate::glassfx::Lens { mid, half, rad, turn, band: 1.0, blur, foot: 1.0, thin: 0.0, clear: 0.0, near },
+            0.0,
+        );
+    }
     let lens = crate::glassfx::Lens {
         mid,
         half,
@@ -1088,6 +1163,7 @@ fn lens_of(mid: (f32, f32), half: (f32, f32), rad: f32, style: u8) -> (crate::gl
         foot: if bar { 0.0 } else { f32::from_bits(STRETCH_K.load(std::sync::atomic::Ordering::Relaxed)) },
         thin: if style & 0x30 == 0x20 { 1.0 } else { 0.0 },
         clear: if bar { LENS_CLEAR } else { 0.0 },
+        near: 0.0,
     };
     (lens, deep * LENS_REACH)
 }
@@ -1219,7 +1295,7 @@ fn with_tint(own: f32, s: f32) -> f32 {
 /// ones, so the words stay as easy to read. The orbs, the lenses on the buttons and the blur behind the Control Center have none.
 fn piece_veil(p: &Piece, pk: (usize, usize)) -> (f32, f32) {
     let s = tinted();
-    if s <= 0.0 || matches!(p.style & 15, 3 | 6 | 10 | 11) {
+    if s <= 0.0 || matches!(p.style & 15, 3 | 6 | 10 | 11) || is_drop(p.style) {
         return (0.0, 0.0);
     }
     // (the launcher, Siri and the desktop widgets always have white words)
@@ -1275,6 +1351,21 @@ pub fn set_dock_grey(hwnd: isize, on: bool) {
     dock_glass(&DOCK_GREY, hwnd, on);
 }
 
+/// p635: whether Windows is in dark mode: the dock and the app switcher have Apple's dark tint then, and white lines, dots and words whatever is
+/// behind them, as Apple's have.
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_dark(on: bool) {
+    if DARK.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        redraw_all();
+        redo();
+    }
+}
+
+fn dock_like(hwnd: isize) -> bool {
+    hwnd != 0 && [&DOCK_GREY, &SWITCH_GREY].iter().any(|g| g.load(std::sync::atomic::Ordering::Relaxed) == hwnd)
+}
+
 /// p634: the same for the app switcher.
 pub fn set_switch_grey(hwnd: isize, on: bool) {
     dock_glass(&SWITCH_GREY, hwnd, on);
@@ -1292,10 +1383,12 @@ fn dock_glass(of: &std::sync::atomic::AtomicIsize, hwnd: isize, on: bool) {
 fn grey_of(hwnd: isize) -> f32 {
     if greyed(hwnd) {
         crate::glassfx::GREY.0
-    } else if hwnd != 0
-        && [&DOCK_GREY, &SWITCH_GREY].iter().any(|g| g.load(std::sync::atomic::Ordering::Relaxed) == hwnd)
-    {
-        crate::glassfx::GREY_DOCK.0
+    } else if dock_like(hwnd) {
+        if DARK.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::glassfx::GREY_DOCK_DARK.0
+        } else {
+            crate::glassfx::GREY_DOCK.0
+        }
     } else {
         0.0
     }
@@ -1416,7 +1509,7 @@ pub fn set_results_blur(v: f32) {
 fn piece_blur(hwnd: isize, style: u8, first: bool) -> f32 {
     // (p617: the blur behind the Control Center fades out too, but goes by its own window's slider)
     // (p622: and so does the launcher's bar, 0x30)
-    if style & 15 == LENS {
+    if style & 15 == LENS && !siri_card(style) {
         // p627: the launcher's bar by the launcher's slider, its results by their own: the same setting, the same blur; a low one still
         // blurs heavily, and "Launcher blur" adds to both
         let v = if style & 0x30 == 0x30 {
@@ -1425,14 +1518,59 @@ fn piece_blur(hwnd: isize, style: u8, first: bool) -> f32 {
             RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)
         };
         let own = f32::from_bits(LAUNCHER_BLUR.load(std::sync::atomic::Ordering::Relaxed)).clamp(0.0, 1.0);
-        let light = if style & 0x80 != 0 { 0.5 } else { 1.0 };
-        most_blur(card_blur(f32::from_bits(v)) * (1.0 + 0.35 * own) * light)
+        // (p635: the light glass keeps more of it: at half of it words behind could be read through the panel)
+        let light = if style & 0x80 != 0 { 0.8 } else { 1.0 };
+        most_blur(lens_slider(f32::from_bits(v)) * (1.0 + 0.35 * own) * light)
     } else if matches!(style & 0x30, 0x10 | 0x20) && style & 15 != 10 {
         most_blur(f32::from_bits(RESULTS_BLUR.load(std::sync::atomic::Ordering::Relaxed)))
     } else if siri_card(style) {
         most_blur(if first { siri_blur(slider(SIRI_GROUP)) } else { card_blur(group_blur(hwnd)) })
     } else {
-        group_blur(hwnd) * as_apples(group_of(hwnd), style)
+        let own = group_blur(hwnd);
+        // (p635: a menu's tight blur is a third of what it was; a low slider keeps as much as it had)
+        let sheet = style & 15 == 9 && SHEET.load(std::sync::atomic::Ordering::Relaxed) != 0;
+        let own = if sheet && own < 1.0 { card_blur(own) } else { own };
+        own * as_apples(group_of(hwnd), style)
+    }
+}
+
+/// p635: lays over the picture `m` is made from a very wide blur of itself (`wide` of its pixels), `share` strong: the second of the two blurs
+/// of a menu (see `glassfx::sheet_veil`). It costs next to nothing: the picture is made eight times smaller first (some forty by fifty
+/// pixels) and blurred there, and only when something behind the menu has changed.
+fn veil(dc: &ID2D1DeviceContext, m: &Maps, share: f32, wide: f32) {
+    const SMALL: f32 = 8.0;
+    let mut kept = m.veil.borrow_mut();
+    if kept.is_none() {
+        let make = || -> Result<Veil> {
+            let size = D2D_SIZE_U {
+                width: (m.size.0 / SMALL).ceil().max(1.0) as u32,
+                height: (m.size.1 / SMALL).ceil().max(1.0) as u32,
+            };
+            let room = props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET);
+            unsafe {
+                let small = dc.CreateBitmap(size, None, 0, &room)?;
+                let soft = dc.CreateBitmap(size, None, 0, &room)?;
+                let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+                set_enum(&blur, 1, 0)?;
+                set_enum(&blur, 2, 1)?;
+                blur.SetInput(0, &small.cast::<ID2D1Image>()?, true);
+                Ok(Veil { small, soft, img: output(&blur)?, blur })
+            }
+        };
+        *kept = make().ok();
+    }
+    let Some(v) = kept.as_ref() else { return };
+    let whole = D2D_RECT_F { left: 0.0, top: 0.0, right: m.size.0, bottom: m.size.1 };
+    unsafe {
+        let _ = set_f32(&v.blur, 0, wide / SMALL);
+        let part = v.small.GetSize();
+        let to = D2D_RECT_F { left: 0.0, top: 0.0, right: part.width, bottom: part.height };
+        dc.SetTarget(&v.small);
+        dc.DrawBitmap(&m.crop, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        dc.SetTarget(&v.soft);
+        dc.DrawImage(&v.img, None, None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
+        dc.SetTarget(&m.crop);
+        dc.DrawBitmap(&v.soft, Some(&whole), share, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
     }
 }
 
@@ -1442,12 +1580,25 @@ const SIRI_BLUR: (f32, f32) = (22.0, 36.0);
 
 /// p622: Siri's card: the launcher's glass with a stretched foot that does not fade (the results' does, the bar's too).
 fn siri_card(style: u8) -> bool {
-    style & 15 == 7 && style & 0x40 != 0 && style & 0x30 == 0
+    // (p635: it is the lens glass now, of a kind of its own; the other one is for a PC that cannot make it)
+    // (p636: nor the Droppy look's, which has the same 12 with 0x40)
+    style & 0x30 == 0 && !is_drop(style) && (style & 15 == LENS || style & 15 == 7 && style & 0x40 != 0)
 }
 
 /// p622: how much of that blur the slider at `v` gives: a low setting still blurs heavily (24 %: half), none is none.
 fn card_blur(v: f32) -> f32 {
     v.max(0.0).sqrt().min(1.2)
+}
+
+/// p635: the same for the launcher's bar and results, whose words lie on it: a low setting blurs more yet (24 %: 0.61 of Apple's 12 points, 0.49
+/// before; a page of text behind it could be read), and past 100 % it goes on instead of stopping at 144.
+fn lens_slider(v: f32) -> f32 {
+    let v = v.clamp(0.0, 2.0);
+    if v <= 1.0 {
+        v.powf(0.35)
+    } else {
+        1.0 + 0.8 * (v - 1.0)
+    }
 }
 
 /// p628: the same for Siri's own slider, which goes on past 100 %: at 200 % 2.6 times the blur (1.2 before, reached at 144 %, and still too
@@ -1502,6 +1653,8 @@ const APPLE_BACK: f32 = 3.7;
 /// p633: a menu blurs much more, so nothing behind it can be read through it (p634: 16 points, fitted over the whole of three menus at once;
 /// 18 before, from five single places: 12, 17, 20, 20 and 23). Measured against what is
 /// really behind them, the menu bar's and the dock's alike.
+///
+/// p635: that was one blur in the place of two (see `glassfx::sheet_veil`); without a sheet (no grey tint) it is still the one.
 const APPLE_MENU: f32 = 16.5;
 /// p633: the dock blurs only a little: 2 points of the 44 its icons have (nine frames of a film, two sharp lines behind it).
 pub const APPLE_DOCK: f32 = 2.0 / 44.0;
@@ -1532,7 +1685,14 @@ fn as_apples(kind: u8, style: u8) -> f32 {
     let px = f32::from_bits(BAR_SCALE.load(std::sync::atomic::Ordering::Relaxed));
     let base = || f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed));
     match (kind, style & 15) {
-        (_, 9) => APPLE_MENU * px / base(),
+        (_, 9) => {
+            let sheet = match SHEET.load(std::sync::atomic::Ordering::Relaxed) {
+                2 => crate::glassfx::sheet_veil(crate::glassfx::SHEET_LIGHT.0),
+                1 => crate::glassfx::sheet_veil(crate::glassfx::SHEET_DARK.0),
+                _ => None,
+            };
+            sheet.map_or(APPLE_MENU, |s| s.2) * px / base()
+        }
         (0, 8) => APPLE_DOCK * f32::from_bits(DOCK_ICON.load(std::sync::atomic::Ordering::Relaxed)) / base(),
         (1, 8) => APPLE_BLUR * px / base(),
         (1, 10) if style & 0x20 != 0 => APPLE_BACK * px / BACK_BLUR,
@@ -3459,6 +3619,10 @@ struct Geo {
     strong: bool,
     /// p633: the launcher's search bar (its lens clears toward the foot)
     bar: bool,
+    /// p635: Siri's panel (its blur grows from its edge inwards)
+    card: bool,
+    /// p636: the Droppy look's
+    drop: bool,
     /// the part of the screen its picture covers (full pixels), and that part kept inside the screen
     s0: (f32, f32, f32, f32),
     s1: (f32, f32, f32, f32),
@@ -3519,7 +3683,11 @@ fn draw_lens(dc: &ID2D1DeviceContext, l: &LensFx, g: &Geo, m: &Maps, lite: bool)
     }
     let half = (w * 0.5, h * 0.5);
     // (0x20 is all of its style that counts here)
-    let kind = if g.bar {
+    let kind = if g.drop {
+        DROP
+    } else if g.card {
+        0
+    } else if g.bar {
         0x30
     } else if g.strong {
         0x20
@@ -3533,11 +3701,15 @@ fn draw_lens(dc: &ID2D1DeviceContext, l: &LensFx, g: &Geo, m: &Maps, lite: bool)
     let light = match kind {
         0x30 => LENS_SHARP,
         0x20 => LENS_FOOT_BLUR,
+        0 => CARD_MID,
         _ => 0.0,
     };
     let _ = set_f32(&l.light, 0, heavy * light);
     let mut look = look_bytes(sat, hue, k);
     crate::glassfx::veil_look(&mut look, VEIL * veil, tone);
+    if g.drop {
+        crate::glassfx::lift_look(&mut look, DROP_LIFT);
+    }
     crate::glassfx::set_look_on(&l.fx, &look);
     let s = |k: f32| reach * (1.0 + split() * rainbow * k);
     crate::glassfx::set_scales_on(&l.fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite, false, false);
@@ -3547,6 +3719,7 @@ fn draw_lens(dc: &ID2D1DeviceContext, l: &LensFx, g: &Geo, m: &Maps, lite: bool)
     unsafe {
         l.heavy.SetInput(0, &m.crop_img, true);
         l.light.SetInput(0, &m.crop_img, true);
+        l.fx.SetInput(3, &m.crop_img, true);
         let faint = mix < 0.996;
         if faint {
             let far = 1.0e6;
@@ -3642,8 +3815,25 @@ fn draw_in(
             if let (true, Some(_)) = (is_lens(p.style), gpu.lens.as_ref()) {
                 let real =
                     if p.cut[2] > 0.0 { p.cut } else { [p.shape[0], p.shape[1], p.shape[2], p.shape[3], p.shape[4]] };
-                let blur = LENS_BLUR * lens_scale() / DOWN * piece_blur(p.hwnd, p.style, pk.1 == 0);
+                let whole = if siri_card(p.style) { CARD_BLUR } else { LENS_BLUR };
+                let drop = is_drop(p.style);
+                let blur = if drop {
+                    // (p636: its own, whatever the blur sliders say: it has next to none)
+                    let px = f32::from_bits(DROP_SCALE.load(std::sync::atomic::Ordering::Relaxed)) / DOWN;
+                    DROP_BLUR * px / blur_k().max(0.05)
+                } else {
+                    whole * lens_scale() / DOWN * piece_blur(p.hwnd, p.style, pk.1 == 0)
+                };
                 let (veil, tone) = piece_veil(p, *pk);
+                // (p636: over something light the Droppy look's glass is a little darker, for the white words on it)
+                if drop && p.op > 0.02 {
+                    let area = p.shape[2] * p.shape[3];
+                    match inky.iter_mut().find(|i| i.0 == p.hwnd) {
+                        Some(i) if i.1 < area => (i.1, i.2) = (area, *pk),
+                        Some(_) => {}
+                        None => inky.push((p.hwnd, area, *pk)),
+                    }
+                }
                 let room = (3.0 * with_tint(blur * blur_k(), veil)).ceil() + 3.0;
                 let need = |i: usize| p.shape[i].max(real[i]) / DOWN + 2.0 * room + 2.0;
                 let (nw, nh) = (need(2).min(RULER), need(3).min(RULER));
@@ -3683,12 +3873,15 @@ fn draw_in(
                 }
                 let (t_hue, t_k, t_sat) = match looks.iter().find(|e| e.0 == p.hwnd) {
                     Some(e) => (e.1[0], e.1[1], e.1[2]),
+                    None if drop => (0.0, 0.0, DROP_SAT),
                     None => (tint.0, tint.1, m.sat),
                 };
                 geo.push(Geo {
                     pk: *pk,
+                    drop,
                     strong: p.style & 0x30 == 0x20,
                     bar: p.style & 0x30 == 0x30,
+                    card: siri_card(p.style),
                     s0,
                     s1,
                     from,
@@ -3712,7 +3905,7 @@ fn draw_in(
                         0.0,
                         t_hue,
                         t_k,
-                        m.rainbow,
+                        if drop { 0.0 } else { m.rainbow },
                         1.0,
                         -1.0,
                         veil,
@@ -3829,8 +4022,10 @@ fn draw_in(
             }
             geo.push(Geo {
                 pk: *pk,
+                drop: false,
                 strong: p.style & 0x20 != 0,
                 bar: false,
+                card: false,
                 s0,
                 s1,
                 from,
@@ -4026,6 +4221,11 @@ fn draw_in(
             }
             // (exactly half the size: each small pixel the average of four, as good as the costly filter once it is blurred)
             dc.DrawBitmap(src, Some(&g.to), 1.0, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, Some(&g.from), None);
+            // (p635: and over a menu's the wide veil of all that is there, see `veil`)
+            if let Some((share, wide, _)) = crate::glassfx::sheet_veil(g.nums[12]) {
+                let px = f32::from_bits(BAR_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+                veil(dc, m, share, wide * px / DOWN);
+            }
         }
         let probed = match probe_from {
             Some((_, from)) if due && begin => probe_target(dc).inspect(|small| {
@@ -4118,9 +4318,9 @@ fn draw_in(
                         let (a, t) = tint(crate::glassfx::GREY);
                         if grey {
                             crate::glassfx::grey_look(&mut look, a, t);
-                            // (p634: a dark menu never gets lighter than its white words can be read on)
+                            // (p634: a dark menu never gets lighter than its white words can be read on; p635: along Apple's own curve)
                             if m_grey == crate::glassfx::SHEET_DARK.0 {
-                                crate::glassfx::shift_look(&mut look, 0.0);
+                                crate::glassfx::dark_look(&mut look);
                             }
                         } else {
                             crate::glassfx::veil_look(&mut look, a, t);
@@ -5069,6 +5269,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6], one: bool, fresh: &[Shape]
             grad,
             shade: d.shade,
             mid: RefCell::new(None),
+            veil: RefCell::new(None),
             lens: false,
             band: d.band,
             inner: d.inner(),
@@ -5106,6 +5307,7 @@ fn lens_room(dc: &ID2D1DeviceContext, w: f32, h: f32) -> Result<Maps> {
         grad: None,
         shade: false,
         mid: RefCell::new(None),
+        veil: RefCell::new(None),
         lens: true,
         band: 0.0,
         inner: [0.0, 0.0, w, h],
@@ -5172,6 +5374,7 @@ impl LensFx {
         if self.ruler.borrow_mut().take().is_some() {
             unsafe {
                 self.fx.SetInput(2, None, true);
+                self.fx.SetInput(3, None, true);
                 self.heavy.SetInput(0, None, true);
                 self.light.SetInput(0, None, true);
             }
@@ -6180,6 +6383,14 @@ mod tests {
             assert!((luma - there).abs() < 4.5, "{behind:?}: {luma}");
         }
         assert!(!is_grey(&piece(-628)) && words_range(&piece(-628), (628, 1)) < 0.0 && !grey_painted(-628));
+        // p635: in dark mode the dock is Apple's dark one, with white dots over anything; nothing else changes
+        DARK.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(grey_of(-628) == crate::glassfx::GREY_DOCK_DARK.0 && grey_of(-625) == 0.0 && ink(-628) == 0.0);
+        DARK.store(false, std::sync::atomic::Ordering::Relaxed);
+        for (behind, there) in [(46.0f32, 52.2), (76.0, 75.0), (100.0, 89.6), (143.0, 119.4)] {
+            let c = crate::glassfx::seen([behind / 255.0; 3], crate::glassfx::GREY_DOCK_DARK.0)[0] * 255.0;
+            assert!((c - there).abs() < 3.5, "{behind}: {c}");
+        }
         set_dock_grey(-628, false);
         assert_eq!(grey_of(-628), 0.0);
     }
@@ -6493,12 +6704,12 @@ mod tests {
     fn the_results_blur_as_much_as_the_bar_at_the_same_setting() {
         let was = RESULTS_BLUR.swap(0.24f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let own = piece_blur(0, 7 | 0x10 | 0x40, false);
-        // p627: and with the lens (which both have) it is one and the same blur, half of all of it at 24 %
+        // p627: and with the lens (which both have) it is one and the same blur, six tenths of all of it at 24 %
         let one = GROUP_BLUR[3].swap(0.24f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let (bar, results) = (piece_blur(0, LENS | 0x30, true), piece_blur(0, LENS | 0x10, false));
         GROUP_BLUR[3].store(one, std::sync::atomic::Ordering::Relaxed);
         RESULTS_BLUR.store(was, std::sync::atomic::Ordering::Relaxed);
-        assert!(bar == results && (0.45..0.55).contains(&results), "{bar} {results}");
+        assert!(bar == results && (0.58..0.64).contains(&results), "{bar} {results}");
         assert!((own - 0.24).abs() < 1e-4, "{own}");
         // (the bar 8 to 15 px, the results 14 to 24 px, by how much blur the launcher has)
         for lb in [0.0f32, 0.3, 0.6, 1.0] {
@@ -6512,7 +6723,13 @@ mod tests {
     /// by the launcher's slider, not by the results'.
     #[test]
     fn siris_card_blurs_heavily() {
-        assert!(siri_card(7 | 0x40) && !siri_card(7 | 0x40 | 0x10) && !siri_card(4 | 0x40 | 0x30) && !siri_card(8));
+        assert!(
+            siri_card(LENS)
+                && siri_card(7 | 0x40)
+                && !siri_card(7 | 0x40 | 0x10)
+                && !siri_card(4 | 0x40 | 0x30)
+                && !siri_card(8)
+        );
         let px = |v: f32, lb: f32| card_blur(v) * (SIRI_BLUR.0 + (SIRI_BLUR.1 - SIRI_BLUR.0) * lb);
         assert!(px(0.24, 0.6) > 2.5 * 0.24 * 20.0 && px(1.0, 0.6) > 1.4 * 20.0 && px(0.0, 0.6) == 0.0);
         // p628: Siri's own slider is the same up to 100 % and goes on from there, all the way to its end
@@ -6546,6 +6763,39 @@ mod tests {
         assert!((siri - 0.6).abs() < 1e-4, "{siri}");
     }
 
+    /// p635: Siri's panel at Apple's size: what is behind it can be read right at its edge and nowhere else, and its blur grows as Apple's does
+    /// (measured in a picture and in a film of it); nothing of it bends, and a small one still has all of its blur in its middle.
+    #[test]
+    fn siris_blur_grows_from_the_edge_as_apples() {
+        let pt = lens_scale() / DOWN;
+        let (l, reach) = lens_of((0.0, 0.0), (210.0 * pt, 300.0 * pt), 39.0 * pt, LENS);
+        assert!(reach == 0.0 && without_lens(LENS) == 7 | 0x40);
+        let ease = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            v * v * (3.0 - 2.0 * v)
+        };
+        // (how wide a sharp edge is spread this deep in, points: the three pictures together)
+        let at = |deep: f32| {
+            let d = deep * pt;
+            let (heavy, raw) = (ease((d - l.blur.0) / (l.blur.1 - l.blur.0)), ease(1.0 - d / l.near));
+            let mid = (CARD_BLUR * CARD_MID).powi(2) * (1.0 - raw);
+            (heavy * CARD_BLUR.powi(2) + (1.0 - heavy) * mid).sqrt()
+        };
+        for (deep, apples, off) in [
+            (1.0, 0.5, 0.6),
+            (8.0, 2.4, 0.9),
+            (14.0, 3.5, 0.8),
+            (21.0, 4.3, 0.6),
+            (30.0, 5.3, 0.6),
+            (49.0, 7.8, 0.8),
+            (80.0, 9.5, 0.1),
+        ] {
+            assert!((at(deep) - apples).abs() < off, "{deep} points in: {} and not {apples}", at(deep));
+        }
+        let (s, _) = lens_of((0.0, 0.0), (40.0 * pt, 20.0 * pt), 20.0 * pt, LENS);
+        assert!(s.blur.1 <= 20.0 * pt + 0.01);
+    }
+
     /// p633: the launcher's lens at Apple's own size, measured in 14 places of three pictures against the wallpaper that is really behind them:
     /// its edge looks 14 points in and the bend is gone 42 points in, the button's less, as it is thinner; one even blur right from the edge;
     /// only the search bar lets a nearly sharp picture through at its foot, and does not bend there; and where it cannot be made there is the
@@ -6562,7 +6812,7 @@ mod tests {
         let (b, reach) = of(147.0, 44.5, 22.25);
         assert!((reach / pt - 11.6).abs() < 0.1 && b.band / pt < 35.0);
         let (bar, _) = lens_of((0.0, 0.0), (260.0 * pt, 43.5 * pt), 43.5 * pt, LENS | 0x30);
-        assert!(bar.foot == 0.0 && (bar.clear - 0.45).abs() < 1e-6);
+        assert!(bar.foot == 0.0 && bar.clear == LENS_CLEAR);
         for (has, was) in
             [(LENS | 0x30, 0x77), (LENS | 0x10, 0x57), (LENS | 0x20 | 0x80, 0xE7), (8, 8), (7 | 0x40, 7 | 0x40)]
         {

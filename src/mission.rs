@@ -51,9 +51,10 @@ const UNDER: PCWSTR = w!("DynamicNotch.MissionUnder");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Something looked up on another thread is there (the desktop picture, an icon, the windows of the other desktops).
 const WM_SHOT: u32 = WM_APP + 7;
-/// The pace of the windows parting (p617: nearly there after 0.35 s, as on a Mac) and going back (a little quicker).
-const OPEN_W: f32 = 14.5;
-const CLOSE_W: f32 = 17.0;
+/// The pace of the windows parting and going back (p635: macOS 27's, one window followed frame by frame through two openings and one
+/// closing: there after about a quarter of a second, and it comes to rest softly).
+const OPEN_W: f32 = 23.5;
+const CLOSE_W: f32 = 25.0;
 /// The pace at which they follow the fingers (a breath of softness, so the steps of the touchpad are not seen).
 const HAND_W: f32 = 75.0;
 /// How far up the pad (share of its height) the fingers go from closed to open, and the speed (pad heights a second) from
@@ -61,11 +62,13 @@ const HAND_W: f32 = 75.0;
 const HAND: f32 = 0.42;
 const FLICK: f32 = 0.40;
 /// The bar growing when the pointer comes to it.
-const BAR_W: f32 = 17.0;
+const BAR_W: f32 = 16.5;
 /// p612: a window finding its new place; what lights up or gives under a press, and what goes out again.
 const MOVE_W: f32 = 17.0;
 const LIT_W: f32 = 38.0;
 const OUT_W: f32 = 20.0;
+/// p635: the ring and the name of the window under the pointer are there, and gone, within a frame or two on a Mac.
+const HOV_W: f32 = 95.0;
 /// p612: a look at the windows that were told to close, and at Windows changing desktops (only while one is waited for).
 const T_WAIT: usize = 1;
 /// The desktop picture has not come in time: it opens without it.
@@ -78,23 +81,38 @@ const CLOSING_SECS: f32 = 3.0;
 /// How long Windows takes to slide to another desktop (behind this one, unseen), and the longest it is waited for.
 const SLIDE_SECS: f32 = 0.34;
 const SLIDE_MOST: f32 = 1.2;
-/// The desktops' bar: its height with only the names and with the pictures (shares of the screen's height).
-const BAR_LOW: f32 = 0.071;
-const BAR_HIGH: f32 = 0.193;
+/// p635: macOS 27's bar has one size whatever the screen's (three pictures of it: 1050, 881 and 720 points high), so all of it is measured
+/// in Mac's points: `PT` dips each, and less on a small screen, where the bar takes no more than a fifth.
+const PT: f32 = 1.2417;
+const BAR_MOST: f32 = 0.2;
+/// The desktops' bar: its height with only the names and with the pictures. (A Mac without a notch has 24 less.)
+const BAR_LOW: f32 = 64.0;
+const BAR_HIGH: f32 = 170.0;
 /// The space at the sides and between two windows (dips).
 const SIDE: f32 = 18.0;
 const GAP: f32 = 16.0;
 /// A window is always a little smaller than it really is.
 const MOST: f32 = 0.86;
-/// The round corners of a window (Windows 11's own).
-const TILE_R: f32 = 8.0;
-/// p632: macOS 27's own bar, measured on its picture, in heights of the large bar: the desktops' pictures (their height, how far
-/// from the top), and in points the room between two of them. They have square corners there.
-const MINI_H: f32 = 0.529;
-const MINI_Y: f32 = 0.571;
+/// p635: the round corners of a window, for its real size (they shrink with it), at least and at most (points).
+const TILE_R: f32 = 17.0;
+const TILE_RS: (f32, f32) = (4.0, 11.0);
+/// The desktops' pictures (their height, how far down their middle is, the room between two); square corners.
+const MINI_H: f32 = 90.0;
+const MINI_Y: f32 = 97.0;
 const MINI_GAP: f32 = 32.0;
-/// The ring round the desktop that is shown and round the window under the pointer (rgb 59, 153, 252 there).
-const RING: Color = Color::rgba(0.231, 0.600, 0.988, 1.0);
+/// p635: the names: how far down their middle is in the small bar and in the large one, and the size of the letters.
+const NAME_Y: (f32, f32) = (43.5, 154.7);
+const NAME_S: (f32, f32) = (13.8, 11.9);
+/// p635: the plus: from the right edge, how far down in the small bar and in the large one, half its length, its thickness.
+const PLUS: (f32, f32, f32, f32, f32) = (26.0, 44.0, 101.0, 10.0, 2.0);
+/// p635: the next desktop looks in from the edge as the pointer comes near the plus: half of its picture at most (points), from this
+/// far off and all of it from this near.
+const PEEK: (f32, f32, f32) = (80.0, 144.0, 73.0);
+/// p635: the ring round the window under the pointer: its thickness and how far outside the window its middle lies.
+const RING: (f32, f32) = (5.5, 4.0);
+/// p635: a window's shadow: how dark, how soft, how far down (points): the window in front has a deep one, the others a close, light one.
+const SHADE_FRONT: (f32, f32, f32) = (0.43, 12.5, 12.5);
+const SHADE_REST: (f32, f32, f32) = (0.24, 5.0, 3.4);
 /// What a window is taken to measure when it is minimised (so nothing is known about its size).
 const ASSUMED: (f32, f32) = (960.0, 600.0);
 
@@ -314,14 +332,21 @@ mod logic {
     }
 
     /// p618: the desktops' bar: what is laid over the blurred picture behind it (light or dark: `lit`, as Windows is), and
-    /// whether the words on it are dark. `behind`: how light the picture is there. It is only as strong as the words need.
+    /// whether the words on it are dark. `behind`: how light the picture is there. p635: the same light grey whatever is behind it, as on
+    /// a Mac (measured in four places of one picture), and more only over a very dark one, for the words.
     pub fn tint(lit: bool, behind: f32) -> (Color, bool) {
         let l = behind.clamp(0.0, 1.0);
         if lit {
-            (Color::white(((0.64 - l) / (1.0 - l).max(0.05)).clamp(0.16, 0.60)), true)
+            let g = 0.885;
+            (Color::rgba(g, g, g, ((0.47 - l) / (g - l).max(0.05)).clamp(0.42, 0.60)), true)
         } else {
             (Color::rgba(0.07, 0.07, 0.09, ((l - 0.27) / (l - 0.07).max(0.05)).clamp(0.34, 0.80)), false)
         }
+    }
+
+    /// p635: how much of the next desktop's picture shows (0..1) with the pointer `d` points from the right edge.
+    pub fn peeks(d: f32, far: f32, near: f32) -> f32 {
+        ((far - d) / (far - near)).clamp(0.0, 1.0)
     }
 
     #[cfg(test)]
@@ -445,13 +470,13 @@ mod logic {
                     let (c, dark) = tint(lit, l);
                     assert_eq!(dark, lit);
                     let bar = l + (c.r - l) * c.a;
-                    let word = if dark { bar * 0.14 } else { bar + (1.0 - bar) * 0.86 };
+                    let word = if dark { 0.0 } else { 1.0 };
                     let (a, b) = (lin(bar).max(lin(word)), lin(bar).min(lin(word)));
                     assert!((a + 0.05) / (b + 0.05) >= 4.5, "{lit} on {l}: {bar} {word}");
                 }
             }
-            // (a light picture keeps the breath of white it had)
-            assert!((tint(true, 0.8).0.a - 0.16).abs() < 1e-6);
+            // p635: (Apple's own over any picture that is not very dark)
+            assert!([0.2, 0.5, 0.8].iter().all(|l| (tint(true, *l).0.a - 0.42).abs() < 1e-3));
         }
     }
 }
@@ -604,7 +629,9 @@ pub struct Mission {
     slide: Glide,
     /// Windows itself is light (else dark): so is the desktops' bar.
     bright: bool,
+    /// How far the next desktop looks in from the right edge (0..1); p635: `came`: the last one has just come that way.
     plus: Glide,
+    came: bool,
     away: Vec<Away>,
     away_slot: AwaySlot,
     trip: Option<Trip>,
@@ -677,6 +704,7 @@ impl Mission {
             slide: Glide::at(0.0),
             bright: true,
             plus: Glide::at(0.0),
+            came: false,
             away: Vec::new(),
             away_slot: Arc::new(Mutex::new(None)),
             trip: None,
@@ -888,10 +916,14 @@ impl Mission {
         }
     }
 
-    /// The height of the bar (dips) as it is now, small and large.
+    /// p635: how many dips a Mac's point is here.
+    fn pt(&self) -> f32 {
+        PT.min(self.size.1 * BAR_MOST / BAR_HIGH)
+    }
+
+    /// The height of the bar (dips), small and large.
     fn bars(&self) -> (f32, f32) {
-        let h = self.size.1;
-        ((h * BAR_LOW).clamp(46.0, 84.0), (h * BAR_HIGH).clamp(130.0, 230.0))
+        (BAR_LOW * self.pt(), BAR_HIGH * self.pt())
     }
 
     /// Where the windows may go.
@@ -1002,6 +1034,7 @@ impl Mission {
         self.slide = Glide::at(0.0);
         self.bright = crate::winset::system_light();
         self.plus = Glide::at(0.0);
+        self.came = false;
         if self.icons.len() > 96 {
             self.icons.clear();
         }
@@ -1228,15 +1261,20 @@ impl Mission {
         let moved = glide(&mut self.leave, unit(self.leaving.is_none()), CLOSE_W) | glide(&mut self.slide, 0.0, MOVE_W);
         self.stale |= moved;
         busy |= moved;
-        let on = live && part == Some(Part::Plus);
-        let moved = glide(&mut self.plus, unit(on), if on { LIT_W } else { OUT_W });
+        // p635: the next desktop looks in as the pointer comes near the plus (not again right after it has come, till the pointer
+        // has been away)
+        let at_bar = matches!(part, Some(Part::Bar | Part::Plus | Part::Space(_) | Part::SpaceCross(_)));
+        let near = if at_bar { peeks((self.size.0 - m.0) / self.pt(), PEEK.1, PEEK.2) } else { 0.0 };
+        self.came &= near > 0.0;
+        let near = if live && self.bar_up && !self.came { near } else { 0.0 };
+        let moved = glide(&mut self.plus, near, BAR_W * 1.6);
         self.stale |= moved;
         busy |= moved;
         for (i, it) in self.items.iter_mut().enumerate() {
             let h = it.win.hwnd;
             let under = matches!(part, Some(Part::Tile(p) | Part::Cross(p)) if p == h);
             let on = live && it.on && (under || (self.keyed && i == self.sel));
-            busy |= glide(&mut it.hov, unit(on), if on { LIT_W } else { OUT_W });
+            busy |= glide(&mut it.hov, unit(on), HOV_W);
             let down = held == Some(Part::Tile(h));
             busy |= glide(&mut it.push, unit(down), if down { LIT_W } else { OUT_W });
             let seen = it.show.x;
@@ -1349,25 +1387,29 @@ impl Mission {
     /// The small picture of a desktop in the large bar.
     fn mini(&self, i: usize) -> Rect {
         let (sw, sh) = self.size;
-        let (_, high) = self.bars();
+        let k = self.pt();
         let n = self.spaces.len().max(1) as f32;
-        let gap = MINI_GAP.min(sw * 0.3 / n);
-        let h = high * MINI_H;
+        let gap = (MINI_GAP * k).min(sw * 0.3 / n);
+        let h = MINI_H * k;
         let w = (h * sw / sh.max(1.0)).min((sw * 0.78 - gap * (n - 1.0)) / n);
         let h = w * sh / sw.max(1.0);
         let all = n * w + (n - 1.0) * gap;
-        Rect::new((sw - all) * 0.5 + i as f32 * (w + gap), high * MINI_Y - h * 0.5, w, h)
+        Rect::new((sw - all) * 0.5 + i as f32 * (w + gap), MINI_Y * k - h * 0.5, w, h)
     }
 
-    /// The desktop looking in from the right edge with the plus on it (large bar), and the plus's middle.
+    /// The next desktop's picture with half of it past the right edge (the plus lies on it; large bar), and the plus's middle.
     fn plus_at(&self) -> (Rect, (f32, f32)) {
-        let (low, high) = self.bars();
-        let sw = self.size.0;
-        let h = high * MINI_H;
+        let (k, sw) = (self.pt(), self.size.0);
+        let h = MINI_H * k;
         let w = h * sw / self.size.1.max(1.0);
-        let r = Rect::new(sw - 52.0, high * MINI_Y - h * 0.5, w, h);
+        let r = Rect::new(sw - PEEK.0 * k, MINI_Y * k - h * 0.5, w, h);
         let b = self.bar.x.clamp(0.0, 1.0);
-        (r, (sw - 26.0, lerp(low * 0.55, r.cy(), b)))
+        (r, (sw - PLUS.0 * k, lerp(PLUS.1, PLUS.2, b) * k))
+    }
+
+    /// p635: how solid the desktops' pictures are while the bar grows: they are soon there, and glide down with their names.
+    fn mini_shown(&self) -> f32 {
+        (self.bar.x * 1.3).clamp(0.0, 1.0)
     }
 
     /// The live pictures go where their windows are now.
@@ -1384,7 +1426,7 @@ impl Mission {
             }
         }
         // the small ones, once the bar grows
-        let b = self.bar.x.clamp(0.0, 1.0);
+        let (b, solid) = (self.bar.x.clamp(0.0, 1.0), self.mini_shown());
         if b <= 0.01 && !self.bar_up {
             for l in self.items.iter_mut().filter_map(|i| i.small.as_mut()) {
                 l.show(Px::default(), Px::default(), 0.0);
@@ -1400,7 +1442,7 @@ impl Mission {
             let to = Rect::new(m.x + at.x * m.w, m.y + at.y * m.h, at.w * m.w, at.h * m.h);
             let px = |r: Rect| Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
             match live::cut(px(to), src, px(m)) {
-                Some((d, src)) => l.show(d, src, b * veil),
+                Some((d, src)) => l.show(d, src, solid * veil),
                 None => l.show(Px::default(), Px::default(), 0.0),
             }
         };
@@ -1427,7 +1469,9 @@ impl Mission {
         let (_, high) = self.bars();
         let b = self.bar.x.clamp(0.0, 1.0);
         let aside = self.slid.get(i).copied().unwrap_or(0.0) * self.slide.x;
-        let r = self.mini(i).translate(aside, -(1.0 - b) * high * 0.34 - (1.0 - e) * high * 1.1);
+        // (p635: one piece with its name, which comes down from its place in the small bar)
+        let up = (1.0 - b) * (NAME_Y.1 - NAME_Y.0) * self.pt();
+        let r = self.mini(i).translate(aside, -up - (1.0 - e) * high * 1.1);
         let k = if self.leaving == Some(i) { lerp(0.88, 1.0, self.leave.x.clamp(0.0, 1.0)) } else { 1.0 };
         Rect::centered(r.cx(), r.cy(), r.w * k, r.h * k)
     }
@@ -1458,7 +1502,9 @@ impl Mission {
         let id = |i: usize| self.items[i].win.hwnd;
         let (low, high) = self.bars();
         if y < lerp(low, high, self.bar.x.clamp(0.0, 1.0)) {
-            if x >= self.size.0 - 50.0 {
+            // (p635: and all of the next desktop's picture, as far as it looks in)
+            let edge = (2.0 * PLUS.0).max(PEEK.0 * self.plus.x.clamp(0.0, 1.0)) * self.pt();
+            if x >= self.size.0 - edge {
                 return Some(Part::Plus);
             }
             let on = |i: &usize| self.bar.x > 0.5 && self.mini(*i).expand(6.0).contains(x, y);
@@ -1555,12 +1601,17 @@ impl Mission {
         self.names.clear();
         self.lit = vec![Glide::at(0.0); self.spaces.len()];
         self.leave = Glide::at(1.0);
-        // (each one slides from where it was)
+        // (each one slides from where it was; p635: a new one from where it looked in at the edge)
+        let from = self.plus_at().0.cx();
+        let added = self.spaces.len() > was.len();
+        if added {
+            (self.came, self.plus) = (true, Glide::at(0.0));
+        }
         self.slide = Glide::at(0.0);
         self.slid = (0..self.spaces.len())
             .map(|i| {
                 let old = was.iter().find(|w| w.0 == self.spaces[i].id);
-                old.map_or(0.0, |w| w.1 - self.mini(i).cx())
+                old.map_or(if added { from } else { self.mini(i).cx() }, |w| w.1) - self.mini(i).cx()
             })
             .collect();
         self.slide = Glide::at(if self.still { 0.0 } else { 1.0 });
@@ -1939,12 +1990,14 @@ impl Mission {
                 let (x, y) = pos(self);
                 self.mouse = (x, y);
                 self.press = self.part_at(x, y);
+                self.stale |= self.press == Some(Part::Plus);
                 self.kick();
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP if live => {
                 let (x, y) = pos(self);
                 let (press, part) = (self.press.take(), self.part_at(x, y));
+                self.stale |= press == Some(Part::Plus);
                 let find = |s: &Self, h: isize| s.items.iter().position(|i| i.win.hwnd == h);
                 match part {
                     // (let go somewhere else than where the button went down: nothing happens)
@@ -2036,7 +2089,9 @@ impl Mission {
         let minis: Vec<Rect> = (0..self.spaces.len()).map(|i| self.mini_now(i, e)).collect();
         let (peek, plus) = self.plus_at();
         let lit: Vec<f32> = self.lit.iter().map(|g| g.x.clamp(0.0, 1.0)).collect();
-        let plus_lit = self.plus.x.clamp(0.0, 1.0);
+        let looks_in = self.plus.x.clamp(0.0, 1.0);
+        let plus_down = self.press == Some(Part::Plus);
+        let (pt, solid) = (self.pt(), self.mini_shown());
         let scale = self.scale;
         let now = self.now;
         let (leaving, leave) = (self.leaving, self.leave.x.clamp(0.0, 1.0));
@@ -2065,38 +2120,40 @@ impl Mission {
                 }
             }
         }
-        for (it, r) in items.iter().zip(&places).rev() {
+        for (i, (it, r)) in items.iter().zip(&places).enumerate().rev() {
             let shown = it.show.x.clamp(0.0, 1.0);
             if shown <= 0.004 {
                 continue;
             }
             p.alpha = veil * shown;
-            p.shadow_wide(*r, SHADE);
+            let (dark, soft, down) = shade_of(i);
+            p.shadow_soft(r.translate(0.0, down * pt), 8.0, soft * pt, dark);
             if it.live.is_none() {
-                p.fill_rounded(*r, TILE_R, Color::rgba(0.13, 0.14, 0.17, 1.0));
+                p.fill_rounded(*r, tile_r(it, r, pt), Color::rgba(0.13, 0.14, 0.17, 1.0));
                 if let Some(Some(ic)) = icons.get(&it.win.exe) {
                     let s = (r.w.min(r.h) * 0.4).clamp(24.0, 96.0);
                     p.image(ic, Rect::centered(r.cx(), r.cy(), s, s), 0.0, 1.0);
                 }
             }
         }
-        // the bar: the picture behind it blurred, with a soft shadow under it (p618: a breath of white over it and dark words when
-        // Windows is light, dark with light words when Windows is dark; it went by the picture alone)
+        // the bar: the picture behind it blurred (p618: white over it and dark words when Windows is light, dark with light words
+        // when Windows is dark). p635: a fine dark line at its foot and only a breath of shadow under that, as on a Mac
         let h = lerp(low, high, b);
         let bar = Rect::new(0.0, -(1.0 - e) * (h + 12.0), sw, h);
         let (over, light) = tint(*bright, paper.as_ref().map_or(if *bright { 0.9 } else { 0.1 }, |w| w.light));
         p.alpha = veil;
         if bar.bottom() > 0.0 {
-            let under = Rect::new(0.0, bar.bottom(), sw, 9.0);
+            let under = Rect::new(0.0, bar.bottom(), sw, 12.0 * pt);
             if let Some(g) = p.path(|b| b.rounded_rect(under, 0.0, true)) {
                 let ink = |a: f32| Color::black(a);
                 p.fill_geometry_vgrad(
                     &g,
                     under.y,
                     under.bottom(),
-                    &[(0.0, ink(0.18)), (0.3, ink(0.05)), (1.0, ink(0.0))],
+                    &[(0.0, ink(0.07)), (0.4, ink(0.03)), (1.0, ink(0.0))],
                 );
             }
+            p.fill_rect(Rect::new(0.0, bar.bottom(), sw, 1.0 / scale), Color::black(0.16));
             match paper {
                 Some(w) => p.image_window(&w.soft, all, bar, 0.0, 1.0),
                 None if light => p.fill_rect(bar, Color::rgba(0.82, 0.86, 0.92, 1.0)),
@@ -2104,35 +2161,37 @@ impl Mission {
             }
             p.fill_rect(bar, over);
             let ink = |a: f32| if light { Color::black(a) } else { Color::white(a) };
-            // the names, side by side in the small bar; they go as it grows, and come back under the pictures
-            // (p632: plain, as Apple's)
-            let st = |c: Color| TextStyle::new(12.0, c).center();
+            // p635: the names, side by side in the small bar; as it grows each glides down to its place under its desktop's picture,
+            // and its letters go over into the smaller ones there
+            let small = |c: Color| TextStyle::new(NAME_S.0 * pt, c).center();
+            let large = |c: Color| TextStyle::new(NAME_S.1 * pt, c).center();
             if names.len() != spaces.len() {
-                *names = spaces.iter().map(|s| p.measure(&s.name, &st(ink(1.0))).0).collect();
+                *names = spaces.iter().map(|s| p.measure(&s.name, &small(ink(1.0))).0).collect();
             }
-            let (row, under) = ((1.0 - 2.2 * b).max(0.0), smoothstep(0.45, 1.0, b));
-            let wide: f32 = names.iter().map(|w| w + 34.0).sum();
+            let (row, under) = ((1.0 - 5.0 * b).max(0.0), smoothstep(0.10, 0.70, b));
+            let cy = bar.y + lerp(NAME_Y.0, NAME_Y.1, b) * pt;
+            let gap = 34.0 * pt;
+            let wide: f32 = names.iter().map(|w| w + gap).sum();
             let mut x = (sw - wide) * 0.5;
             for (i, (s, w)) in spaces.iter().zip(names.iter()).enumerate() {
-                if row > 0.0 {
-                    let (cx, cy) = (x + (w + 34.0) * 0.5, bar.y + low * 0.72);
-                    if i == now {
-                        p.fill_rounded(Rect::centered(cx, cy, w + 18.0, 21.0), 6.0, ink(0.17 * row));
-                    }
-                    p.text(&s.name, Rect::centered(cx, cy, w + 30.0, 18.0), &st(ink(0.86 * row)));
+                let cx = lerp(x + (w + gap) * 0.5, minis[i].cx(), b);
+                if i == now && row > 0.0 {
+                    p.fill_rounded(Rect::centered(cx, cy, w + 21.0 * pt, 23.0 * pt), 4.0 * pt, ink(0.11 * row));
+                }
+                if under < 1.0 {
+                    let r = Rect::centered(cx, cy, w + 14.0 * pt, 22.0 * pt);
+                    p.text(&s.name, r, &small(ink((1.0 - under) * left(i))));
                 }
                 if under > 0.0 {
-                    let m = minis[i];
-                    let r = Rect::centered(m.cx(), m.bottom() + 13.0, m.w + 14.0, 18.0);
-                    p.text(&s.name, r, &st(ink(0.86 * under * left(i))));
+                    let r = Rect::centered(cx, cy, minis[i].w + 14.0 * pt, 20.0 * pt);
+                    p.text(&s.name, r, &large(ink(under * left(i))));
                 }
-                x += w + 34.0;
+                x += w + gap;
             }
             // the small pictures of the desktops (the live windows in them lie in the window above this one)
             if b > 0.01 {
                 for (i, m) in minis.iter().enumerate() {
-                    p.alpha = veil * b * left(i);
-                    p.shadow_wide(*m, 0.26);
+                    p.alpha = veil * solid * left(i);
                     match paper {
                         Some(w) => p.image_window(&w.mini, *m, *m, 0.0, 1.0),
                         None => p.fill_rect(*m, blank(1.0)),
@@ -2145,28 +2204,34 @@ impl Mission {
                     }
                     let l = lit.get(i).copied().unwrap_or(0.0);
                     if i == now {
-                        // (a point of air, then three of blue)
-                        p.stroke_rounded(m.expand(2.5), 2.5, 3.0, RING);
+                        // (a point of air, then three of the accent)
+                        p.stroke_rounded(m.expand(2.5 * pt), 2.5 * pt, 3.0 * pt, ring());
                     } else if l > 0.01 {
-                        p.stroke_rounded(m.expand(2.5), 2.5, 3.0, Color::white(0.85 * l));
+                        p.stroke_rounded(m.expand(2.5 * pt), 2.5 * pt, 3.0 * pt, Color::white(0.85 * l));
                     }
                 }
-                // the desktop that would be next looks in from the right
-                p.alpha = veil * b * (0.55 + 0.25 * plus_lit);
-                let r = peek.translate(8.0 * (1.0 - b) - 4.0 * plus_lit, bar.y - (1.0 - b) * high * 0.34);
-                match paper {
-                    Some(w) => p.image_window(&w.mini, r, r, 0.0, 1.0),
-                    None => p.fill_rect(r, blank(1.0)),
+                // p635: the next desktop looks in from the right edge as the pointer comes near the plus, and is darker while pressed
+                if looks_in > 0.003 {
+                    p.alpha = veil * solid;
+                    let r = peek.translate(PEEK.0 * pt * (1.0 - looks_in), bar.y);
+                    match paper {
+                        Some(w) => p.image_window(&w.mini, r, r, 0.0, 1.0),
+                        None => p.fill_rect(r, blank(1.0)),
+                    }
+                    if plus_down {
+                        p.fill_rect(r, Color::black(0.38));
+                    }
                 }
             }
             p.alpha = veil;
-            // (over that picture the plus is white)
-            let c = ink(0.62 + 0.38 * plus_lit).lerp(Color::white(0.95), b);
+            // (20 points across, in the small bar and in the large one)
+            let c = ink(0.62);
             let (x, y) = (plus.0, plus.1 + bar.y);
-            // (p632: 20 points across in the large bar)
-            let s = lerp(6.0, 9.0, b);
-            p.line(x - s, y, x + s, y, 2.0, c);
-            p.line(x, y - s, x, y + s, 2.0, c);
+            let s = PLUS.3 * pt;
+            let w = PLUS.4 * pt;
+            p.fill_rect(Rect::centered(x, y, 2.0 * s, w), c);
+            p.fill_rect(Rect::new(x - w * 0.5, y - s, w, s - w * 0.5), c);
+            p.fill_rect(Rect::new(x - w * 0.5, y + w * 0.5, w, s - w * 0.5), c);
         }
     }
 
@@ -2176,7 +2241,7 @@ impl Mission {
         let (e, veil) = self.state();
         let places: Vec<Rect> = self.items.iter().map(|it| self.drawn(it, k)).collect();
         let area = self.area();
-        let still = self.still;
+        let (still, pt, bright, mouse) = (self.still, self.pt(), self.bright, self.mouse);
         // (the window that was picked flies over the others: their corners are not drawn over it)
         let over = self.front.and_then(|h| self.items.iter().position(|i| i.win.hwnd == h)).map(|i| (i, places[i]));
         // p618: the cross of the desktop under the pointer (its small picture's windows lie under this window)
@@ -2222,7 +2287,7 @@ impl Mission {
             if let (Some(w), true, true) = (paper.as_ref(), it.live.is_some(), round > 0.01 && !covered) {
                 p.alpha = round * shown;
                 let g = p.path(|b| {
-                    let (c, o) = (TILE_R, 1.0);
+                    let (c, o) = (tile_r(it, r, pt), 1.0);
                     for (x, y, dx, dy) in [
                         (r.x, r.y, 1.0, 1.0),
                         (r.right(), r.y, -1.0, 1.0),
@@ -2239,30 +2304,44 @@ impl Mission {
                 });
                 if let Some(g) = g {
                     p.image_in(&w.full, all, &g, 1.0);
-                    p.fill_geometry(&g, Color::black(SHADE * 0.86));
+                    // (the shadow that lies there: little at the upper corners, more at the lower ones)
+                    let (dark, soft, down) = shade_of(i);
+                    let (hi, lo) = corner_shade(dark, soft, down);
+                    p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::black(hi)), (1.0, Color::black(lo))]);
                 }
             }
             let (hov, push) = (it.hov.x.clamp(0.0, 1.0), it.push.x.clamp(0.0, 1.0));
             if push > 0.01 {
                 p.alpha = shown;
-                p.fill_rounded(*r, TILE_R, Color::black(0.16 * push));
+                p.fill_rounded(*r, tile_r(it, r, pt), Color::black(0.16 * push));
             }
             if hov <= 0.01 {
                 continue;
             }
             // the ring, and the name in the middle
             p.alpha = e * hov * shown;
-            p.stroke_rounded(r.expand(1.5), TILE_R + 1.5, 3.0, RING);
+            let out = RING.1 * pt;
+            p.stroke_rounded(r.expand(out), tile_r(it, r, pt) + out, RING.0 * pt, ring());
+            // p635: the name as on a Mac: larger letters in a capsule of light grey (dark while Windows is dark), which may be wider
+            // than the window
             let title = if it.win.title.is_empty() { it.win.app() } else { it.win.title.clone() };
-            let st = TextStyle::new(12.5, Color::black(0.88)).medium().center();
-            let tw = p.measure(&title, &st).0.min((r.w - 44.0).max(30.0)).min(420.0);
-            let pill = Rect::centered(r.cx(), r.cy(), tw + 20.0, 24.0);
-            p.shadow_wide(pill, 0.22);
-            p.fill_rounded(pill, 7.0, Color::rgba(0.93, 0.94, 0.96, 0.94));
-            p.text(&title, pill.inset_xy(9.0, 0.0), &st);
+            let (word, back) = if bright {
+                (Color::black(0.96), Color::rgba(0.886, 0.890, 0.906, 0.96))
+            } else {
+                (Color::white(0.96), Color::rgba(0.20, 0.20, 0.22, 0.95))
+            };
+            let st = TextStyle::new(NAME_S.0 * pt, word).medium().center();
+            let most = (r.w * 1.12).max(170.0 * pt).min(460.0 * pt);
+            let tw = p.measure(&title, &st).0.min(most);
+            let pill = Rect::centered(r.cx(), r.cy(), tw + 27.0 * pt, 29.0 * pt);
+            p.shadow_wide(pill, 0.08);
+            p.fill_rounded(pill, pill.h * 0.5, back);
+            p.text(&title, pill.inset_xy(13.0 * pt, 0.0), &st);
             // the cross to close it
-            if it.closing.is_none() {
-                let c = Self::cross(*r);
+            // (p635: a Mac has none here, so it only comes when the pointer is near that corner)
+            let c = Self::cross(*r);
+            let near = (mouse.0 - c.cx()).hypot(mouse.1 - c.cy()) < (r.w.min(r.h) * 0.42).clamp(44.0, 96.0);
+            if it.closing.is_none() && near {
                 // (lighter under the pointer, darker while it is pressed)
                 let g = if *press == Some(Part::Cross(it.win.hwnd)) {
                     0.02
@@ -2312,8 +2391,31 @@ fn draw_cross(p: &mut Painter, c: Rect, r: f32, g: f32) {
     p.icon(Icon::Close, Rect::centered(c.cx(), c.cy(), r + 1.0, r + 1.0), Color::white(0.95));
 }
 
-/// How dark the windows' shadows are.
-const SHADE: f32 = 0.42;
+/// p635: the rings: the chosen accent colour, a fifth lighter (Apple's blue ones are 56, 144, 247 on three pictures).
+fn ring() -> Color {
+    crate::gfx::accent().lerp(Color::white(1.0), 0.20)
+}
+
+/// p635: the shadow of the `i`th window from the front.
+fn shade_of(i: usize) -> (f32, f32, f32) {
+    if i == 0 {
+        SHADE_FRONT
+    } else {
+        SHADE_REST
+    }
+}
+
+/// p635: how dark such a shadow (how dark, how soft, how far down) is just outside a window's upper corners and its lower ones.
+fn corner_shade(dark: f32, soft: f32, down: f32) -> (f32, f32) {
+    // (the bell curve's sum, near enough: 1.7 is what makes the logistic one fit it)
+    let sum = |x: f32| 1.0 / (1.0 + (-1.7 * x).exp());
+    (dark * 0.5 * sum(-down / soft), dark * 0.5 * sum(down / soft))
+}
+
+/// p635: how round a window's corners are as it is drawn in `r`: they shrink with it.
+fn tile_r(it: &Item, r: &Rect, pt: f32) -> f32 {
+    (TILE_R * r.w / it.from.w.max(1.0)).clamp(TILE_RS.0, TILE_RS.1) * pt
+}
 
 impl Drop for Mission {
     fn drop(&mut self) {

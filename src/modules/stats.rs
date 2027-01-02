@@ -72,7 +72,17 @@ impl Stats {
     }
 }
 
+#[path = "../droppy/stats.rs"]
+mod droppy_look;
+
 impl Module for Stats {
+    fn droplet(&self, alone: bool) -> Option<(f32, f32)> {
+        self.droppy_size(alone)
+    }
+    fn draw_droplet(&mut self, ui: &mut Ui, r: Rect, alone: bool) {
+        self.droppy_draw(ui, r, alone)
+    }
+
     fn id(&self) -> ModuleId {
         ID
     }
@@ -106,8 +116,10 @@ impl Module for Stats {
         if let Ok(s) = msg.downcast::<Sample>() {
             let vals = [s.cpu, s.ram, s.gpu.unwrap_or(0.0)];
             for (h, v) in self.history.iter_mut().zip(vals) {
-                if h.len() >= HISTORY {
-                    h.remove(0);
+                // (p636: the Droppy look shows 28 of them)
+                let most = if crate::ui::look_droppy() { 28 } else { HISTORY };
+                if h.len() >= most {
+                    h.drain(..h.len() + 1 - most);
                 }
                 h.push(v);
             }
@@ -168,7 +180,7 @@ impl Module for Stats {
             } else {
                 let c = load_color(f);
                 // pad with empty ticks on the left so the graph keeps its width
-                let mut v = vec![0.0; HISTORY - self.history[i].len()];
+                let mut v = vec![0.0; HISTORY.saturating_sub(self.history[i].len())];
                 v.extend_from_slice(&self.history[i]);
                 ui.tick_graph(g, &v, c);
             }

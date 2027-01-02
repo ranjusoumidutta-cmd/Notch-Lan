@@ -397,6 +397,18 @@ pub trait Module {
     }
     fn draw_page(&mut self, ui: &mut Ui, r: Rect) {}
 
+    /// p636: how many things it holds (the badge of its page in the Droppy look's pill).
+    fn count(&self) -> usize {
+        0
+    }
+
+    /// p636: the Droppy look: how large this module is there, by itself (`alone`) or side by side with others (then all of them are
+    /// `droppy::ROW_H` high). `None`: it has no drawing of its own, its page is shown in Droppy's frame.
+    fn droplet(&self, alone: bool) -> Option<(f32, f32)> {
+        None
+    }
+    fn draw_droplet(&mut self, ui: &mut Ui, r: Rect, alone: bool) {}
+
     /// Keyboard input while this module's page has focus.
     fn wants_keyboard(&self) -> bool {
         false

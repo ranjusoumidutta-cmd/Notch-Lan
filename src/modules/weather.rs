@@ -273,7 +273,17 @@ impl Weather {
     }
 }
 
+#[path = "../droppy/weather.rs"]
+mod droppy_look;
+
 impl Module for Weather {
+    fn droplet(&self, alone: bool) -> Option<(f32, f32)> {
+        self.droppy_size(alone)
+    }
+    fn draw_droplet(&mut self, ui: &mut Ui, r: Rect, alone: bool) {
+        self.droppy_draw(ui, r, alone)
+    }
+
     fn id(&self) -> ModuleId {
         ID
     }
@@ -854,6 +864,29 @@ fn either<T>(
             Err(e2) => Err(if swap { e2 } else { e1 }),
         },
     }
+}
+
+/// p635: the air of a city: the US index of now, from the same free service the forecast comes from. Only the Air Quality widget asks, once
+/// an hour; the city's place is looked up once.
+pub fn air(city: &str) -> Result<u32, String> {
+    static AT: std::sync::Mutex<Option<(String, f64, f64)>> = std::sync::Mutex::new(None);
+    let known = AT.lock().ok().and_then(|a| a.clone()).filter(|a| a.0 == city);
+    let (lat, lon) = match known {
+        Some((_, lat, lon)) => (lat, lon),
+        None => {
+            let p = geocode(city)?;
+            if let Ok(mut a) = AT.lock() {
+                *a = Some((city.to_string(), p.lat, p.lon));
+            }
+            (p.lat, p.lon)
+        }
+    };
+    let url = format!(
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat:.2}&longitude={lon:.2}&current=us_aqi&timezone=auto"
+    );
+    let v = get_json(&url)?;
+    let n = v.pointer("/current/us_aqi").and_then(Value::as_f64).ok_or("no air quality in the answer")?;
+    Ok(n.round().clamp(0.0, 999.0) as u32)
 }
 
 fn geocode(city: &str) -> Result<Place, String> {

@@ -437,7 +437,7 @@ fn slider_row(ui: &mut Ui, row: Rect, icon: Icon, name: &str, value: Option<f32>
     } else if crate::ui::look_tuna() {
         crate::ui::bloom_blue()
     } else {
-        crate::modules::widgets::GLASS_BLUE
+        crate::gfx::accent()
     };
     let tr = Rect::new(track.x, track.cy() - 3.0, track.w, 6.0);
     crate::modules::widgets::knob_show(ui.spring(

@@ -79,10 +79,11 @@ enum G {
 /// The sidebar: (page, name, symbol, colour, words it is also found by). Page 200 is the account at the top.
 type Item = (usize, &'static str, G, u32, &'static str);
 
-const OURS: [Item; 16] = [
+const OURS: [Item; 17] = [
     (0, "General", G::Gear, 0x8E8E93, "startup hover fullscreen update version config bubbles dial idle pill hidden monitor greeting name hello font"),
     (1, "Look & Feel", G::Palette, 0xFF9F0A, "appearance blur shadow opacity size font width bounce animation speed accent colour color clock frame rate icons island hot corners round screen corners macbook top bar menu bar weather genie position"),
     (6, "Notch", G::Notch, 0x1C1C1E, "closed notch clock battery"),
+    (16, "Droppy", G::Drop, 0x4B4DF5, "droppy look island notch shape size glass widgets pages pill tray"),
     (2, "Home", G::House, 0x0A84FF, "home page widgets"),
     (3, "Modules", G::Dots, 0x34C759, "features on off"),
     (7, "Tabs", G::List, 0x30B0C7, "order"),
@@ -465,9 +466,6 @@ impl Lay {
     }
 }
 
-/// The blue of the page that is open and of the main button (p631: macOS 27's own, see `gfx::WORDS_BLUE`).
-const BLUE: u32 = 0x007AFF;
-
 fn hex(c: u32) -> Color {
     Color::hex(c)
 }
@@ -585,7 +583,7 @@ pub(super) fn button_of(
         TEXT.with_a(0.36)
     };
     if main {
-        ui.p.fill_rounded(r, 6.0, if down { hex(0x006EE6) } else { hex(BLUE) });
+        ui.p.fill_rounded(r, 6.0, if down { crate::gfx::accent_held() } else { crate::gfx::accent() });
     } else {
         let a = match (on, down, hov) {
             // (p606: Apple's flat push button: at rest, held and off as its kit has them)
@@ -826,7 +824,7 @@ impl Settings {
         let id = (part, (s.r.x - ox).round() as i32, (s.r.cy() - oy).round() as i32);
         // (a box being typed in has its own ring)
         if self.kb_show && self.kb == Some(id) && s.kind != StopKind::Text {
-            ui.p.stroke_rounded(s.ring.inset(-2.5), s.radius + 2.5, 2.5, super::RING);
+            ui.p.stroke_rounded(s.ring.inset(-2.5), s.radius + 2.5, 2.5, super::ring());
         }
         self.stops.push((id, s));
     }
@@ -929,20 +927,31 @@ impl Settings {
             }
         }
         let moving = (*to - shown).abs() > 0.5;
-        let over = ui.interactive && mouse.is_some_and(|(x, y)| area.contains(x, y));
-        let on_bar = ui.interactive && mouse.is_some_and(|(x, y)| col.contains(x, y));
+        // (p635: not for the pointer being anywhere over the list: only at the bar, or while the list moves, as the launcher's)
+        let on_bar = ui.interactive
+            && mouse.is_some_and(|(x, y)| {
+                col.contains(x, y) || x > col.x - 6.0 && x < col.right() && col.contains(col.cx(), y)
+            });
         let want = if held.is_some() {
             0.6
         } else if on_bar {
             0.5
-        } else if over || moving {
+        } else if moving {
             0.32
         } else {
             0.0
         };
         let a = ui.glide(gkey(tag, 7), want);
         if a > 0.01 {
-            ui.p.fill_rounded(Rect::new(col.x + 3.0, y, 5.0, h), 2.5, Color::white(a));
+            // (p635: under the pointer it is as wide as its groove, a breath of white on what is there)
+            let near = ui.glide(gkey(tag, 8), if on_bar || held.is_some() { 1.0 } else { 0.0 });
+            let w = 5.0 + 3.0 * near;
+            ui.p.fill_rounded(
+                Rect::new(col.right() - 9.5, area.y + 4.0, 8.0, area.h - 8.0),
+                4.0,
+                Color::white(0.10 * near),
+            );
+            ui.p.fill_rounded(Rect::new(col.right() - 1.5 - w - 1.5 * (1.0 - near), y, w, h), w * 0.5, Color::white(a));
         }
     }
 
@@ -958,7 +967,7 @@ impl Settings {
         own(Color::black(0.10), Color::white(0.05), |c| ui.p.stroke_rounded(f.inset(0.5), 13.5, 1.0, c));
         let focused = self.focus == Focus::Find && super::ACTIVE.with(|a| a.get());
         if focused {
-            ui.p.stroke_rounded(f.inset(-1.5), 15.5, 3.0, super::RING);
+            ui.p.stroke_rounded(f.inset(-1.5), 15.5, 3.0, super::ring());
         }
         let (mx, my) = (f.x + 16.0, f.cy() - 1.0);
         ui.p.stroke_circle(mx, my, 4.6, 1.5, palette::TEXT_DIM);
@@ -1079,7 +1088,7 @@ impl Settings {
                     // (blue in the window in front, grey behind other windows)
                     let on = open && super::ACTIVE.with(|a| a.get());
                     if on {
-                        ui.p.fill_rounded(it, 8.75, hex(BLUE));
+                        ui.p.fill_rounded(it, 8.75, crate::gfx::accent());
                     } else if open {
                         ui.p.fill_rounded(it, 8.75, Color::white(0.14));
                     } else if ui.hovered(it) {
@@ -1212,7 +1221,7 @@ fn seen(row: Rect) -> bool {
 /// A blue tick at the end of a row (the one chosen).
 fn tick(ui: &mut Ui, row: Rect) {
     let (x, y) = (row.right() - 24.0, row.cy());
-    let c = Color::hex(0x0A84FF);
+    let c = crate::gfx::accent();
     ui.p.line(x - 5.0, y, x - 1.5, y + 3.8, 2.0, c);
     ui.p.line(x - 1.5, y + 3.8, x + 5.5, y - 4.5, 2.0, c);
 }
@@ -2612,7 +2621,7 @@ impl Settings {
                     let bar = Rect::new(row.x + row.w * 0.42, row.cy() - 3.0, row.w * 0.3, 6.0);
                     let f = (used as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                     ui.p.fill_rounded(bar, 3.0, Color::white(0.12));
-                    let col = if f > 0.9 { Color::hex(0xFF453A) } else { Color::hex(0x0A84FF) };
+                    let col = if f > 0.9 { Color::hex(0xFF453A) } else { crate::gfx::accent() };
                     ui.p.fill_rounded(Rect::new(bar.x, bar.y, (bar.w * f).max(6.0), bar.h), 3.0, col);
                     let v = format!("{} of {}", gb(total - used), gb(total));
                     ui.p.text(

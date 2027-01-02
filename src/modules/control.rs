@@ -237,7 +237,7 @@ impl Module for ControlCenter {
             let half = bar.w / 3.0;
             ui.p.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), Color::white(0.07));
             let bx = bar.x + self.pos * half + half * 0.5;
-            ui.p.fill_rounded(Rect::new(bx - 22.0, bar.bottom() - 2.5, 44.0, 2.5), 1.25, palette::BLUE);
+            ui.p.fill_rounded(Rect::new(bx - 22.0, bar.bottom() - 2.5, 44.0, 2.5), 1.25, crate::gfx::accent());
             for (i, (icon, label)) in
                 [(Icon::Wifi, "Wi-Fi"), (Icon::Bluetooth, "Bluetooth"), (Icon::Grid, "Tray")].iter().enumerate()
             {

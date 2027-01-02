@@ -206,6 +206,16 @@ pub fn wav(samples: &[i16]) -> Vec<u8> {
     w
 }
 
+/// Whether the default speakers (`mic` false) or the microphone are muted (None: there is none). For a thread that has COM already.
+pub fn endpoint_muted(en: &IMMDeviceEnumerator, mic: bool) -> Option<bool> {
+    use windows::Win32::Media::Audio::eRender;
+    unsafe {
+        let device = en.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole).ok()?;
+        let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        vol.GetMute().ok().map(|m| m.as_bool())
+    }
+}
+
 /// Mute or unmute and/or set the volume of the default speakers (`mic` false) or microphone (`mic` true).
 /// Says in a short phrase what it did. Safe to call from any thread.
 pub fn endpoint_set(mic: bool, mute: Option<bool>, volume: Option<f32>) -> Result<String, String> {

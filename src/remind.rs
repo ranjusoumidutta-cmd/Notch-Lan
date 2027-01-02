@@ -119,6 +119,19 @@ pub fn upcoming(n: usize) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// p635: the reminder `what`, `secs` from now, is done: it goes, and does not go off.
+pub fn done(secs: u64, what: &str) {
+    let at = now() + secs;
+    let mut g = lock();
+    let same = |i: &(u64, String)| i.0.abs_diff(at) <= 2 && i.1.trim_start_matches("Reminder: ") == what;
+    if let Some(k) = g.items.iter().position(same) {
+        g.items.remove(k);
+        save(&g.items);
+    }
+    drop(g);
+    WAKE.notify_all();
+}
+
 /// Anything that went off since the last call.
 pub fn take_fired() -> Vec<String> {
     std::mem::take(&mut lock().fired)
